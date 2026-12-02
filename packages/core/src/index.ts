@@ -333,7 +333,7 @@ export {
   verifyDecodedDeliveryEvidence,
   type VerifyDecodedDeliveryEvidenceInput
 } from "./recall/observation/delivery-receipt-verifier.js";
-export { bindCallerTaskEvidence } from "./recall/observation/task-observation-loop.js";
+export { bindCallerTaskEvidence, bindCallerTaskEvidenceEdges } from "./recall/observation/task-observation-loop.js";
 export { sameStateRevisionDomain, resolveStateHolderKey } from "./recall/observation/task-state-reduction.js";
 export { normalizeBindingValue } from "./recall/observation/premise-bindings.js";
 export {

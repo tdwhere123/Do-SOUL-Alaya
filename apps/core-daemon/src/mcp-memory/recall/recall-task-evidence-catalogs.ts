@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import {
   issueHostSpanCatalog,
   observationOperandSpans,
@@ -63,7 +64,7 @@ async function verifyAndLoadSessionPinnedSlice(input: Readonly<{
   spanId: string; ownerLabel: string; reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
   deliveryLabelStore?: RecallDeliveryLabelStore; cache: Map<string, HostSpanCatalog>;
   catalogByPin: Map<string, HostSpanCatalog>; meter: SourceSemanticResourceLedger; account: StorageAccountant;
-}>): Promise<IssuedSpanEntry> {
+}>): Promise<{ entry: IssuedSpanEntry; catalog: HostSpanCatalog }> {
   const pin16 = parsePinnedPublicSpanPin(input.spanId);
   if (pin16 === undefined) throw new AlayaError("VALIDATION", `${input.ownerLabel} span_id ${input.spanId} must be a server-issued pinned handle`);
   let catalog = input.catalogByPin.get(pin16);
@@ -80,7 +81,7 @@ async function verifyAndLoadSessionPinnedSlice(input: Readonly<{
   }
   const entry = catalog.spans.find((s) => s.span_id === input.spanId);
   if (entry === undefined) throw new AlayaError("VALIDATION", `${input.ownerLabel} span_id ${input.spanId} does not exist in delivered slice catalog`);
-  return entry;
+  return { entry, catalog };
 }
 
 export async function ensureExplicitEdgeSupportCatalogs(input: Readonly<{
@@ -162,27 +163,62 @@ export async function prevalidateAllSubmittedEdges(input: Readonly<{
   }
 }
 
-export async function ensureCallerObservationCatalogs(input: Readonly<{
+export async function verifyCallerObservationCatalogs(input: Readonly<{
   reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
   deliveryLabelStore?: RecallDeliveryLabelStore;
   observations: readonly GroundedObservation[];
+  requirePinnedHandles: boolean;
   cache: Map<string, HostSpanCatalog>; catalogByPin: Map<string, HostSpanCatalog>;
   meter: SourceSemanticResourceLedger; account: StorageAccountant;
-}>): Promise<void> {
+}>): Promise<readonly GroundedObservation[]> {
+  const verified: GroundedObservation[] = [];
   for (const obs of input.observations) {
     if (obs.workspace_id !== input.workspaceId) throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} workspace_id mismatch`);
-    for (const span of observationOperandSpans(obs)) {
-      const entry = await verifyAndLoadSessionPinnedSlice({
+    const operands = observationOperandSpans(obs);
+    if (!input.requirePinnedHandles && !operands.some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined)) {
+      // Legacy rows cite current-delivery bytes, which the receipt verifier checks after encoding.
+      verified.push(obs);
+      continue;
+    }
+    const verifiedSpans = new Map<IssuedSpanEntry, IssuedSpanEntry>();
+    let mentionExposure: SourceExposureDescriptor | undefined;
+    for (const span of operands) {
+      const { entry, catalog } = await verifyAndLoadSessionPinnedSlice({
         spanId: span.span_id, ownerLabel: `Referenced observation ${obs.observation_id}`,
         reader: input.reader, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
         deliveryLabelStore: input.deliveryLabelStore, cache: input.cache,
         catalogByPin: input.catalogByPin, meter: input.meter, account: input.account
       });
-      if (entry.abs_start !== span.abs_start || entry.abs_end !== span.abs_end || entry.text !== span.text
-        || entry.root_id !== obs.root_id || entry.source_version !== obs.source_version || entry.content_digest !== obs.content_digest
-        || span.root_id !== entry.root_id || span.source_version !== entry.source_version || span.content_digest !== entry.content_digest) {
+      if (entry.root_id !== obs.root_id || entry.source_version !== obs.source_version || entry.content_digest !== obs.content_digest
+        || !isDeepStrictEqual(entry, { ...span, workspace_id: span.workspace_id ?? input.workspaceId })) {
         throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} span ${span.span_id} does not match delivered catalog`);
       }
+      verifiedSpans.set(span, entry);
+      if (span === obs.mention_span) mentionExposure = catalog.exposure;
     }
+    const exposure = mentionExposure!;
+    if (obs.recorded_at !== undefined && obs.recorded_at !== exposure.recorded_at) {
+      throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} recorded_at does not match delivered catalog`);
+    }
+    const readTarget = obs.read_target;
+    if (readTarget?.kind === "pinned_source" && (readTarget.workspace_id !== obs.workspace_id || readTarget.root_id !== obs.root_id
+      || readTarget.source_version !== obs.source_version || readTarget.content_digest !== obs.content_digest)) {
+      throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} read target does not match delivered catalog`);
+    }
+    verified.push({
+      ...obs,
+      mention_span: verifiedSpans.get(obs.mention_span)!,
+      supporting_spans: obs.supporting_spans.map((span) => verifiedSpans.get(span)!),
+      temporal_reading: obs.temporal_reading.kind === "undated" ? obs.temporal_reading : {
+        ...obs.temporal_reading, time_span: verifiedSpans.get(obs.temporal_reading.time_span)!
+      },
+      ...(exposure.recorded_at === undefined ? {} : { recorded_at: exposure.recorded_at }),
+      read_target: {
+        kind: "pinned_source", workspace_id: input.workspaceId, root_id: obs.root_id,
+        source_version: obs.source_version, content_digest: obs.content_digest,
+        ...(exposure.delivery_slot ?? {})
+      }
+    });
   }
+  return verified;
 }

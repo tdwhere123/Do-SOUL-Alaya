@@ -1,0 +1,94 @@
+import { describe, expect, it } from "vitest";
+import {
+  CallerTaskEvidenceRequestSchema, type GroundedObservationInput, type ObservationMeasure
+} from "@do-soul/alaya-protocol";
+import { admitGroundedObservations, bindCallerTaskEvidence, requireHostSpan } from "../../../index.js";
+import { admitObs, catWith, makeExp } from "./task-selector-fixtures.js";
+
+const contract = { task_revision: "rev-plan", objective: { kind: "enumerate" } };
+const measure = (value: number): ObservationMeasure => ({ kind: "extensive", unit: "EUR", value });
+
+describe("caller observation admission", () => {
+  it("uses the same complete numeric literals for full and abbreviated records", () => {
+    const exp = makeExp("ledger", "Compute spend: 42 EUR. Tax: 5 EUR. Receipt code A24B.");
+    const cat = catWith(exp, ["Compute spend", "42 EUR", "5 EUR", "Receipt code A24B"]);
+    const mention = requireHostSpan(cat, "42 EUR");
+    const base = admitObs(cat, "old", "42 EUR");
+    const proposal: GroundedObservationInput = {
+      observation_id: "proposal", task_revision: "rev-plan", root_id: exp.root_id, source_version: exp.source_version,
+      content_digest: exp.content_digest, mention_span_id: mention.span_id, canonical_key: "42 EUR",
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    };
+    const { results } = admitGroundedObservations(cat, [
+      { ...proposal, observation_id: "quoted", value_quote: "42", measure: measure(42) },
+      { ...proposal, observation_id: "quoted-wrong", value_quote: "42", measure: measure(24) },
+      { ...proposal, observation_id: "fragments", value_quote: "2 EUR", measure: measure(2) }
+    ], { verify_proposal_operands: true });
+    const legacySupport = {
+      ...admitObs(cat, "in-support", "Compute spend"), supporting_spans: [mention], measure: measure(42)
+    };
+    const bound = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract, observations: [
+        { ...base, measure: measure(42) },
+        { ...base, observation_id: "wrong", measure: measure(24), supporting_spans: [requireHostSpan(cat, "Receipt code A24B")] },
+        { ...base, observation_id: "singular", measure: { ...measure(42), basis: "singular_instance" } },
+        legacySupport
+      ]
+    }), { resolvedObservationAdmissions: results });
+    expect(bound.observations.map((obs) => [obs.observation_id, obs.measure?.value])).toEqual([
+      ["old", 42], ["in-support", 42], ["quoted", 42]
+    ]);
+    expect(bound.rejected_observation_proposals).toEqual(
+      ["wrong", "singular", "quoted-wrong", "fragments"].map((observation_id) => ({ observation_id, reason: "ungrounded_measure_operand" }))
+    );
+  });
+
+  it("rejects ambiguous observation IDs with dependent edges and supersession while retaining identical rows once", () => {
+    const a = catWith(makeExp("alpha", "Alpha cost 42 EUR"), ["Alpha cost 42 EUR"]);
+    const b = catWith(makeExp("beta", "Beta cost 19 EUR"), ["Beta cost 19 EUR"]);
+    const alpha = admitObs(a, "shared-id", "Alpha cost 42 EUR");
+    const beta = admitObs(b, "shared-id", "Beta cost 19 EUR");
+    const firstDependent = { ...alpha, observation_id: "first-dependent", supersedes_observation_id: alpha.observation_id };
+    const finalDependent = { ...alpha, observation_id: "final-dependent", supersedes_observation_id: firstDependent.observation_id };
+    const sibling = { ...beta, observation_id: "sibling" };
+    const other = { ...alpha, observation_id: "other" };
+    const keep = { edge_id: "keep", left_observation_id: other.observation_id, right_observation_id: sibling.observation_id,
+      supporting_spans: [other.mention_span, sibling.mention_span], epistemic_status: "conditional_hypothesis" };
+    const bound = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract,
+      observations: [alpha, firstDependent, finalDependent, sibling, other, other],
+      equality_edges: [keep, keep, { ...keep, edge_id: "dependent", left_observation_id: alpha.observation_id }, { ...keep, edge_id: "ambiguous-edge" }],
+      difference_edges: [{ ...keep, edge_id: "ambiguous-edge" }]
+    }), { resolvedObservationAdmissions: [
+      { status: "admitted", observation: beta },
+      { status: "admitted", observation: { ...other, read_target: undefined } }
+    ] });
+    expect(bound.observations.map((obs) => obs.observation_id)).toEqual(["sibling", "other"]);
+    expect(bound.rejected_observation_proposals).toEqual([
+      { observation_id: "shared-id", reason: "conflicting_observation_id" },
+      { observation_id: "first-dependent", reason: "rejected_observation_dependency" },
+      { observation_id: "final-dependent", reason: "rejected_observation_dependency" }
+    ]);
+    expect(bound.equality_edges).toEqual([keep]);
+    expect(bound.difference_edges).toEqual([]);
+  });
+
+  it("preserves per-input results and gives one admitted row per ID in a single catalog", () => {
+    const exp = makeExp("ledger", "Alpha 42 EUR. Beta 19 EUR.");
+    const cat = catWith(exp, ["Alpha 42 EUR", "Beta 19 EUR"]);
+    const first = requireHostSpan(cat, "Alpha 42 EUR");
+    const second = requireHostSpan(cat, "Beta 19 EUR");
+    const obs: GroundedObservationInput = {
+      observation_id: "same-span-id", root_id: exp.root_id, source_version: exp.source_version,
+      content_digest: exp.content_digest, mention_span_id: first.span_id, bindings: { entity: "alpha" },
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    };
+    const sibling = { ...obs, observation_id: "same-row", mention_span_id: second.span_id, bindings: { entity: "beta" } };
+    const batch = admitGroundedObservations(cat, [obs, { ...obs, bindings: { entity: "other" } }, sibling, sibling]);
+    expect(batch.results).toMatchObject([
+      { status: "rejected", reason: "conflicting_observation_id" }, { status: "rejected", reason: "conflicting_observation_id" },
+      { status: "admitted" }, { status: "admitted" }
+    ]);
+    expect(batch.admitted.map((row) => row.observation_id)).toEqual(["same-row"]);
+  });
+});
