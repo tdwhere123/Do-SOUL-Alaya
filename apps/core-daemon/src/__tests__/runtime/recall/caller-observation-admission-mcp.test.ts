@@ -102,4 +102,28 @@ describe("caller observation admission over MCP", () => {
       });
     }));
   });
+
+  it("returns a recoverable public error when the worker runs out of framing work", async () => {
+    await withIndexedSources([{ id: "src-admission", text: "Inventory evidence.", vector: [1, 0, 0] }], async (fixture) => {
+      const worker = await fixture.openClient();
+      const run = worker.conditionalFieldPort.recall.bind(worker.conditionalFieldPort);
+      await withMcpClient({ ...fixture, openClient: async () => worker }, async (client) => {
+        const args = { ...capableRecallConsumerDeclaration(), query: "Inventory evidence", scope_class: "project",
+          max_results: 1, response_view: "passage", include_issued_spans: true };
+        let failure: unknown;
+        const limited = vi.spyOn(worker.conditionalFieldPort, "recall").mockImplementationOnce(async (input) => {
+          try {
+            return await run({ ...input, budget: { ...input.budget, work_units: 5, finalization_reserve: 0, min_envelope: 1 } });
+          } catch (error) { failure = error; throw error; }
+        });
+        const rejected = await client.callTool({ name: "soul.recall", arguments: args });
+        expect(failure).toMatchObject({ code: "CONFLICT", details: { reason: "framing_interrupted", resource: "framing_work" } });
+        expect(rejected.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
+        limited.mockRestore();
+        const delivered = SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", args));
+        expect(delivered.items.some((item) => item.kind === "source_passage" &&
+          item.fragments.some((fragment) => fragment.text.includes("Inventory evidence.")))).toBe(true);
+      });
+    });
+  });
 });
