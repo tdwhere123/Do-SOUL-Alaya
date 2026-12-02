@@ -435,20 +435,32 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         expect(forgedParsed.task_delivery_receipt?.scope_status).toBe("open");
       });
 
-      // Tight token cap clips/drops operand bytes -> drops obs2 from recoverable operands and revokes sum
+      // Both small source windows can fit even when a full prefix would exhaust the byte cap.
       await withMcpClient(fixture.database, workerClient, async (tightClient, getLastErr) => {
-        const truncatedRaw = await callSoulRecall(tightClient, {
+        const args = {
           ...capableRecallConsumerDeclaration(),
           query: "Project compute spend EUR",
           scope_class: "project",
           dimension: null,
           domain_tags: null,
-          max_results: 4,
           task_evidence: { mode: "select", contract: baseContract, observations: [obs1, obs2], difference_edges: [diffEdge], max_observation_steps: 0 }
-        }, getLastErr);
-        const truncatedParsed = SoulMemorySearchResponseSchema.parse(truncatedRaw);
-        expect(truncatedParsed.task_delivery_receipt?.dropped_or_stale_observation_ids).toContain("obs-beta");
-        expect(truncatedParsed.task_delivery_receipt?.scope_status).toBe("open");
+        };
+        const page = SoulMemorySearchResponseSchema.parse(await callSoulRecall(tightClient, { ...args, max_results: 4 }, getLastErr));
+        const text = page.results.map((row) => row.content_preview).join("\n");
+        expect(text).toContain("120 EUR");
+        expect(text).toContain("80 EUR");
+        expect(page.task_delivery_receipt?.recoverable_observation_ids).toEqual(["obs-alpha", "obs-beta"]);
+        expect(page.task_delivery_receipt?.evidence_synthesis?.extensive_sums[0]?.total).toBe(200);
+
+        const limited = SoulMemorySearchResponseSchema.parse(await callSoulRecall(tightClient, { ...args, max_results: 1 }, getLastErr));
+        expect(limited.results).toHaveLength(1);
+        const visible = [obs1, obs2].filter((obs) => limited.results[0]?.content_preview?.includes(obs.mention_span.text));
+        expect(visible).toHaveLength(1);
+        const hidden = visible[0] === obs1 ? obs2 : obs1;
+        expect(limited.task_delivery_receipt?.recoverable_observation_ids).toEqual([visible[0]!.observation_id]);
+        expect(limited.task_delivery_receipt?.dropped_or_stale_observation_ids).toContain(hidden.observation_id);
+        expect(limited.task_delivery_receipt?.evidence_synthesis?.extensive_sums[0]?.total).toBe(visible[0]!.measure!.value);
+        expect(limited.task_delivery_receipt?.scope_status).toBe("open");
       }, 420);
     });
   });

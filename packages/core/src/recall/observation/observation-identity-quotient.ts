@@ -381,7 +381,7 @@ function checkRootsMayCoalesce(params: Readonly<{
       if (addsConflict) {
         const distinctOfNext = mustDistinct.get(next);
         meter.charge(
-          1 + conflictArr.length + (distinctOfNext?.size ?? 0),
+          1 + conflictArr.length + forbiddenSet.size + (distinctOfNext?.size ?? 0),
           64 + (conflictArr.length + 1) * 24 + (forbiddenSet.size + (distinctOfNext?.size ?? 0)) * 16,
           "may-coalesce conflict expansion"
         );

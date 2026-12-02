@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
@@ -89,7 +89,7 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
     expect(relRes.evidence_synthesis.relational_join?.conditional_endpoint_alternatives).toEqual([]);
   });
 
-  it("emits truthful subject_match and realization_guard endpoint conditions and excludes unguarded conflicted-component members", () => {
+  it("emits supported endpoint guards and withholds a join on a structural category conflict", () => {
     const exp = makeExp("cond-root", "Start; Guarded subject; Guarded planned; Clean member; Dirty member", undefined, undefined, "ws-cond");
     const cat = catWith(exp, ["Start", "Guarded subject", "Guarded planned", "Clean member", "Dirty member"]);
     const [spanS, spanSubj, spanReal, spanClean, spanDirty] = ["Start", "Guarded subject", "Guarded planned", "Clean member", "Dirty member"].map((s) => requireHostSpan(cat, s));
@@ -111,7 +111,7 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
       temporal_reading: { kind: "interval", start_iso: "2023-07-08T00:00:00Z", end_iso: "2023-07-08T23:59:59Z", time_span_id: spanClean!.span_id }
     });
     const obsDirty = mustAdmitObs(cat, "ep-dirty", spanDirty!.span_id, {
-      goal_ids: ["end"], bindings: { actor: "alice" }, category_match: "unknown",
+      goal_ids: ["end"], bindings: { actor: "alice" }, category_match: "false",
       temporal_reading: { kind: "interval", start_iso: "2023-07-09T00:00:00Z", end_iso: "2023-07-09T23:59:59Z", time_span_id: spanDirty!.span_id }
     });
     const eqCleanDirty: GroundedEqualityEdge = {
@@ -123,9 +123,14 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
       allowed_realization_states: ["realized_current", "realized_historical"],
       premise_goals: [{ goal_id: "start", endpoint_order: 0, join_vars: ["actor"] }, { goal_id: "end", endpoint_order: 1, join_vars: ["actor"] }]
     };
-    const res = reduceTaskEvidence({ contract, observations: [obsStart, obsSubj, obsClean, obsDirty], equality_edges: [eqCleanDirty] });
-    const alts = res.evidence_synthesis.relational_join?.conditional_endpoint_alternatives ?? [];
-    expect(alts.some((a) => a.endpoints[1]?.observation_id === "ep-clean")).toBe(false);
+    const conflict = reduceTaskEvidence({ contract, observations: [obsStart, obsSubj, obsClean, obsDirty], equality_edges: [eqCleanDirty] });
+    expect(conflict.semantic_status).toBe("model_conflict");
+    expect(conflict.conflicts).toContainEqual(expect.objectContaining({
+      observation_ids: expect.arrayContaining(["ep-clean", "ep-dirty"])
+    }));
+    expect(conflict.evidence_synthesis.relational_join).toBeNull();
+    const supported = reduceTaskEvidence({ contract, observations: [obsStart, obsSubj] });
+    const alts = supported.evidence_synthesis.relational_join?.conditional_endpoint_alternatives ?? [];
     expect(alts.find((a) => a.endpoints[1]?.observation_id === "ep-subj")?.guards).toEqual([{
       kind: "subject_match", observation_id: "ep-subj", required_value: true, guard: { op: "var", var_id: "g_subj" }
     }]);
@@ -302,5 +307,30 @@ describe("temporal coordinate hull, endpoint conditions, receipt allowance, and 
       meter
     });
     expect(() => checker.mayCoalesceRoots("n0", "n4")).toThrow(SourceSemanticResourceExhausted);
+  });
+
+  it("charges conflict expansion for every exclusion inherited from the preceding root", () => {
+    const exp = makeExp("coalesce-exclusions", "Exclusion graph");
+    const span = requireHostSpan(catWith(exp, ["Exclusion graph"]), "Exclusion graph");
+    function expansionCost(exclusions: number) {
+      const excluded = Array.from({ length: exclusions }, (_, index) => `other-${index}`);
+      const edge = (left: string, right: string) => ({
+        edge_id: `${left}-${right}`, left_observation_id: left, right_observation_id: right, supporting_spans: [span]
+      });
+      const may = [edge("start", "mid"), edge("mid", "end"), ...excluded.map(id => edge("end", id))];
+      const distinct = [...excluded.map(id => edge("start", id)), edge("mid", excluded[0]!)];
+      const meter = new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 1_000_000 });
+      const checker = buildMayCoalesceChecker({
+        observationIds: ["start", "mid", "end", ...excluded], mustPairs: [], meter,
+        mayEqEdges: may.map(e => ({ ...e, epistemic_status: "conditional_hypothesis" })),
+        diffEdges: distinct.map(e => ({ ...e, epistemic_status: "structural_exact" }))
+      });
+      const charges = vi.spyOn(meter, "charge");
+      expect(checker.mayCoalesceRoots("start", "end")).toBe(true);
+      const expansions = charges.mock.calls.filter(([, , reason]) => reason === "may-coalesce conflict expansion");
+      expect(expansions).toHaveLength(1);
+      return expansions[0]![0];
+    }
+    expect(expansionCost(12) - expansionCost(2)).toBeGreaterThanOrEqual(10);
   });
 });

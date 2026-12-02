@@ -218,7 +218,7 @@ function receiptFor(rows: readonly SourceRow[], options: {
       };
     })
   };
-  return verifyDecodedDeliveryEvidence({
+  const receipt = verifyDecodedDeliveryEvidence({
     wire, workspace_id: "ws-plan", request_digest: "req-premises", snapshot_id: "snap-premises",
     program_kind: "native_query", selector_mode: "select", candidate_count: exposures.length,
     selected_roots: selected.map(({ root_id }) => root_id),
@@ -228,6 +228,11 @@ function receiptFor(rows: readonly SourceRow[], options: {
       page_budget: rows.length, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0,
       provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0 }
   });
+  const { evidence_synthesis, operand_pins } = receipt;
+  if (evidence_synthesis === undefined || operand_pins === undefined) {
+    throw new Error("Expected verified synthesis and operand pins for the delivered premises");
+  }
+  return { ...receipt, evidence_synthesis, operand_pins };
 }
 
 describe("complete guarded endpoint joins", () => {
@@ -287,6 +292,24 @@ describe("complete guarded endpoint joins", () => {
     const contract: TaskContract = { ...premiseContract, objective: { kind: "open_qa", as_of_iso: "2032-01-06T00:00:00Z" } };
     expect(reduce([start, end, late], { contract }).relational_join).toMatchObject({
       goal_pair_day_delta: null, conditional_endpoint_alternatives: []
+    });
+  });
+
+  it("requires at least one eligible realization of the third premise", () => {
+    const row = premise("historical", "third", undefined, undefined, "paris");
+    const historical = { ...row, observation: {
+      ...row.observation, realization_state: "realized_historical" as const, realization_guard: h
+    } };
+    const rows = [start, end, historical];
+    const current: TaskContract = { ...premiseContract, allowed_realization_states: ["realized_current"] };
+    expect(receiptFor(rows, { contract: current }).evidence_synthesis.relational_join).toMatchObject({
+      goal_pair_day_delta: null, goal_pair_day_range: null, conditional_endpoint_alternatives: []
+    });
+    const withHistory: TaskContract = { ...current, allowed_realization_states: ["realized_current", "realized_historical"] };
+    expect(receiptFor(rows, { contract: withHistory }).evidence_synthesis.relational_join).toMatchObject({
+      goal_pair_day_delta: null, conditional_endpoint_alternatives: [{
+        day_range: [4, 4], guards: [{ kind: "realization_guard", observation_id: "historical", required_value: true, guard: h }]
+      }]
     });
   });
 });
