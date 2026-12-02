@@ -170,7 +170,7 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
         : `${keyStr}\u0000${String(r.representative_quote ?? "").trim()}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
-      uniqueLines.push(formatComponentLine(r, forceChat));
+      uniqueLines.push(formatComponentLine(r, forceChat || isRecurrenceSlot));
       if (uniqueLines.length >= (forceChat ? 12 : 20)) break;
     }
     if (uniqueLines.length > 0) lines.push(`evidence_synthesis.${label}:`, ...uniqueLines);
@@ -202,14 +202,14 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
       }
     }
   }
-  if (Array.isArray(rec.consecutive_date_deltas) && rec.consecutive_date_deltas.length > 0) {
+  if (!isRecurrenceSlot && Array.isArray(rec.consecutive_date_deltas) && rec.consecutive_date_deltas.length > 0) {
     lines.push("evidence_synthesis.consecutive_date_deltas:");
     for (const rawDelta of rec.consecutive_date_deltas) {
       const d = asRecord(rawDelta); if (!d) continue;
       lines.push(`  - ${String(d.earlier_key ?? "")} (${typeof d.earlier_date === "string" ? (formatIsoWithUtcWeekday(d.earlier_date) ?? d.earlier_date) : ""}) -> ${String(d.later_key ?? "")} (${typeof d.later_date === "string" ? (formatIsoWithUtcWeekday(d.later_date) ?? d.later_date) : ""}): ${String(d.exact_days ?? "")} days`);
     }
   }
-  if (typeof rec.span_days_earliest_to_latest === "number" && Number.isFinite(rec.span_days_earliest_to_latest)) lines.push(`evidence_synthesis.span_days_earliest_to_latest=${rec.span_days_earliest_to_latest}`);
+  if (!isRecurrenceSlot && typeof rec.span_days_earliest_to_latest === "number" && Number.isFinite(rec.span_days_earliest_to_latest)) lines.push(`evidence_synthesis.span_days_earliest_to_latest=${rec.span_days_earliest_to_latest}`);
   if (Array.isArray(rec.intensive_state_resolutions) && rec.intensive_state_resolutions.length > 0) {
     lines.push("evidence_synthesis.intensive_state_resolutions:");
     for (const rawRes of rec.intensive_state_resolutions) {
@@ -225,7 +225,7 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     }
   }
   const latest = asRecord(rec.latest_active_component);
-  if (latest !== undefined) {
+  if (!isRecurrenceSlot && latest !== undefined) {
     const when = formatIsoWithUtcWeekday(typeof latest.effective_iso === "string" ? latest.effective_iso : undefined) ?? "undated";
     lines.push(`evidence_synthesis.latest_active_component=[${when} | speaker=${typeof latest.speaker === "string" && latest.speaker.length > 0 ? latest.speaker : "unknown"} | key=${String(latest.canonical_key ?? latest.component_id ?? "")}]: "${String(latest.representative_quote ?? "")}"`);
   }
@@ -316,11 +316,8 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
   const nonEmpty = delivered.filter((item) => item.content.length > 0);
-  const pinAtTop = cap >= 8_000;
-  const rawPinnedSection = renderPinnedExcerpts(extras.pinnedExcerpts ?? []), memberSection = renderMemberIndex(extras.memberIndex ?? []);
-  const rawPinnedOverhead = rawPinnedSection.length > 0 ? rawPinnedSection.length + 2 : 0;
-  const memberOverhead = memberSection.length > 0 ? memberSection.length + 2 : 0;
-  const baseSuffixLen = (() => { const s = appendSection(rawPinnedSection, memberSection); return s.length > 0 ? s.length + 2 : 0; })();
+  const memberSection = renderMemberIndex(extras.memberIndex ?? []);
+  const baseSuffixLen = (() => { const s = appendSection(renderPinnedExcerpts(extras.pinnedExcerpts ?? []), memberSection); return s.length > 0 ? s.length + 2 : 0; })();
   const bundle = getCalculationProofBundle(extras.calculation);
   let activeCalc = extras.calculation;
 
@@ -328,23 +325,20 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
     let prefixSection = renderCalculation(activeCalc);
     if (prefixSection.length > cap) { activeCalc = undefined; prefixSection = ""; }
     const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-    const topProvisionalLen = prefixLen + (pinAtTop ? rawPinnedOverhead : 0);
-    const reservedOverhead = topProvisionalLen + (bundle !== undefined && activeCalc !== undefined ? 0 : (pinAtTop ? memberOverhead : baseSuffixLen));
-    const passageBudget = pinAtTop ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
-    const { text, exposures, contentStarts, clipped: passagesClipped } = stitchPassages(nonEmpty, Math.min(passageBudget, Math.max(0, cap - topProvisionalLen)), questionDayMs);
+    const reservedOverhead = prefixLen + (bundle !== undefined && activeCalc !== undefined ? 0 : baseSuffixLen);
+    const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
+    const { text, exposures, contentStarts, clipped: passagesClipped } = stitchPassages(nonEmpty, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
     const clampExposures = (bound: number, offset: number) => exposures.map((exp, idx) => {
       const actualIncluded = clampHighSurrogateBoundary(nonEmpty[idx]!.content, Math.max(0, Math.min(exp.includedContentChars, bound - (offset + contentStarts[idx]!))), "floor");
       return actualIncluded === exp.includedContentChars ? exp : { ...exp, includedContentChars: actualIncluded };
     });
-    const validPinnedExcerpts = filterPinnedExcerptsForExposures(extras.pinnedExcerpts ?? [], nonEmpty, clampExposures(cap, topProvisionalLen));
+    const validPinnedExcerpts = filterPinnedExcerptsForExposures(extras.pinnedExcerpts ?? [], nonEmpty, clampExposures(cap, prefixLen));
     const pinnedSection = renderPinnedExcerpts(validPinnedExcerpts);
-    const topSection = pinAtTop ? appendSection(prefixSection, pinnedSection) : prefixSection;
-    const topLen = topSection.length > 0 ? topSection.length + 2 : 0;
-    const suffixSection = pinAtTop ? memberSection : appendSection(pinnedSection, memberSection);
-    const combined = appendSection(appendSection(topSection, text), suffixSection);
+    const suffixSection = appendSection(pinnedSection, memberSection);
+    const combined = appendSection(appendSection(prefixSection, text), suffixSection);
     const safeCap = clampHighSurrogateBoundary(combined, cap, "floor");
     const context = combined.slice(0, safeCap);
-    const actualExposures = clampExposures(safeCap, topLen);
+    const actualExposures = clampExposures(safeCap, prefixLen);
     const clipped = passagesClipped || combined.length > safeCap || actualExposures.some((e) => e.includedContentChars < e.contentChars);
     const calculationDisclosed = prefixSection.length > 0 && context.length >= prefixSection.length && context.startsWith("[Public calculation]");
     if (bundle === undefined || activeCalc === undefined) return { context, exposures: actualExposures, clipped, calculationDisclosed };

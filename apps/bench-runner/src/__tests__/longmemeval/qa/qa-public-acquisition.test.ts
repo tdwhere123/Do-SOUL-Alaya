@@ -713,8 +713,8 @@ describe("qa-public-acquisition", () => {
     }));
     const ids = (maxCalls: number) => planAdjacentFrontierContinuations(extraResponses, new Set(), maxCalls)
       .map((c) => (c.source_target as { root_id: string }).root_id);
-    expect(ids(3)).toEqual(["root-e0-next2", "root-e1-next2", "root-e0-prev2"]);
-    expect(ids(4)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2", "root-e0-prev2"]);
+    expect(ids(3)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2"]);
+    expect(ids(4)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2", "root-e3-next2"]);
     expect(ids(5)).toEqual(["root-e0-next2", "root-e1-next2", "root-e2-next2", "root-e3-next2", "root-e0-prev2"]);
   });
 });

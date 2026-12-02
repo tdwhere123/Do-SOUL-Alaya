@@ -314,6 +314,16 @@ function compileObjective(rec: Record<string, unknown>, asOfIso?: string, clockI
 
 export type PlannerObservedContext = Readonly<{ minIsoDate?: string; hasAssistantTurns?: boolean }>;
 
+const NON_SUBJECT_PROPER_RE = /^(?:January|February|March|April|May|June|July|August|September|October|November|December|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|grandma|grandpa|mom|dad|mother|father|sister|brother|cousin|niece|nephew|aunt|uncle|console|user|assistant)$/iu;
+
+function questionMentionsSubject(question: string, subject: string): boolean {
+  const q = question.toLowerCase();
+  return [subject, subject.replace(/-/gu, " ")].some((needle) => {
+    const n = needle.trim().toLowerCase();
+    return n.length > 0 && new RegExp(`\\b${n.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\b`, "u").test(q);
+  });
+}
+
 export function parseNavigationPlan(
   raw: string, question: string, validLabels: ReadonlySet<string>, clockIso?: string, observedContext?: PlannerObservedContext
 ): NavigationPlan {
@@ -381,8 +391,18 @@ export function parseNavigationPlan(
       : isPluralEntitySet ? (rawIdentitySort ?? { kind: "entity" })
         : objective.kind === "open_qa" || objective.kind === "latest" ? undefined
           : rawIdentitySort ?? ((objective.kind === "enumerate" || objective.kind === "exact_count") ? { kind: "entity" } : undefined);
-  const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
-  const targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
+  let subjectRequirement: "any" | "attributed_match" = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
+  let targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
+  if (subjectRequirement === "attributed_match" && targetSubject !== undefined && targetSubject !== "user" && targetSubject !== "assistant"
+    && !questionMentionsSubject(question, targetSubject)) {
+    const names = (question.trim().replace(/^[A-Za-z']+\s+/u, "").match(/\b[A-Z][a-z]{1,20}\b/gu) ?? [])
+      .filter((w) => !NON_SUBJECT_PROPER_RE.test(w));
+    targetSubject = names.length >= 1 ? normalizeBindingValueForKey("actor", names[0]) : undefined;
+  }
+  if (subjectRequirement === "any" && /\b(?:i|me|my|mine|myself)\b/iu.test(question)) {
+    subjectRequirement = "attributed_match";
+    targetSubject = "user";
+  }
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
   const temporalRequirement: TaskTemporalRequirement = (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" };
   const { premiseGoals, premiseDescriptions } = compilePremiseGoals(rec, validConditions);

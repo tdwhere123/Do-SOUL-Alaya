@@ -1608,7 +1608,7 @@ describe("qa-public-navigator", () => {
     expect(props).toHaveLength(5);
     expect(props[0]).toMatchObject({
       observation_id: "prop-1", canonical_key: "2",
-      temporal_reading: { kind: "interval", start_iso: "2023-06-06T00:00:00.000Z", end_iso: "2023-06-06T23:59:59.999Z", caller_time_quote: "Tuesday" },
+      temporal_reading: { kind: "undated" },
       measure: { value: 5, unit: "km", kind: "extensive", state_key: "run_dist" },
       state_value: "Boston", bindings: { weekday: "2", state_key: "run_dist" }
     });

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
+import { buildQaAnswerContextReceipt, selectReaderCalculationDisclosure } from "../../../runs/qa/qa-answer-context.js";
+import { parseNavigationPlan } from "../../../runs/qa/qa-contract-compiler.js";
 import { extractReaderFinalAnswer } from "../../../runs/qa/qa-reader-ledger.js";
+import { buildTaskEvidenceProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 const PASSAGES = [
   { objectId: "p1", content: "User: Caroline went yesterday.", eventDate: "2023-05-10T10:00:00.000Z" }
@@ -99,7 +101,7 @@ describe("QA answer disclosure", () => {
     expect(emptyVerified.context).not.toContain("combine with any additional qualifying facts");
   });
 
-  it("places [Pinned Verbatim Excerpts] before [Memory 1] under full context budgets, deduplicates identical confirmed_components, and enforces premise_check holder disjointness", () => {
+  it("places [Pinned Verbatim Excerpts] after [Memory 1] under full context budgets, deduplicates identical confirmed_components, and enforces premise_check holder disjointness", () => {
     const fullReceipt = buildQaAnswerContextReceipt(PASSAGES, {
       maxChars: 12_000,
       calculation: {
@@ -134,9 +136,9 @@ describe("QA answer disclosure", () => {
     const memIdx = fullReceipt.context.indexOf("[Memory 1 ");
     const memberIdx = fullReceipt.context.indexOf("[Member Index]");
     expect(calcIdx).toBe(0);
-    expect(pinnedIdx).toBeGreaterThan(calcIdx);
-    expect(memIdx).toBeGreaterThan(pinnedIdx);
-    expect(memberIdx).toBeGreaterThan(memIdx);
+    expect(memIdx).toBeGreaterThan(calcIdx);
+    expect(pinnedIdx).toBeGreaterThan(memIdx);
+    expect(memberIdx).toBeGreaterThan(pinnedIdx);
     expect(fullReceipt.exposures[0]?.includedContentChars).toBe(PASSAGES[0]!.content.length);
 
     expect(extractReaderFinalAnswer(
@@ -183,5 +185,107 @@ describe("QA answer disclosure", () => {
       }),
       "Did Melanie adopt a child?"
     )).toBe("No, Caroline is adopting, not Melanie.");
+  });
+
+  it("repairs a planner target_subject copied from snippets onto a name in the question", () => {
+    const plan = parseNavigationPlan(JSON.stringify({
+      objective_kind: "open_qa",
+      subject_requirement: "attributed_match",
+      target_subject: "Caroline"
+    }), "What was grandma's gift to Melanie?", new Set());
+    expect(plan.subjectRequirement).toBe("attributed_match");
+    expect(plan.targetSubject).toBe("melanie");
+  });
+
+  it("maps positional goal aliases, disqualifies a mismatched holder, and shifts a prior-year date", async () => {
+    const built = await buildTaskEvidenceProposals({
+      question: "What was grandma's gift to Melanie?",
+      questionDate: "2023-07-01",
+      objective: { kind: "open_qa" },
+      targetSubject: "melanie",
+      temporalRequirement: { kind: "any" },
+      premiseGoals: [
+        { goal_id: "gift_event", predicate: "gift given" },
+        { goal_id: "gift_item", predicate: "gift item" }
+      ],
+      menu: [
+        {
+          ref: "C01", spanId: "sp_gift", startByte: 0, endByte: 80,
+          deliveryId: "del-1", label: "R01", recordedAt: "2023-04-15T05:17:00Z", speaker: "Melanie",
+          text: "User: Melanie: Grandma gave me a necklace on June 10th."
+        },
+        {
+          ref: "C02", spanId: "sp_hold", startByte: 0, endByte: 70,
+          deliveryId: "del-1", label: "R02", recordedAt: "2023-04-15T05:17:00Z", speaker: "Caroline",
+          text: "User: Caroline: I keep Melanie's necklace in my drawer."
+        }
+      ],
+      chat: async () => JSON.stringify({
+        observations: [
+          {
+            ref: "C01", subject_match: "true", category_match: "true",
+            realization_state: "realized_historical", actor: "melanie", entity_slug: "necklace",
+            event_start_date: "2023-06-10", event_end_date: "2023-06-10",
+            time_quote: "June 10th", goal_ids: ["g1", "g2"]
+          },
+          {
+            ref: "C02", subject_match: "true", category_match: "true",
+            actor: "melanie", holder: "caroline", entity_slug: "necklace"
+          }
+        ]
+      })
+    });
+    const props = built.request.observation_proposals ?? [];
+    expect(props.find((p) => p.canonical_key === "necklace" && p.goal_ids !== undefined)?.goal_ids).toEqual(["gift_event", "gift_item"]);
+    expect(props.find((p) => p.canonical_key === "necklace" && p.goal_ids !== undefined)?.temporal_reading).toMatchObject({
+      kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.999Z"
+    });
+    expect(props.find((p) => p.bindings?.holder === "caroline")?.subject_match).toBe("false");
+  });
+
+  it("keeps habitual weekday recurrence_slot observations undated", async () => {
+    const built = await buildTaskEvidenceProposals({
+      question: "Which days is yoga?",
+      questionDate: "2023-07-01",
+      objective: { kind: "exact_count" },
+      identitySort: { kind: "recurrence_slot", projection: "weekday" },
+      temporalRequirement: { kind: "any" },
+      menu: [{
+        ref: "C01", spanId: "sp_week", startByte: 0, endByte: 50,
+        deliveryId: "del-1", label: "R01", recordedAt: "2023-04-15T05:17:00Z", speaker: "User",
+        text: "User: Yoga on Wednesday every week."
+      }],
+      chat: async () => JSON.stringify({
+        observations: [{
+          ref: "C01", subject_match: "true", category_match: "true",
+          weekday: "Wednesday", recurrence_slot: "wed-yoga",
+          event_start_date: "2023-04-19", event_end_date: "2023-04-19", time_quote: "Wednesday"
+        }]
+      })
+    });
+    expect(built.request.observation_proposals?.[0]?.temporal_reading).toEqual({ kind: "undated" });
+  });
+
+  it("discloses multi-term sums and outside_temporal_window zeros under conservative open scope", () => {
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          has_any_non_disqualified_evidence: true,
+          extensive_sums: [{ unit: "km", total: 15, terms: [{ value: 5 }, { value: 10 }] }]
+        }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
+    expect(selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        scope_status: "open",
+        semantic_status: "partial_with_bounds",
+        evidence_synthesis: {
+          confirmed_component_count: 0,
+          disqualified_mentions: [{ reason: "outside_temporal_window", verbatim_quote: "June picnic" }]
+        }
+      }
+    }, { conservativeOpenScope: true })).toBeDefined();
   });
 });

@@ -364,7 +364,9 @@ export function selectReaderCalculationDisclosure(
     const hasMultiWeekdayRecurrence = iq?.sort === "recurrence_slot" && Array.isArray(iq.witnessed) && (iq.witnessed.length >= 4 || (iq.witnessed.length >= 3 && iq.witnessed.every((w) => /^[1-7]$/u.test(String(asRecord(w)?.key ?? "")))));
     const onlyDisqualified = syn?.confirmed_component_count === 0 && syn?.candidate_unknown_component_count === 0 &&
       Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0;
-    if (!(openPositive || hasVerifiedJoinOrDelta || hasMultiWeekdayRecurrence || onlyDisqualified)) return undefined;
+    const hasMultiTermSum = typeof syn?.numeric_component_sum === "number" || (Array.isArray(syn?.extensive_sums) && syn.extensive_sums.some((s) => Array.isArray(asRecord(s)?.terms) && (asRecord(s)!.terms as unknown[]).length >= 2));
+    const hasTemporalWindowDisqualification = syn?.confirmed_component_count === 0 && Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.some((d) => asRecord(d)?.reason === "outside_temporal_window");
+    if (!(openPositive || hasVerifiedJoinOrDelta || hasMultiWeekdayRecurrence || onlyDisqualified || hasMultiTermSum || hasTemporalWindowDisqualification)) return undefined;
   } else if (!(syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0))) {
     return undefined;
   }

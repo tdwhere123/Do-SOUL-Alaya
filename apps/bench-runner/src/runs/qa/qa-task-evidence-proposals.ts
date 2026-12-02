@@ -56,7 +56,7 @@ export interface BuiltTaskEvidenceProposals {
 function parseObservationProposals(
   rawList: unknown, menu: readonly CandidateSpanMenuEntry[], byRef: ReadonlyMap<string, CandidateSpanMenuEntry>,
   identitySort?: ObservationIdentitySort, premiseGoals?: readonly PremiseGoal[], priorProposals?: readonly CallerObservationProposal[],
-  targetSubject?: string
+  targetSubject?: string, temporalRequirement?: TaskTemporalRequirement
 ): { readonly proposals: CallerObservationProposal[]; readonly equalityProposals: CallerEqualityEdgeProposal[]; readonly refIndices: ReadonlyMap<string, readonly number[]> } {
   const isWeekdaySort = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday";
   const knownGoalIds = new Set((premiseGoals ?? []).map((g) => g.goal_id));
@@ -78,6 +78,10 @@ function parseObservationProposals(
     const actor = normalizeBindingValueForKey("actor", obs?.actor);
     const holder = normalizeBindingValueForKey("holder", obs?.holder);
     if (targetSubject !== undefined && targetSubject !== "user" && targetSubject !== "assistant" && subj === "true") {
+      if (holder !== undefined && holder !== "user" && holder !== "assistant" && holder !== targetSubject
+        && !(premiseGoals ?? []).some((g) => g.required_bindings?.actor === holder || g.required_bindings?.holder === holder || g.required_bindings?.possessor === holder)) {
+        subj = "false";
+      }
       const obsSubject = actor ?? (target.speaker !== undefined ? normalizeBindingValueForKey("actor", target.speaker) : undefined);
       if (obsSubject !== undefined && obsSubject !== "user" && obsSubject !== "assistant" && obsSubject !== targetSubject) {
         const mentionsTarget = target.text.normalize("NFKC").toLowerCase().includes(targetSubject.replace(/-/gu, " ")) && holder === targetSubject;
@@ -90,20 +94,45 @@ function parseObservationProposals(
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
     const stateValue = rawState.length > 0 && rawState.length <= 256 ? rawState : undefined;
     const goalIds = !Array.isArray(obs?.goal_ids) ? []
-      : [...new Set(obs.goal_ids.filter((g): g is string => typeof g === "string" && knownGoalIds.has(g.trim())).map((g) => g.trim()))].slice(0, 16);
+      : [...new Set(obs.goal_ids.flatMap((g) => {
+        if (typeof g !== "string") return [];
+        const trimmed = g.trim();
+        if (knownGoalIds.has(trimmed)) return [trimmed];
+        const m = /^g(\d+)$/iu.exec(trimmed);
+        const mapped = m !== null ? premiseGoals?.[Number(m[1]) - 1]?.goal_id : undefined;
+        return mapped === undefined ? [] : [mapped];
+      }))].slice(0, 16);
 
     const spanTokens = extractSpanNumericTokens(target.text);
     const hasEventBounds = obs?.event_start_date !== undefined || obs?.event_end_date !== undefined;
     const legacyDate = hasEventBounds ? undefined : parseValidIsoDate(obs?.effective_date);
-    const startDate = hasEventBounds ? parseValidIsoDate(obs?.event_start_date) : legacyDate;
-    const endDate = hasEventBounds ? parseValidIsoDate(obs?.event_end_date) : legacyDate;
+    let startDate = hasEventBounds ? parseValidIsoDate(obs?.event_start_date) : legacyDate;
+    let endDate = hasEventBounds ? parseValidIsoDate(obs?.event_end_date) : legacyDate;
     const rawTimeQuote = typeof obs?.time_quote === "string" ? obs.time_quote.trim() : "";
+    if ((real === "realized_current" || real === "realized_historical") && target.recordedAt !== undefined && startDate !== undefined && endDate !== undefined) {
+      const recDate = parseValidIsoDate(target.recordedAt.slice(0, 10));
+      if (recDate !== undefined) {
+        const utcMs = (d: string) => Date.UTC(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1, Number(d.slice(8, 10)));
+        if (utcMs(startDate) > utcMs(recDate) + 86_400_000) {
+          if (!/\b\d{4}\b/u.test(rawTimeQuote)) {
+            const shiftedStart = parseValidIsoDate(`${Number(startDate.slice(0, 4)) - 1}${startDate.slice(4)}`);
+            const shiftedEnd = parseValidIsoDate(`${Number(endDate.slice(0, 4)) - 1}${endDate.slice(4)}`);
+            if (shiftedStart !== undefined && shiftedEnd !== undefined && shiftedStart <= shiftedEnd && utcMs(shiftedStart) <= utcMs(recDate) + 86_400_000) {
+              startDate = shiftedStart; endDate = shiftedEnd;
+            } else {
+              startDate = undefined; endDate = undefined;
+            }
+          }
+        }
+      }
+    }
     const timeCitation = startDate !== undefined && endDate !== undefined && startDate <= endDate
       ? resolveTemporalInSlice(target, indexBySpanId.get(target.spanId) ?? 0, spanTokens, rawTimeQuote, menu)
       : undefined;
-    const temporalReading = timeCitation !== undefined && startDate !== undefined && endDate !== undefined
+    let temporalReading = timeCitation !== undefined && startDate !== undefined && endDate !== undefined
       ? { kind: "interval" as const, start_iso: `${startDate}T00:00:00.000Z`, end_iso: `${endDate}T23:59:59.999Z`, time_span_id: timeCitation.timeSpanId, caller_time_quote: timeCitation.callerTimeQuote }
       : { kind: "undated" as const };
+    if (isWeekdaySort && temporalRequirement?.kind !== "within_window") temporalReading = { kind: "undated" as const };
 
     let measure = parseObservationMeasure(obs?.measure);
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
@@ -300,7 +329,7 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
     if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.differences))) {
       return fallback("fallback");
     }
-    const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals, input.targetSubject);
+    const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals, input.targetSubject, input.temporalRequirement);
     const differenceProposals = resolveWitnessedDifferenceProposals(parsed.differences, proposals, refIndices, byRef, input.priorProposals);
     return {
       request: CallerTaskEvidenceRequestSchema.parse({

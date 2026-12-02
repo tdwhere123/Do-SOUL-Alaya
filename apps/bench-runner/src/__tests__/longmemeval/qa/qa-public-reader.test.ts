@@ -779,12 +779,12 @@ describe("chunked map-reduce reader", () => {
 
     const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
     const calcIdx = distilled.context.indexOf("[Public calculation]");
-    const mem1Idx = distilled.context.indexOf("\n[Memory 1 |");
+    const mem1Idx = distilled.context.indexOf("[Memory 1 |");
     expect(calcIdx).toBeGreaterThanOrEqual(0);
-    expect(pinnedIdx).toBeGreaterThan(calcIdx);
-    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+    expect(mem1Idx).toBeGreaterThan(calcIdx);
+    expect(pinnedIdx).toBeGreaterThan(mem1Idx);
 
-    const pinnedBlock = distilled.context.slice(pinnedIdx, mem1Idx);
+    const pinnedBlock = distilled.context.slice(pinnedIdx);
     expect(pinnedBlock).toContain("speaker=Maya]: \"...");
     expect(pinnedBlock).toContain("Earlier context");
     expect(pinnedBlock).toContain("I just finished a 416-page novel, but before that, I read another paperback.");
@@ -863,12 +863,12 @@ describe("chunked map-reduce reader", () => {
     });
 
     const pinnedIdx = distilled.context.indexOf("[Pinned Verbatim Excerpts]");
-    const mem1Idx = distilled.context.indexOf("\n\n[Memory 1 |");
+    const mem1Idx = distilled.context.indexOf("[Memory 1 |");
     expect(pinnedIdx).toBeGreaterThanOrEqual(0);
-    expect(mem1Idx).toBeGreaterThan(pinnedIdx);
+    expect(pinnedIdx).toBeGreaterThan(mem1Idx);
 
     const pinnedLines = distilled.context
-      .slice(pinnedIdx, mem1Idx)
+      .slice(pinnedIdx)
       .split("\n")
       .filter((line) => line.startsWith("- [Memory "));
     // 4 anchors (indices 0..3) + sess-prompt (idx 10) + +-1 neighbor sess-neighbor-reply (idx 11) = 6 memories
@@ -953,9 +953,9 @@ describe("chunked map-reduce reader", () => {
     const pinPos = reused.context.indexOf("[Pinned Verbatim Excerpts]");
     const idxPos = reused.context.indexOf("[Member Index]");
     expect(calcPos).toBe(0);
-    expect(pinPos).toBeGreaterThan(calcPos);
-    expect(memPos).toBeGreaterThan(pinPos);
-    expect(idxPos).toBeGreaterThan(memPos);
+    expect(memPos).toBeGreaterThan(calcPos);
+    expect(pinPos).toBeGreaterThan(memPos);
+    expect(idxPos).toBeGreaterThan(pinPos);
   });
 
   it("distinguishes event_date= vs chat_recorded= in confirmed_components and gates chronological_timeline on explicit intervals or >=2 dated components", () => {
