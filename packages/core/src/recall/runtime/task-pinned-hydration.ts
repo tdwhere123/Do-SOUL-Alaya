@@ -39,12 +39,8 @@ type PinTarget = Readonly<{ root_id: string; source_version: string; content_dig
 
 const MAX_WINDOWS_PER_PIN = 8;
 
-/** Computes remaining work budget on RequestCostLedger from budgeted work minus spent phases and field work. */
 export function remainingRequestWorkUnits(input: ConditionalFieldRecallRequest, cost: RequestCostLedger): number {
-  const snapshot = cost.snapshot();
-  const phaseSpent = Object.values(snapshot.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
-  const spent = Math.max(phaseSpent, cost.totalBudgetWork() ?? 0);
-  return Math.max(0, input.budget.work_units - Math.trunc(spent));
+  return Math.max(0, input.budget.work_units - cost.requestWorkSpent());
 }
 
 export function availableLoopWork(input: ConditionalFieldRecallRequest, cost: RequestCostLedger, finalizationReserve: number): number {

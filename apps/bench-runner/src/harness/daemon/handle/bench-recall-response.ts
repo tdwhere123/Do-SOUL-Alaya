@@ -8,6 +8,7 @@ import {
   materializeRecallWire,
   recallFramingInterruption,
   recallPageResourceRefusal,
+  spentRecallRequestWork,
   verifyFinalRecallDelivery,
   type ConditionalFieldExecutionReceipt
 } from "@do-soul/alaya-core";
@@ -121,8 +122,9 @@ export function buildBenchRecallResponse(
   if (taskReceipt !== undefined && taskEvidence === undefined) {
     throw new AlayaError("VALIDATION", "bench recall task_delivery_receipt requires caller task_evidence for final envelope verification");
   }
+  const priorWorkUnits = spentRecallRequestWork(receipt?.actual, taskReceipt?.resource_vector.work_units_spent);
   const verificationMeter = taskReceipt === undefined ? undefined :
-    createRecallVerificationMeter(receipt?.requested_budget, taskReceipt.resource_vector.work_units_spent, receipt?.actual?.retained_bytes_current);
+    createRecallVerificationMeter(receipt?.requested_budget, priorWorkUnits, receipt?.actual?.retained_bytes_current);
   const responseInput = {
     delivery_id: deliveryId,
     protocol_version: 1,
@@ -174,6 +176,7 @@ export function buildBenchRecallResponse(
       ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
       verifiedNavigationGains: receipt.verified_navigation_gains,
       captureVerifiedSession: (session) => { verifiedSession = session; },
+      priorWorkUnits,
       meter: verificationMeter,
       maxEncodedBytes,
       maxTotalTokens,

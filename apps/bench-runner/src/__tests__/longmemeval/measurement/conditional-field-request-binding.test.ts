@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compileConditionalFieldQuery, interpretationIdentity } from "@do-soul/alaya-core";
+import { compileConditionalFieldQuery, interpretationIdentity, spentRecallRequestWork } from "@do-soul/alaya-core";
 import {
   ConditionalFieldExecutionReceiptSchema, executionBindingMismatch
 } from "../../../runs/measurement/conditional-field-request-binding.js";
@@ -102,7 +102,7 @@ describe("conditional field execution receipt actual-cost encoding", () => {
         native_visits: 4, native_rows: 4, native_bytes: 128, charged_retained_bytes: 64,
         retained_states_current: 2, retained_bytes_current: 64,
         phases: {
-          compile: phase, observe: { ...phase, exclusive_ms: 1, inclusive_ms: 2, native_visits: 4 },
+          compile: phase, observe: { ...phase, exclusive_ms: 1, inclusive_ms: 2, budget_work: 4, native_visits: 4 },
           seed: phase, adjacency: phase, measurement: phase, solve: phase, index: phase, payload: phase
         },
         rss: {
@@ -114,6 +114,18 @@ describe("conditional field execution receipt actual-cost encoding", () => {
     expect(receipt.actual?.native_visits).toBe(4);
     expect(receipt.actual?.rss.method).toBe("process.memoryUsage().rss");
     expect(receipt.native_visits).toBe(4);
+    expect(spentRecallRequestWork(receipt.actual)).toBe(4);
+
+    const actual = receipt.actual!;
+    const split = ConditionalFieldExecutionReceiptSchema.parse({ ...receipt, actual: {
+      ...actual, request_work_units_spent: 5,
+      phases: { ...actual.phases, acquire: { ...phase, budget_work: 90 } }
+    } });
+    expect(split.actual?.phases.acquire?.budget_work).toBe(90);
+    expect(spentRecallRequestWork(split.actual)).toBe(5);
+    expect(spentRecallRequestWork(split.actual, 7)).toBe(7);
+    expect(ConditionalFieldExecutionReceiptSchema.safeParse({ ...receipt,
+      actual: { ...actual, request_work_units_spent: -1 } }).success).toBe(false);
   });
 
   it("accepts nested worker pages without aliasing actual.native_visits", () => {

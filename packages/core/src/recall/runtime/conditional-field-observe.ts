@@ -195,8 +195,13 @@ function acquireNativeSources(initial: FieldEngineState, input: ObserveFieldInpu
     }
   }
   const resources = captured?.result?.resources;
-  const fresh = captured?.acquisition_resources ?? (captured?.charged_by_caller ? undefined : resources);
-  input.cost?.add("acquire", { budget_work: fresh?.work ?? 0, native_bytes: fresh?.native_bytes ?? 0 });
+  const acquisition = captured?.acquisition_resources;
+  if (captured?.charged_by_caller && acquisition !== undefined) {
+    input.cost?.recordOrdinaryAcquisitionWork(acquisition.work, acquisition.native_bytes);
+  } else if (!captured?.charged_by_caller) {
+    const fresh = acquisition ?? resources;
+    input.cost?.add("acquire", { budget_work: fresh?.work ?? 0, native_bytes: fresh?.native_bytes ?? 0 });
+  }
   const work = captured?.charged_by_caller ? 0 : resources?.work ?? 0;
   const retained = captured?.retained_bytes ?? resources?.memory_bytes ?? 0;
   const bytes = captured?.charged_by_caller ? captured.retained_bytes ?? 0 : resources?.memory_bytes ?? 0;

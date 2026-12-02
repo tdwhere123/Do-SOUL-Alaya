@@ -3,6 +3,7 @@ import {
   encodeIndexResults, frameEncodedIndex,
   createRecallVerificationMeter,
   isRecallFramingResourceInterruption,
+  spentRecallRequestWork,
   verifyFinalRecallDelivery,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
@@ -278,6 +279,8 @@ async function executeRecall(
     const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
     const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
     const basePriorReceipt = recallResult.execution_receipt?.task_delivery_receipt;
+    const priorWorkUnits = spentRecallRequestWork(recallResult.execution_receipt?.actual, basePriorReceipt?.resource_vector.work_units_spent)
+      + (resolvedEvidenceBundle?.workUnitsSpent ?? 0);
     const mergedPriorReceipt = resolvedEvidenceBundle === undefined || (
       resolvedEvidenceBundle.nativeBytesRead === 0 && resolvedEvidenceBundle.workUnitsSpent === 0 && resolvedEvidenceBundle.memoryBytesSpent === 0
     )
@@ -298,7 +301,7 @@ async function executeRecall(
             delivered_slot_count: basePriorReceipt?.resource_vector?.delivered_slot_count ?? encoded.results.length,
             interval_union_bytes: basePriorReceipt?.resource_vector?.interval_union_bytes ?? 0,
             page_budget: request.max_results,
-            work_units_spent: (basePriorReceipt?.resource_vector?.work_units_spent ?? 0) + resolvedEvidenceBundle.workUnitsSpent,
+            work_units_spent: priorWorkUnits,
             memory_bytes_spent: (basePriorReceipt?.resource_vector?.memory_bytes_spent ?? 0) + resolvedEvidenceBundle.memoryBytesSpent,
             native_bytes_read: (basePriorReceipt?.resource_vector?.native_bytes_read ?? 0) + resolvedEvidenceBundle.nativeBytesRead,
             provider_calls: recallResult.provider_calls ?? null,
@@ -308,11 +311,7 @@ async function executeRecall(
         };
     const requestedBudget = recallResult.execution_receipt?.requested_budget;
     const retainedMemoryBytes = recallResult.execution_receipt?.actual?.retained_bytes_current;
-    const phaseWork = Object.values(recallResult.execution_receipt?.actual?.phases ?? {})
-      .reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0);
-    const verificationMeter = createRecallVerificationMeter(requestedBudget,
-      Math.max(mergedPriorReceipt?.resource_vector?.work_units_spent ?? 0, phaseWork + (resolvedEvidenceBundle?.workUnitsSpent ?? 0)),
-      retainedMemoryBytes);
+    const verificationMeter = createRecallVerificationMeter(requestedBudget, priorWorkUnits, retainedMemoryBytes);
     const verifiedDeliveries = new WeakMap<TaskDeliveryReceipt, VerifiedRecallDelivery>();
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
@@ -336,6 +335,7 @@ async function executeRecall(
         maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
         pageBudget: request.max_results,
         providerCalls: recallResult.provider_calls ?? null,
+        priorWorkUnits,
         meter: verificationMeter
       });
       if (verification.status === "fit") {

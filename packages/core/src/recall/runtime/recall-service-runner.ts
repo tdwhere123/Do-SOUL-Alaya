@@ -62,7 +62,7 @@ import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "
 import { CoreError } from "../../shared/errors.js";
 import { PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS } from "../../shared/recall-policy.js";
 import { RECALL_RETENTION_TTL_MS } from "./recall-execution-retention.js";
-import { startRequestCost, type RequestCostLedger } from "./request-cost-ledger.js";
+import { spentRecallRequestWork, startRequestCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { restoredFieldFootprint, retainedFieldLevels, stampRetainedFieldLevel, thisRequestObservedWork } from "./request-cost-engine-snapshot.js";
 import type {
   ConditionalFieldRecallRequest,
@@ -254,8 +254,7 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
     };
     const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     const actual = executionReceipt?.actual;
-    const priorVerificationWork = Math.max(executionReceipt?.task_delivery_receipt?.resource_vector.work_units_spent ?? 0,
-      Object.values(actual?.phases ?? {}).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0));
+    const priorVerificationWork = spentRecallRequestWork(actual, executionReceipt?.task_delivery_receipt?.resource_vector.work_units_spent);
     const verificationMeter = createRecallVerificationMeter(governedRequest.budget, priorVerificationWork, actual?.retained_bytes_current);
     let finalVerifiedSession = executionReceipt?.verified_session;
     const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
@@ -281,7 +280,8 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       }
       if (actual !== undefined && verificationMeter.spentWork > 0) {
         Object.assign(executionReceipt, { actual: {
-          ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
+          ...actual, request_work_units_spent: priorVerificationWork + verificationMeter.spentWork,
+          phases: { ...actual.phases, payload: { ...actual.phases.payload,
             budget_work: (actual.phases.payload.budget_work ?? 0) + verificationMeter.spentWork } }
         } });
       }
@@ -462,18 +462,22 @@ export function runConditionalFieldRecallWithReceipt(
       return;
     }
     const preLoopDeliveryId = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
-    const loopResult = runTaskEvidenceObservationLoop({
-      input, sourceNominationCoordinates: sourceNominationCoordinates(interpretation),
-      initialIndex: index,
-      cost,
-      executionReceipt: execution_receipt,
-      deliveryId: preLoopDeliveryId ?? "delivery_unset",
-      requestDigest: recallDeliveryIdentity(input).request_digest,
-      ...(pending?.request_digest === undefined ? {} : { pendingRequestDigest: pending.request_digest })
-    });
-    index = loopResult.index;
-    execution_receipt = loopResult.execution_receipt;
-    loopSurface = loopResult.surface;
+    try {
+      const loopResult = runTaskEvidenceObservationLoop({
+        input, sourceNominationCoordinates: sourceNominationCoordinates(interpretation),
+        initialIndex: index,
+        cost,
+        executionReceipt: execution_receipt,
+        deliveryId: preLoopDeliveryId ?? "delivery_unset",
+        requestDigest: recallDeliveryIdentity(input).request_digest,
+        ...(pending?.request_digest === undefined ? {} : { pendingRequestDigest: pending.request_digest })
+      });
+      index = loopResult.index;
+      execution_receipt = loopResult.execution_receipt;
+      loopSurface = loopResult.surface;
+    } catch (error) {
+      throw attachIncurredExecutionReceipt(error, { ...execution_receipt, actual: cost.snapshot() });
+    }
   };
   if (issue === "defer") {
     attachTaskReceipt();
