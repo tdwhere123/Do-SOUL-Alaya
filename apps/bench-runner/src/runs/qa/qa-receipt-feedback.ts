@@ -292,7 +292,8 @@ function hasVerifiedAdjacentCoverage(input: Readonly<{
       if (adjProj.pin === undefined || !adjProj.allFragmentsPinned || aSpan?.content_start !== 0 || aSpan.content_complete !== true) { adjComplete = false; break; }
       totalBytes += adjProj.segments.reduce((s, seg) => s + (seg.end_byte - seg.start_byte), 0);
     }
-    if (!adjComplete || req.byte_budget - totalBytes < 4) continue;
+    // `readAdjacentSourceRoots` splits remaining budget across `potentialSlots <= requiredRadius * 2` (`>= 4` UTF-8 bytes/slot).
+    if (!adjComplete || req.byte_budget - totalBytes < 4 * requiredRadius * 2) continue;
     if (continuity?.has_prev_turn === true && !adjRows.some((r) => r.relation === "prev_round_in_session" && r.step === 1)) continue;
     if (continuity?.has_next_turn === true && !adjRows.some((r) => r.relation === "next_round_in_session" && r.step === 1)) continue;
     return true;

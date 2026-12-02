@@ -308,9 +308,7 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
     expect.objectContaining({ source_target: target("bridge-turn-3", turn3Text), byte_budget: 24_576, adjacent_turns: 2 })
   ]);
   expect(pointerCalls[1]?.adjacent_turns).toBeUndefined();
-  expect(nav.taskEvidence.observation_proposals).toEqual([
-    expect.objectContaining({ source_target: target("bridge-turn-4", turn4Text) })
-  ]);
+  expect(nav.taskEvidence.observation_proposals).toEqual([expect.objectContaining({ source_target: target("bridge-turn-4", turn4Text) })]);
   expect(nav.distilledPassages.map((candidate) => candidate.content)).toContain(turn4Text);
 });
 
@@ -431,4 +429,68 @@ it("still expands open_at-only short turns and partial-prefix continuations whil
   });
   expect(clockCalls).toEqual([{ delivery_id: "clock-bridge", label: "R01", byte_budget: 24_576, adjacent_turns: 2 }]);
   expect((clockRes.pointerResponses[0] as { adjacent_context: unknown[] }).adjacent_context).toHaveLength(2);
+});
+
+it("continues a same-clock bridge row when prior byte-0 open had < 16 spare bytes and delivers omitted step-2 prev turn to grounding", async () => {
+  const bigText = "A".repeat(24_562), tailText = bigText.slice(20_000), prev1Text = "Ok.", prev2Text = "🏺 Elena joined Cinder Kiln Studio.";
+  const bigPin = target("big-turn", bigText), prev1Pin = target("prev-1", prev1Text), prev2Pin = target("prev-2", prev2Text), prev2Bytes = Buffer.byteLength(prev2Text, "utf8");
+  const mkDisc = (at: string) => [1, "original_body", "checked_record", null, at, { kind: "known", at }, { kind: "open", from: at }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }] as const;
+  const early = page("contract-page", [{ label: "R17", line: "Elena kiln studio membership log" }]);
+  const slotBridge = SoulRecallPassageResponseSchema.parse({
+    response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: "slot-budget-bridge", as_of: isoClock, total_count: 1,
+    items: [{ kind: "source_passage", label: "R01", payload_available: true, open_at: 20_000, continuity: { has_prev_turn: true },
+      fragments: [{ start_byte: 0, end_byte: 20_000, text: bigText.slice(0, 20_000),
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: bigPin.root_id, sourceVersion: bigPin.source_version, contentDigest: bigPin.content_digest, startByte: 0, endByte: 20_000, text: bigText.slice(0, 20_000) }) }],
+      coverage: { covered_intervals: [{ start_byte: 0, end_byte: 20_000 }], retained_extent: "body", more_before: false, more_after: true, next_offset: 20_000, original_fidelity: "original_body" } }]
+  });
+  const calls: Record<string, unknown>[] = [];
+  const nav = await runPublicQaNavigation({
+    question, questionDate: "2023-06-20", isoClock, workspaceId,
+    runRecall: async (args) => {
+      if (args.query === "tail continuation") return slotBridge;
+      if (args.query !== question) return page("receipt-bridge");
+      if (args.task_evidence === undefined) return page("seed-page");
+      const taskEvidence = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
+      if (args.max_results === 20) return page("grounded-page");
+      const receipt = verifyDecodedDeliveryEvidence({
+        wire: early, workspace_id: workspaceId, request_digest: "qa-read", snapshot_id: "qa-snapshot",
+        program_kind: "native_query", selector_mode: "select", candidate_count: 1, selected_roots: ["seed"],
+        task_evidence: bindCallerTaskEvidence(taskEvidence, { queryText: question }),
+        stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+        resource_vector: { max_encoded_bytes: 32_768, max_total_tokens: 4_000, max_total_tokens_unit: "utf8_bytes", page_budget: 24,
+          work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: seedText.length, provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0 }
+      });
+      return SoulRecallPassageResponseSchema.parse({ ...early, as_of: isoClock, task_delivery_receipt: receipt });
+    },
+    chat: async (system, user) => {
+      if (system === COORDINATE_PLANNER_SYSTEM) {
+        return JSON.stringify({ objective_kind: "enumerate", subject_requirement: "attributed_match", directory_labels: [],
+          bridge_queries: ["tail continuation"], premise_goals: premiseGoals,
+          evidence_conditions: [{ statement: "Elena joined a kiln studio", speaker: "user", anchors: ["Elena", "kiln"] }] });
+      }
+      const row = user.split("\n").find((line) => line.includes("Cinder Kiln Studio"));
+      expect(row).toBeDefined();
+      return JSON.stringify({ observations: [{ ref: /^\[(C\d+)/u.exec(row!)?.[1], entity_slug: "cinder-kiln-studio", goal_ids: ["membership"] }] });
+    },
+    runOpenPointer: async (args) => {
+      calls.push(args);
+      const prev1Adj = { step: 1, relation: "prev_round_in_session" as const, target: { kind: "source_evidence", workspace_id: workspaceId, ...prev1Pin },
+        content: prev1Text, span: { content_start: 0, content_end: 3, content_complete: true }, source_disclosure: mkDisc(isoClock),
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: prev1Pin.root_id, sourceVersion: prev1Pin.source_version, contentDigest: prev1Pin.content_digest, startByte: 0, endByte: 3, text: prev1Text }) };
+      if (args.delivery_id === "contract-page") {
+        return { object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...bigPin },
+          content: { content: bigText, span: { content_start: 0, content_end: 24_562, content_complete: true }, source_disclosure: mkDisc(isoClock),
+            issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: bigPin.root_id, sourceVersion: bigPin.source_version, contentDigest: bigPin.content_digest, startByte: 0, endByte: 24_562, text: bigText }) },
+          adjacent_context: [prev1Adj] };
+      }
+      return { object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...bigPin },
+        content: { content: tailText, span: { content_start: 20_000, content_end: 24_562, content_complete: true }, source_disclosure: mkDisc(isoClock),
+          issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: bigPin.root_id, sourceVersion: bigPin.source_version, contentDigest: bigPin.content_digest, startByte: 20_000, endByte: 24_562, text: tailText }) },
+        adjacent_context: [prev1Adj, { step: 2, relation: "prev_round_in_session" as const, target: { kind: "source_evidence", workspace_id: workspaceId, ...prev2Pin },
+          content: prev2Text, span: { content_start: 0, content_end: prev2Bytes, content_complete: true }, source_disclosure: mkDisc(isoClock),
+          issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: prev2Pin.root_id, sourceVersion: prev2Pin.source_version, contentDigest: prev2Pin.content_digest, startByte: 0, endByte: prev2Bytes, text: prev2Text }) }] };
+    }
+  });
+  expect(calls).toContainEqual(expect.objectContaining({ delivery_id: "slot-budget-bridge", label: "R01", start_offset: 20_000, byte_budget: 24_576, adjacent_turns: 2 }));
+  expect(nav.taskEvidence.observation_proposals).toEqual([expect.objectContaining({ source_target: prev2Pin })]);
 });
