@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, assert, beforeAll, describe, expect, it, vi } from "vitest";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
@@ -71,11 +71,14 @@ describe("public passage evidence in the answer context", () => {
   }, 60_000);
 
   it("retains the contract-guided bridge witness across one and two native actions under the one-slot public budget", async () => {
+    const hours = "The Art Cube is open every Friday for electric kiln work.";
+    const bulletin = "The Art Cube pottery facility bulletin. " + "Routine pottery room schedule detail. ".repeat(60) + hours;
+    const sourceBytes = Buffer.from(`User: ${bulletin}`, "utf8");
+    const hoursStart = sourceBytes.length - Buffer.byteLength(hours);
     const documents = [
       "On June 5, Elena sketched pottery at The Art Cube venue.",
       ...Array.from({ length: 24 }, (_, index) => `Routine studio note #${index + 1}: weekday open log.`),
-      "The Art Cube pottery facility bulletin. " + "Routine pottery room schedule detail. ".repeat(60) +
-        "The Art Cube is open every Friday for electric kiln work."
+      bulletin
     ];
     const snapshot = await ordinaryIndexedSnapshot(documents, {
       dates: documents.map((_, index) => index === 25 ? "2023/06/09 (Fri) 14:00" : "2023/06/05 (Mon) 10:00"),
@@ -96,8 +99,14 @@ describe("public passage evidence in the answer context", () => {
           const page = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
             ...request, task_evidence: { mode: "select", max_observation_steps: steps, contract }
           }));
-          const fragments = page.items.flatMap((item) => item.kind === "source_passage" ? item.fragments : []);
-          expect(fragments.map((fragment) => fragment.text).join("\n")).toContain("open every Friday for electric kiln work");
+          expect(page.items).toHaveLength(1);
+          const [source] = page.items;
+          assert(source?.kind === "source_passage");
+          for (const fragment of source.fragments) {
+            expect(Buffer.from(fragment.text, "utf8")).toEqual(sourceBytes.subarray(fragment.start_byte, fragment.end_byte));
+          }
+          expect(source.coverage.covered_intervals.some((range) =>
+            range.start_byte <= hoursStart && range.end_byte === sourceBytes.length)).toBe(true);
           expect(page.task_delivery_receipt).toMatchObject({ within_wire_budget: true, recoverable_observation_ids: [],
             resource_vector: { open_actions_taken: steps } });
         }

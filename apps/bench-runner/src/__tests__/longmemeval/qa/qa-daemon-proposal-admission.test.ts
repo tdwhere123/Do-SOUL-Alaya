@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { renderPassageRecallText, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { startBenchDaemon } from "../../../harness/daemon.js";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
+import { selectReaderCalculationDisclosure } from "../../../runs/qa/qa-answer-context.js";
+import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
 import { inspectTaskDeliveryReceipt } from "../../../runs/qa/qa-receipt-feedback.js";
@@ -679,6 +681,19 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
             (c) => c.bindings.venue === "art-cube" && c.bindings.weekday === "5"
           )
         ).toBe(true);
+
+        const reader = await scoreQaQuestion({
+          questionId: "pottery-hours", questionType: "multi-session", isAbstention: false,
+          question: "What weekday is Elena's pottery venue open?", questionDate: "2023-06-15T12:00:00Z",
+          goldAnswer: "Friday", delivered: nav.distilledPassages, pinnedExcerpts: nav.pinnedExcerpts,
+          alreadyConverged: true, calculation: selectReaderCalculationDisclosure(nav.finalRecall)
+        }, async (_system, prompt) => {
+          expect(prompt).toContain(doc0);
+          expect(prompt).toContain("The Art Cube is open every Friday for electric kiln work.");
+          expect(prompt).toContain('relational_join.joined_bindings=[{"venue":"art-cube"}]');
+          return "Friday";
+        }, async () => "yes");
+        expect(reader.calculationDisclosed).toBe(true);
       });
     } finally {
       rmSync(liveSnap.root, { recursive: true, force: true });
