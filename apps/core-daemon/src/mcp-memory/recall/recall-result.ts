@@ -1,4 +1,4 @@
-import type { RecallCandidate, SoulMemorySearchDegradationReason } from "@do-soul/alaya-protocol";
+import type { RecallCandidate, SoulMemorySearchDegradationReason, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { mapEmbeddingProviderDiagnosticToMcpReason, type RecallPageSourceMetadata } from "@do-soul/alaya-core";
 
 /** Diagnostics slice needed for honest MCP degradation_reason. */
@@ -11,15 +11,26 @@ export type RecallMcpHonestyDiagnostics = Readonly<{
 export function sourceMetadataForRecallResult(result: Readonly<{
   readonly candidates: readonly Pick<RecallCandidate, "object_id" | "staged_warnings">[];
   readonly source_metadata?: RecallPageSourceMetadata;
-}>): RecallPageSourceMetadata {
-  const metadata = { ...result.source_metadata };
+}>, meter?: SourceSemanticResourceLedger): RecallPageSourceMetadata {
+  let metadata: Record<string, RecallPageSourceMetadata[string]> | undefined;
+  meter?.charge(1 + result.candidates.length, 0, "recall metadata lookup");
   for (const candidate of result.candidates) {
     if (candidate.staged_warnings === undefined) continue;
     const key = candidate.object_id;
-    if (key === undefined) continue;
+    if (key === undefined || Object.hasOwn(metadata?.[key] ?? result.source_metadata?.[key] ?? {}, "staged_warnings")) continue;
+    if (metadata === undefined) {
+      let fields = 0;
+      for (const field in result.source_metadata) {
+        if (Object.hasOwn(result.source_metadata!, field)) fields++;
+        meter?.charge(1, 8, "recall metadata overlay");
+      }
+      meter?.charge(1, 48 + fields * 8, "recall metadata overlay");
+      metadata = { ...result.source_metadata };
+    }
+    meter?.charge(1, 96, "recall metadata warning row");
     metadata[key] = { staged_warnings: candidate.staged_warnings, ...metadata[key] };
   }
-  return metadata;
+  return metadata ?? result.source_metadata ?? {};
 }
 
 export function selectRecallMcpHonestyDiagnostics(

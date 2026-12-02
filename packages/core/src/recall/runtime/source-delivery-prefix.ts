@@ -1,4 +1,5 @@
-import type { QueryInterpretation, SourceDeliveryBoundaries } from "@do-soul/alaya-protocol";
+import type { QueryInterpretation, SourceDeliveryBoundaries, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
 /** The admitted-condition delivery domain is shared by acquisition and payload projection. */
 export function sourceDeliveryConditions(interpretation: QueryInterpretation) {
@@ -37,7 +38,7 @@ export function sourceDeliveryEnds(boundaries: SourceDeliveryBoundaries | undefi
  * Undefined means unavailable; an empty set means a successful lookup found none.
  */
 export function sourceDeliveryPrefix(text: string, fits: (prefix: string) => boolean,
-  recordedEnds?: readonly number[]): string {
+  recordedEnds?: readonly number[], meter?: SourceSemanticResourceLedger): string {
   let low = 0, high = text.length;
   while (low < high) {
     const end = Math.ceil((low + high) / 2);
@@ -48,20 +49,48 @@ export function sourceDeliveryPrefix(text: string, fits: (prefix: string) => boo
   if (low > 0 && low < text.length && /[\uD800-\uDBFF]/u.test(text[low - 1]!)
     && /[\uDC00-\uDFFF]/u.test(text[low]!)) low -= 1;
   const prefix = text.slice(0, low);
-  const alignedEnd = completeSourceDeliveryEnd(prefix, recordedEnds);
-  return alignedEnd === undefined ? prefix : Buffer.from(prefix).subarray(0, alignedEnd).toString("utf8");
+  const alignedEnd = completeSourceDeliveryEnd(prefix, recordedEnds, meter);
+  if (alignedEnd === undefined) return prefix;
+  const buffer = (bytes: Buffer) => alignedEnd === bytes.length ? prefix : bytes.subarray(0, alignedEnd).toString("utf8");
+  if (meter === undefined) return buffer(Buffer.from(prefix));
+  return truncateEncodedPreview(prefix, alignedEnd, meter);
 }
 
 /** A complete recorded unit is different from a nonempty UTF-8 fragment. */
-export function completeSourceDeliveryEnd(text: string, recordedEnds?: readonly number[]): number | undefined {
+export function completeSourceDeliveryEnd(text: string, recordedEnds?: readonly number[],
+  meter?: SourceSemanticResourceLedger): number | undefined {
   if (recordedEnds === undefined || recordedEnds.length === 0) return undefined;
-  const bytes = Buffer.from(text);
-  let alignedEnd = 0;
-  for (const end of recordedEnds) {
-    if (Number.isSafeInteger(end) && end > alignedEnd && end <= bytes.length
-      && (end === bytes.length || (bytes[end]! & 0xc0) !== 0x80)) alignedEnd = end;
-  }
-  return alignedEnd === 0 ? undefined : alignedEnd;
+  meter?.charge(RecallEnvelopeFraming.workForBytes(text.length + recordedEnds.length * 8), 0, "recall complete source delivery end");
+  const end = Buffer.byteLength(text, "utf8");
+  if (end > 0 && recordedEnds.includes(end)) return end;
+  return withEncodedPreview(text, meter, bytes => {
+    let alignedEnd = 0;
+    for (const end of recordedEnds) {
+      if (Number.isSafeInteger(end) && end > alignedEnd && end <= bytes.length
+        && (end === bytes.length || (bytes[end]! & 0xc0) !== 0x80)) alignedEnd = end;
+    }
+    return alignedEnd === 0 ? undefined : alignedEnd;
+  }, recordedEnds.length * 8);
+}
+
+export function withEncodedPreview<T>(text: string, meter: SourceSemanticResourceLedger | undefined,
+  run: (bytes: Buffer) => T, traversal = 0): T {
+  if (meter === undefined) return run(Buffer.from(text, "utf8"));
+  meter.charge(RecallEnvelopeFraming.workForBytes(text.length), 0, "recall preview UTF-8 length");
+  const bytes = Buffer.byteLength(text, "utf8");
+  const scratch = 64 + bytes;
+  meter.charge(RecallEnvelopeFraming.workForBytes(bytes + traversal), scratch, "recall preview UTF-8 buffer");
+  try { return run(Buffer.from(text, "utf8")); }
+  finally { meter.bytes += scratch; }
+}
+
+export function truncateEncodedPreview(text: string, end: number, meter?: SourceSemanticResourceLedger): string {
+  if (meter === undefined) return Buffer.from(text, "utf8").subarray(0, end).toString("utf8");
+  return withEncodedPreview(text, meter, bytes => {
+    if (bytes.length === end) return text;
+    meter.charge(RecallEnvelopeFraming.workForBytes(end), end * 2, "recall clipped UTF-8 preview");
+    return bytes.subarray(0, end).toString("utf8");
+  });
 }
 
 /** Lower bound on UTF-8 content bytes a hydrated source entry occupies in an encoded page. */

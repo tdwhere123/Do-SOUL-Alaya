@@ -177,6 +177,7 @@ export class RequestCostLedger {
   }
 
   public recordReservedBudgetWork(work: number): void { this.reservedBudgetWork += work; }
+  public fieldWorkSpent(): number { return Math.max(0, this.requestWorkSpent() - this.reservedBudgetWork); }
   public invalidateBudgetWork(): void { this.fieldBudgetWork = undefined; }
   /** Internal transfer uses the owner's balance, not partial phase subtotals.
    * This is not an extension of the versioned wire receipt. */

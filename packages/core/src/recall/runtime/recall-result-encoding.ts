@@ -1,4 +1,4 @@
-import { qualifySourceDisclosure, MemoryDimension, MILLIGRADE_TOP, ScopeClass, indexEntryCacheKey, indexEntryObjectKind, indexMemoryObjectId, type BoundedActiveConstraintsResult, type InformationIndex } from "@do-soul/alaya-protocol";
+import { qualifySourceDisclosure, MemoryDimension, MILLIGRADE_TOP, ScopeClass, indexEntryCacheKey, indexEntryObjectKind, indexMemoryObjectId, type BoundedActiveConstraintsResult, type InformationIndex, type SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import type { ConditionalFieldRecallResult } from "./recall-service-runner.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { previewTokenEstimate } from "./recall-service-helpers.js";
@@ -6,21 +6,27 @@ import { governanceManifestationCeilings, governanceManifestationFor } from "./g
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import { CoreError } from "../../shared/errors.js";
 import { fitSourceDependencyExposure } from "./source-dependency-delivery.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
 export function encodeRecallResult(
   index: InformationIndex,
   previews: ReadonlyMap<string, string> = new Map(),
   governance?: BoundedActiveConstraintsResult,
-  sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {}
+  sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {},
+  meter?: SourceSemanticResourceLedger
 ): ConditionalFieldRecallResult {
+  const paths = governance?.paths ?? [];
+  const scratch = 80 + index.entries.length * 8 + paths.length * 72;
+  meter?.charge(1 + index.entries.length + paths.length, 280 + index.entries.length * 264 + scratch, "recall service result");
+  try { return buildRecallResult(index, previews, governance, sourceMetadata, meter); }
+  finally { if (meter !== undefined) meter.bytes += scratch; }
+}
+
+function buildRecallResult(index: InformationIndex, previews: ReadonlyMap<string, string>, governance: BoundedActiveConstraintsResult | undefined,
+  sourceMetadata: Readonly<Record<string, RecallSourceMetadata>>, meter: SourceSemanticResourceLedger | undefined): ConditionalFieldRecallResult {
   const ceilings = governanceManifestationCeilings(governance?.paths ?? []);
-  const excerpts = index.entries.map((entry) => {
-    const preview = encodedPreview(previews, entry);
-    // The public preview is a display field. Preserve a hydrated empty source
-    // distinctly from unavailable payload without altering stored source bytes.
-    return displayRecallPreview(preview, entry.target);
-  });
-  const hydrated = excerpts.filter((excerpt) => excerpt !== undefined).length;
+  const excerpts = index.entries.map(entry => displayRecallPreview(encodedPreview(previews, entry), entry.target));
+  const hydrated = excerpts.reduce((count, excerpt) => count + (excerpt === undefined ? 0 : 1), 0);
   const payload = projectPayloadCompleteness(index.completeness.payload,
     index.entries.length > 0 && hydrated === 0, hydrated < index.entries.length);
   const encodedIndex: InformationIndex = payload === index.completeness.payload
@@ -29,23 +35,29 @@ export function encodeRecallResult(
       ...index,
       completeness: { ...index.completeness, payload }
     };
+  const framing = meter === undefined ? undefined : new RecallEnvelopeFraming(meter);
   const candidates = encodedIndex.entries.map((entry, offset) => {
     const score = entry.association_milligrades / MILLIGRADE_TOP;
     const objectId = indexMemoryObjectId(entry);
     const cacheKey = indexEntryCacheKey(entry);
     const metadata = sourceMetadata[cacheKey] ?? (objectId === undefined ? undefined : sourceMetadata[objectId]);
     const kind = indexEntryObjectKind(entry);
+    if (entry.target.kind === "source_evidence" && (metadata?.source_disclosure === undefined || kind === "semantic_proof")) {
+      meter?.charge(1, 280, "recall service disclosure");
+    }
+    const preview = excerpts[offset] ?? PAYLOAD_OMITTED_PREVIEW;
+    framing?.scan(preview.length);
     return {
       ...(objectId === undefined ? {} : { object_id: objectId }),
       object_kind: kind,
       target: entry.target,
       activation_score: score,
       relevance_score: score,
-      content_preview: excerpts[offset] ?? PAYLOAD_OMITTED_PREVIEW,
+      content_preview: preview,
       payload_available: excerpts[offset] !== undefined,
       ...(metadata?.semantic_dependencies === undefined ? {} : { semantic_dependencies: fitSourceDependencyExposure(
         metadata.semantic_dependencies, entry.target.kind === "source_evidence" && entry.target.span !== undefined
-          ? [entry.target.span.content_start, entry.target.span.content_end] : undefined, Number.MAX_SAFE_INTEGER) }),
+          ? [entry.target.span.content_start, entry.target.span.content_end] : undefined, Number.MAX_SAFE_INTEGER, meter) }),
       ...(entry.target.kind !== "source_evidence" ? {} : { source_disclosure: kind === "semantic_proof"
         ? qualifySourceDisclosure(metadata?.source_disclosure ?? projectSourceDisclosure({
           material_kind: entry.target.root_kind === "source_record" ? "original_body"
@@ -57,7 +69,7 @@ export function encodeRecallResult(
             : entry.target.span?.retained_extent === "gist" ? "retained_gist" : "retained_excerpt",
           evaluated_as_of: sourceClock(encodedIndex)
         }) }),
-      token_estimate: previewTokenEstimate(excerpts[offset] ?? PAYLOAD_OMITTED_PREVIEW),
+      token_estimate: previewTokenEstimate(preview),
       manifestation: governance === undefined || objectId === undefined ? "excerpt" as const
         : governanceManifestationFor(objectId, ceilings,
           governance.completeness === "complete" && !governance.temporal_uncertain),

@@ -1,5 +1,27 @@
 import type { IssuedSpanKind } from "@do-soul/alaya-protocol";
 
+const SENTENCE_STOPS = new Set([".", "!", "?", "。", "！", "？"]);
+
+/** The sentence iterator and clause scanner hold only their current match. */
+export function maxStructuralSentenceUnits(text: string): number {
+  let longest = 0, start = 0, punctuated = false;
+  for (let i = 0; i < text.length; i++) {
+    const unit = text[i]!;
+    if (unit === "\n") {
+      longest = Math.max(longest, i - start);
+      start = i + 1;
+      punctuated = false;
+    } else if (SENTENCE_STOPS.has(unit)) {
+      punctuated = true;
+    } else if (punctuated) {
+      longest = Math.max(longest, i - start);
+      start = i;
+      punctuated = false;
+    }
+  }
+  return Math.max(longest, text.length - start);
+}
+
 export function emitStructuralSpans(text: string, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
   let lineStart = 0;
   while (lineStart <= text.length) {
@@ -18,8 +40,9 @@ export function emitStructuralSpans(text: string, emit: (startUnit: number, endU
 }
 
 function emitPunctuationClauses(text: string, sentStart: number, sentEnd: number, emit: (startUnit: number, endUnit: number, kind: IssuedSpanKind) => void): void {
-  const body = text.slice(sentStart, sentEnd).replace(/[.!?\u3002\uff01\uff1f]+$/u, "");
-  const bodyEnd = sentStart + body.length;
+  let bodyEnd = sentEnd;
+  while (bodyEnd > sentStart && SENTENCE_STOPS.has(text[bodyEnd - 1]!)) bodyEnd--;
+  const body = text.slice(sentStart, bodyEnd);
   let clauseStart = 0;
   for (const sep of body.matchAll(/(?<!\p{Nd})[,:]|[,:](?!\p{Nd})|[;\u2013\u2014\uff0c\uff1b\uff1a\u3001()\uff08\uff09]|\s+-\s+/gu)) {
     const sepIndex = sep.index ?? 0;

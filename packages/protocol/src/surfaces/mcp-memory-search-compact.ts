@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sameRecallProjectionData } from "./mcp-recall-projection-data.js";
 import { HostDependencyExposureSchema } from "../conversation/host-dependency-exposure.js";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
 import { TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
@@ -203,16 +204,20 @@ type CompactRecallAddressMode = "label" | "source_target";
 /** Lossless reading projection of a full `soul.recall` wire response. Never mutates `wire`. */
 export function projectCompactRecallResponse(
   wire: SoulMemorySearchResponseWire,
-  options?: Readonly<{ readonly address_mode?: CompactRecallAddressMode }>
+  options?: Readonly<{ readonly address_mode?: CompactRecallAddressMode }>,
+  beforeValidation?: (projection: unknown) => void
 ): SoulMemorySearchCompactResponse {
   const addressMode = options?.address_mode ?? "label";
-  return SoulMemorySearchCompactResponseSchema.parse(buildCompactRecallProjection(wire, addressMode));
+  const projection = buildCompactRecallProjection(wire, addressMode);
+  beforeValidation?.(projection);
+  return SoulMemorySearchCompactResponseSchema.parse(projection);
 }
 
 function buildCompactRecallProjection(wire: SoulMemorySearchResponseWire, addressMode: CompactRecallAddressMode) {
   const asOf = wire.index?.as_of ?? wire.results[0]?.time_state;
   const disclosureCodec = wire.index?.representation.disclosure_codec;
-  const indexLookup = buildIndexEntryLookup(wire.index?.entries);
+  const aligned = alignedRecallIndexEntries(wire);
+  const indexLookup = aligned === undefined ? buildIndexEntryLookup(wire.index?.entries) : undefined;
   return {
     response_view: "compact",
     delivery_id: wire.delivery_id,
@@ -235,12 +240,24 @@ function buildCompactRecallProjection(wire: SoulMemorySearchResponseWire, addres
       ...(disclosureCodec === undefined ? {} : { disclosure_codec: disclosureCodec })
     }),
     results: wire.results.map((row, offset) =>
-      projectCompactResult(row, consumeMatchingIndexEntry(row, indexLookup), offset + 1, addressMode)),
+      projectCompactResult(row, indexLookup === undefined ? aligned?.[offset] : consumeMatchingIndexEntry(row, indexLookup),
+        offset + 1, addressMode)),
     ...(wire.member_index === undefined ? {} : {
       member_index: wire.member_index.map((line) => projectCompactMemberLine(line, addressMode))
     }),
     ...(wire.task_delivery_receipt === undefined ? {} : { task_delivery_receipt: wire.task_delivery_receipt })
   };
+}
+
+/** Rows produced in membership order can use the verified prefix directly.
+ * An independently decoded or reordered wire still goes through matching. */
+export function alignedRecallIndexEntries(wire: SoulMemorySearchResponseWire): readonly IndexEntry[] | undefined {
+  const entries = wire.index?.entries;
+  if (entries === undefined || entries.length < wire.results.length) return undefined;
+  return wire.results.every((row, offset) => {
+    const entry = entries[offset]!;
+    return entryMatchesRowQualifiers(row, entry) && sameRecallProjectionData(row.target, entry.target);
+  }) ? entries : undefined;
 }
 
 function compactIndexLookupKey(target: RecallTargetRef): string {

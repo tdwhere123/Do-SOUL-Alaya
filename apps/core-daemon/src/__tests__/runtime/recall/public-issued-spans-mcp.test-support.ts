@@ -1,6 +1,7 @@
 import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { RecallService, fieldContractSha256, type ConditionalFieldRecallPort } from "@do-soul/alaya-core";
+import type { BoundedActiveConstraintsResult } from "@do-soul/alaya-protocol";
 import {
   SqliteEvidenceCapsuleRepo, SqliteFieldSourceRecordRepo, SqliteRelationRecallReader, SqliteSourceRootRecallReader
 } from "@do-soul/alaya-storage";
@@ -44,7 +45,11 @@ export async function withMcpClient<T>(
   fixture: IndexFixture,
   run: (client: Client, setSessionId: (next: string) => void) => Promise<T>,
   adaptRecall?: (result: Awaited<ReturnType<RecallService["recall"]>>) => Awaited<ReturnType<RecallService["recall"]>>,
-  adaptWorker?: (port: ConditionalFieldRecallPort) => ConditionalFieldRecallPort
+  adaptWorker?: (port: ConditionalFieldRecallPort) => ConditionalFieldRecallPort,
+  hooks?: Readonly<{
+    adjustGovernance?: (governance: BoundedActiveConstraintsResult) => BoundedActiveConstraintsResult;
+    observeRefusal?: (error: unknown) => void;
+  }>
 ): Promise<T> {
   let activeSessionId = "public-spans-test";
   const workerClient = await fixture.openClient();
@@ -54,7 +59,11 @@ export async function withMcpClient<T>(
     now: () => CLOCK,
     readSnapshot: workerClient.readSnapshot,
     conditionalFieldPort: adaptWorker?.(workerClient.conditionalFieldPort) ?? workerClient.conditionalFieldPort,
-    activeConstraintsPort: workerClient.activeConstraintsPort
+    activeConstraintsPort: { ...workerClient.activeConstraintsPort,
+      readBounded: async (request) => {
+        const result = await workerClient.activeConstraintsPort.readBounded!(request);
+        return hooks?.adjustGovernance?.(result) ?? result;
+      } }
   });
   const handler = createMcpMemoryToolHandler({
     ...baseDeps,
@@ -70,8 +79,13 @@ export async function withMcpClient<T>(
       new SqliteRelationRecallReader(fixture.database)
     ),
     recallService: { recall: async (p) => {
-      const result = await baseRecallService.recall(p);
-      return adaptRecall?.(result) ?? result;
+      try {
+        const result = await baseRecallService.recall(p);
+        return adaptRecall?.(result) ?? result;
+      } catch (error) {
+        hooks?.observeRefusal?.(error);
+        throw error;
+      }
     } }
   });
   const clientToServer = new PassThrough();

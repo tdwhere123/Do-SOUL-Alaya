@@ -4,7 +4,6 @@ import {
   QueryViewSchema,
   RecallTaskEvidenceContextSchema,
   type Continuation,
-  type BoundedActiveConstraintsResult,
   type InformationIndex,
   type PassageContinuity,
   type PassageDirectoryAttribution,
@@ -21,7 +20,7 @@ import {
 import { type ObserverReaders } from "../conditional-field/observers/observe.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { projectFromField, annotatePublicIndex, invalidatedPublicIndex } from "./recall-field-projection.js";
-import { deliveryBudgetOf, framingInterruption, pageResourceRefusal } from "./recall-page-fit.js";
+import { deliveryBudgetOf } from "./recall-page-fit.js";
 import { observedRecallProgressDelivery, prepareRecallProgressDelivery, progressExecutionBudget,
   type RecallObservationWorkBlock, type RecallProgressDelivery } from "./recall-progress-delivery.js";
 import {
@@ -33,7 +32,6 @@ import {
 import type { RecallResult } from "./recall-service-types.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import {
-  bindIssuedDeliveryId,
   fieldExecutionId,
   issuedDeliveryIdOf,
   prepareFieldCommit,
@@ -47,7 +45,6 @@ import {
   captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
-  discardPreparedIndexState,
   issueRetainedIndex,
   stageIndexSourceValidation,
   stageIndexField,
@@ -56,36 +53,31 @@ import {
   pendingIssuedDeliveryOf
 } from "./recall-index-commit.js";
 import type { ConditionalFieldExecutionReceipt, VerifiedRecallDelivery } from "./conditional-field-execution-receipt.js";
-import { applyAcknowledgedDelivery, attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
-import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
+import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
 import { CoreError } from "../../shared/errors.js";
 import { PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS } from "../../shared/recall-policy.js";
 import { RECALL_RETENTION_TTL_MS } from "./recall-execution-retention.js";
-import { spentRecallRequestWork, startRequestCost, type RequestCostLedger } from "./request-cost-ledger.js";
+import { startRequestCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { restoredFieldFootprint, retainedFieldLevels, stampRetainedFieldLevel, thisRequestObservedWork } from "./request-cost-engine-snapshot.js";
 import type {
   ConditionalFieldRecallRequest,
   RecallExecutionContext,
   RecallExecutionParams
 } from "./recall-service-runner-types.js";
-import { withRecallReadSnapshot } from "./recall-read-snapshot.js";
 import { assertRecallZeroLiveExtraction } from "./zero-live-extraction.js";
 import {
   emptyField,
   observeField
 } from "./conditional-field-observe.js";
 import { assessUnknownCause } from "./semantic-attribution.js";
-import { readRequestGovernance } from "./request-governance.js";
-import { captureRequestSnapshot, reserveSnapshotPinWork, snapshotIdFromPin } from "./snapshot-pin-budget.js";
-import { encodeRecallResult } from "./recall-result-encoding.js";
+import { reserveSnapshotPinWork, snapshotIdFromPin } from "./snapshot-pin-budget.js";
 import {
   assertRecallConsumerCompatibility,
   recallConsumerViewIdentity
 } from "./recall-consumer-compatibility.js";
-import { verifyTaskDeliveryForExecution } from "./task-evidence-page-selection.js";
 import { runTaskEvidenceObservationLoop } from "./task-evidence-observation-loop.js";
-import { createRecallVerificationMeter } from "./task-evidence-loop-verify.js";
+import { executeCapturedRecall } from "./recall-service-delivery.js";
 import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 
 export type {
@@ -94,8 +86,7 @@ export type {
   RecallExecutionParams
 } from "./recall-service-runner-types.js";
 
-const DEFAULT_WORK_UNITS = 200_000;
-const DEFAULT_MEMORY_BYTES = 1_000_000;
+export const DEFAULT_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 200_000, memory_bytes: 1_000_000 });
 const DEFAULT_RESERVE = 100;
 const DEFAULT_MIN_ENVELOPE = 10;
 const CONTINUATION_MS = 5 * 60_000;
@@ -173,150 +164,24 @@ export async function executeRecall(
     throw new TypeError("Legacy Recall enumeration policies are read-only; ordinary execution requires native_query");
   }
   assertRecallZeroLiveExtraction();
-  const sent = withRecallEnvironment(captureRecallRequest(buildRecallRequest(context, params)));
+  const request = buildRecallRequest(context, params);
+  const proposal = params.proposal_admission_cost;
+  if (proposal !== undefined && [proposal.work_units, proposal.memory_bytes, proposal.native_bytes].some(
+    amount => !Number.isSafeInteger(amount) || amount < 0
+  )) throw new CoreError("VALIDATION", "Invalid Recall proposal admission cost");
+  const sent = withRecallEnvironment(captureRecallRequest(proposal === undefined ? request : {
+    ...request, requested_budget: request.budget, budget: {
+      ...request.budget, work_units: Math.max(0, request.budget.work_units - proposal.work_units),
+      memory_bytes: Math.max(0, request.budget.memory_bytes - proposal.memory_bytes)
+    }
+  }));
   assertRecallConsumerCompatibility(sent);
   const port = fieldDeps(context).conditionalFieldPort;
-  return port?.withPreparedExecution === undefined ? executeCapturedRecall(context, params, sent)
+  return port?.withPreparedExecution === undefined ? executeCapturedRecall(context, params, sent, port, runConditionalFieldRecallWithReceipt)
     : port.withPreparedExecution(withoutReaders(sent), captured =>
       executeCapturedRecall(context, params,
-        withRecallEnvironment(captureRecallRequest({ ...captured, readers: sent.readers }))), abortSignal);
-}
-
-async function executeCapturedRecall(context: RecallExecutionContext, params: RecallExecutionParams,
-  sent: ConditionalFieldRecallRequest): Promise<ConditionalFieldRecallResult> {
-  let previews = new Map<string, string>();
-  let sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {};
-  let governance: BoundedActiveConstraintsResult | undefined;
-  let executionReceipt: ConditionalFieldExecutionReceipt | undefined;
-  let issueDeferred: ReturnType<typeof runConditionalFieldRecallWithReceipt>["issue"];
-  let preparedId: string | undefined;
-  let acknowledge: ConditionalFieldRecallResult["acknowledge_delivery"];
-  let discard: ConditionalFieldRecallResult["discard_delivery"];
-  let memberIndex: ConditionalFieldRecallResult["member_index"];
-  let passageEnrichment: ConditionalFieldRecallResult["passage_enrichment"];
-  let continuityByLabel: ConditionalFieldRecallResult["continuity_by_label"];
-  let directoryAttributionByLabel: ConditionalFieldRecallResult["directory_attribution_by_label"];
-  let governedRequest: ConditionalFieldRecallRequest = sent;
-  try {
-    const index = await withRecallReadSnapshot(context.readSnapshot, async () => {
-      const port = fieldDeps(context).conditionalFieldPort;
-      const original = captureRequestSnapshot(sent, port === undefined);
-      const governed = await readRequestGovernance(original, context.dependencies.activeConstraintsPort,
-        params.activeConstraintsCap, port !== undefined);
-      governance = governed.governance;
-      governedRequest = { ...original, snapshot_id: governance.binding.snapshot_id,
-        budget: governed.budget, requested_budget: sent.budget, governance };
-      if (port !== undefined) {
-        const response = await port.recall(withoutReaders(governedRequest));
-        const recalled = portIndexAndPreviews(response);
-        preparedId = response.issued_delivery_id;
-        if (response.preparation_id !== undefined) {
-          const preparationId = response.preparation_id;
-          if (port.acknowledge === undefined || port.discard === undefined) throw new Error("Recall delivery acknowledgment port missing");
-          acknowledge = async (issued, captured, settledEnrichment, passageProjection, verifiedDelivery) => {
-            params.abortSignal?.throwIfAborted();
-            const settled = await port.acknowledge!(
-              preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection, verifiedDelivery
-            );
-            applyAcknowledgedDelivery(executionReceipt, settled, verifiedDelivery);
-          };
-          discard = async () => { await port.discard!(preparationId); };
-        }
-        previews = recalled.previews;
-        sourceMetadata = recalled.source_metadata;
-        memberIndex = response.member_index;
-        passageEnrichment = response.passage_enrichment;
-        continuityByLabel = response.continuity_by_label;
-        directoryAttributionByLabel = response.directory_attribution_by_label;
-        executionReceipt = recalled.execution_receipt;
-        return recalled.index;
-      }
-      const executed = runConditionalFieldRecallWithReceipt(governedRequest, { issue: "defer" });
-      const recalled = executed.index;
-      executionReceipt = executed.execution_receipt;
-      issueDeferred = executed.issue;
-      preparedId = executed.delivery_id;
-      memberIndex = executed.surface?.member_index;
-      continuityByLabel = executed.surface?.continuity_by_label;
-      directoryAttributionByLabel = executed.surface?.directory_attribution_by_label;
-      previews = captureIndexPreviews(recalled, governedRequest.readers, governedRequest.workspace_id);
-      sourceMetadata = captureIndexSourceMetadata(recalled);
-      passageEnrichment = captureIndexPassageEnrichment(recalled);
-      return recalled;
-    }, params.continuation?.continuation_id);
-    const encoded = encodeRecallResult(index, previews, governance, sourceMetadata);
-    acknowledge ??= async (issued, captured, settledEnrichment, _passageProjection, verifiedDelivery) => {
-      params.abortSignal?.throwIfAborted();
-      const effectiveEnrichment = settledEnrichment !== undefined ? settledEnrichment : passageEnrichment;
-      issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
-        ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
-      applyAcknowledgedDelivery(executionReceipt, undefined, verifiedDelivery);
-    };
-    const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
-    const actual = executionReceipt?.actual;
-    const priorVerificationWork = spentRecallRequestWork(actual, executionReceipt?.task_delivery_receipt?.resource_vector.work_units_spent);
-    const verificationMeter = createRecallVerificationMeter(governedRequest.budget, priorVerificationWork, actual?.retained_bytes_current);
-    let finalVerifiedSession = executionReceipt?.verified_session;
-    const buildFinalTaskReceipt = (deliveryId: string | undefined, dir: typeof memberIndex) =>
-      verifyTaskDeliveryForExecution({
-        input: governedRequest, index: encoded.index, selectionIndex: index, priorReceipt: executionReceipt?.task_delivery_receipt,
-        previews, metadata: sourceMetadata, governance,
-        deliveryId, memberIndex: dir, passageEnrichment, continuityByLabel,
-        directoryAttributionByLabel, actual, authoritativeBudgetWork: priorVerificationWork, verificationMeter,
-        requestDigest: executionReceipt?.task_delivery_receipt?.request_digest ?? recallDeliveryIdentity(governedRequest).request_digest,
-        programKind: governedRequest.enumeration_policy ?? "native_query",
-        ...(executionReceipt?.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: executionReceipt.verified_scope_certificate }),
-        ...(executionReceipt?.verified_session === undefined ? {} : { verifiedSession: executionReceipt.verified_session }),
-        verifiedNavigationGains: executionReceipt?.verified_navigation_gains,
-        captureVerifiedSession: (session) => { finalVerifiedSession = session; }
-      });
-    let serviceDelivery: VerifiedRecallDelivery | undefined;
-    if (sent.task_evidence !== undefined && executionReceipt !== undefined) {
-      let final = buildFinalTaskReceipt(settledDeliveryId, memberIndex);
-      const first = final;
-      if (final !== undefined && final.status !== "fit" && (memberIndex?.length ?? 0) > 0) {
-        memberIndex = undefined;
-        final = buildFinalTaskReceipt(settledDeliveryId, undefined);
-      }
-      if (actual !== undefined && verificationMeter.spentWork > 0) {
-        Object.assign(executionReceipt, { actual: {
-          ...actual, request_work_units_spent: priorVerificationWork + verificationMeter.spentWork,
-          phases: { ...actual.phases, payload: { ...actual.phases.payload,
-            budget_work: (actual.phases.payload.budget_work ?? 0) + verificationMeter.spentWork } }
-        } });
-      }
-      if (final !== undefined && final.status !== "fit") {
-        if (discard === undefined) discardPreparedIndexState(index);
-        if (final.status === "interrupted") throw framingInterruption(final.resource);
-        if (first?.status === "interrupted") throw framingInterruption(first.resource);
-        throw pageResourceRefusal({
-          message: "Recall output budget cannot carry its required public envelope",
-          available_bytes: final.receipt.resource_vector.max_encoded_bytes,
-          required_bytes: final.receipt.resource_vector.wire_bytes
-        });
-      }
-      if (final !== undefined) {
-        serviceDelivery = { task_delivery_receipt: final.receipt, verified_session: finalVerifiedSession };
-        Object.assign(executionReceipt, serviceDelivery);
-      }
-    }
-    if (!params.defer_delivery) await acknowledge(encoded.index, previews, undefined, undefined, serviceDelivery);
-    const issuedDeliveryId = settledDeliveryId ?? issuedDeliveryIdOf(index);
-    return {
-      ...encoded,
-      provider_calls: sumPreparedProviderCalls(sent.prepared_query),
-      execution_receipt: executionReceipt,
-      ...(params.defer_delivery ? { acknowledge_delivery: acknowledge, discard_delivery: discard ?? (async () => {}) } : {}),
-      ...(issuedDeliveryId === undefined ? {} : { issued_delivery_id: issuedDeliveryId }),
-      ...(memberIndex === undefined ? {} : { member_index: memberIndex }),
-      ...(passageEnrichment === undefined ? {} : { passage_enrichment: passageEnrichment }),
-      ...(continuityByLabel === undefined ? {} : { continuity_by_label: continuityByLabel }),
-      ...(directoryAttributionByLabel === undefined ? {} : { directory_attribution_by_label: directoryAttributionByLabel })
-    };
-  } catch (error) {
-    try { await discard?.(); } catch { /* Preserve the original delivery failure. */ }
-    throw error;
-  }
+        withRecallEnvironment(captureRecallRequest({ ...captured, readers: sent.readers })),
+        port, runConditionalFieldRecallWithReceipt), abortSignal);
 }
 
 export function runConditionalFieldRecall(input: ConditionalFieldRecallRequest): InformationIndex {
@@ -328,6 +193,8 @@ export function runConditionalFieldRecallWithReceipt(
   options?: Readonly<{ readonly issue?: "now" | "defer";
     /** The native worker projects inferred structural neighbors after ranked delivery. */
     readonly structural_discovery?: "member_index";
+    readonly prepaid_snapshot_work?: number;
+    readonly effective_budget?: ConditionalFieldRecallRequest["budget"];
     /** Internal debit transfer before result publication; not a wire receipt field. */
     readonly capture_budget_work?: (work: number | undefined) => void }>
 ): Readonly<{
@@ -356,6 +223,11 @@ export function runConditionalFieldRecallWithReceipt(
   const cost = startRequestCost();
   const requestedBudget = captured.request.requested_budget ?? captured.request.budget;
   const capturedBudget = captured.request.budget;
+  const prepaidSnapshotWork = options?.prepaid_snapshot_work ?? 0;
+  if (prepaidSnapshotWork > 0) {
+    cost.add("observe", { native_visits: prepaidSnapshotWork });
+    cost.recordReservedBudgetWork(prepaidSnapshotWork);
+  }
   // The announced envelope becomes an explicit request field so the public view and
   // the page fit derive it from one owner instead of two defaults.
   input = withRecallEnvironment(captured, {
@@ -376,6 +248,9 @@ export function runConditionalFieldRecallWithReceipt(
   if (preflightCost !== undefined && (preflightWork > 0 || preflightMem > 0)) {
     cost.add("compile", { budget_work: preflightWork, charged_retained_bytes: preflightMem });
     cost.recordReservedBudgetWork(preflightWork);
+    input = withRecallEnvironment(captureRecallRequest(input), {
+      budget: { ...input.budget, work_units: Math.max(0, input.budget.work_units - preflightWork) }
+    });
   }
   const hasEvidenceConditions =
     (input.interpretation_proposal?.evidence_conditions?.length ?? 0) >= 1;
@@ -389,9 +264,7 @@ export function runConditionalFieldRecallWithReceipt(
     source: "ordinary" as const,
     text: input.query_text,
     snapshot_id: input.snapshot_id,
-    budget: preflightWork > 0
-      ? { ...input.budget, work_units: Math.max(0, input.budget.work_units - preflightWork) }
-      : input.budget,
+    budget: input.budget,
     interpretation_clock: input.interpretation_clock,
     ...(availableRelationKinds === undefined || availableRelationKinds.length === 0
       ? {}
@@ -423,6 +296,8 @@ export function runConditionalFieldRecallWithReceipt(
   const bridgeRoutes = input.prepared_query?.bridge_routes;
   const receiptBase = {
     schema_version: 1 as const, workspace_id: input.workspace_id, requested_budget: requestedBudget,
+    effective_budget: options?.effective_budget ?? capturedBudget,
+    ...(captured.environment.readers.snapshotPin === undefined ? {} : { reserved_delivery_work: SNAPSHOT_PIN_NATIVE_WORK }),
     compile_input: compileInput, query_id: interpretation.query_id,
     interpretation_id: interpretationIdentity({ interpretation_clock: input.interpretation_clock }),
     snapshot_id: input.snapshot_id, interpretation_clock: input.interpretation_clock,
@@ -650,22 +525,6 @@ export { encodeRecallResult } from "./recall-result-encoding.js";
 
 export { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata };
 
-function portIndexAndPreviews(
-  recalled: ConditionalFieldRecallPortResult
-): Readonly<{ readonly index: InformationIndex; readonly previews: Map<string, string>;
-  readonly source_metadata: Readonly<Record<string, RecallSourceMetadata>>;
-  readonly execution_receipt?: ConditionalFieldExecutionReceipt }> {
-  if (recalled.issued_delivery_id !== undefined) {
-    bindIssuedDeliveryId(recalled.index, recalled.issued_delivery_id);
-  }
-  return {
-    index: recalled.index,
-    previews: new Map(Object.entries(recalled.previews)),
-    source_metadata: recalled.source_metadata ?? {},
-    execution_receipt: recalled.execution_receipt
-  };
-}
-
 function interpretationIdOf(interpretation: QueryInterpretation): string {
   return interpretationIdentity({ interpretation_clock: interpretation.interpretation_clock });
 }
@@ -712,11 +571,10 @@ function buildRecallRequest(
     workspace_id: params.workspaceId,
     query_text: queryText,
     delivery_budget: extra.delivery_budget ?? { max_total_tokens: maxTotalTokens,
-      max_encoded_bytes: extra.budget?.memory_bytes ?? DEFAULT_MEMORY_BYTES },
+      max_encoded_bytes: extra.budget?.memory_bytes ?? DEFAULT_RECALL_REQUEST_ALLOWANCE.memory_bytes },
     budget: extra.budget ?? {
       schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-      work_units: DEFAULT_WORK_UNITS,
-      memory_bytes: DEFAULT_MEMORY_BYTES,
+      ...DEFAULT_RECALL_REQUEST_ALLOWANCE,
       page_budget: pageBudget,
       finalization_reserve: DEFAULT_RESERVE,
       min_envelope: DEFAULT_MIN_ENVELOPE

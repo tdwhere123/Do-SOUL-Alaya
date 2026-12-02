@@ -11,7 +11,10 @@ export class RecallEnvelopeFraming {
   private admittedWork = 0;
   private work = 0;
   private largestString = 0;
+  private largestRenderAtom = 0;
   private copyBytes = 0;
+  private stringBytes = 0;
+  private passage = false;
   private readonly ancestors = new Set<object>();
   private refused = false;
 
@@ -19,6 +22,7 @@ export class RecallEnvelopeFraming {
   get measuredBytes(): number { return this.bytes; }
   get traversalWeight(): number { return this.work; }
   get maxStringBytes(): number { return this.largestString; }
+  get maxRenderAtomBytes(): number { return this.largestRenderAtom; }
   get structuralCopyBytes(): number { return this.copyBytes; }
 
   constructor(private readonly meter: SourceSemanticResourceLedger) {}
@@ -30,6 +34,7 @@ export class RecallEnvelopeFraming {
   begin(): void { this.charge(1, "public result encoding"); }
   entry(): void { this.charge(1, "public result row"); }
   enterCodec(): void { this.charge(1, "public envelope codec invocation"); }
+  scan(units: number): void { this.account(units); }
 
   private charge(work: number, phase: string): void {
     try { this.meter.charge(work, 0, phase); }
@@ -39,10 +44,13 @@ export class RecallEnvelopeFraming {
     }
   }
 
-  measure(value: unknown): number {
+  measure(value: unknown, passage = false): number {
     if (omitted(value)) throw new TypeError("Recall page codec returned no JSON envelope");
     this.largestString = 0;
+    this.largestRenderAtom = 0;
     this.copyBytes = 0;
+    this.stringBytes = 0;
+    this.passage = passage;
     this.value(value);
     return this.bytes;
   }
@@ -68,7 +76,7 @@ export class RecallEnvelopeFraming {
     this.bytes += bytes;
   }
 
-  private string(value: string): void {
+  private string(value: string, streamedQuote = false): void {
     const before = this.bytes;
     this.emit(1);
     for (let offset = 0; offset < value.length; offset++) {
@@ -84,11 +92,12 @@ export class RecallEnvelopeFraming {
     }
     this.emit(1);
     this.largestString = Math.max(this.largestString, this.bytes - before);
+    if (!streamedQuote) this.largestRenderAtom = Math.max(this.largestRenderAtom, this.bytes - before);
   }
 
-  private value(value: unknown): void {
+  private value(value: unknown, streamedQuote = false): void {
     this.account(1);
-    if (typeof value === "string") { this.string(value); return; }
+    if (typeof value === "string") { this.stringBytes += value.length * 2; this.string(value, streamedQuote); return; }
     if (value === null || omitted(value)) { this.emit(4); return; }
     if (typeof value === "boolean") { this.emit(value ? 4 : 5); return; }
     if (typeof value === "number") { this.emit(JSON.stringify(value).length); return; }
@@ -122,12 +131,29 @@ export class RecallEnvelopeFraming {
           if (omitted(child)) continue;
           this.copyBytes += 8;
           if (count++ > 0) this.emit(1);
-          this.string(key); this.emit(1); this.value(child);
+          this.string(key); this.emit(1);
+          // The byte-measuring renderer streams these fields as quoted tokens.
+          this.value(child, this.passage && (key === "line" && Object.hasOwn(value, "producer")
+            || key === "text" && (Object.hasOwn(value, "start_byte") || Object.hasOwn(value, "object_kind")
+              || Object.hasOwn(value, "span_id"))));
         }
       }
     } finally { this.ancestors.delete(value); }
     this.emit(1);
   }
+
+  /** The emitted record and its values, independent of the scratch that made it. */
+  residentBytes(value: unknown): number {
+    this.measure(value);
+    return this.copyBytes + this.stringBytes;
+  }
+}
+
+/** Restore memory owned by a synchronous attempt whose result does not borrow it. */
+export function withRecallScratch<T>(meter: SourceSemanticResourceLedger, run: () => T): T {
+  const available = meter.bytes;
+  try { return run(); }
+  finally { meter.bytes = available; }
 }
 
 function omitted(value: unknown): boolean {

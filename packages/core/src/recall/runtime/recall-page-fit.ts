@@ -5,7 +5,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex,
   type RecallResultEncodingObservation } from "./recall-page-encoding.js";
 import { preparedDeliveryId } from "./index-continuation.js";
-import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
+import { RecallEnvelopeFraming, withRecallScratch } from "./recall-envelope-framing.js";
 import { CoreError } from "../../shared/errors.js";
 import { captureRecallData } from "./captured-recall-request.js";
 
@@ -24,10 +24,13 @@ export function framingReserve(entryCount: number): number {
 export type RecallPageInterruption = "work" | "memory" | "codec";
 
 /** No unmeasured page may be acknowledged; the incoming token remains unconsumed. */
-export function framingInterruption(resource: RecallPageInterruption, fit?: RecallPageFitObservation): CoreError {
+export function framingInterruption(resource: RecallPageInterruption, fit?: RecallPageFitObservation,
+  refusal?: SourceSemanticResourceExhausted): CoreError {
   return new CoreError("CONFLICT", "Recall public envelope framing interrupted; delivery was not issued", {
+    ...(refusal === undefined ? {} : { cause: refusal }),
     details: { outcome: "resource_exhausted", resource: `framing_${resource}`,
-      reason: "framing_interrupted", ...(fit === undefined ? {} : { page_fit: fit }) }
+      reason: "framing_interrupted", ...(fit === undefined ? {} : { page_fit: fit }),
+      ...(refusal === undefined ? {} : { phase: refusal.phase, constraints: refusal.constraints }) }
   });
 }
 
@@ -135,10 +138,14 @@ export function fitProjectedRecallPage(input: Readonly<{
   first_recorded_message_only?: boolean;
   receipt_headroom_bytes?: (wire: ReturnType<typeof encodeRecallPageResponse>) => number;
 }>): RecallPageFit {
+  return withRecallScratch(input.meter, () => measureProjectedRecallPage(input));
+}
+
+function measureProjectedRecallPage(input: Parameters<typeof fitProjectedRecallPage>[0]): RecallPageFit {
   const budget = deliveryBudgetOf(input.request);
   // Projection can prefetch metadata for roots outside this trial width. Only
   // this page's entries may affect its fit or become settled replay evidence.
-  const sourceMetadata = pageMetadata(input.metadata, pageEntryKeys(input.index));
+  let sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {};
   let codecInvocations = 0;
   let encoding: RecallResultEncodingObservation | null = input.ordinary_fit?.observation.encoding ?? null;
   const initialWork = input.meter.spentWork, initialBytes = input.meter.spentBytes;
@@ -166,6 +173,7 @@ export function fitProjectedRecallPage(input: Readonly<{
       interruption: "work" });
   }
   const framing = new RecallEnvelopeFraming(input.meter);
+  const nativeEncoder = input.request.encode_page === undefined;
   let codecRefusal: SourceSemanticResourceExhausted | undefined;
   let headroomExhausted: RecallPageInterruption | undefined;
   // Attribute only a refusal from this fit's owner. A foreign codec ledger or
@@ -180,14 +188,18 @@ export function fitProjectedRecallPage(input: Readonly<{
     }
   });
   try {
+    if (nativeEncoder) input.meter.charge(1 + input.index.entries.length, 128 + input.index.entries.length * 128,
+      "recall fitted page lookups");
+    sourceMetadata = pageMetadata(input.metadata, pageEntryKeys(input.index));
     const firstMsgOpt = input.first_recorded_message_only === true ? { first_recorded_message_only: true } : {};
     let results: ReturnType<typeof encodeIndexResults> = [];
     if (input.ordinary_fit === undefined) {
-      framing.begin();
+      if (!nativeEncoder) framing.begin();
       results = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
-        () => framing.entry(), observation => { encoding = observation; }, { dependency_byte_limit: 0, ...firstMsgOpt });
+        nativeEncoder ? undefined : () => framing.entry(), observation => { encoding = observation; },
+        { dependency_byte_limit: 0, meter: nativeEncoder ? input.meter : undefined, ...firstMsgOpt });
     }
-    const index = input.ordinary_fit?.index ?? frameEncodedIndex(input.index, results);
+    const index = input.ordinary_fit?.index ?? frameEncodedIndex(input.index, results, nativeEncoder ? input.meter : undefined);
     // Availability comes from hydration and fitting, never from source text.
     const previews = input.ordinary_fit?.previews ?? new Map(index.entries.flatMap((entry, offset) => {
       const preview = results[offset]?.content_preview;
@@ -197,14 +209,15 @@ export function fitProjectedRecallPage(input: Readonly<{
     }));
     let metadata = input.ordinary_fit?.metadata ?? encodedDependencyMetadata(sourceMetadata, input.index, results);
     const encode = (rows: typeof results, sourceMetadata: typeof metadata) => {
-      framing.enterCodec(); codecInvocations++;
+      if (!nativeEncoder) framing.enterCodec();
+      codecInvocations++;
       return input.request.encode_page === undefined ? encodeRecallPageResponse({
       delivery_id: `delivery_${preparedDeliveryId(input.request_digest, index)}`, index, results: rows,
       active_constraints: input.request.governance?.constraints ?? [],
       active_constraints_count: input.request.governance?.total_count ?? null,
       active_constraints_completeness: input.request.governance?.completeness ?? "incomplete",
       degradation_reason: null
-    }) : input.request.encode_page(captureRecallData(index), codecPreviews(previews),
+    }, input.meter) : input.request.encode_page(captureRecallData(index), codecPreviews(previews),
       captureRecallData(sourceMetadata), codecMeter);
     };
     const measureHeadroom = (envelope: ReturnType<typeof encode>): number => {
@@ -220,27 +233,31 @@ export function fitProjectedRecallPage(input: Readonly<{
         throw error;
       }
     };
-    const measureEncoded = (envelope: ReturnType<typeof encode>): number =>
-      framing.measure(envelope) + measureHeadroom(envelope);
-    let bytes = input.ordinary_fit?.bytes ?? measureEncoded(encode(results, metadata));
+    let bytes = input.ordinary_fit?.bytes ?? withRecallScratch(input.meter, () => {
+      const envelope = encode(results, metadata);
+      return framing.measure(envelope) + measureHeadroom(envelope);
+    });
     let resultCount = input.ordinary_fit?.result_count ?? results.length;
     const surplus = Math.max(0, budget.max_encoded_bytes - bytes);
     if (surplus > 0 && Object.values(sourceMetadata).some(row => row.semantic_dependencies !== undefined)) {
       try {
-        const optional = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
-          () => framing.entry(), undefined, { dependency_byte_limit: surplus, ...firstMsgOpt });
-        if (optional.some(row => row.semantic_dependencies !== undefined)) {
-          const fittedMetadata = encodedDependencyMetadata(sourceMetadata, input.index, optional);
-          const optionalFraming = new RecallEnvelopeFraming(input.meter);
-          optionalFraming.begin();
-          const optEnv = encode(optional, fittedMetadata);
-          const measured = optionalFraming.measure(optEnv) + measureHeadroom(optEnv);
-          // A codec can contribute extra framing. Keep the already fitted ordinary
-          // envelope if optional prerequisites exceed its actual residual.
-          if (measured <= budget.max_encoded_bytes) {
-            results = optional; metadata = fittedMetadata; bytes = measured; resultCount = optional.length;
+        withRecallScratch(input.meter, () => {
+          const optional = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
+            nativeEncoder ? undefined : () => framing.entry(), undefined,
+            { dependency_byte_limit: surplus, meter: nativeEncoder ? input.meter : undefined, ...firstMsgOpt });
+          if (optional.some(row => row.semantic_dependencies !== undefined)) {
+            const fittedMetadata = encodedDependencyMetadata(sourceMetadata, input.index, optional);
+            const optionalFraming = new RecallEnvelopeFraming(input.meter);
+            if (!nativeEncoder) optionalFraming.begin();
+            const optEnv = encode(optional, fittedMetadata);
+            const measured = optionalFraming.measure(optEnv) + measureHeadroom(optEnv);
+            // A codec can contribute extra framing. Keep the already fitted ordinary
+            // envelope if optional prerequisites exceed its actual residual.
+            if (measured <= budget.max_encoded_bytes) {
+              results = optional; metadata = fittedMetadata; bytes = measured; resultCount = optional.length;
+            }
           }
-        }
+        });
       } catch (error) {
         headroomExhausted = undefined;
         if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
@@ -251,9 +268,10 @@ export function fitProjectedRecallPage(input: Readonly<{
     const fits = resultCount === index.entries.length && bytes <= budget.max_encoded_bytes;
     return finish({ index, previews, metadata, bytes, result_count: resultCount, fits });
   } catch (error) {
-    if (framing.interrupted || headroomExhausted !== undefined) {
+    if (framing.interrupted || headroomExhausted !== undefined || nativeEncoder && error instanceof SourceSemanticResourceExhausted) {
       return finish({ index: input.index, previews: new Map(), bytes: framing.measuredBytes, result_count: 0, fits: false,
-        interruption: headroomExhausted ?? "work" });
+        interruption: headroomExhausted ?? (error instanceof SourceSemanticResourceExhausted && error.constraints?.memory !== undefined
+          ? "memory" : "work") });
     }
     if (codecRefusal !== undefined && error === codecRefusal) {
       return finish({ index: input.index, previews: new Map(), bytes: framing.measuredBytes, result_count: 0, fits: false,

@@ -1,9 +1,11 @@
 import {
   assertRecallProductUpdateCompatibility,
   encodeIndexResults, frameEncodedIndex,
-  createRecallVerificationMeter,
+  attachIncurredExecutionReceipt,
   isRecallFramingResourceInterruption,
-  spentRecallRequestWork,
+  recallFramingInterruption,
+  recordRecallFinalizationCost,
+  resumeRecallFinalization,
   verifyFinalRecallDelivery,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
@@ -18,6 +20,7 @@ import {
   ControlPlaneObjectKind,
   RetentionPolicy,
   SoulReportContextUsageResponseSchema,
+  SourceSemanticResourceExhausted,
   TaskObjectSurfaceSchema,
   UsageReportSchema,
   indexEntryCacheKey,
@@ -37,6 +40,7 @@ import {
   type SoulMemorySearchResponseWire,
   type SoulRecallHostContext,
   type SoulRecallPassageResponse,
+  type SourceSemanticResourceLedger,
   type SoulReportContextUsageRequest,
   type TaskDeliveryReceipt,
   type UsageProofRecord,
@@ -50,6 +54,7 @@ import {
 } from "./recall-result.js";
 import {
   buildRecallPolicy,
+  buildRecallResponse,
   buildSourceTargetPayloadContinuation,
   dedupeDeliveredObjectIdentities,
   prepareFinalPassageResponse,
@@ -87,6 +92,7 @@ export interface RecallUsageHandlerDependencies {
     recall(params: {
       readonly abortSignal?: AbortSignal;
       readonly defer_delivery?: boolean;
+      readonly proposal_admission_cost?: Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
       readonly taskSurface: ReturnType<typeof TaskObjectSurfaceSchema.parse>;
       readonly workspaceId: string;
       readonly strategy: "chat" | "analyze" | "build" | "govern";
@@ -232,7 +238,6 @@ export function createRecallHandler(params: Readonly<{
 type RecallHandlerParams = Parameters<typeof createRecallHandler>[0];
 type VerifiedRecallDelivery = NonNullable<Parameters<NonNullable<ConditionalFieldRecallResult["acknowledge_delivery"]>>[4]>;
 type RecallServiceResult = Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>;
-type RecallSearchResult = SoulMemorySearchResponse["results"][number];
 
 async function executeRecall(
   params: RecallHandlerParams,
@@ -270,17 +275,22 @@ async function executeRecall(
   const policyOverride = buildRecallPolicy(requestForPolicy, taskSurface.runtime_id, params.generateId());
   const recallResult = await runProductionBoundRecall({
     deps: params.deps, request: resolvedRequest, context, taskSurface, policyOverride, now: params.now,
-    ...(resolvedTaskEvidence === undefined ? {} : { resolvedTaskEvidence })
+    ...(resolvedEvidenceBundle === undefined ? {} : { resolvedTaskEvidence, proposalAdmissionCost: {
+      work_units: resolvedEvidenceBundle.workUnitsSpent, memory_bytes: resolvedEvidenceBundle.retainedMemoryBytes,
+      native_bytes: resolvedEvidenceBundle.nativeBytesRead
+    } })
   });
+  const { priorWork: priorWorkUnits, meter: verificationMeter } = resumeRecallFinalization(recallResult.execution_receipt);
+  let finalizationRecorded = false;
   try {
     throwIfAborted(context.abortSignal);
-    const encoded = encodeRecallHandlerResults(recallResult, policyOverride);
-    assertRecallProductUpdateCompatibility(request, encoded.index.product_updates);
-    const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
+    const deliveryId = recallResult.issued_delivery_id === undefined
+      ? `delivery_${params.generateId()}` : `delivery_${recallResult.issued_delivery_id}`;
+    const baseWire = encodeRecallHandlerWire(recallResult, policyOverride, verificationMeter, deliveryId);
+    const index = baseWire.index!;
+    assertRecallProductUpdateCompatibility(request, index.product_updates);
     const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
     const basePriorReceipt = recallResult.execution_receipt?.task_delivery_receipt;
-    const priorWorkUnits = spentRecallRequestWork(recallResult.execution_receipt?.actual, basePriorReceipt?.resource_vector.work_units_spent)
-      + (resolvedEvidenceBundle?.workUnitsSpent ?? 0);
     const mergedPriorReceipt = resolvedEvidenceBundle === undefined || (
       resolvedEvidenceBundle.nativeBytesRead === 0 && resolvedEvidenceBundle.workUnitsSpent === 0 && resolvedEvidenceBundle.memoryBytesSpent === 0
     )
@@ -289,7 +299,7 @@ async function executeRecall(
           request_digest: basePriorReceipt?.request_digest ?? "final_delivery",
           program_kind: basePriorReceipt?.program_kind ?? "native_query",
           selector_mode: basePriorReceipt?.selector_mode ?? resolvedTaskEvidence!.mode,
-          candidate_count: basePriorReceipt?.candidate_count ?? encoded.results.length,
+          candidate_count: basePriorReceipt?.candidate_count ?? baseWire.results.length,
           selected_roots: basePriorReceipt?.selected_roots ?? [],
           ...(basePriorReceipt?.anytime_bounds === undefined ? {} : { anytime_bounds: basePriorReceipt.anytime_bounds }),
           ...(basePriorReceipt?.stage_timings_ms === undefined ? {} : { stage_timings_ms: basePriorReceipt.stage_timings_ms }),
@@ -298,7 +308,7 @@ async function executeRecall(
             max_encoded_bytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
             max_total_tokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
             max_total_tokens_unit: "utf8_bytes" as const,
-            delivered_slot_count: basePriorReceipt?.resource_vector?.delivered_slot_count ?? encoded.results.length,
+            delivered_slot_count: basePriorReceipt?.resource_vector?.delivered_slot_count ?? baseWire.results.length,
             interval_union_bytes: basePriorReceipt?.resource_vector?.interval_union_bytes ?? 0,
             page_budget: request.max_results,
             work_units_spent: priorWorkUnits,
@@ -309,9 +319,7 @@ async function executeRecall(
             open_actions_taken: basePriorReceipt?.resource_vector?.open_actions_taken ?? 0
           }
         };
-    const requestedBudget = recallResult.execution_receipt?.requested_budget;
-    const retainedMemoryBytes = recallResult.execution_receipt?.actual?.retained_bytes_current;
-    const verificationMeter = createRecallVerificationMeter(requestedBudget, priorWorkUnits, retainedMemoryBytes);
+    const includeIssuedSpans = request.include_issued_spans === true;
     const verifiedDeliveries = new WeakMap<TaskDeliveryReceipt, VerifiedRecallDelivery>();
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
@@ -324,7 +332,7 @@ async function executeRecall(
         companionWire,
         ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
         workspaceId: context.workspaceId,
-        snapshotId: encoded.index.snapshot_id,
+        snapshotId: index.snapshot_id,
         taskEvidence: resolvedTaskEvidence!,
         priorReceipt: mergedPriorReceipt,
         verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
@@ -336,7 +344,8 @@ async function executeRecall(
         pageBudget: request.max_results,
         providerCalls: recallResult.provider_calls ?? null,
         priorWorkUnits,
-        meter: verificationMeter
+        meter: verificationMeter,
+        expectIssuedSpanOverlay: includeIssuedSpans
       });
       if (verification.status === "fit") {
         const { receipt } = verification;
@@ -344,19 +353,16 @@ async function executeRecall(
       }
       return verification;
     };
-    const includeIssuedSpans = request.include_issued_spans === true;
     const preparedPassage = request.response_view === "passage"
       ? prepareFinalPassageResponse({
-          deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
-          recallResult, explainabilityPartial: encoded.explainabilityPartial, policyOverride,
+          baseWire, recallResult, policyOverride,
           workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
           ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
         })
       : undefined;
     const preparedStandard = preparedPassage === undefined
       ? prepareFinalStandardResponse({
-          deliveryId: delivery.deliveryId, encodedResults: encoded.results, encodedIndex: encoded.index,
-          recallResult, explainabilityPartial: encoded.explainabilityPartial,
+          baseWire, recallResult,
           isCompact: request.response_view === "compact",
           workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
           maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
@@ -373,10 +379,15 @@ async function executeRecall(
       throw new AlayaError("CONFLICT", "Recall selected a task receipt without its final verification");
     }
     throwIfAborted(context.abortSignal);
+    const ackRows = index.entries.length + response.results.length + recallResult.active_constraints.length;
+    verificationMeter.charge(1 + ackRows, 192 + ackRows * 64, "recall public delivery acknowledgment inputs");
+    const delivery = buildRecallDelivery(params, context, response.results, { ...recallResult, index }, deliveryId);
+    recordRecallFinalizationCost(recallResult.execution_receipt, priorWorkUnits, verificationMeter.spentWork, verificationMeter.spentBytes);
+    finalizationRecorded = true;
     await recallResult.acknowledge_delivery?.(
-      encoded.index,
-      new Map(encoded.index.entries.flatMap((entry, offset) => {
-        const result = encoded.results[offset];
+      index,
+      new Map(index.entries.flatMap((entry, offset) => {
+        const result = response.results[offset];
         return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
       })),
       preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null),
@@ -399,7 +410,7 @@ async function executeRecall(
       throwIfAborted(context.abortSignal);
       if (recallResult.acknowledge_delivery === undefined) await params.deps.trustStateRecorder.recordDelivery(delivery.record);
       else await params.deps.trustStateRecorder.recordDelivery(delivery.record, {
-          expected_snapshot_id: encoded.index.snapshot_id,
+          expected_snapshot_id: index.snapshot_id,
           onSnapshotChecked: () => recordDeliveryPinCost(recallResult)
         });
     }
@@ -425,7 +436,12 @@ async function executeRecall(
     return finalEnvelope;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
-    throw error;
+    if (error instanceof SourceSemanticResourceExhausted) {
+      error = recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
+    }
+    if (!finalizationRecorded) recordRecallFinalizationCost(recallResult.execution_receipt, priorWorkUnits,
+      verificationMeter.spentWork, verificationMeter.spentBytes);
+    throw recallResult.execution_receipt === undefined ? error : attachIncurredExecutionReceipt(error, recallResult.execution_receipt);
   }
 }
 
@@ -499,35 +515,50 @@ function buildTaskSurface(request: SoulMemorySearchRequest, generateId: () => st
   });
 }
 
-function encodeRecallHandlerResults(recallResult: RecallServiceResult, policy: RecallPolicy) {
+function encodeRecallHandlerWire(recallResult: RecallServiceResult, policy: RecallPolicy, meter: SourceSemanticResourceLedger, deliveryId: string) {
   const index = recallResult.index;
   if (index === undefined) throw new Error("conditional-field Recall requires an authoritative index");
-  const previews = new Map(index.entries.flatMap((entry, offset) => {
-    const candidate = recallResult.candidates[offset];
-    // Older in-process producers lack availability metadata; retain their text
-    // contract. Current producers distinguish unavailable payload explicitly.
-    return candidate === undefined || candidate.payload_available === false ? []
-      : [[indexEntryCacheKey(entry), candidate.content_preview] as const];
-  }));
-  const maxTotalTokens = policy.fine_assessment.budgets.max_total_tokens;
-  const metadata = sourceMetadataForRecallResult(recallResult);
-  const results = encodeIndexResults(index, previews, maxTotalTokens, metadata);
-  return {
-    index: frameEncodedIndex(index, results),
-    results,
-    explainabilityPartial: false
-  };
+  const before = meter.bytes;
+  const scratch = 128 + index.entries.length * 80;
+  meter.charge(1 + index.entries.length, scratch, "MCP recall encoding inputs");
+  try {
+    const previews = new Map(index.entries.flatMap((entry, offset) => {
+      const candidate = recallResult.candidates[offset];
+      // Older in-process producers lack availability metadata; retain their text
+      // contract. Current producers distinguish unavailable payload explicitly.
+      return candidate === undefined || candidate.payload_available === false ? []
+        : [[indexEntryCacheKey(entry), candidate.content_preview] as const];
+    }));
+    const maxTotalTokens = policy.fine_assessment.budgets.max_total_tokens;
+    const metadata = sourceMetadataForRecallResult(recallResult, meter);
+    const results = encodeIndexResults(index, previews, maxTotalTokens, metadata, undefined, undefined, { meter });
+    const framed = frameEncodedIndex(index, results, meter);
+    const intermediate = before - meter.bytes;
+    const beforeWire = meter.bytes;
+    let wire;
+    try { wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed }, false, meter); }
+    catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted) || recallResult.member_index === undefined) throw error;
+      meter.bytes = beforeWire;
+      wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed, member_index: undefined }, false, meter);
+    }
+    const strings = results.reduce((sum, row, i) => sum + row.selection_reason.length * 2 +
+      (row.payload_available && row.content_preview !== recallResult.candidates[i]?.content_preview ? row.content_preview.length * 2 : 0), 0);
+    meter.bytes += Math.max(0, intermediate - strings);
+    return wire;
+  } catch (error) {
+    meter.bytes = before;
+    throw error;
+  }
 }
 
 function buildRecallDelivery(
   params: RecallHandlerParams,
   context: RecallUsageToolCallContext,
-  results: readonly RecallSearchResult[],
-  recallResult: RecallServiceResult
+  results: SoulMemorySearchResponseWire["results"],
+  recallResult: RecallServiceResult,
+  deliveryId: string
 ) {
-  const deliveryId = recallResult.issued_delivery_id === undefined
-    ? `delivery_${params.generateId()}`
-    : `delivery_${recallResult.issued_delivery_id}`;
   const deliveredObjects = dedupeDeliveredObjectIdentities([
     ...results.map((result) => ({
       ...(result.object_id === undefined ? {} : { object_id: result.object_id }),

@@ -22,6 +22,7 @@ export async function runProductionBoundRecall(input: Readonly<{
   readonly policyOverride: RecallPolicy;
   readonly now?: () => string;
   readonly resolvedTaskEvidence?: RecallTaskEvidenceContext;
+  readonly proposalAdmissionCost?: Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
 }>): Promise<Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>> {
   assertRecallConsumerCompatibility(input.request);
   if (typeof input.request.continuation === "string") {
@@ -55,6 +56,7 @@ export async function runProductionBoundRecall(input: Readonly<{
   );
   return await input.deps.recallService.recall({
     defer_delivery: true,
+    ...(input.proposalAdmissionCost === undefined ? {} : { proposal_admission_cost: input.proposalAdmissionCost }),
     ...(input.context.abortSignal === undefined ? {} : { abortSignal: input.context.abortSignal }),
     taskSurface: input.taskSurface,
     workspaceId: input.context.workspaceId,

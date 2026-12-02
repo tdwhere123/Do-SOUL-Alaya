@@ -2,6 +2,9 @@ import { performance } from "node:perf_hooks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TaskDeliveryReceiptSchema,
+  SourceSemanticResourceExhausted,
+  SourceSemanticResourceLedger,
+  SoulMemorySearchResponseWireSchema,
   canonicalJson,
   indexEntryCacheKey,
   projectPassageRecallResponse,
@@ -38,7 +41,8 @@ import {
 } from "../../../index.js";
 import { preparedDeliveryId } from "../../../recall/runtime/index-continuation.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
-import { buildTaskDeliveryReceiptForExecution } from "../../../recall/runtime/task-evidence-page-selection.js";
+import { buildTaskDeliveryReceiptForExecution, verifyTaskDeliveryForExecution } from "../../../recall/runtime/task-evidence-page-selection.js";
+import { projectCompactRecallWithinAllowance } from "../../../recall/runtime/recall-final-projection.js";
 import { fieldSha256, hashedOriginalRecord } from "../../../../../../packages/storage/src/__tests__/repos/field/field-contract-fixture.js";
 import { readersFor } from "../conditional-field-oracle/bound-producer.js";
 import { NOW, WS, openSourceSlice } from "../conditional-field/vertical/source-slice.js";
@@ -142,7 +146,10 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     const previews = captureIndexPreviews(wireRes.index, {}, WS), metadata = captureIndexSourceMetadata(wireRes.index);
     const pageDeltaIndex = { ...wireRes.index, representation: { ...wireRes.index.representation, disclosure_codec: "page_delta" as const } };
     const encodedRows = encodeIndexResults(pageDeltaIndex, previews, 2000, metadata);
-    const pageDeltaWire = encodeRecallPageResponse({ delivery_id: `delivery_${wireRes.issued_delivery_id ?? "pd"}`, index: pageDeltaIndex, results: encodedRows, active_constraints: [], active_constraints_count: null, active_constraints_completeness: "incomplete", degradation_reason: null });
+    const wireInput = { delivery_id: `delivery_${wireRes.issued_delivery_id ?? "pd"}`, index: pageDeltaIndex, results: encodedRows,
+      active_constraints: [], active_constraints_count: null, active_constraints_completeness: "incomplete" as const, degradation_reason: null };
+    const pageDeltaWire = encodeRecallPageResponse(wireInput);
+    assertConcurrentProjectionAllowance(wireInput, pageDeltaWire);
     const baseVerifyOpts = {
       workspace_id: WS, request_digest: "req-f", snapshot_id: wireRes.index.snapshot_id, program_kind: "native_query",
       selector_mode: "select" as const, candidate_count: 2, selected_roots: [w1.record_id, w2.record_id], task_evidence: evidence,
@@ -218,6 +225,19 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
       readers: readersFor(slice),
       task_evidence: evidence
     };
+    const schema = vi.spyOn(SoulMemorySearchResponseWireSchema, "parse");
+    const previewLookup = vi.spyOn(previews, "get");
+    try {
+      expect(verifyTaskDeliveryForExecution({ input: baseReceiptInput, index: wireRes.index, previews, metadata,
+        requestDigest: "zero-framing-work", programKind: "native_query",
+        verificationMeter: new SourceSemanticResourceLedger({ work_units: 0, memory_bytes: 1_000_000 })
+      })).toMatchObject({ status: "interrupted", resource: "work" });
+      expect(previewLookup).not.toHaveBeenCalled();
+      expect(schema).not.toHaveBeenCalled();
+    } finally {
+      schema.mockRestore();
+      previewLookup.mockRestore();
+    }
     const nullProviderReceipt = TaskDeliveryReceiptSchema.parse(buildTaskDeliveryReceiptForExecution({
       input: {
         ...baseReceiptInput,
@@ -455,3 +475,28 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
     expect(taskInProcess.execution_receipt!.actual!.native_visits).toBeGreaterThanOrEqual(plainInProcess.execution_receipt!.actual!.native_visits);
   });
 });
+
+function assertConcurrentProjectionAllowance(input: Parameters<typeof encodeRecallPageResponse>[0],
+  wire: ReturnType<typeof encodeRecallPageResponse>): void {
+  const generous = 1_000_000;
+  class PeakMeter extends SourceSemanticResourceLedger {
+    peak = 0;
+    override reserve(work: number, bytes: number, phase?: string) {
+      super.reserve(work, bytes, phase);
+      this.peak = Math.max(this.peak, generous - this.bytes + bytes);
+    }
+  }
+  const original = new PeakMeter({ work_units: 1_000, memory_bytes: generous });
+  const projected = new PeakMeter({ work_units: 1_000, memory_bytes: generous });
+  encodeRecallPageResponse(input, original);
+  projectCompactRecallWithinAllowance(wire, projected);
+  const standalone = { work_units: 1_000, memory_bytes: Math.max(original.peak, projected.peak) };
+  const jointly = { ...standalone, memory_bytes: Math.max(original.peak, generous - original.bytes + projected.peak) };
+  expect(jointly.memory_bytes).toBeGreaterThan(standalone.memory_bytes);
+  expect(() => projectCompactRecallWithinAllowance(wire, new SourceSemanticResourceLedger(standalone))).not.toThrow();
+  const insufficient = new SourceSemanticResourceLedger(standalone);
+  const live = encodeRecallPageResponse(input, insufficient);
+  expect(() => projectCompactRecallWithinAllowance(live, insufficient)).toThrow(SourceSemanticResourceExhausted);
+  const funded = new SourceSemanticResourceLedger(jointly);
+  expect(projectCompactRecallWithinAllowance(encodeRecallPageResponse(input, funded), funded).results).toHaveLength(wire.results.length);
+}

@@ -30,6 +30,20 @@ function makeSourceItem(overrides: Partial<PassageSourceItem> = {}): PassageSour
   };
 }
 
+it("streams the same quoted passage text across Unicode chunk boundaries", () => {
+  const text = `${"x".repeat(15)}😀"é\u202e\n${"\\".repeat(19)}末`;
+  const end = new TextEncoder().encode(text).length;
+  const source = makeSourceItem();
+  const page = makeRecallPage({ items: [{ ...source,
+    fragments: [{ start_byte: 0, end_byte: end, text }],
+    coverage: { ...source.coverage, covered_intervals: [{ start_byte: 0, end_byte: end }] }
+  }] });
+  const chunks: string[] = [];
+  renderPassageRecallText(page, { writeChunk: chunk => chunks.push(chunk) });
+  expect(chunks.join("")).toBe(renderPassageRecallText(page));
+  expect(chunks.join("")).toContain("😀\\\"é\\u202e");
+});
+
 function makeRecallPage(overrides: Partial<SoulRecallPassageResponse> = {}): SoulRecallPassageResponse {
   return SoulRecallPassageResponseSchema.parse({
     response_view: "passage",

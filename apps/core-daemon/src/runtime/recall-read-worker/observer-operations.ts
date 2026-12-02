@@ -1,4 +1,4 @@
-import { indexEntryCacheKey, sourceIndexNativeRootKey, SourceSemanticResourceLedger,
+import { indexEntryCacheKey, sourceIndexNativeRootKey, SourceSemanticResourceLedger, SNAPSHOT_PIN_NATIVE_WORK,
   SourceSemanticResourceExhausted, type SourceIndexQueryVector,
   type SourceSemanticAcquisitionPhase, type SourceIndexNominationAllowance } from "@do-soul/alaya-protocol";
 import {
@@ -202,7 +202,8 @@ export function runConditionalFieldWorkerRecall(
         : { supports_product_updates: payload.supports_product_updates }),
       ...(payload.response_view === undefined ? {} : { response_view: payload.response_view }),
       ...(payload.task_evidence === undefined ? {} : { task_evidence: payload.task_evidence })
-    }, { issue: "defer", capture_budget_work: adapters.capture_budget_work,
+    }, { issue: "defer", capture_budget_work: adapters.capture_budget_work, effective_budget: payload.budget,
+      ...(readers.snapshotPin === undefined ? {} : { prepaid_snapshot_work: SNAPSHOT_PIN_NATIVE_WORK }),
       structural_discovery: adapters.structural_discovery });
     const surface = recallExecuted.surface ?? computeMemberSurface(
       recallExecuted.index.entries.flatMap((entry, idx) =>

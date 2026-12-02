@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ASSOCIATION_DOMAIN_ID,
   CallerTaskEvidenceRequestSchema,
@@ -11,11 +11,13 @@ import {
 } from "@do-soul/alaya-protocol";
 import {
   advanceTaskObservationSession, bindCallerTaskEvidence, createTaskObservationSession, encodeIndexResults,
-  encodeRecallPageResponse, frameEncodedIndex, runConditionalFieldRecallWithReceipt, verifyDecodedDeliveryEvidence
+  encodeRecallPageResponse, frameEncodedIndex, RecallService, runConditionalFieldRecallWithReceipt, verifyDecodedDeliveryEvidence
 } from "@do-soul/alaya-core";
+import { createDependencies, createTaskSurface } from "../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { buildBenchDiagnosticRecallPolicy } from "../../../harness/daemon/daemon-support.js";
 import {
   buildBenchRecallResponse,
+  benchFinalizationRefusal,
   encodeBenchRecallResults,
   validateBenchRecallIndex
 } from "../../../harness/daemon/handle/bench-recall-response.js";
@@ -24,6 +26,41 @@ type Result = Parameters<typeof encodeBenchRecallResults>[0];
 const policy = buildBenchDiagnosticRecallPolicy("surface", 2, false);
 const budget = { schema_version: 1 as const, work_units: 10_000, memory_bytes: 1_000_000,
   page_budget: 2, finalization_reserve: 100, min_envelope: 10 };
+
+it.each(["work", "memory"] as const)("carries bounded governance into Bench %s admission before validating or encoding rows", async resource => {
+  const snapshot = `sha256:${"c".repeat(64)}`;
+  const now = "2026-09-06T00:00:00.000Z";
+  const base = createDependencies().dependencies;
+  const service = new RecallService({ ...base, now: () => now, activeConstraintsPort: {
+    findActiveConstraints: async () => { throw new Error("bounded read required"); },
+    readBounded: async ({ workspaceId, asOf, authorizedScopes, snapshotId }) => ({
+      constraints: [], total_count: null, completeness: "incomplete", paths: [], temporal_uncertain: true,
+      binding: { workspace_id: workspaceId, as_of: asOf, snapshot_id: snapshotId!, authorized_scopes: authorizedScopes! },
+      work: { native_visits: 160, bytes_read: 28_000, retained_bytes: 24_000 }
+    })
+  } });
+  const result = await service.recall({ taskSurface: createTaskSurface(), workspaceId: "workspace", strategy: "chat",
+    queryText: "needle", budget, snapshotDigest: snapshot, defer_delivery: true, policyOverride: policy });
+  const receipt = result.execution_receipt!;
+  expect(receipt.requested_budget).toEqual(budget);
+  expect(receipt.effective_budget).toMatchObject({ work_units: budget.work_units - 160, memory_bytes: budget.memory_bytes - 24_000 });
+  const limitedReceipt = { ...receipt, actual: resource === "work"
+    ? { ...receipt.actual!, request_work_units_spent: budget.work_units - 160 }
+    : { ...receipt.actual!, retained_bytes_current: budget.memory_bytes - 24_000 } };
+  const parse = vi.spyOn(InformationIndexSchema, "parse");
+  try {
+    expect(() => {
+      try { encodeBenchRecallResults({ ...result, execution_receipt: limitedReceipt }, policy); }
+      catch (error) { throw benchFinalizationRefusal(error, limitedReceipt); }
+    }).toThrow(expect.objectContaining({ code: "RESOURCE_EXHAUSTED", cause: expect.objectContaining({
+      details: expect.objectContaining({ resource: `framing_${resource}`, execution_receipt: limitedReceipt })
+    }) }));
+    expect(parse).not.toHaveBeenCalled();
+    const rows = encodeBenchRecallResults(result, policy);
+    expect(buildBenchRecallResponse("funded-delivery", rows, result, budget).execution_receipt.effective_budget).toEqual(receipt.effective_budget);
+    expect(parse).toHaveBeenCalled();
+  } finally { parse.mockRestore(); }
+});
 
 function fixture(enumerationPolicy?: "canonical" | "associative"): Result {
   const executed = runConditionalFieldRecallWithReceipt({

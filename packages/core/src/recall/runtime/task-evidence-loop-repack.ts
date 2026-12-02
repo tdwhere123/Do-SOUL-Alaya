@@ -3,7 +3,6 @@ import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
-  type BoundedActiveConstraintsResult,
   type DeliveryStageTimingsMs,
   type IndexEntry,
   type InformationIndex,
@@ -27,7 +26,6 @@ import { hasExplicitEndpointOrder, scalarUtility } from "../observation/pack-sco
 import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation } from "./recall-index-commit.js";
-import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "./recall-page-encoding.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
@@ -201,20 +199,18 @@ function runRepackSelection(params: Readonly<{
     fit_pack: (selected) => {
       const assemblyWork = Math.max(1, selected.length);
       const verifyWork = selected.length + 1;
-      repackMeter.reserve(assemblyWork + verifyWork, 0, "repack fit_pack");
-      repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
-      const selectedRoots = selected.map((c) => c.root_id);
-      const selectedSlots = new Map<string, PoolSlot>();
-      for (const c of selected) {
-        const slot = byCandId.get(c.candidate_id);
-        if (slot !== undefined) selectedSlots.set(c.root_id, slot);
-      }
-      const trial = assemble(selectedRoots, selectedSlots);
-      try { return fitCandidate(trial, selectedRoots, repackMeter); }
-      catch (err) {
-        if (err instanceof SourceSemanticResourceExhausted) throw err;
-        return false;
-      }
+      const scratch = 128 + selected.length * 240;
+      repackMeter.reserve(assemblyWork + verifyWork, scratch, "repack candidate fit");
+      repackMeter.charge(assemblyWork, scratch, "repack candidate assembly");
+      try {
+        const selectedRoots = selected.map((c) => c.root_id);
+        const selectedSlots = new Map<string, PoolSlot>();
+        for (const c of selected) {
+          const slot = byCandId.get(c.candidate_id);
+          if (slot !== undefined) selectedSlots.set(c.root_id, slot);
+        }
+        return fitCandidate(assemble(selectedRoots, selectedSlots), selectedRoots, repackMeter);
+      } finally { repackMeter.bytes += scratch; }
     },
     meter: repackMeter
   });
@@ -295,13 +291,20 @@ function tryIncrementalRepackFallback(params: Readonly<{
         if (trialScore === null || (incumbentScore !== null && !isStrictlyBetter(trialScore, incumbentScore, true,
           baseTask.contract.objective, hasPremiseGoals, explicitEndpoints))) continue;
         if (fallbackMeter.work < assemblyWork + verifyWork) continue;
-        fallbackMeter.charge(assemblyWork, 0, "repack fallback candidate assembly");
-        const trial = assemble(trialRoots, slotMap);
-        syncFallbackWork();
-        let fits = false;
-        try { fits = fitCandidate(trial, trialRoots, fallbackMeter); }
-        catch (err) {
-          if (err instanceof SourceSemanticResourceExhausted) throw err;
+        const scratch = 128 + trialRoots.length * 240;
+        let trial: RepackCandidateAssembly;
+        let fits: boolean;
+        try {
+          fallbackMeter.charge(assemblyWork, scratch, "repack fallback candidate assembly");
+          try {
+            trial = assemble(trialRoots, slotMap);
+            syncFallbackWork();
+            fits = fitCandidate(trial, trialRoots, fallbackMeter);
+          } finally { fallbackMeter.bytes += scratch; }
+        } catch (error) {
+          if (!(error instanceof SourceSemanticResourceExhausted) || error.constraints?.memory === undefined) throw error;
+          syncFallbackWork();
+          continue;
         }
         syncFallbackWork();
         if (fits) {
@@ -384,26 +387,6 @@ function assembleCandidateIndex(
   };
   const index = previewPreparedIndexContinuation(originIndex, rawIndex);
   return { index, previews, metadata, ...(Object.keys(enrichment).length === 0 ? {} : { enrichment }) };
-}
-
-/** Encodes a candidate index assembly into the public wire response surface. */
-export function buildWireForAssembly(
-  index: InformationIndex,
-  previews: ReadonlyMap<string, string>,
-  metadata: Readonly<Record<string, RecallSourceMetadata>>,
-  surface: ObserverMemberIndexSurface | undefined,
-  maxTotalTokens: number,
-  deliveryId: string,
-  governance?: BoundedActiveConstraintsResult
-): SoulMemorySearchResponseWire {
-  const results = encodeIndexResults(index, previews, maxTotalTokens, metadata);
-  return encodeRecallPageResponse({
-    delivery_id: deliveryId.startsWith("delivery_") ? deliveryId : `delivery_${deliveryId}`,
-    index: frameEncodedIndex(index, results), results,
-    active_constraints: governance?.constraints ?? [], active_constraints_count: governance?.total_count ?? null,
-    active_constraints_completeness: governance?.completeness ?? "incomplete", degradation_reason: null,
-    ...(surface?.member_index === undefined || surface.member_index.length === 0 ? {} : { member_index: surface.member_index })
-  });
 }
 
 /** Builds passage-projection options from enrichment and directory-surface state. */

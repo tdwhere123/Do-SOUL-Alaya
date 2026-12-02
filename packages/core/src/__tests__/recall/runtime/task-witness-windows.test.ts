@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   GuardConstraintSchema,
   SoulRecallPassageResponseSchema,
+  SourceSemanticResourceLedger,
   projectPassageRecallResponse,
   renderPassageRecallText,
   type TaskContract
@@ -11,7 +12,8 @@ import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from 
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
 import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
-import { buildProjectionOpts, buildWireForAssembly } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { buildProjectionOpts } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { encodeRecallAssembly } from "../../../recall/runtime/recall-page-encoding.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
 
 const workspaceId = "witness-windows";
@@ -81,8 +83,9 @@ function delivery(source: ReturnType<typeof pinnedSource>, view: "full" | "passa
   };
   const result = runConditionalFieldRecallWithReceipt(request);
   const { index, surface } = result;
-  const wire = buildWireForAssembly(index, captureIndexPreviews(index, source.readers, workspaceId),
-    captureIndexSourceMetadata(index), surface, request.delivery_budget!.max_total_tokens, result.delivery_id ?? "witness-window-test");
+  const wire = encodeRecallAssembly(index, captureIndexPreviews(index, source.readers, workspaceId),
+    captureIndexSourceMetadata(index), request.delivery_budget!.max_total_tokens, result.delivery_id ?? "witness-window-test",
+    undefined, surface?.member_index, new SourceSemanticResourceLedger({ work_units: 10_000, memory_bytes: 1_000_000 }));
   const enrichment = captureIndexPassageEnrichment(index);
   const receipt = result.execution_receipt.task_delivery_receipt!;
   expect(receipt.within_wire_budget).toBe(true);

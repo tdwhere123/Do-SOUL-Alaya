@@ -5,6 +5,7 @@ import {
   type SourceIndexQueryRepository, type SourceIndexScopeAdmission, type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { authorizeSourceIndexScope } from "./source-semantic-access.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
 export type SourceDependencyDeliveryRead = Readonly<{
   exposure: HostDependencyExposure;
@@ -219,18 +220,29 @@ class DependencyDeliveryRead {
  * Dependency payload is optional: exhausting its allowance cannot shrink ordinary source.
  */
 export function fitSourceDependencyExposure(exposure: HostDependencyExposure, span: readonly [number, number] | undefined,
-  byteLimit: number): HostDependencyExposure | undefined {
+  byteLimit: number, meter?: SourceSemanticResourceLedger): HostDependencyExposure | undefined {
+  const framing = meter === undefined ? undefined : new RecallEnvelopeFraming(meter);
+  const fits = (value: HostDependencyExposure): boolean => {
+    if (framing === undefined) return Buffer.byteLength(JSON.stringify(value)) <= byteLimit;
+    const before = framing.measuredBytes;
+    return framing.measure(value) - before <= byteLimit;
+  };
+  meter?.charge(1 + RecallEnvelopeFraming.workForBytes(exposure.roots.length * 32),
+    96 + exposure.roots.length * 8, "recall dependency filtering");
   let fitted: HostDependencyExposure = { ...exposure, roots: exposure.roots.filter(row =>
     row.previously_delivered || span !== undefined && row.utf8_span[0] >= span[0] && row.utf8_span[1] <= span[1]) };
   if (fitted.roots.length !== exposure.roots.length) fitted = { status: "partial", roots: fitted.roots, prerequisites: [] };
-  if (Buffer.byteLength(JSON.stringify(fitted)) <= byteLimit) return fitted;
+  if (fits(fitted)) return fitted;
+  meter?.charge(1 + RecallEnvelopeFraming.workForBytes((fitted.roots.length + fitted.prerequisites.length) * 80),
+    96 + fitted.roots.length * 64 + fitted.prerequisites.length * 72, "recall dependency address rows");
   fitted = { status: "partial", roots: fitted.roots.map(({ occurrence_id, utf8_span, previously_delivered }) => ({ occurrence_id, utf8_span,
     ...(previously_delivered === undefined ? {} : { previously_delivered }) })),
     prerequisites: fitted.prerequisites.map(({ reference, utf8_span, content_span }) => ({ reference, utf8_span,
       ...(utf8_span === undefined ? {} : { next_offset: content_span?.[0] ?? utf8_span[0] }), status: "omitted" as const })) };
-  if (Buffer.byteLength(JSON.stringify(fitted)) <= byteLimit) return fitted;
+  if (fits(fitted)) return fitted;
+  meter?.charge(0, 80, "recall dependency summary");
   const summary: HostDependencyExposure = { status: "partial", roots: [], prerequisites: [] };
-  return Buffer.byteLength(JSON.stringify(summary)) <= byteLimit ? summary : undefined;
+  return fits(summary) ? summary : undefined;
 }
 
 /** Verifies extended host dependency exposure fits within the delivered span without cyclic or out-of-range refs. */
