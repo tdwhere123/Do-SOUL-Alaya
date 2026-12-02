@@ -5,7 +5,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { areGuardsJointlySatisfiable, evalGuard, type GuardWorldModel } from "./guard-model.js";
 import { buildPairUnionFind } from "./observation-identity-quotient.js";
-import { observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
+import { mergeConsistentBindings, observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
 import { readJoinDomainValue } from "./premise-bindings.js";
 
 const PURE_CARDINAL_STATE_RE = /^\s*([-+]?(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s+[\p{L}%$€£¥]+){0,3}\s*$/u;
@@ -27,6 +27,7 @@ type ExtensiveIdentity = Readonly<{
   mayEqual: readonly GroundedEqualityEdge[];
   mustDiffer: readonly GroundedDifferenceEdge[];
   mayDiffer: readonly GroundedDifferenceEdge[];
+  superseded: ReadonlySet<string>;
   guardModel: GuardWorldModel;
   meter?: SourceSemanticResourceLedger;
 }>;
@@ -48,8 +49,12 @@ export function groupExtensiveSums(
   for (const { summary: component, representative, confirmed, confirmed_bindings } of components) {
     if (component.qualification !== "true" || component.superseded) continue;
     const readings = new Map<string, MeasuredTerm>();
-    const operandKey = readJoinDomainValue(confirmed_bindings, "measure_id");
-    for (const obs of confirmed) {
+    if (identity.superseded.size > 0) meter.charge(confirmed.length, 8 * confirmed.length, "extensive revision eligibility");
+    const active = identity.superseded.size === 0
+      ? confirmed : confirmed.filter((obs) => !identity.superseded.has(obs.observation_id));
+    const bindings = active.length === confirmed.length ? confirmed_bindings : mergeConsistentBindings(active);
+    const operandKey = readJoinDomainValue(bindings, "measure_id");
+    for (const obs of active) {
       meter.charge(1, 0, "extensive confirmed amount");
       const measure = obs.measure;
       if (measure?.kind !== "extensive") continue;

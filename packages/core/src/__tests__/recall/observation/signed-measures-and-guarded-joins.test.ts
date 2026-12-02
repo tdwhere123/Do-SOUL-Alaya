@@ -131,6 +131,17 @@ describe("extensive measures over confirmed delivered operands", () => {
     expectTotals(reduce([income, unit]), [12 + -1]);
   });
 
+  it("uses the active amount after a confirmed correction within an equality component", () => {
+    const original = transaction("original", -5, { measure: { kind: "extensive", unit: "USD", value: -5, state_key: "payment" } });
+    const corrected = transaction("corrected", -6, {
+      measure: { kind: "extensive", unit: "USD", value: -6, state_key: "payment" },
+      supersedes_observation_id: original.observation.observation_id
+    });
+    expectTotals(reduce([original, corrected], {
+      equality_edges: [{ ...relation(original, corrected), epistemic_status: "structural_exact" }]
+    }), [-6]);
+  });
+
   it("keeps unknown qualification and ineligible amounts outside confirmed totals and partitions units", () => {
     const uncertain = transaction("uncertain", -40, { category_match: "unknown" });
     const excluded = transaction("excluded", -99, { category_match: "false" });
