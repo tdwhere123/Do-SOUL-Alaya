@@ -1,7 +1,7 @@
 import {
   GapLegalActionSchema, canonicalJson,
   type GapLegalAction, type GroundedObservation, type MissingDistinction,
-  type ObservationReadTarget, type RoutableObservationReadTarget,
+  type ObservationReadTarget, type PassageDirectoryAttribution, type RoutableObservationReadTarget,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 
@@ -108,6 +108,10 @@ export function computeActionKey(action: GapLegalAction): string {
 
 export function directoryActionKey(target: RoutableObservationReadTarget): string {
   return canonicalJson(["open_directory_entry", target]);
+}
+
+export function directoryOpeningOffset(attribution: PassageDirectoryAttribution | undefined): number {
+  return attribution?.status === "quoted" ? (attribution.start_byte ?? 0) : 0;
 }
 
 export function directoryEntrySignature(entry: DirectoryClueLike, workspaceId: string): string | undefined {

@@ -181,6 +181,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly authorizedScopes?: readonly string[] | null;
   readonly onRead?: AdjacentReadReporter;
   readonly onResourceLimited?: () => void;
+  readonly onUnavailable?: () => void;
   readonly allowance?: SourceRecordReadAllowance;
 }>): readonly AdjacentSourceRootEntry[] {
   const { relations, workspaceId, rootId, steps, asOf, remainingByteBudget } = input;
@@ -191,7 +192,10 @@ export function readAdjacentSourceRoots(input: Readonly<{
     remainingNativeBytes: input.allowance?.nativeByteLimit === undefined ? Infinity : Math.max(0, Math.trunc(input.allowance.nativeByteLimit)),
     resourceLimited: false
   };
-  if (relations === undefined) return [];
+  if (relations === undefined) {
+    input.onUnavailable?.();
+    return [];
+  }
   if (remainingByteBudget < 1 || state.remainingWork < 1 || state.remainingNativeBytes < 1) {
     input.onResourceLimited?.();
     return [];
@@ -207,13 +211,15 @@ export function readAdjacentSourceRoots(input: Readonly<{
   });
   if (!scopeResolution.ok) {
     if (scopeResolution.resourceLimited) input.onResourceLimited?.();
+    else input.onUnavailable?.();
     return [];
   }
-  if (input.authorizedScopes !== undefined) {
-    if (scopeResolution.scopeClass === null) return [];
-    if (input.authorizedScopes !== null && !input.authorizedScopes.includes(scopeResolution.scopeClass)) {
-      return [];
-    }
+  if (input.authorizedScopes !== undefined && (
+    scopeResolution.scopeClass === null ||
+    (input.authorizedScopes !== null && !input.authorizedScopes.includes(scopeResolution.scopeClass))
+  )) {
+    input.onUnavailable?.();
+    return [];
   }
   const walkInput: AdjacentWalkInput = {
     records: input.records,

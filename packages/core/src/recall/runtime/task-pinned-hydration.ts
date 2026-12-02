@@ -58,9 +58,10 @@ export function remainingLoopMemoryBytes(
   releasedPreLoopNativeBytes = 0
 ): number {
   const snap = cost.snapshot();
+  // Allocation totals record request history. Released allocations do not occupy the live field.
   return Math.max(
     0,
-    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.charged_retained_bytes
+    input.budget.memory_bytes - Math.max(0, snap.native_bytes - releasedPreLoopNativeBytes) - snap.retained_bytes_current
   );
 }
 
