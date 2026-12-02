@@ -181,11 +181,13 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
 it.each(["intact", "clipped", "refused"] as const)("settles the %s production MCP passage at ACK", async (surface) => {
   const { frames, interpretationId, previews, wire, withTail, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
     rowBytes, independent } = navigationFixture();
-  const preparedReceipt = verifyFinalRecallDeliveryReceipt({
+  const prepared = verifyFinalRecallDelivery({
     payload: projectPassageRecallResponse(wire, withTail), companionWire: wire, companionProjectionOptions: withTail,
     workspaceId: WORKSPACE, snapshotId: DIGEST, taskEvidence, verifiedSession, verifiedNavigationGains,
     maxEncodedBytes: ENCODED_BUDGET, maxTotalTokens: TOKEN_BUDGET, pageBudget: 2, providerCalls: 0
   });
+  expect(prepared.status).toBe("fit");
+  const preparedReceipt = prepared.receipt;
   const runtime = { closed: false } as RecallReadWorkerRuntime;
   const issue = vi.fn();
   const acknowledged: ConditionalFieldExecutionReceipt[] = [];
