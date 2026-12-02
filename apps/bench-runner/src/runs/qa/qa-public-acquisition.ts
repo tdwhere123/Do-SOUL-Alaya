@@ -56,6 +56,12 @@ export interface PublicQaAcquisitionResult {
   readonly stats: PublicQaAcquisitionStats;
 }
 
+export type SkipPublicQaCandidate = (
+  candidate:
+    | Readonly<{ kind: "continue_incomplete"; row: Record<string, unknown>; startOffset: number; unreadOffset: number }>
+    | Readonly<{ kind: "expand_short_turn"; row: Record<string, unknown> }>
+) => boolean;
+
 export interface AcquirePublicQaPassagesInput {
   readonly question: string;
   readonly initialRecall: unknown;
@@ -66,6 +72,7 @@ export interface AcquirePublicQaPassagesInput {
   readonly maxDirectoryOpens?: number;
   readonly shortTurnFirst?: boolean;
   readonly onlyWireSignaledContinuity?: boolean;
+  readonly skipCandidate?: SkipPublicQaCandidate;
 }
 
 function surfaceTokens(text: string): ReadonlySet<string> {
@@ -88,7 +95,14 @@ function validLabel(value: unknown): string | undefined {
   return typeof value === "string" && RECALL_LABEL_RE.test(value) ? value : undefined;
 }
 
-function continuationStartOffsets(row: Record<string, unknown>, preferZeroStartUnderBytes: number): readonly number[] {
+function hasPositiveWireContinuity(row: Record<string, unknown>): boolean {
+  const c = asPublicRecord(row.continuity);
+  return c?.has_prev_turn === true || c?.has_next_turn === true;
+}
+
+function continuationStartOffsets(
+  row: Record<string, unknown>, preferZeroStartUnderBytes: number
+): readonly { readonly startOffset: number; readonly unreadOffset: number }[] {
   const openAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0
     ? row.open_at
     : undefined;
@@ -113,28 +127,30 @@ function continuationStartOffsets(row: Record<string, unknown>, preferZeroStartU
     nextOffset === 0 ||
     (firstFragStart !== undefined && firstFragStart > 0);
   if (missingPrefix) {
-    return openAt !== undefined && openAt >= CONTINUATION_BYTE_BUDGET ? [0, openAt] : [0];
+    return openAt !== undefined && openAt >= CONTINUATION_BYTE_BUDGET
+      ? [{ startOffset: 0, unreadOffset: 0 }, { startOffset: openAt, unreadOffset: openAt }]
+      : [{ startOffset: 0, unreadOffset: 0 }];
   }
   const rawOffset = openAt ?? fallbackOffset;
   if (rawOffset === undefined || !Number.isSafeInteger(rawOffset) || rawOffset < 0) return [];
-  return [preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset];
+  return [{ startOffset: preferZeroStartUnderBytes > 0 && rawOffset < preferZeroStartUnderBytes ? 0 : rawOffset, unreadOffset: rawOffset }];
 }
 
 function collectIncompleteContinuations(
-  rows: readonly Record<string, unknown>[],
-  deliveryId: string,
-  usedLabels: Set<string>,
-  preferZeroStartUnderBytes = 0
+  rows: readonly Record<string, unknown>[], deliveryId: string, usedLabels: Set<string>,
+  preferZeroStartUnderBytes = 0, requireWireContinuity = false, skipCandidate?: SkipPublicQaCandidate
 ): PlannedOpenPointerCall[] {
-  const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly rank: number }> = [];
+  const candidates: Array<{ readonly label: string; readonly startOffset: number; readonly hasOpenAt: boolean; readonly includeAdjacent: boolean; readonly rank: number }> = [];
   for (const [index, row] of rows.entries()) {
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
     const offsets = continuationStartOffsets(row, preferZeroStartUnderBytes);
     if (offsets.length === 0) continue;
     const hasOpenAt = typeof row.open_at === "number" && Number.isSafeInteger(row.open_at) && row.open_at >= 0;
-    for (const startOffset of offsets) {
-      candidates.push({ label, startOffset, hasOpenAt, rank: index });
+    const includeAdjacent = !requireWireContinuity || hasPositiveWireContinuity(row);
+    for (const { startOffset, unreadOffset } of offsets) {
+      if (skipCandidate?.({ kind: "continue_incomplete", row, startOffset, unreadOffset }) === true) continue;
+      candidates.push({ label, startOffset, hasOpenAt, includeAdjacent, rank: index });
     }
   }
   candidates.sort((a, b) => Number(b.hasOpenAt) - Number(a.hasOpenAt) || a.rank - b.rank || a.startOffset - b.startOffset);
@@ -144,11 +160,8 @@ function collectIncompleteContinuations(
     out.push({
       kind: "continue_incomplete",
       args: {
-        delivery_id: deliveryId,
-        label: cand.label,
-        start_offset: cand.startOffset,
-        byte_budget: CONTINUATION_BYTE_BUDGET,
-        adjacent_turns: 2
+        delivery_id: deliveryId, label: cand.label, start_offset: cand.startOffset, byte_budget: CONTINUATION_BYTE_BUDGET,
+        ...(cand.includeAdjacent ? { adjacent_turns: 2 } : {})
       }
     });
   }
@@ -206,22 +219,18 @@ function collectDirectoryOpens(
 }
 
 function collectShortTurnExpansions(
-  rows: readonly Record<string, unknown>[],
-  deliveryId: string,
-  usedLabels: Set<string>,
-  requireWireContinuity = false
+  rows: readonly Record<string, unknown>[], deliveryId: string, usedLabels: Set<string>,
+  requireWireContinuity = false, skipCandidate?: SkipPublicQaCandidate
 ): PlannedOpenPointerCall[] {
   const out: PlannedOpenPointerCall[] = [];
   for (const [index, row] of rows.entries()) {
     if (out.length >= MAX_SHORT_TURN_ADJACENT) break;
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
-    if (requireWireContinuity) {
-      const continuity = asPublicRecord(row.continuity);
-      if (continuity?.has_prev_turn !== true && continuity?.has_next_turn !== true) continue;
-    }
+    if (requireWireContinuity && !hasPositiveWireContinuity(row)) continue;
     const textBytes = Buffer.byteLength(publicRecallContentText(row), "utf8");
     if (textBytes <= 0 || textBytes >= SHORT_TURN_MAX_UTF8_BYTES) continue;
+    if (skipCandidate?.({ kind: "expand_short_turn", row }) === true) continue;
     usedLabels.add(label);
     out.push({
       kind: "expand_short_turn",
@@ -359,7 +368,7 @@ export function planDeterministicOpenPointers(
   maxCalls = DEFAULT_MAX_OPEN_POINTER_CALLS,
   preferredDirectoryLabels: readonly string[] = [],
   preferZeroStartUnderBytes = 0,
-  options?: Readonly<{ maxDirectoryOpens?: number; shortTurnFirst?: boolean; onlyWireSignaledContinuity?: boolean }>
+  options?: Readonly<{ maxDirectoryOpens?: number; shortTurnFirst?: boolean; onlyWireSignaledContinuity?: boolean; skipCandidate?: SkipPublicQaCandidate }>
 ): readonly PlannedOpenPointerCall[] {
   const record = asPublicRecord(initialRecall);
   const deliveryId = typeof record?.delivery_id === "string" && record.delivery_id.length > 0
@@ -369,7 +378,8 @@ export function planDeterministicOpenPointers(
   const usedLabels = new Set<string>();
   const rows = collectPublicRecallRows(initialRecall);
   const deliveredRowLabels = collectDeliveredLabelsForRecall(initialRecall);
-  const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels, preferZeroStartUnderBytes);
+  const requireContinuity = options?.onlyWireSignaledContinuity === true;
+  const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels, preferZeroStartUnderBytes, requireContinuity, options?.skipCandidate);
   const directoryOpens = collectDirectoryOpens(
     collectDirectoryRows(initialRecall),
     deliveredRowLabels,
@@ -377,9 +387,9 @@ export function planDeterministicOpenPointers(
     preferredDirectoryLabels,
     deliveryId,
     usedLabels,
-    options?.onlyWireSignaledContinuity === true ? 0 : (options?.maxDirectoryOpens ?? MAX_DIRECTORY_OPENS)
+    requireContinuity ? 0 : (options?.maxDirectoryOpens ?? MAX_DIRECTORY_OPENS)
   );
-  const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels, options?.onlyWireSignaledContinuity === true);
+  const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels, requireContinuity, options?.skipCandidate);
   return (options?.shortTurnFirst === true
     ? [...continuations, ...shortTurns.slice(0, 1), ...directoryOpens, ...shortTurns.slice(1)]
     : [...continuations, ...directoryOpens, ...shortTurns]
@@ -435,7 +445,8 @@ export async function acquirePublicQaPassages(
         {
           ...(input.maxDirectoryOpens === undefined ? {} : { maxDirectoryOpens: input.maxDirectoryOpens }),
           ...(input.shortTurnFirst === undefined ? {} : { shortTurnFirst: input.shortTurnFirst }),
-          ...(input.onlyWireSignaledContinuity === undefined ? {} : { onlyWireSignaledContinuity: input.onlyWireSignaledContinuity })
+          ...(input.onlyWireSignaledContinuity === undefined ? {} : { onlyWireSignaledContinuity: input.onlyWireSignaledContinuity }),
+          ...(input.skipCandidate === undefined ? {} : { skipCandidate: input.skipCandidate })
         }
       );
   const acquisition = createPublicQaPointerAcquisition();

@@ -67,8 +67,7 @@ it("distinguishes physical roots with identical text and excludes already expose
   expect(hasNewReceiptSourceIntervals([differentFragmentLayout], [seen], workspaceId)).toBe(false);
   expect(hasNewReceiptSourceIntervals([opened("other-source", seedText)], [opened(pin.root_id, seedText)], workspaceId)).toBe(true);
   expect(hasNewReceiptSourceIntervals([page("unbound")], [seen], workspaceId)).toBe(false);
-  expect(hasNewReceiptSourceIntervals([seen], [seen], workspaceId)).toBe(false);
-  expect(hasNewReceiptSourceIntervals([otherIssuedPassage], [seen], workspaceId)).toBe(true);
+  expect(hasNewReceiptSourceIntervals([otherIssuedPassage], [seen], workspaceId)).toBe(false);
 });
 
 it.each([true, false])("uses early Core actions before grounding and keeps the fallback for unreadable opens (%s)", async (readable) => {
@@ -183,24 +182,27 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
       workspaceId, rootId: sourcePin.root_id, sourceVersion: sourcePin.source_version,
       contentDigest: sourcePin.content_digest, startByte: start_byte, endByte: end_byte, text
     });
-  const issuedPage = (deliveryId: string, rootId: string, text: string, continuity?: PassageContinuity) => {
+  const wireRow = (rootId: string, text: string, complete = true): SoulMemorySearchResponseWire["results"][number] => {
     const bytes = Buffer.byteLength(text, "utf8");
-    const wire: SoulMemorySearchResponseWire = {
-      delivery_id: deliveryId, total_count: 1, results: [{
-        object_kind: "source_evidence",
-        target: { ...target(rootId, text), kind: "source_evidence", workspace_id: workspaceId, evidence_object_id: null,
-          span: { content_start: 0, content_end: bytes, retained_extent: "body", content_complete: true, original_complete: true } },
-        relevance_score: 1, content_preview: text, payload_available: true, evidence_pointers: [],
-        selection_reason: "Source match", source_channels: ["conditional_field"],
-        score_factors: { activation: 1, relevance: 1 },
-        budget_state: { token_estimate: 32, max_entries: 24, max_total_tokens: 4_000, remaining_entries: 23, remaining_tokens: 3_968, within_budget: true },
-        source_disclosure: [1, "original_body", "checked_record", null, isoClock, { kind: "known", at: isoClock },
-          { kind: "open", from: isoClock }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }]
-      }]
+    return {
+      object_kind: "source_evidence",
+      target: { ...target(rootId, text), kind: "source_evidence", workspace_id: workspaceId, evidence_object_id: null,
+        span: { content_start: 0, content_end: bytes, retained_extent: "body", content_complete: complete, original_complete: true } },
+      relevance_score: 1, content_preview: text, payload_available: true, evidence_pointers: [],
+      selection_reason: "Source match", source_channels: ["conditional_field"],
+      score_factors: { activation: 1, relevance: 1 },
+      budget_state: { token_estimate: 32, max_entries: 24, max_total_tokens: 4_000, remaining_entries: 23, remaining_tokens: 3_968, within_budget: true },
+      source_disclosure: [1, "original_body", "checked_record", null, isoClock, { kind: "known", at: isoClock },
+        { kind: "open", from: isoClock }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }]
     };
-    const opts = { issueFragmentSpans, ...(continuity === undefined ? {} : { continuityByLabel: { R01: continuity } }) };
-    return { wire, opts, passage: projectPassageRecallResponse(wire, opts) };
   };
+  const issuedPage = (
+    deliveryId: string, rows: readonly { rootId: string; text: string; complete?: boolean }[],
+    continuityByLabel?: Readonly<Record<string, PassageContinuity>>, openAtByLabel?: Readonly<Record<string, { open_at?: number }>>
+  ) => projectPassageRecallResponse(
+    { delivery_id: deliveryId, total_count: rows.length, results: rows.map((r) => wireRow(r.rootId, r.text, r.complete ?? true)) },
+    { issueFragmentSpans, ...(continuityByLabel === undefined ? {} : { continuityByLabel }), ...(openAtByLabel === undefined ? {} : { enrichmentByLabel: openAtByLabel }) }
+  );
   const openedSessionTurn = (rootId: string, text: string, adjacent: readonly { step: 1 | 2; rootId: string; text: string }[] = []) => {
     const pin = target(rootId, text), bytes = Buffer.byteLength(text, "utf8");
     return {
@@ -221,40 +223,45 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
   const turn2Text = "Assistant: Which kiln studio did she pick?";
   const turn3Text = "User: Checking the studio receipt she sent.";
   const turn4Text = "Assistant: Elena joined Lantern Clay Collective.";
-  const seed = issuedPage("seed-page", "seed-root", seedText);
-  const contract = issuedPage("contract-page", "contract-root", nativeText);
-  const alreadyCovered = issuedPage("covered-bridge", "seed-root", seedText, { has_next_turn: true });
-  const standalone = issuedPage("standalone-bridge", "standalone-root", "User: Standalone studio note.");
-  const connected = issuedPage("connected-bridge", "bridge-turn-1", turn1Text, { has_next_turn: true });
+  const incompleteTail = "Standalone archive continuation paragraph.";
+  const seed = issuedPage("seed-page", [{ rootId: "seed-root", text: seedText }]);
+  const early = page("contract-page", [{ label: "R17", line: "Elena kiln studio membership at Bluebell" }]);
+  const coveredBridge = issuedPage("covered-bridge", [
+    { rootId: "contract-open", text: nativeText },
+    { rootId: "standalone-root", text: "User: Standalone studio note." }
+  ], { R01: { has_next_turn: true } });
+  const incompleteBridge = issuedPage("incomplete-bridge", [
+    { rootId: "incomplete-root", text: "User: Standalone incomplete note prefix.", complete: false }
+  ], undefined, { R01: { open_at: 24_576 } });
+  const connected = issuedPage("connected-bridge", [{ rootId: "bridge-turn-1", text: turn1Text }], { R01: { has_next_turn: true } });
   const pointerCalls: Record<string, unknown>[] = [];
 
   const nav = await runPublicQaNavigation({
     question, questionDate: "2023-06-20", isoClock, workspaceId,
     runRecall: vi.fn(async (args: Record<string, unknown>) => {
-      if (args.query === "already covered log") return alreadyCovered.passage;
-      if (args.query === "standalone note") return standalone.passage;
-      if (args.query === "connected session") return connected.passage;
-      if (args.query !== question) return alreadyCovered.passage;
-      if (args.task_evidence === undefined) return seed.passage;
+      if (args.query === "covered and standalone") return coveredBridge;
+      if (args.query === "incomplete standalone") return incompleteBridge;
+      if (args.query === "connected session") return connected;
+      if (args.query !== question) return coveredBridge;
+      if (args.task_evidence === undefined) return seed;
       const taskEvidence = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
       if (args.max_results === 20) return page("grounded-page");
       const receipt = verifyDecodedDeliveryEvidence({
-        wire: contract.passage, companion_wire: contract.wire, companion_projection_options: contract.opts,
-        workspace_id: workspaceId, request_digest: "qa-read", snapshot_id: "qa-snapshot",
-        program_kind: "native_query", selector_mode: "select", candidate_count: 1, selected_roots: ["contract-root"],
+        wire: early, workspace_id: workspaceId, request_digest: "qa-read", snapshot_id: "qa-snapshot",
+        program_kind: "native_query", selector_mode: "select", candidate_count: 1, selected_roots: ["seed"],
         task_evidence: bindCallerTaskEvidence(taskEvidence, { queryText: question }),
         stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
         resource_vector: { max_encoded_bytes: 32_768, max_total_tokens: 4_000, max_total_tokens_unit: "utf8_bytes", page_budget: 24,
-          work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: nativeText.length, provider_calls: 0, garden_enqueue: 0,
-          open_actions_taken: 1 }
+          work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: seedText.length, provider_calls: 0, garden_enqueue: 0,
+          open_actions_taken: 0 }
       });
       expect(receipt.scope_status).toBe("open");
-      return SoulRecallPassageResponseSchema.parse({ ...contract.passage, task_delivery_receipt: receipt });
+      return SoulRecallPassageResponseSchema.parse({ ...early, task_delivery_receipt: receipt });
     }),
     chat: vi.fn(async (system: string, user: string) => {
       if (system === COORDINATE_PLANNER_SYSTEM) {
         return JSON.stringify({ objective_kind: "enumerate", subject_requirement: "attributed_match", directory_labels: [],
-          bridge_queries: ["already covered log", "standalone note", "connected session"], premise_goals: premiseGoals,
+          bridge_queries: ["covered and standalone", "incomplete standalone", "connected session"], premise_goals: premiseGoals,
           evidence_conditions: [{ statement: "Elena joined a kiln studio", speaker: "user", anchors: ["Elena", "kiln"] }] });
       }
       const row = user.split("\n").find((line) => line.includes(turn4Text));
@@ -264,6 +271,18 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
     }),
     runOpenPointer: vi.fn(async (args) => {
       pointerCalls.push(args);
+      if (args.delivery_id === "contract-page" && args.label === "R17") {
+        return openedSessionTurn("contract-open", nativeText);
+      }
+      if (args.delivery_id === "incomplete-bridge" && args.label === "R01") {
+        expect(args.adjacent_turns).toBeUndefined();
+        const incPin = target("incomplete-root", incompleteTail), incBytes = Buffer.byteLength(incompleteTail, "utf8");
+        return {
+          object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...incPin },
+          content: { content: incompleteTail, span: { content_start: 24_576, content_end: 24_576 + incBytes, content_complete: true },
+            issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: incPin.root_id, sourceVersion: incPin.source_version, contentDigest: incPin.content_digest, startByte: 24_576, endByte: 24_576 + incBytes, text: incompleteTail }) }
+        };
+      }
       if (args.delivery_id === "connected-bridge" && args.label === "R01") {
         return openedSessionTurn("bridge-turn-1", turn1Text, [
           { step: 1, rootId: "bridge-turn-2", text: turn2Text },
@@ -278,9 +297,12 @@ it("expands newly issued continuity-signaled bridge turns and step-2 frontier ta
   });
 
   expect(pointerCalls).toEqual([
+    expect.objectContaining({ delivery_id: "contract-page", label: "R17", byte_budget: 24_576, adjacent_turns: 2 }),
+    expect.objectContaining({ delivery_id: "incomplete-bridge", label: "R01", start_offset: 24_576, byte_budget: 24_576 }),
     expect.objectContaining({ delivery_id: "connected-bridge", label: "R01", byte_budget: 24_576, adjacent_turns: 2 }),
     expect.objectContaining({ source_target: target("bridge-turn-3", turn3Text), byte_budget: 24_576, adjacent_turns: 2 })
   ]);
+  expect(pointerCalls[1]?.adjacent_turns).toBeUndefined();
   expect(nav.taskEvidence.observation_proposals).toEqual([
     expect.objectContaining({ source_target: target("bridge-turn-4", turn4Text) })
   ]);

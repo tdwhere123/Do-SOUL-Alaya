@@ -1,21 +1,20 @@
+import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals } from "@do-soul/alaya-core";
 import {
   CallerTaskEvidenceRequestSchema, bridgeRecallQuery,
-  type CallerQueryCoordinates, type CallerTaskEvidenceRequest, type PremiseGoal
+  type CallerQueryCoordinates, type CallerTaskEvidenceRequest, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import { convergeQaCandidates } from "./qa-chunked-reader.js";
-import {
-  adaptCoordinatesForQuery, planPublicRecallNavigation,
-  type NavigationPlan
-} from "./qa-contract-compiler.js";
+import { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan } from "./qa-contract-compiler.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, createPublicQaPointerAcquisition,
-  openedPointerRootId, openTrackedPublicQaPointer, planAdjacentFrontierContinuations, planPreferredDirectoryOpens,
+  openedPointerRootId, openTrackedPublicQaPointer, parseCleanSourceTarget, planAdjacentFrontierContinuations, planPreferredDirectoryOpens,
   type PlannedOpenPointerCall, type PublicQaAcquisitionStats, type PublicQaPointerAcquisition
 } from "./qa-public-acquisition.js";
-import { asPublicRecord } from "./qa-public-recall.js";
+import { asPublicRecord, collectResponseRows, sourceTargetOf } from "./qa-public-recall.js";
+import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import {
   executeReceiptReads, formatReceiptGapsBlock, hasNewReceiptSourceIntervals, inspectTaskDeliveryReceipt, isCancellationError,
   isRound1ReceiptSettled, recoverableTaskCode, type ParsedTaskDeliveryReceipt, type RecoverableTaskCode
@@ -253,6 +252,30 @@ async function readFirstTaskPage(input: RunPublicQaNavigationInput, plan: Naviga
   }
 }
 
+function buildBridgeRowSkipper(
+  priorPages: readonly unknown[], currentPage: unknown, workspaceId: string | undefined, receiptPins: readonly PhysicalByteInterval[]
+): NonNullable<Parameters<typeof acquirePublicQaPassages>[0]["skipCandidate"]> {
+  const project = (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => {
+    const t = sourceTargetOf(row);
+    return projectReaderSourceRow(row, parseCleanSourceTarget(t) === undefined ? undefined : t, known, workspaceId, digests);
+  };
+  const collectSegs = (pages: readonly unknown[], known: readonly PhysicalByteInterval[]) =>
+    pages.flatMap((p) => { const d = receiptExposureDigests(p); return collectResponseRows(p).flatMap((r) => project(r, known, d).segments); });
+  const knownPins = [...receiptPins, ...collectSegs(priorPages, []), ...collectSegs([currentPage], [])];
+  const priorCoverage = mergeVersionedPhysicalIntervals(collectSegs(priorPages, knownPins), workspaceId);
+  const currentDigests = receiptExposureDigests(currentPage);
+  return (candidate) => {
+    if (currentDigests !== undefined && currentDigests.size === 0) return true;
+    const projected = project(candidate.row, knownPins, currentDigests);
+    if (projected.pin === undefined) return false;
+    if (candidate.kind === "continue_incomplete") {
+      return isSpanPhysicallyCovered({ ...projected.pin, abs_start: candidate.unreadOffset, abs_end: candidate.unreadOffset + 1 }, priorCoverage, workspaceId);
+    }
+    return projected.segments.length > 0 && projected.segments.every((seg) =>
+      isSpanPhysicallyCovered({ ...seg, abs_start: seg.start_byte, abs_end: seg.end_byte }, priorCoverage, workspaceId));
+  };
+}
+
 async function acquireFirstRound(
   input: RunPublicQaNavigationInput, initialRecall: unknown, plan: NavigationPlan, coords: CallerQueryCoordinates | undefined,
   recallBridge: (query: string) => Promise<unknown>, openFullPointer: RunPublicQaNavigationInput["runOpenPointer"]
@@ -263,8 +286,7 @@ async function acquireFirstRound(
   const receiptBridgeResponses: unknown[] = [], plannerBridgeResponses: unknown[] = [];
   const pointerAcq = createPublicQaPointerAcquisition();
   const receipt = inspectTaskDeliveryReceipt(taskPage), workspaceId = input.workspaceId ?? receipt.workspaceId;
-  let firstDirectoryRootIds = new Set<string>();
-  let nativeAcquisitionCovered = receipt.scopeExhaustedWithinBudget;
+  let firstDirectoryRootIds = new Set<string>(), nativeAcquisitionCovered = receipt.scopeExhaustedWithinBudget;
   if (!nativeAcquisitionCovered) {
     const priorResponses = [initialRecall, taskPage];
     const reads = await executeReceiptReads({ receipt, workspaceId, priorQueries: [input.question], priorResponses,
@@ -284,9 +306,7 @@ async function acquireFirstRound(
   for (const rq of plan.bridgeQueries) {
     if (readQueries.has(rq.toLowerCase())) continue;
     const br = await recallBridge(rq);
-    round1Queries.push(rq);
-    plannerBridgeResponses.push(br);
-    bridgeResponses.push(br);
+    round1Queries.push(rq); plannerBridgeResponses.push(br); bridgeResponses.push(br);
   }
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
   if (nativeAcquisitionCovered) {
@@ -299,10 +319,10 @@ async function acquireFirstRound(
       for (const br of [...receiptBridgeResponses, ...plannerBridgeResponses]) {
         const rem = MAX_OPEN_POINTER_TOTAL - 10 - pointerAcq.stats.openPointerAttempts;
         if (rem <= 0) break;
-        if (!hasNewReceiptSourceIntervals([br], [initialRecall, taskPage, ...pointerAcq.pointerResponses], workspaceId, receipt.recoverableProofPins)) continue;
+        const skipCandidate = buildBridgeRowSkipper([taskPage, ...pointerAcq.pointerResponses], br, workspaceId, receipt.recoverableProofPins ?? []);
         mergeAcquisitionState(pointerAcq, await acquirePublicQaPassages({
           question: input.question, initialRecall: br, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
-          maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true, runOpenPointer: openFullPointer
+          maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true, skipCandidate, runOpenPointer: openFullPointer
         }));
       }
       await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, 0, openFullPointer);
