@@ -69,6 +69,8 @@ it("holds the verified task delivery alongside the service result and carries it
 
     const withoutReceipt = await run();
     expect(withoutReceipt.index?.entries).toHaveLength(1);
+    const resultRetention = withoutReceipt.execution_receipt!.actual!.retained_bytes_current - preparedBytes;
+    expect(resultRetention).toBeGreaterThan(0);
     await withoutReceipt.discard_delivery?.();
     const refusal = run(task);
     await expect(refusal).rejects.toMatchObject({ details: {
@@ -97,7 +99,7 @@ it("holds the verified task delivery alongside the service result and carries it
     prepaid = { task_delivery_receipt: receipt.task_delivery_receipt, task_delivery_retained_bytes: receipt.task_delivery_retained_bytes };
     const reused = await run(task);
     expect(reused.execution_receipt?.verified_session).toBe(session);
-    expect(reused.execution_receipt?.actual?.retained_bytes_current).toBe(preparedBytes + 544);
+    expect(reused.execution_receipt?.actual?.retained_bytes_current).toBe(preparedBytes + resultRetention);
     const beforeHandoff = resumeRecallFinalization(reused.execution_receipt).meter.bytes;
     const handoff = resumeRecallFinalization(reused.execution_receipt, undefined, { takeTaskPrior: true });
     expect(handoff.meter.bytes).toBeGreaterThan(beforeHandoff);

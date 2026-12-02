@@ -56,9 +56,9 @@ function takeTaskDeliveryPrior(execution: ConditionalFieldExecutionReceipt | und
   const previous = execution?.task_delivery_receipt;
   const owned = execution?.task_delivery_retained_bytes;
   if (execution === undefined || previous === undefined || owned === undefined) return previous;
-  const { request_digest, program_kind, selector_mode, candidate_count, selected_roots,
+  const { delivery_id, request_digest, program_kind, selector_mode, candidate_count, selected_roots,
     anytime_bounds, stage_timings_ms, resource_vector } = previous;
-  const prior = { request_digest, program_kind, selector_mode, candidate_count, selected_roots,
+  const prior = { delivery_id, request_digest, program_kind, selector_mode, candidate_count, selected_roots,
     anytime_bounds, stage_timings_ms, resource_vector };
   const retention = (() => {
     try {

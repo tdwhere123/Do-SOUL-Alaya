@@ -51,8 +51,8 @@ export function sampleBenchHandleRss(): Readonly<{
 
 function receiptWithHandleRss(receipt: unknown): unknown {
   if (receipt === null || typeof receipt !== "object") return receipt;
-  // Strip the verifier's internal provenance before validating the bench receipt.
-  const { verified_navigation_gains: _privateProof, ...row } = receipt as Record<string, unknown>;
+  // Keep the verifier's private proof and live-object accounting inside the execution.
+  const { verified_navigation_gains: _privateProof, task_delivery_retained_bytes: _owned, ...row } = receipt as Record<string, unknown>;
   if (typeof row.rss_bytes === "number" && row.rss_sampling_method === BENCH_RSS_SAMPLING_METHOD) {
     return row;
   }
@@ -89,7 +89,7 @@ export function validateBenchRecallIndex(result: BenchRecallServiceResult, budge
   };
   if (meter === undefined) verify();
   else {
-    const { verified_navigation_gains: _private, ...receipt } = result.execution_receipt ?? {};
+    const { verified_navigation_gains: _private, task_delivery_retained_bytes: _owned, ...receipt } = result.execution_receipt ?? {};
     try { materializeRecallWire(receipt, meter, verify); }
     finally { meter.bytes = before!; }
   }
@@ -125,7 +125,7 @@ export function buildBenchRecallResponse(
   recallResult: BenchRecallServiceResult,
   requestBudget: RequestBudget,
   taskEvidence?: CallerTaskEvidenceRequest,
-  finalization = resumeRecallFinalization(recallResult.execution_receipt)
+  finalization = resumeRecallFinalization(recallResult.execution_receipt, undefined, { takeTaskPrior: taskEvidence !== undefined })
 ): SoulMemorySearchResponse & {
   readonly diagnostics?: unknown;
   readonly provider_calls: 0;
@@ -135,7 +135,7 @@ export function buildBenchRecallResponse(
 } {
   const budget = RequestBudgetSchema.parse(requestBudget);
   const receipt = recallResult.execution_receipt;
-  const taskReceipt = receipt?.task_delivery_receipt;
+  const taskReceipt = finalization.taskPrior ?? receipt?.task_delivery_receipt;
   if (taskReceipt !== undefined && taskReceipt.delivery_id !== deliveryId) {
     throw new AlayaError("CONFLICT", `bench recall delivery_id (${deliveryId}) contradicts task_delivery_receipt (${taskReceipt.delivery_id})`);
   }
@@ -159,7 +159,7 @@ export function buildBenchRecallResponse(
     const index = frameEncodedIndex(validateBenchRecallIndex(recallResult, budget, undefined, verificationMeter), results, verificationMeter);
     const raw = { ...responseInput, index };
     const response = materializeRecallWire(raw, verificationMeter, () => SoulMemorySearchResponseSchema.parse(raw), 2);
-    let verifiedTaskReceipt = taskReceipt;
+    let verifiedTaskReceipt: ConditionalFieldExecutionReceipt["task_delivery_receipt"];
     let verifiedSession = receipt?.verified_session;
     if (taskReceipt !== undefined && receipt !== undefined) {
       const maxEncodedBytes = taskReceipt.resource_vector.max_encoded_bytes;
@@ -200,7 +200,7 @@ export function buildBenchRecallResponse(
     }
     const finalExecution = verifiedTaskReceipt === undefined || receipt === undefined ? receipt :
       { ...receipt, task_delivery_receipt: verifiedTaskReceipt, verified_session: verifiedSession };
-    const { verified_navigation_gains: _private, ...receiptShape } = finalExecution ?? {};
+    const { verified_navigation_gains: _private, task_delivery_retained_bytes: _owned, ...receiptShape } = finalExecution ?? {};
     const parsedExecutionReceipt = materializeRecallWire(receiptShape, verificationMeter, () => {
       recordRecallFinalizationCost(finalExecution, priorWorkUnits, verificationMeter.spentWork, verificationMeter.spentBytes);
       if (receipt !== finalExecution) {

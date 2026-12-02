@@ -256,7 +256,7 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
     hasFragments ||= (item.extra_fragments?.length ?? 0) > 0;
   }
 
-  const measureBase = (opts: Readonly<{
+  const measureVariant = (opts: Readonly<{
     readonly includeDirectory: boolean;
     readonly includeContinuity: boolean;
     readonly includeAttribution: boolean;
@@ -265,7 +265,7 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
   }>): Readonly<{
     readonly wire: SoulMemorySearchResponseWire;
     readonly passage: SoulRecallPassageResponse;
-    readonly baseProjectionOptions: ProjectPassageRecallOptions;
+    readonly projectionOptions: ProjectPassageRecallOptions;
     readonly receipt?: TaskDeliveryReceipt;
     readonly enrichment: RecallServiceResult["passage_enrichment"];
   }> | undefined => {
@@ -299,8 +299,22 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
         const enrichRowCharge = measurePassageEnrichmentWithinAllowance(passage, wire, enrichment, meter);
         if (enrichRowCharge > remainingRowBytes) return undefined;
       }
+      if (includeIssuedSpans) {
+        const projectionOptions = { ...baseProjectionOptions, issueFragmentSpans: buildPassageSpanIssuer(workspaceId) };
+        const issued = projectRecallPassageWithinAllowance(wire, projectionOptions, meter, passage);
+        const verified = buildReceipt?.(issued, wire, projectionOptions);
+        if (verified?.status === "interrupted") {
+          interrupted = recallFramingInterruption(verified.resource, undefined, verified.cause);
+          return undefined;
+        }
+        const size = verified === undefined ? measureRecallSurfaceEnvelope(issued, meter, { passage: issued, maxEncodedBytes }) : undefined;
+        issuedSpansFit("passage", size === undefined ? verified?.status === "fit" :
+          size.jsonBytes <= maxEncodedBytes && size.textBytes <= maxEncodedBytes);
+        fits = true;
+        return { wire, passage: issued, projectionOptions, receipt: verified?.receipt, enrichment };
+      }
       fits = true;
-      return { wire, passage, baseProjectionOptions, ...(receipt === undefined ? {} : { receipt }), enrichment };
+      return { wire, passage, projectionOptions: baseProjectionOptions, ...(receipt === undefined ? {} : { receipt }), enrichment };
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       interrupted = recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
@@ -308,7 +322,7 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
     } finally { if (!fits) meter.bytes = available; }
   };
 
-  const ladder: readonly Parameters<typeof measureBase>[0][] = [
+  const ladder: readonly Parameters<typeof measureVariant>[0][] = [
     { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: true },
     { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: true, includeFragments: false },
     { includeDirectory: true, includeContinuity: true, includeAttribution: true, includeOpenAt: false, includeFragments: false },
@@ -316,43 +330,13 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
     { includeDirectory: false, includeContinuity: false, includeAttribution: false, includeOpenAt: false, includeFragments: false }
   ];
   for (const step of ladder) {
-    const measured = measureBase(step);
+    const measured = measureVariant(step);
     if (measured !== undefined) {
-      if (!includeIssuedSpans) {
-        return {
-          wire: measured.wire,
-          passage: measured.passage,
-          projectionOptions: measured.baseProjectionOptions,
-          ...(measured.receipt === undefined ? {} : { receipt: measured.receipt }),
-          includeDirectory: step.includeDirectory,
-          includeContinuity: step.includeContinuity,
-          includeAttribution: step.includeAttribution,
-          enrichment: measured.enrichment
-        };
-      }
-      const projectionOptions: ProjectPassageRecallOptions = {
-        ...measured.baseProjectionOptions,
-        issueFragmentSpans: buildPassageSpanIssuer(workspaceId)
-      };
-      const { passageWithSpans, receiptWithSpans } = materializeIssuedSpans(() => {
-        const passageWithSpans = projectRecallPassageWithinAllowance(measured.wire, projectionOptions, meter, measured.passage);
-        const verification = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
-        if (verification?.status === "interrupted") throw recallFramingInterruption(verification.resource, undefined, verification.cause);
-        const measuredWithSpans = verification === undefined ? measureRecallSurfaceEnvelope(passageWithSpans, meter,
-          { passage: passageWithSpans, maxEncodedBytes }) : undefined;
-        issuedSpansFit("passage", measuredWithSpans === undefined ? verification?.status === "fit"
-          : measuredWithSpans.jsonBytes <= maxEncodedBytes && measuredWithSpans.textBytes <= maxEncodedBytes);
-        return { passageWithSpans, receiptWithSpans: verification?.receipt };
-      });
       return {
-        wire: measured.wire,
-        passage: passageWithSpans,
-        projectionOptions,
-        ...(receiptWithSpans === undefined ? {} : { receipt: receiptWithSpans }),
+        ...measured,
         includeDirectory: step.includeDirectory,
         includeContinuity: step.includeContinuity,
-        includeAttribution: step.includeAttribution,
-        enrichment: measured.enrichment
+        includeAttribution: step.includeAttribution
       };
     }
   }
@@ -383,32 +367,26 @@ export function prepareFinalStandardResponse(input: RecallWirePreparation & Read
       if (verification?.status === "overflow") continue;
       if (verification === undefined && measureRecallSurfaceEnvelope(basePayload, meter).jsonBytes > maxEncodedBytes) continue;
       baseEnvelope = verification === undefined ? basePayload : { ...basePayload, task_delivery_receipt: verification.receipt };
+      if (includeIssuedSpans && !isCompact) {
+        const wire = attachWireIssuedSpans(baseWire, workspaceId, meter);
+        const verified = buildReceipt?.(wire, wire);
+        if (verified?.status === "interrupted") {
+          interrupted = recallFramingInterruption(verified.resource, undefined, verified.cause);
+          continue;
+        }
+        issuedSpansFit("page", verified === undefined ? measureRecallSurfaceEnvelope(wire, meter).jsonBytes <= maxEncodedBytes
+          : verified.status === "fit");
+        fits = true;
+        return { wire, envelope: verified === undefined ? wire : { ...wire, task_delivery_receipt: verified.receipt } };
+      }
       fits = true;
+      return { wire: baseWire, envelope: baseEnvelope };
     } catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       interrupted = recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
       continue;
     } finally { if (!fits) meter.bytes = available; }
-    if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
-    return materializeIssuedSpans(() => {
-      const wire = attachWireIssuedSpans(baseWire, workspaceId, meter);
-      const verification = buildReceipt?.(wire, wire);
-      if (verification?.status === "interrupted") throw recallFramingInterruption(verification.resource, undefined, verification.cause);
-      issuedSpansFit("page", verification === undefined ? measureRecallSurfaceEnvelope(wire, meter).jsonBytes <= maxEncodedBytes
-        : verification.status === "fit");
-      return { wire, envelope: verification === undefined ? wire : { ...wire, task_delivery_receipt: verification.receipt } };
-    });
   }
   if (interrupted !== undefined) throw interrupted;
   throw new CoreError("CONFLICT", "Recall output budget cannot carry its required public envelope");
-}
-
-function materializeIssuedSpans<T>(issue: () => T): T {
-  try { return issue(); }
-  catch (error) {
-    if (error instanceof SourceSemanticResourceExhausted) {
-      throw recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
-    }
-    throw error;
-  }
 }

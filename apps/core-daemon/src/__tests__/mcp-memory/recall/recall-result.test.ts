@@ -35,9 +35,9 @@ describe("conditional-field result encoding", () => {
     const index = stubRecallIndex(["left", "right"]);
     const keys = index.entries.map(indexEntryCacheKey);
     const previews = new Map([[keys[0]!, "left body"], [keys[1]!, "right body"]]);
-    const prepared = { entries: index.entries, keys, previews };
     const meter = (bytes: number) => new SourceSemanticResourceLedger({ work_units: 1000, memory_bytes: bytes });
     const rows = ["left body", "right body"].map(content_preview => ({ payload_available: true, content_preview }));
+    const prepared = { entries: index.entries, candidates: rows, previews };
     expect(prepareRecallAcknowledgmentPreviews(index, rows, meter(0), prepared)).toBe(previews);
     const clipped = [{ payload_available: false, content_preview: "" }, { payload_available: true, content_preview: "right" }];
     expect([...prepareRecallAcknowledgmentPreviews(index, clipped, meter(128), prepared)]).toEqual([[keys[1], "right"]]);

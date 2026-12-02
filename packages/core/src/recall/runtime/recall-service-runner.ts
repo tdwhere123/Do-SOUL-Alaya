@@ -94,9 +94,9 @@ const FIELD_SOURCE_PINS = new WeakMap<FieldEngineState, string>();
 
 export type ConditionalFieldRecallResult = RecallResult & Readonly<{
   readonly index: InformationIndex;
-  /** In-process slot binding to keys already retained by the prepared Worker delivery. */
+  /** The ordered Worker preview map and the membership and availability that produced it. */
   readonly prepared_preview_keys?: Readonly<{
-    entries: InformationIndex["entries"]; keys: readonly (string | undefined)[]; previews: ReadonlyMap<string, string>;
+    entries: InformationIndex["entries"]; candidates: readonly { readonly payload_available?: boolean }[]; previews: ReadonlyMap<string, string>;
   }>;
   readonly provider_calls: number | null;
   readonly garden_enqueue: 0;

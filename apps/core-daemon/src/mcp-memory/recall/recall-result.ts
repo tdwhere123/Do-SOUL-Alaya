@@ -8,20 +8,24 @@ export function prepareRecallAcknowledgmentPreviews(index: InformationIndex, res
   meter: SourceSemanticResourceLedger, prepared?: ConditionalFieldRecallResult["prepared_preview_keys"]): ReadonlyMap<string, string> {
   const phase = "recall acknowledgment previews";
   meter.charge(1 + index.entries.length, 0, phase);
-  const keys = prepared?.entries === index.entries ? prepared.keys : undefined;
-  if (keys !== undefined && prepared !== undefined && index.entries.every((_, offset) => {
-    const row = results[offset], key = keys[offset];
+  const source = prepared?.entries === index.entries && prepared.previews.size ===
+    prepared.candidates.reduce((sum, row) => sum + Number(row.payload_available === true), 0) ? prepared : undefined;
+  let keys = source?.previews.keys();
+  if (source !== undefined && index.entries.every((_, offset) => {
+    const row = results[offset];
+    const key = source.candidates[offset]?.payload_available === true ? keys!.next().value : undefined;
     if (row?.payload_available !== true) return key === undefined;
     meter.charge(Math.ceil(row.content_preview.length / 1024), 0, phase);
-    return key !== undefined && prepared.previews.get(key) === row.content_preview;
-  })) return prepared.previews;
+    return key !== undefined && source.previews.get(key) === row.content_preview;
+  })) return source.previews;
   meter.charge(1, 64, phase);
   const previews = new Map<string, string>();
+  keys = source?.previews.keys();
   for (const [offset, entry] of index.entries.entries()) {
     const row = results[offset];
+    const retainedKey = source?.candidates[offset]?.payload_available === true ? keys!.next().value : undefined;
     if (row?.payload_available !== true) continue;
     meter.charge(1, 64, phase);
-    const retainedKey = keys?.[offset];
     if (retainedKey !== undefined) {
       previews.set(retainedKey, row.content_preview);
       continue;

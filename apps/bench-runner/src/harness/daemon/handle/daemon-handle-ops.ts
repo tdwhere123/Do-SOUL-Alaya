@@ -192,7 +192,8 @@ async function deliverBenchRecallResponse(
   exposureSession: FirstExposureSession,
   opts: BenchRecallOptions
 ): ReturnType<BenchDaemonHandle["recall"]> {
-  const finalization = resumeRecallFinalization(recallResult.execution_receipt);
+  const deliveryId = benchRecallDeliveryId(recallResult);
+  const finalization = resumeRecallFinalization(recallResult.execution_receipt, undefined, { takeTaskPrior: opts.task_evidence !== undefined });
   let results: readonly MemorySearchResult[];
   let ackPreviews: ReadonlyMap<string, string> | undefined;
   try {
@@ -214,7 +215,6 @@ async function deliverBenchRecallResponse(
       finalization.meter.spentWork, finalization.meter.spentBytes);
     throw benchFinalizationRefusal(error, recallResult.execution_receipt);
   }
-  const deliveryId = benchRecallDeliveryId(recallResult);
   const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence, finalization);
   let verifiedResponse = opts.task_evidence !== undefined || recallResult.acknowledge_delivery !== undefined
     ? buildResponse() : undefined;
