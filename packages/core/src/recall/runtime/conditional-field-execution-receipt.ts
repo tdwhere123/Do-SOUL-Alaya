@@ -25,6 +25,12 @@ export interface ConditionalFieldExecutionReceipt {
   readonly verified_navigation_gains?: import("../observation/task-navigation-settlement.js").NavigationGainProof;
 }
 
+/** The host's verified public page, handed to the prepared execution at acknowledgment. */
+export type VerifiedRecallDelivery = Readonly<{
+  readonly task_delivery_receipt: NonNullable<ConditionalFieldExecutionReceipt["task_delivery_receipt"]>;
+  readonly verified_session?: ConditionalFieldExecutionReceipt["verified_session"];
+}>;
+
 /** Preserve the incurred request receipt through the existing refusal boundary.
  * Daemon/library measured work keeps its own authority (`details.worker`,
  * `details.work`); this only adds Core's request ledger and never replaces,

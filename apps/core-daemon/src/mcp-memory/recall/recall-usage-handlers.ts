@@ -6,6 +6,7 @@ import {
   verifyFinalRecallDeliveryReceipt,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
+  type ConditionalFieldRecallResult,
   type EventPublisher,
   type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
@@ -36,6 +37,7 @@ import {
   type SoulRecallHostContext,
   type SoulRecallPassageResponse,
   type SoulReportContextUsageRequest,
+  type TaskDeliveryReceipt,
   type UsageProofRecord,
   type UsageReport
 } from "@do-soul/alaya-protocol";
@@ -139,7 +141,8 @@ export interface RecallUsageHandlerDependencies {
           readonly include_attribution: boolean;
           readonly delivery_id?: string;
           readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
-        }>
+        }>,
+        verifiedDelivery?: VerifiedRecallDelivery
       ) => Promise<void>;
       readonly discard_delivery?: () => Promise<void>;
     }>>;
@@ -228,6 +231,7 @@ export function createRecallHandler(params: Readonly<{
 }
 
 type RecallHandlerParams = Parameters<typeof createRecallHandler>[0];
+type VerifiedRecallDelivery = NonNullable<Parameters<NonNullable<ConditionalFieldRecallResult["acknowledge_delivery"]>>[4]>;
 type RecallServiceResult = Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>;
 type RecallSearchResult = SoulMemorySearchResponse["results"][number];
 
@@ -308,27 +312,36 @@ async function executeRecall(
     const retainedMemoryBytes = recallResult.execution_receipt?.actual?.retained_bytes_current;
     const verificationMeter = createRecallVerificationMeter(requestedBudget,
       mergedPriorReceipt?.resource_vector?.work_units_spent, retainedMemoryBytes);
+    const verifiedDeliveries = new WeakMap<TaskDeliveryReceipt, VerifiedRecallDelivery>();
     const buildReceipt = (
       payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
       companionWire: SoulMemorySearchResponseWire,
       companionProjectionOptions?: ProjectPassageRecallOptions
-    ) => verifyFinalRecallDeliveryReceipt({
-      payload,
-      companionWire,
-      ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
-      workspaceId: context.workspaceId,
-      snapshotId: encoded.index.snapshot_id,
-      taskEvidence: resolvedTaskEvidence!,
-      priorReceipt: mergedPriorReceipt,
-      verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
-      verifiedSession: recallResult.execution_receipt?.verified_session,
-      verifiedNavigationGains: recallResult.execution_receipt?.verified_navigation_gains,
-      maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
-      maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
-      pageBudget: request.max_results,
-      providerCalls: recallResult.provider_calls ?? null,
-      meter: verificationMeter
-    });
+    ) => {
+      let verifiedSession: VerifiedRecallDelivery["verified_session"];
+      const receipt = verifyFinalRecallDeliveryReceipt({
+        payload,
+        companionWire,
+        ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
+        workspaceId: context.workspaceId,
+        snapshotId: encoded.index.snapshot_id,
+        taskEvidence: resolvedTaskEvidence!,
+        priorReceipt: mergedPriorReceipt,
+        verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
+        verifiedSession: recallResult.execution_receipt?.verified_session,
+        verifiedNavigationGains: recallResult.execution_receipt?.verified_navigation_gains,
+        captureVerifiedSession: (session) => { verifiedSession = session; },
+        maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+        maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+        pageBudget: request.max_results,
+        providerCalls: recallResult.provider_calls ?? null,
+        meter: verificationMeter
+      });
+      if (receipt.within_wire_budget) {
+        verifiedDeliveries.set(receipt, { task_delivery_receipt: receipt, verified_session: verifiedSession });
+      }
+      return receipt;
+    };
     const includeIssuedSpans = request.include_issued_spans === true;
     const preparedPassage = request.response_view === "passage"
       ? prepareFinalPassageResponse({
@@ -352,6 +365,11 @@ async function executeRecall(
     const finalEnvelope = preparedPassage !== undefined
       ? (preparedPassage.receipt === undefined ? preparedPassage.passage : { ...preparedPassage.passage, task_delivery_receipt: preparedPassage.receipt })
       : preparedStandard!.envelope;
+    const finalReceipt = finalEnvelope.task_delivery_receipt;
+    const verifiedDelivery = finalReceipt === undefined ? undefined : verifiedDeliveries.get(finalReceipt);
+    if (finalReceipt !== undefined && verifiedDelivery === undefined) {
+      throw new AlayaError("CONFLICT", "Recall selected a task receipt without its final verification");
+    }
     throwIfAborted(context.abortSignal);
     await recallResult.acknowledge_delivery?.(
       encoded.index,
@@ -370,7 +388,8 @@ async function executeRecall(
             ...(preparedPassage.wire.degradation_reason === null
               ? {}
               : { degradation_reason: preparedPassage.wire.degradation_reason })
-          }
+          },
+      verifiedDelivery
     );
     const replayed = recallResult.issued_delivery_id === undefined ? null
       : await params.deps.trustStateRecorder.findDeliveryById(delivery.deliveryId);

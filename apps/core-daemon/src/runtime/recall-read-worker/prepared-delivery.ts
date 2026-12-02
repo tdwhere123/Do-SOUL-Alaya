@@ -15,6 +15,7 @@ import { claimDeliverySettlement, finishDeliverySettlement } from "./delivery-se
 import type { RecallReadWorkerRuntime } from "./runtime.js";
 
 type Execution = ReturnType<typeof runConditionalFieldRecallWithReceipt>;
+type VerifiedRecallDelivery = NonNullable<WorkerOperationPayload<"conditionalField.acknowledge">["verified_delivery"]>;
 type PreparedPassageSurfaces = Readonly<{
   readonly member_index?: readonly RecallMemberIndexLine[];
   readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
@@ -41,6 +42,7 @@ type Prepared = {
   settledPassage?: WorkerSettledPassage;
   acknowledgedEnrichmentKey?: string;
   acknowledgedProjectionKey?: string;
+  acknowledgedVerifiedDelivery?: boolean;
 };
 const OWNERS = new WeakMap<RecallReadWorkerRuntime, symbol>();
 
@@ -162,6 +164,8 @@ function settlePrepared(id: string, prepared: Prepared,
   const projectionKey = acknowledgePayload.passage_projection === undefined
     ? "undefined"
     : stableCanonicalStringify(acknowledgePayload.passage_projection);
+  const verifiedDelivery = acknowledgePayload.verified_delivery;
+  if (verifiedDelivery !== undefined) assertVerifiedDeliveryBinding(prepared, verifiedDelivery);
   if (prepared.issue === undefined) {
     // A retried acknowledgment must never alter or forge settled passage evidence.
     if (
@@ -169,6 +173,9 @@ function settlePrepared(id: string, prepared: Prepared,
       prepared.acknowledgedProjectionKey !== projectionKey
     ) {
       throw new CoreError("CONFLICT", "Recall acknowledgment retry changed settled passage delivery");
+    }
+    if (!matchesVerifiedDelivery(prepared, verifiedDelivery)) {
+      throw new CoreError("CONFLICT", "Recall acknowledgment retry changed verified task delivery");
     }
     // A cancelled retry cannot undo an already acknowledged exposure.
     finishDeliverySettlement(acknowledgePayload.settlement, true);
@@ -194,6 +201,9 @@ function settlePrepared(id: string, prepared: Prepared,
         ? { passageEnrichment: acknowledgePayload.passage_enrichment }
         : {})
     });
+    if (verifiedDelivery !== undefined) {
+      prepared.receipt = { ...prepared.receipt, ...verifiedDelivery, verified_session: verifiedDelivery.verified_session };
+    }
     finishDeliverySettlement(acknowledgePayload.settlement, true);
   } catch (error) {
     finishDeliverySettlement(acknowledgePayload.settlement, false);
@@ -207,12 +217,33 @@ function settlePrepared(id: string, prepared: Prepared,
   prepared.passageSurfaces = undefined;
   prepared.acknowledgedEnrichmentKey = enrichmentKey;
   prepared.acknowledgedProjectionKey = projectionKey;
+  prepared.acknowledgedVerifiedDelivery = verifiedDelivery !== undefined;
   prepared.settledPassage = settledPassage;
   recallExecutionRetention.reduce(`prepared:${id}`, recallRetentionBytes(prepared));
   return {
     receipt: prepared.receipt,
     ...(settledPassage === undefined ? {} : { passage_settlement: settledPassage })
   };
+}
+
+function assertVerifiedDeliveryBinding(prepared: Prepared, delivery: VerifiedRecallDelivery): void {
+  const actual = delivery.task_delivery_receipt;
+  const prior = prepared.receipt.task_delivery_receipt;
+  if (!actual.within_wire_budget || actual.workspace_id !== prepared.workspace || actual.snapshot_id !== prepared.index.snapshot_id
+    || actual.delivery_id !== (prepared.deliveryId ?? prior?.delivery_id)
+    || (prior !== undefined && (actual.request_digest !== prior.request_digest
+      || actual.task_revision !== prior.task_revision
+      || actual.resource_vector.work_units_spent < prior.resource_vector.work_units_spent))) {
+    throw new CoreError("CONFLICT", "Recall acknowledgment verified task delivery differs from the prepared execution");
+  }
+}
+
+function matchesVerifiedDelivery(prepared: Prepared, delivery: VerifiedRecallDelivery | undefined): boolean {
+  if (!prepared.acknowledgedVerifiedDelivery || delivery === undefined) {
+    return !prepared.acknowledgedVerifiedDelivery && delivery === undefined;
+  }
+  return prepared.receipt.task_delivery_receipt?.receipt_digest === delivery.task_delivery_receipt.receipt_digest
+    && stableCanonicalStringify(prepared.receipt.verified_session) === stableCanonicalStringify(delivery.verified_session);
 }
 
 function retainPrepared(id: string, prepared: Prepared, fieldBytes: number): void {

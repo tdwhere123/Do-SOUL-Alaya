@@ -215,6 +215,29 @@ describe("bench recall delivery effects", () => {
     expect(stubs.emit).not.toHaveBeenCalled();
   });
 
+  it("acknowledges the verified Bench session before recording delivery", async () => {
+    const input = operationInput();
+    const acknowledge = vi.fn(async () => { input.order.push("acknowledge"); });
+    const priorSession = { settled_action_keys: ["independent", "tail"] };
+    const verifiedSession = { settled_action_keys: ["independent"] };
+    const finalReceipt = { receipt_digest: "verified-page", recoverable_observation_ids: ["independent"] };
+    input.recall.mockImplementationOnce(async () => {
+      input.order.push("recall");
+      return { active_constraints: [], acknowledge_delivery: acknowledge, execution_receipt: { verified_session: priorSession } };
+    });
+    stubs.encode.mockReturnValue(encodedResults());
+    stubs.build.mockImplementationOnce((deliveryId: string) => ({
+      ...searchResponse(deliveryId), execution_receipt: { task_delivery_receipt: finalReceipt, verified_session: verifiedSession }
+    }));
+    const task_evidence = CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "exact_count" } } });
+    const result = await createBenchRecallOperation(input)("needle", { task_evidence });
+    expect(acknowledge).toHaveBeenCalledWith(result.index, expect.any(Map), undefined, undefined, {
+      task_delivery_receipt: finalReceipt, verified_session: verifiedSession
+    });
+    expect(input.order).toEqual(["recall", "acknowledge", "delivery"]);
+    expect(result.execution_receipt.verified_session).toEqual(verifiedSession);
+  });
+
   it("stops before the lens event when delivery persistence fails", async () => {
     const input = operationInput();
     stubEffects();

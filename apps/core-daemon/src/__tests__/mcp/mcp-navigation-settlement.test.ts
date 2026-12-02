@@ -1,6 +1,7 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
-  InformationIndexSchema, SourceSemanticResourceLedger, indexEntryCacheKey, projectPassageRecallResponse, sourceIndexEntry, sourceRecallTarget,
+  InformationIndexSchema, QueryViewSchema, SoulRecallPassageResponseSchema, SourceSemanticResourceLedger,
+  indexEntryCacheKey, projectPassageRecallResponse, sourceIndexEntry, sourceRecallTarget,
   type ProjectPassageRecallOptions, type RecallTaskEvidenceContext, type SoulMemorySearchResponseWire, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import {
@@ -15,6 +16,13 @@ import {
 } from "../../../../../packages/core/src/recall/observation/task-navigation-settlement.js";
 import type { ConditionalFieldExecutionReceipt } from "../../../../../packages/core/src/recall/runtime/conditional-field-execution-receipt.js";
 import { prepareFinalPassageResponse } from "../../mcp-memory/recall/recall-usage-recall-support.js";
+import { createMcpMemoryToolHandler } from "../../mcp-memory/tool/tool-handler.js";
+import { runOperation } from "../../runtime/recall-read-worker/dispatch.js";
+import type { WorkerOperationPayload } from "../../runtime/recall-read-worker/operation-schemas.js";
+import { prepareWorkerDelivery } from "../../runtime/recall-read-worker/prepared-delivery.js";
+import { RECALL_READ_WORKER_PROTOCOL_VERSION } from "../../runtime/recall-read-worker/protocol.js";
+import type { RecallReadWorkerRuntime } from "../../runtime/recall-read-worker/runtime.js";
+import { createDeps } from "../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
 
 const WORKSPACE = "settlement-ws";
 const TIME = "2026-06-01T12:00:00.000Z";
@@ -48,7 +56,7 @@ function observe(root_id: string, observationId: string, text: string, start_byt
   }, [text]), observationId, text);
 }
 
-it("settles navigation gains at the delivered Core and Daemon boundaries", async () => {
+function navigationFixture() {
   const prefix = "Inventory header";
   const independent = "Independent inventory source";
   const tail = "Inventory tail witness";
@@ -91,11 +99,17 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   const attempted = [independentAction, tailAction, emptyAction].reduce(advanceTaskObservationSession,
     createTaskObservationSession({ total_budget: 100, max_steps: 6 }));
   const { session: verifiedSession, proof: verifiedNavigationGains } = structuredClone(settleFinalObservationDelivery(
-    attempted, initial, [independentAction, tailAction], full,
+    { ...attempted, resource_limited: true }, initial, [independentAction, tailAction], full,
     new SourceSemanticResourceLedger({ work_units: 500, memory_bytes: 32_768 })
   ));
   expect(verifiedSession.settled_action_keys).toEqual(["empty-action", "independent-action", "tail-action"]);
+  return { frames, interpretationId, previews, rows, wire, withTail, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
+    rowBytes: rows.reduce((sum, row) => sum + row.budget_state.token_estimate, 0), independent };
+}
 
+it("settles navigation gains at the delivered Core and Daemon boundaries", async () => {
+  const { frames, interpretationId, previews, rows, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
+    rowBytes, independent } = navigationFixture();
   const policy = new RecallService(createDependencies().dependencies).buildDefaultPolicy("chat", "settlement", TIME);
   function prepare(maxTotalTokens: number) {
     let finalSession: TaskObservationSession | undefined;
@@ -122,7 +136,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   expect(intact.receipt?.recoverable_observation_ids).toEqual(["obs-independent", "obs-tail"]);
   expect(intact.session.settled_action_keys).toEqual(["empty-action", "independent-action", "tail-action"]);
 
-  const clipped = prepare(rows.reduce((sum, row) => sum + row.budget_state.token_estimate, 0));
+  const clipped = prepare(rowBytes);
   expect(clipped.passage.items[0]).toMatchObject({ open_at: 200, fragments: [{ start_byte: 0 }] });
   expect(clipped.receipt?.recoverable_observation_ids).toEqual(["obs-independent"]);
   expect(clipped.receipt?.resource_vector.open_actions_taken).toBe(3);
@@ -146,7 +160,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
           verified_session: verifiedSession, verified_navigation_gains: verifiedNavigationGains
         } satisfies ConditionalFieldExecutionReceipt);
         return { index: frames, previews: Object.fromEntries(previews), preparation_id: "navigation-prepare",
-          execution_receipt: workerReceipt, passage_enrichment: { [tailKey!]: { open_at: 200 } } };
+          execution_receipt: workerReceipt, passage_enrichment: { [indexEntryCacheKey(frames.entries[0]!)]: { open_at: 200 } } };
       },
       acknowledge: async () => workerReceipt,
       discard: async () => undefined
@@ -159,4 +173,114 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   });
   expect(serviceResult.execution_receipt?.task_delivery_receipt?.recoverable_observation_ids).toEqual(["obs-independent"]);
   expect(serviceResult.execution_receipt?.verified_session).toEqual(clipped.session);
+});
+
+it.each(["intact", "clipped", "refused"] as const)("settles the %s production MCP passage at ACK", async (surface) => {
+  const { frames, interpretationId, previews, wire, withTail, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
+    rowBytes, independent } = navigationFixture();
+  const preparedReceipt = verifyFinalRecallDeliveryReceipt({
+    payload: projectPassageRecallResponse(wire, withTail), companionWire: wire, companionProjectionOptions: withTail,
+    workspaceId: WORKSPACE, snapshotId: DIGEST, taskEvidence, verifiedSession, verifiedNavigationGains,
+    maxEncodedBytes: ENCODED_BUDGET, maxTotalTokens: TOKEN_BUDGET, pageBudget: 2, providerCalls: 0
+  });
+  const runtime = { closed: false } as RecallReadWorkerRuntime;
+  const issue = vi.fn();
+  const acknowledged: ConditionalFieldExecutionReceipt[] = [];
+  const sendAck = (payload: WorkerOperationPayload<"conditionalField.acknowledge">) => runOperation(runtime, {
+    protocol_version: RECALL_READ_WORKER_PROTOCOL_VERSION, id: 1, operation: "conditionalField.acknowledge",
+    payload: structuredClone(payload)
+  }) as Promise<ConditionalFieldExecutionReceipt>;
+  let sentAck: WorkerOperationPayload<"conditionalField.acknowledge"> | undefined;
+  let coreReceipt: ConditionalFieldExecutionReceipt | undefined;
+  const service = new RecallService({
+    ...createDependencies().dependencies, now: () => TIME,
+    conditionalFieldPort: {
+      recall: async (input) => {
+        const workerReceipt: ConditionalFieldExecutionReceipt = {
+          schema_version: 1, workspace_id: WORKSPACE, requested_budget: input.budget,
+          compile_input: { source: "ordinary", text: input.query_text, snapshot_id: DIGEST,
+            budget: input.budget, interpretation_clock: TIME,
+            view: QueryViewSchema.parse({ schema_version: 1, requested_roles: ["requested"], delivery_budget: {
+              max_total_tokens: surface === "clipped" ? rowBytes : TOKEN_BUDGET,
+              max_encoded_bytes: surface === "refused" ? 120 : ENCODED_BUDGET
+            } }) },
+          query_id: frames.query_id, interpretation_id: interpretationId, snapshot_id: DIGEST,
+          interpretation_clock: TIME, task_delivery_receipt: preparedReceipt,
+          verified_session: verifiedSession, verified_navigation_gains: verifiedNavigationGains
+        };
+        const preparationId = prepareWorkerDelivery(runtime, { index: frames, execution_receipt: workerReceipt,
+          delivery_id: "settlement", issue }, {});
+        return structuredClone({ index: frames, previews: Object.fromEntries(previews), preparation_id: preparationId,
+          issued_delivery_id: "settlement", execution_receipt: workerReceipt, passage_enrichment: enrichment });
+      },
+      acknowledge: async (preparationId, index, captured, _signal, passageEnrichment, passageProjection, verifiedDelivery) => {
+        sentAck = { preparation_id: preparationId, issued_entry_ids: index.entries.map(indexEntryCacheKey),
+          previews: Object.fromEntries(captured), passage_enrichment: passageEnrichment, passage_projection: passageProjection,
+          verified_delivery: verifiedDelivery };
+        if (surface === "clipped" && verifiedDelivery !== undefined) {
+          await expect(sendAck({ ...sentAck, verified_delivery: { ...verifiedDelivery, task_delivery_receipt: {
+            ...verifiedDelivery.task_delivery_receipt, request_digest: "unrelated-request"
+          } } })).rejects.toThrow("differs from the prepared execution");
+          expect(issue).not.toHaveBeenCalled();
+        }
+        const settlement = await sendAck(sentAck);
+        acknowledged.push(settlement);
+        return structuredClone(settlement);
+      },
+      discard: async (preparationId) => { await runOperation(runtime, {
+        protocol_version: RECALL_READ_WORKER_PROTOCOL_VERSION, id: 2, operation: "conditionalField.discard",
+        payload: { preparation_id: preparationId }
+      }); }
+    }
+  });
+  const deps = createDeps();
+  const handler = createMcpMemoryToolHandler({ ...deps, now: () => TIME,
+    recallService: { recall: async (input) => {
+      const result = await service.recall(input);
+      coreReceipt = result.execution_receipt;
+      expect(coreReceipt?.verified_session).toEqual(verifiedSession);
+      return result;
+    } }
+  });
+  const result = await handler.call({
+    toolName: "soul.recall",
+    arguments: { ...capableRecallConsumerDeclaration(), query: "inventory", max_results: 2,
+      response_view: "passage", result_kind_view: "source_only", task_evidence: taskEvidence },
+    context: { workspaceId: WORKSPACE, runId: null, agentTarget: "codex", sessionId: "navigation-settlement" }
+  });
+  if (surface === "refused") {
+    expect(result).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+    expect(acknowledged).toEqual([]);
+    expect(issue).not.toHaveBeenCalled();
+    expect(deps.trustStateRecorder.recordDelivery).not.toHaveBeenCalled();
+    expect(coreReceipt?.verified_session).toEqual(verifiedSession);
+    return;
+  }
+  if (!result.ok) throw new Error(JSON.stringify(result.error));
+  const page = SoulRecallPassageResponseSchema.parse(result.output);
+  const clipped = surface === "clipped";
+  expect(page.items[0]).toMatchObject(clipped
+    ? { open_at: 200, fragments: [{ start_byte: 0 }] }
+    : { fragments: [{ start_byte: 0 }, { start_byte: 200 }] });
+  expect(page.task_delivery_receipt?.recoverable_observation_ids).toEqual(clipped ? ["obs-independent"] : ["obs-independent", "obs-tail"]);
+  expect(page).not.toHaveProperty("verified_navigation_gains");
+  expect(acknowledged).toHaveLength(1);
+  expect(issue).toHaveBeenCalledTimes(1);
+  expect(acknowledged[0]?.verified_session).toEqual(clipped ? {
+    ...verifiedSession, settled_action_keys: ["empty-action", "independent-action"],
+    zero_gain_action_keys: ["empty-action", "tail-action"],
+    delivered_action_gains: [{ action_key: "independent-action", covered_bytes: Buffer.byteLength(independent), admitted_observations: 1 }]
+  } : verifiedSession);
+  expect(acknowledged[0]?.task_delivery_receipt).toEqual(page.task_delivery_receipt);
+  expect(page.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(3);
+  expect(page.task_delivery_receipt?.resource_vector.work_units_spent).toBeGreaterThan(preparedReceipt.resource_vector.work_units_spent);
+  expect(coreReceipt?.verified_session).toEqual(acknowledged[0]?.verified_session);
+  expect(coreReceipt?.task_delivery_receipt).toEqual(page.task_delivery_receipt);
+  if (clipped) {
+    expect(await sendAck(sentAck!)).toEqual(acknowledged[0]);
+    await expect(sendAck({ ...sentAck!, verified_delivery: { ...sentAck!.verified_delivery!, verified_session: verifiedSession } }))
+      .rejects.toThrow("retry changed verified task delivery");
+    await expect(sendAck({ ...sentAck!, verified_delivery: undefined })).rejects.toThrow("retry changed verified task delivery");
+    expect(issue).toHaveBeenCalledTimes(1);
+  }
 });

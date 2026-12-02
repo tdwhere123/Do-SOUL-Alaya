@@ -203,10 +203,11 @@ async function deliverBenchRecallResponse(
   const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence);
   const verifiedResponse = opts.task_evidence === undefined ? undefined : buildResponse();
   if (verifiedResponse?.index !== undefined) {
+    const { task_delivery_receipt, verified_session } = verifiedResponse.execution_receipt;
     await recallResult.acknowledge_delivery?.(verifiedResponse.index, new Map(verifiedResponse.index.entries.flatMap((entry, offset) => {
       const row = results[offset];
       return row?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), row.content_preview] as const];
-    })));
+    })), undefined, undefined, task_delivery_receipt === undefined ? undefined : { task_delivery_receipt, verified_session });
   }
   await recordBenchRecallDelivery(input, results, recallResult, deliveryId);
   await emitBenchContextLensAssembledEvent(input.dataDir, {
