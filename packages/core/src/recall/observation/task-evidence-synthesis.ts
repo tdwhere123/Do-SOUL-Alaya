@@ -99,7 +99,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     return attribution?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
-  const { components, disqualified, canonicalize } = summarizeComponents(
+  const { components, disqualified, canonicalize, superseded } = summarizeComponents(
     contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor
   );
   const summaries = components.map(({ summary }) => summary);
@@ -132,6 +132,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       mayEqual: horizon.inHorizonEqEdges.filter((edge) => !established(edge)),
       mustDiffer: diffEdges,
       mayDiffer: horizon.inHorizonDiffEdges.filter((edge) => !established(edge)),
+      superseded,
       guardModel: input.feasibleGuardModel,
       ...(input.meter === undefined ? {} : { meter: input.meter })
     }
@@ -278,7 +279,7 @@ function summarizeComponents(
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed, canonicalize);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
   }
-  return { components, disqualified, canonicalize };
+  return { components, disqualified, canonicalize, superseded };
 }
 
 function confirmedCanonicalKeysForSynthesis(
