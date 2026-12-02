@@ -11,16 +11,26 @@ import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
 /** A projection borrows immutable strings and charges the new containers and bounded scans. */
 export function projectRecallPassageWithinAllowance(
-  wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions | undefined, meter: SourceSemanticResourceLedger
+  wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions | undefined, meter: SourceSemanticResourceLedger,
+  issuedSpanBase?: SoulRecallPassageResponse
 ): SoulRecallPassageResponse {
   const { issueFragmentSpans, ...data } = options ?? {};
-  return withRecallProjection(wire, meter, "recall passage projection", () =>
-    projectPassageRecallResponse(wire, {
-      ...data,
-      ...(issueFragmentSpans === undefined ? {} : {
-        issueFragmentSpans: (fragment, pin) => issueFragmentSpans(fragment, pin, meter)
-      })
-    }), data);
+  const base = issuedSpanBase ?? withRecallProjection(wire, meter, "recall passage projection",
+    () => projectPassageRecallResponse(wire, data), data);
+  if (issueFragmentSpans === undefined) return base;
+  const phase = "recall passage issued-span rows";
+  const availableBytes = meter.bytes;
+  meter.charge(1 + base.items.length, 128 + base.items.length * 8, phase);
+  try {
+    for (const item of base.items) {
+      if (item.kind === "source_passage" && item.fragments.length > 0) {
+        meter.charge(item.fragments.length, 160 + 128 * item.fragments.length, phase);
+      }
+    }
+    return projectPassageRecallResponse(wire, {
+      issueFragmentSpans: (fragment, pin) => issueFragmentSpans(fragment, pin, meter)
+    }, base);
+  } finally { meter.bytes = availableBytes; }
 }
 
 export function projectCompactRecallWithinAllowance(wire: SoulMemorySearchResponseWire, meter: SourceSemanticResourceLedger) {

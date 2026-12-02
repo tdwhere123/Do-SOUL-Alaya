@@ -327,7 +327,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
         issueFragmentSpans: buildPassageSpanIssuer(workspaceId)
       };
       const { passageWithSpans, receiptWithSpans } = materializeIssuedSpans(() => {
-        const passageWithSpans = projectRecallPassageWithinAllowance(measured.wire, projectionOptions, meter);
+        const passageWithSpans = projectRecallPassageWithinAllowance(measured.wire, projectionOptions, meter, measured.passage);
         const verification = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
         if (verification?.status === "interrupted") throw recallFramingInterruption(verification.resource);
         const measuredWithSpans = verification === undefined ? measureRecallSurfaceEnvelope(passageWithSpans, meter,

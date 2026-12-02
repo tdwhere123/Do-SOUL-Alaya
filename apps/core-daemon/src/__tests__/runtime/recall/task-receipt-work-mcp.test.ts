@@ -74,9 +74,10 @@ describe("MCP task receipt verification work", () => {
         const execution = result.execution_receipt!;
         const view = execution.compile_input.view!;
         coreWork = execution.task_delivery_receipt!.resource_vector.work_units_spent;
-        return { ...result, execution_receipt: measuredHostWork === undefined ? execution : {
+        return { ...result, member_index: undefined, continuity_by_label: undefined, directory_attribution_by_label: undefined,
+          passage_enrichment: undefined, execution_receipt: measuredHostWork === undefined ? execution : {
           ...execution, requested_budget: { ...execution.requested_budget, work_units: coreWork + measuredHostWork },
-          compile_input: { ...execution.compile_input, view: { ...view, delivery_budget: { ...view.delivery_budget, max_encoded_bytes: 1 } } }
+          compile_input: { ...execution.compile_input, view: { ...view, delivery_budget: { ...view.delivery_budget!, max_encoded_bytes: 1 } } }
         }, acknowledge_delivery: async (...args) => {
           acknowledged++;
           await result.acknowledge_delivery?.(...args);

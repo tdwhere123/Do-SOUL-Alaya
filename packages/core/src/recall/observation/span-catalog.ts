@@ -33,9 +33,13 @@ export type SpanCatalogOptions = Readonly<{
 export function computeExposureSlicePin(
   exposure: Pick<SourceExposureDescriptor, "workspace_id" | "root_id" | "source_version" | "content_digest" | "start_byte" | "end_byte">
 ): string {
-  return fieldContractSha256(
-    canonicalJson(["public-slice-v1", exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest, exposure.start_byte, exposure.end_byte])
-  ).slice(0, 16);
+  return fieldContractSha256(canonicalJson(exposureSlicePinInput(exposure))).slice(0, 16);
+}
+
+function exposureSlicePinInput(
+  exposure: Parameters<typeof computeExposureSlicePin>[0]
+): readonly (string | number)[] {
+  return ["public-slice-v1", exposure.workspace_id, exposure.root_id, exposure.source_version, exposure.content_digest, exposure.start_byte, exposure.end_byte];
 }
 
 /** Extracts the 16-hex slice pin from a server-issued public `span_id`, or `undefined` if unpinned/malformed. */
@@ -155,11 +159,12 @@ export function issuePublicSpansForSlice(
   input: Readonly<{ workspaceId: string; rootId: string; sourceVersion: string; contentDigest: string; startByte: number; endByte: number; text: string }>,
   meter?: SourceSemanticResourceLedger
 ): readonly PublicIssuedSpan[] {
+  const exposure = {
+    workspace_id: input.workspaceId, root_id: input.rootId, source_version: input.sourceVersion,
+    content_digest: input.contentDigest, start_byte: input.startByte, end_byte: input.endByte, text: input.text
+  };
   const build = (publicBudget?: Readonly<{ meter: SourceSemanticResourceLedger; byteLength: number }>) => {
-    const catalog = buildHostSpanCatalog({
-      workspace_id: input.workspaceId, root_id: input.rootId, source_version: input.sourceVersion,
-      content_digest: input.contentDigest, start_byte: input.startByte, end_byte: input.endByte, text: input.text
-    }, { pin_span_ids: true }, undefined, publicBudget);
+    const catalog = buildHostSpanCatalog(exposure, { pin_span_ids: true }, undefined, publicBudget);
     return catalog.spans.map((s) => ({
       span_id: s.span_id, rel_start: s.rel_start, rel_end: s.rel_end, abs_start: s.abs_start, abs_end: s.abs_end, kind: s.kind, text: s.text
     }));
@@ -167,12 +172,13 @@ export function issuePublicSpansForSlice(
   if (meter === undefined) return build();
   meter.charge(1 + RecallEnvelopeFraming.workForBytes(input.text.length), 0, "issued span UTF-8 length");
   const byteLength = Buffer.byteLength(input.text, "utf8");
-  const pinUnits = input.workspaceId.length + input.rootId.length + input.sourceVersion.length + input.contentDigest.length;
-  const scratch = 256 + byteLength + input.text.length * 4 + pinUnits * 12;
+  const pinBytes = new RecallEnvelopeFraming(meter).measure(exposureSlicePinInput(exposure));
+  // The scanner and the canonical hash run sequentially and can reuse the same scratch.
+  const scratch = 256 + byteLength + Math.max(input.text.length * 4, pinBytes * 2);
   // The source buffer and the mandatory whole-exposure entry must both fit before encoding.
   meter.reserve(0, scratch + 384 + byteLength * 2, "issued span catalog");
   const availableBytes = meter.bytes;
-  meter.charge(RecallEnvelopeFraming.workForBytes(byteLength * 4 + pinUnits * 6), scratch, "issued span catalog");
+  meter.charge(RecallEnvelopeFraming.workForBytes(byteLength * 4 + pinBytes), scratch, "issued span catalog");
   let spans: readonly PublicIssuedSpan[];
   try { spans = build({ meter, byteLength }); }
   finally { meter.bytes = availableBytes; }
