@@ -62,6 +62,13 @@ function buildRecallPageResponse(input: Parameters<typeof encodeRecallPageRespon
   finally { meter.bytes += intermediateBytes; }
 }
 
+/** Core's fit discards the wire after measuring it. It still validates the same
+ * response, but needs no immutable attestation for downstream projections. */
+export function encodeRecallPageResponseForFit(input: Parameters<typeof encodeRecallPageResponse>[0],
+  meter: SourceSemanticResourceLedger): SoulMemorySearchResponseWire {
+  return buildRecallPageResponse(input, meter);
+}
+
 export type RecallPageSourceMetadata = Readonly<Record<string, Readonly<{
   evidence_refs?: readonly string[];
   staged_warnings?: StagedWarningArray;

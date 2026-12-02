@@ -84,7 +84,7 @@ export function nextContinuation(
   projectionOffset: number | undefined,
   committed: EmittedRevisions,
   useEmittedSet: boolean,
-  nextRevisionOrdinal = 1
+  delivery: Readonly<{ nextRevisionOrdinal?: number; retainedControl?: true }> = {}
 ): Continuation | null {
   if (input.expires_at === undefined) return null;
   const observerOpen = input.observer?.outcome.status === "open"
@@ -93,12 +93,13 @@ export function nextContinuation(
       (region.status === "open" || region.status === "interrupted")
       && classifyResidualInfluence(region, {}, "membership") !== "irrelevant") === true;
   if (remaining <= 0 && !observerOpen && input.resource_work !== "open" && input.support_work_status !== "open") return null;
-  const emittedKeys = Object.keys(committed).sort(compareText);
+  const emittedKeys = Object.keys(committed);
+  const nextRevisionOrdinal = delivery.nextRevisionOrdinal ?? 1;
   const revSuffix = nextRevisionOrdinal > 1 ? `v${nextRevisionOrdinal}` : "";
   const cursor = projectionOffset === undefined
     ? encodeResumeCursor(
       useEmittedSet ? emittedKeys.length : nextOffset,
-      useEmittedSet ? emittedKeys : entries.slice(0, nextOffset).map(entrySortKey),
+      useEmittedSet ? emittedKeys.sort(compareText) : entries.slice(0, nextOffset).map(entrySortKey),
       nextRevisionOrdinal
     )
     : `p${projectionOffset}g${input.grounding_progress?.completed_work ?? 0}`
@@ -110,7 +111,7 @@ export function nextContinuation(
   if (cursor === null) return null;
   return {
     schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-    continuation_id: projectionOffset !== undefined && input.delivered_product_ids === undefined
+    continuation_id: projectionOffset !== undefined && input.delivered_product_ids === undefined && delivery.retainedControl !== true
       ? projectionPrefixIdentity(input, projectionOffset, useEmittedSet) : `page-${nextOffset}`,
     query_id: input.query_id,
     snapshot_id: input.snapshot_id,
@@ -123,7 +124,7 @@ export function nextContinuation(
     ...(input.authorized_scopes === undefined ? {} : { authorized_scopes: input.authorized_scopes }),
     ...(input.view.cap_contracts === undefined ? {} : { cap_contracts: input.view.cap_contracts }),
     ...(input.view.claim_demands === undefined ? {} : { claim_demands: input.view.claim_demands }),
-    ...wireEmittedRevisions(committed, useEmittedSet && nextRevisionOrdinal > 1)
+    ...(delivery.retainedControl ? {} : wireEmittedRevisions(committed, useEmittedSet && nextRevisionOrdinal > 1))
   };
 }
 

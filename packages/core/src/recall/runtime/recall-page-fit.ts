@@ -2,7 +2,7 @@ import { SourceSemanticResourceExhausted, SourceSemanticResourceLedger, indexEnt
   type InformationIndex } from "@do-soul/alaya-protocol";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
-import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex,
+import { encodeIndexResults, encodeRecallPageResponse, encodeRecallPageResponseForFit, frameEncodedIndex,
   type RecallResultEncodingObservation } from "./recall-page-encoding.js";
 import { preparedDeliveryId } from "./index-continuation.js";
 import { RecallEnvelopeFraming, withRecallScratch } from "./recall-envelope-framing.js";
@@ -131,7 +131,7 @@ export type RecallPageAttempt = Readonly<{
  */
 export function fitProjectedRecallPage(input: Readonly<{
   index: InformationIndex; previews: ReadonlyMap<string, string>; metadata: Readonly<Record<string, RecallSourceMetadata>>;
-  request: RecallPageAttempt["request"] & Pick<ConditionalFieldRecallRequest, "encode_page" | "observe_page_fit">;
+  request: RecallPageAttempt["request"] & Pick<ConditionalFieldRecallRequest, "encode_page" | "observe_page_fit" | "task_evidence">;
   request_digest: string; meter: SourceSemanticResourceLedger;
   /** A measured ordinary envelope may be reused while adding optional prerequisites. */
   ordinary_fit?: RecallPageFit;
@@ -174,6 +174,10 @@ function measureProjectedRecallPage(input: Parameters<typeof fitProjectedRecallP
   }
   const framing = new RecallEnvelopeFraming(input.meter);
   const nativeEncoder = input.request.encode_page === undefined;
+  const transientNativeEncoder = nativeEncoder && input.request.task_evidence === undefined
+    && input.receipt_headroom_bytes === undefined;
+  const encodeNative = transientNativeEncoder ? encodeRecallPageResponseForFit : encodeRecallPageResponse;
+  const noRows = transientNativeEncoder && input.index.entries.length === 0;
   let codecRefusal: SourceSemanticResourceExhausted | undefined;
   let headroomExhausted: RecallPageInterruption | undefined;
   // Attribute only a refusal from this fit's owner. A foreign codec ledger or
@@ -188,18 +192,21 @@ function measureProjectedRecallPage(input: Parameters<typeof fitProjectedRecallP
     }
   });
   try {
-    if (nativeEncoder) input.meter.charge(1 + input.index.entries.length, 128 + input.index.entries.length * 128,
-      "recall fitted page lookups");
-    sourceMetadata = pageMetadata(input.metadata, pageEntryKeys(input.index));
+    if (!noRows) {
+      if (nativeEncoder) input.meter.charge(1 + input.index.entries.length, 128 + input.index.entries.length * 128,
+        "recall fitted page lookups");
+      sourceMetadata = pageMetadata(input.metadata, pageEntryKeys(input.index));
+    }
     const firstMsgOpt = input.first_recorded_message_only === true ? { first_recorded_message_only: true } : {};
     let results: ReturnType<typeof encodeIndexResults> = [];
     if (input.ordinary_fit === undefined) {
       if (!nativeEncoder) framing.begin();
       results = encodeIndexResults(input.index, input.previews, budget.max_total_tokens, sourceMetadata,
         nativeEncoder ? undefined : () => framing.entry(), observation => { encoding = observation; },
-        { dependency_byte_limit: 0, meter: nativeEncoder ? input.meter : undefined, ...firstMsgOpt });
+        { dependency_byte_limit: 0, meter: nativeEncoder && !noRows ? input.meter : undefined, ...firstMsgOpt });
     }
-    const index = input.ordinary_fit?.index ?? frameEncodedIndex(input.index, results, nativeEncoder ? input.meter : undefined);
+    const index = input.ordinary_fit?.index ?? (noRows ? input.index
+      : frameEncodedIndex(input.index, results, nativeEncoder ? input.meter : undefined));
     // Availability comes from hydration and fitting, never from source text.
     const previews = input.ordinary_fit?.previews ?? new Map(index.entries.flatMap((entry, offset) => {
       const preview = results[offset]?.content_preview;
@@ -211,7 +218,7 @@ function measureProjectedRecallPage(input: Parameters<typeof fitProjectedRecallP
     const encode = (rows: typeof results, sourceMetadata: typeof metadata) => {
       if (!nativeEncoder) framing.enterCodec();
       codecInvocations++;
-      return input.request.encode_page === undefined ? encodeRecallPageResponse({
+      return input.request.encode_page === undefined ? encodeNative({
       delivery_id: `delivery_${preparedDeliveryId(input.request_digest, index)}`, index, results: rows,
       active_constraints: input.request.governance?.constraints ?? [],
       active_constraints_count: input.request.governance?.total_count ?? null,

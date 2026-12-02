@@ -35,21 +35,20 @@ export function continuationCapabilityMatches(continuation: Continuation): boole
 }
 
 export function sealIssuedContinuation(continuation: Continuation): Continuation {
-  const continuation_id = randomUUID();
-  const capability = `cap_${randomBytes(16).toString("hex")}`;
-  recallExecutionRetention.stageCapability(continuation_id, capability);
-  return {
-    ...continuation,
-    continuation_id,
-    capability
-  };
+  const sealed = newContinuationCapability(continuation);
+  recallExecutionRetention.stageCapability(sealed.continuation_id, sealed.capability);
+  return sealed;
 }
 
 /** The retained execution owns the emitted ledger for these capabilities. Keep stateless
  * projector continuations intact; only retained runtime commits use this form. */
-export function sealRetainedContinuation(continuation: Continuation): Continuation {
+export function sealRetainedContinuation(continuation: Continuation, stage = true): Continuation {
   const { emitted_revisions: _ledger, ...control } = continuation;
-  return sealIssuedContinuation(control);
+  return stage ? sealIssuedContinuation(control) : newContinuationCapability(control);
+}
+
+function newContinuationCapability(continuation: Continuation) {
+  return { ...continuation, continuation_id: randomUUID(), capability: `cap_${randomBytes(16).toString("hex")}` };
 }
 
 export function issuedContinuationTampered(client: Continuation, issued: Continuation): boolean {

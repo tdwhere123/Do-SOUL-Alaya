@@ -8,7 +8,7 @@ import { ORDINARY_NATIVE_FIELD_RESULT_VERSION, SourceSemanticResourceLedger,
   type FieldValue, type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { interpretationCoverageFor } from "../conditional-field/reference/interpret-query.js";
-import { projectFieldDelta, type FieldEngineState } from "../conditional-field/engine/field-engine.js";
+import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { orderedProjectionValues } from "../conditional-field/engine/field-solve.js";
 import { projectAcceptingIndex, type AcceptingProjectionInput } from "../conditional-field/index/project-accepting-index.js";
 import { fieldProgressFingerprint, retainedProjectionPreparationAdvanced } from "../conditional-field/index/facet-visit-accounting.js";
@@ -39,9 +39,9 @@ export function projectFromField(
   retain: ((state: FieldEngineState) => void) | undefined,
   cost: RequestCostLedger,
   restored?: FieldEngineState,
-  progressDelivery?: RecallProgressDelivery
+  progressDelivery?: RecallProgressDelivery,
+  recordRemainingWork?: (work: number) => void
 ): InformationIndex {
-  const delta = projectFieldDelta(state);
   const snapshot = state.binding.kind === "bound"
     ? state.binding.snapshot
     : {
@@ -49,7 +49,7 @@ export function projectFromField(
       snapshot_id: state.snapshot_id,
       query_id: state.query_id,
       seeds: [...state.seeds],
-      values: [...delta.accepted_states],
+      values: [],
       retained_transitions: [...state.transitions],
       facets: [...state.facets]
     };
@@ -82,6 +82,7 @@ export function projectFromField(
         metadata: surface?.metadata ?? {}, request: input, request_digest: requestDigest, meter });
     } finally {
       cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
+      recordRemainingWork?.(meter.work);
     }
     if (fitted.interruption !== undefined) throw framingInterruption(fitted.interruption, fitted.observation);
     if (!fitted.fits || stableCanonicalStringify(fitted.index) !== stableCanonicalStringify(replayed)
@@ -114,8 +115,10 @@ export function projectFromField(
   const payloadContinuation = prior?.entry.target.kind === "source_evidence" && payloadRequest !== undefined
     ? { ...payloadRequest, target: prior.entry.target } : payloadRequest;
   const deliveryBudget = deliveryBudgetOf(input);
-  const payload = new BoundedIndexPayload({ sourceFacts: state.source_facts,
-    previewCache: state.preview_cache, readers: input.readers, workspaceId: input.workspace_id,
+  const payload = new BoundedIndexPayload({
+    ...(payloadContinuation === undefined || input.task_evidence !== undefined
+      ? { sourceFacts: state.source_facts, previewCache: state.preview_cache } : {}),
+    readers: input.readers, workspaceId: input.workspace_id,
     authorizedScopes: input.authorized_scopes,
     asOf: interpretation.interpretation_clock,
     contentByteBudget: deliveryBudget.max_encoded_bytes,
@@ -127,6 +130,7 @@ export function projectFromField(
       ? {}
       : { payloadContinuation }) });
   const context = { state, input, interpretation, snapshot, payload, projectionProgress, queryKey, requestDigest, retain, cost, restored,
+    recordRemainingWork,
     progress_delivery: progressDelivery, preparation_origin: state };
   return input.payload_continuation === undefined
     ? projectMembershipPage(context)
@@ -143,6 +147,8 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
   for (;;) {
     let candidate = projectMembershipCandidate({ ...current,
       input: { ...current.input, budget: { ...current.input.budget, page_budget: width } } });
+    const candidateRemaining = candidate.retained.remaining_exploration + candidate.retained.remaining_reserve + candidate.framing;
+    current.recordRemainingWork?.(candidateRemaining);
     refuseUnfundedPageWork(current, candidate);
     const packing = allowPageDelta
       ? prepareInitialPageDeltaPacking({
@@ -218,6 +224,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) }));
     } finally {
       context.cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
+      context.recordRemainingWork?.(meter.work);
     }
     const preDepFit = fitted;
     const isPassage = current.input.response_view === "passage";
@@ -394,6 +401,7 @@ function commitInterruptedMembership(context: ProjectionContext,
       request: context.input, request_digest: context.requestDigest, meter });
   } finally {
     context.cost.add("index", { budget_work: meter.spentWork, charged_retained_bytes: meter.spentBytes });
+    context.recordRemainingWork?.(meter.work);
   }
   if (fitted.interruption !== undefined) throw framingInterruption(fitted.interruption, fitted.observation);
   if (!fitted.fits) throw pageResourceRefusal({ message: "Recall interruption cannot fit its public envelope",

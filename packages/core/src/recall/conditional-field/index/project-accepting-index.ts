@@ -602,7 +602,7 @@ function encodeAcceptingIndex(
       ...(resourceOpen || retryableOmission ? { resource_work: "open" } : {}),
       delivered_entry_revisions: committedRevisions
     }, remaining, nextOffset, useEmittedSet ? [...members, ...updates] : entries, scanOffset,
-      committedRevisions, useEmittedSet, allocated.next_state.next_revision_ordinal),
+      committedRevisions, useEmittedSet, { nextRevisionOrdinal: allocated.next_state.next_revision_ordinal }),
     representation,
     page_purpose: pagePurposeFor({
       member_count: members.length,

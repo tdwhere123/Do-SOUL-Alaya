@@ -110,10 +110,16 @@ describe("conditional-field actual request cost", () => {
     const lexical = vi.fn(readers.lexical!);
     const tiny = defaultBudget({ work_units: 12, finalization_reserve: 4, min_envelope: 0, page_budget: 1 });
     expect(() => recall({ ...readers, lexical }, tiny)).toThrowError(expect.objectContaining({
+      code: "CONFLICT", details: expect.objectContaining({ resource: "framing_work",
+        execution_receipt: expect.objectContaining({ requested_budget: expect.objectContaining({ work_units: 12 }),
+          actual: expect.objectContaining({ native_visits: 3, request_work_units_spent: 9 }) }) }) }));
+    // Six reserved pin units and seven units of fitted framing leave exactly two
+    // for the seven-unit program at this cap.
+    expect(() => recall({ ...readers, lexical }, { ...tiny, work_units: 15 })).toThrowError(expect.objectContaining({
       code: "CONFLICT", details: expect.objectContaining({ resource: "observation_work", phase: "program_compile",
         required_work: 7, available_work: 2, execution_receipt: expect.objectContaining({
-          requested_budget: expect.objectContaining({ work_units: 12 }), actual: expect.objectContaining({
-            native_visits: 3, phases: expect.objectContaining({ index: expect.objectContaining({ budget_work: 4 }) })
+          requested_budget: expect.objectContaining({ work_units: 15 }), actual: expect.objectContaining({
+            native_visits: 3, phases: expect.objectContaining({ index: expect.objectContaining({ budget_work: 7 }) })
           })
         }) }) }));
     expect(lexical).not.toHaveBeenCalled();
