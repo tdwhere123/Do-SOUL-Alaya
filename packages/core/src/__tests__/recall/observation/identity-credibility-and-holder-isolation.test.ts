@@ -220,8 +220,10 @@ describe("identity admission, binding limits, hypothesis synthesis, per-occurren
     expect(reduction.evidence_synthesis.identity_quotient?.observed_count_range).toEqual([2, 3]);
     expect(reduction.evidence_synthesis.identity_quotient!.witnessed.length).toBeLessThanOrEqual(2);
     expect(reduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([]);
+    // A and C are distinct. If B coalesces with either, the 120 EUR and
+    // 80 EUR operands can still coexist. With all three distinct, 320 EUR is attainable.
     expect(reduction.evidence_synthesis.extensive_sums[0]).toMatchObject({
-      unit: "EUR", total: null, lower_bound: 120, upper_bound: 320, certified_complete: false
+      unit: "EUR", total: null, lower_bound: 120 + 80, upper_bound: 120 + 120 + 80, certified_complete: false
     });
     expect(reduction.evidence_synthesis.numeric_component_sum).toBeNull();
   });

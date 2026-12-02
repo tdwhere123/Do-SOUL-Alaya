@@ -1,5 +1,6 @@
-import type {
-  GroundedDifferenceEdge, GroundedEqualityEdge, GroundedObservation, PremiseGuardExpr, QualificationTruth
+import {
+  SourceSemanticResourceLedger,
+  type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation, type PremiseGuardExpr, type QualificationTruth
 } from "@do-soul/alaya-protocol";
 
 const EXACT_GUARD_VARIABLE_LIMIT = 6;
@@ -22,13 +23,15 @@ export type GuardWorldModel =
       constraints?: readonly PremiseGuardExpr[];
     }>;
 
-function collectGuardVariables(exprs: readonly PremiseGuardExpr[]): readonly string[] {
+function collectGuardVariables(exprs: readonly PremiseGuardExpr[], meter?: SourceSemanticResourceLedger): readonly string[] {
   const vars = new Set<string>();
   const visit = (expr: PremiseGuardExpr): void => {
+    meter?.charge(1, 0, "guard variable traversal");
     switch (expr.op) {
       case "const":
         return;
       case "var":
+        if (!vars.has(expr.var_id)) meter?.charge(0, 24, "guard variable index");
         vars.add(expr.var_id);
         return;
       case "not":
@@ -81,23 +84,25 @@ export function addRelationRetractionGuards(
 }
 
 /** Evaluates a PremiseGuardExpr under a total Boolean assignment. */
-export function evalGuard(expr: PremiseGuardExpr, assignment: ReadonlyMap<string, boolean>): boolean {
+export function evalGuard(expr: PremiseGuardExpr, assignment: ReadonlyMap<string, boolean>, meter?: SourceSemanticResourceLedger): boolean {
+  meter?.charge(1, 0, "guard evaluation");
   switch (expr.op) {
     case "const":
       return expr.value;
     case "var":
       return assignment.get(expr.var_id) ?? false;
     case "not":
-      return !evalGuard(expr.arg, assignment);
+      return !evalGuard(expr.arg, assignment, meter);
     case "and":
-      return expr.args.every((arg) => evalGuard(arg, assignment));
+      return expr.args.every((arg) => evalGuard(arg, assignment, meter));
     case "or":
-      return expr.args.some((arg) => evalGuard(arg, assignment));
+      return expr.args.some((arg) => evalGuard(arg, assignment, meter));
   }
 }
 
 /** Evaluates a PremiseGuardExpr in 3-valued Kleene logic under partial forced literals. */
-export function evalGuard3(expr: PremiseGuardExpr, forcedLiterals: ReadonlyMap<string, boolean>): ThreeValuedTruth {
+export function evalGuard3(expr: PremiseGuardExpr, forcedLiterals: ReadonlyMap<string, boolean>, meter?: SourceSemanticResourceLedger): ThreeValuedTruth {
+  meter?.charge(1, 0, "guard evaluation");
   switch (expr.op) {
     case "const":
       return expr.value ? "true" : "false";
@@ -106,13 +111,13 @@ export function evalGuard3(expr: PremiseGuardExpr, forcedLiterals: ReadonlyMap<s
       return bound === undefined ? "unknown" : bound ? "true" : "false";
     }
     case "not": {
-      const inner = evalGuard3(expr.arg, forcedLiterals);
+      const inner = evalGuard3(expr.arg, forcedLiterals, meter);
       return inner === "unknown" ? "unknown" : inner === "true" ? "false" : "true";
     }
     case "and": {
       let hasUnknown = false;
       for (const arg of expr.args) {
-        const val = evalGuard3(arg, forcedLiterals);
+        const val = evalGuard3(arg, forcedLiterals, meter);
         if (val === "false") return "false";
         if (val === "unknown") hasUnknown = true;
       }
@@ -121,7 +126,7 @@ export function evalGuard3(expr: PremiseGuardExpr, forcedLiterals: ReadonlyMap<s
     case "or": {
       let hasUnknown = false;
       for (const arg of expr.args) {
-        const val = evalGuard3(arg, forcedLiterals);
+        const val = evalGuard3(arg, forcedLiterals, meter);
         if (val === "true") return "true";
         if (val === "unknown") hasUnknown = true;
       }
@@ -179,15 +184,18 @@ export function prepareGuardWorldModel(
 /** Checks whether a joint tuple of guard expressions is simultaneously satisfiable under the guard model. */
 export function areGuardsJointlySatisfiable(
   guards: readonly PremiseGuardExpr[],
-  model?: GuardWorldModel
+  model?: GuardWorldModel,
+  meter = new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 })
 ): boolean {
+  meter.charge(1, 0, "guard satisfiability");
   if (model?.mode === "exact_under_guard_model") {
-    const modelVars = new Set(model.variables);
-    const guardVars = collectGuardVariables(guards);
-    if (guardVars.every((v) => modelVars.has(v))) {
-      return model.worlds.some((world) => guards.every((g) => evalGuard(g, world)));
+    const guardVars = collectGuardVariables(guards, meter);
+    if (guardVars.every((v) => model.variables.includes(v))) {
+      return model.worlds.some((world) => guards.every((g) => evalGuard(g, world, meter)));
     }
   }
+  if (guards.length === 0 && model?.mode === "sound_interval_only" && model.constraintSatisfiability === "proven_satisfiable") return true;
+  meter.charge(1, 64 + 8 * ((model?.constraints?.length ?? 0) + guards.length), "guard satisfiability formulas");
   if (model?.mode === "sound_interval_only" && model.constraintSatisfiability === "proven_unsatisfiable") {
     return false;
   }
@@ -196,17 +204,17 @@ export function areGuardsJointlySatisfiable(
   const baseAssignment = new Map<string, boolean>(
     model?.mode === "sound_interval_only" ? model.forcedLiterals : []
   );
-  if (!propagateFormulaUnits(allFormulas, baseAssignment)) return false;
+  if (!propagateFormulaUnits(allFormulas, baseAssignment, meter)) return false;
 
   const activeFormulas: PremiseGuardExpr[] = [];
   const formulaVars: string[][] = [];
   for (const expr of allFormulas) {
-    const tri = evalGuard3(expr, baseAssignment);
+    const tri = evalGuard3(expr, baseAssignment, meter);
     if (tri === "false") return false;
     if (tri === "true") continue;
-    const freeVars = collectGuardVariables([expr]).filter((v) => !baseAssignment.has(v));
+    const freeVars = collectGuardVariables([expr], meter).filter((v) => !baseAssignment.has(v));
     if (freeVars.length === 0) {
-      if (!evalGuard(expr, baseAssignment)) return false;
+      if (!evalGuard(expr, baseAssignment, meter)) return false;
       continue;
     }
     activeFormulas.push(expr);
@@ -218,6 +226,7 @@ export function areGuardsJointlySatisfiable(
   const varToFormulas = new Map<string, number[]>();
   formulaVars.forEach((vars, idx) => {
     for (const v of vars) {
+      meter.charge(1, 16, "guard component index");
       const list = varToFormulas.get(v) ?? [];
       list.push(idx);
       varToFormulas.set(v, list);
@@ -235,10 +244,12 @@ export function areGuardsJointlySatisfiable(
       const fIdx = queue.pop()!;
       compFormulaIndices.push(fIdx);
       for (const v of formulaVars[fIdx]!) {
+        meter.charge(1, 0, "guard component traversal");
         if (visitedVar.has(v)) continue;
         visitedVar.add(v);
         compVars.push(v);
         for (const neighborIdx of varToFormulas.get(v) ?? []) {
+          meter.charge(1, 0, "guard component traversal");
           if (!visitedFormula.has(neighborIdx)) {
             visitedFormula.add(neighborIdx);
             queue.push(neighborIdx);
@@ -248,17 +259,17 @@ export function areGuardsJointlySatisfiable(
     }
     compVars.sort((a, b) => (varToFormulas.get(b)!.length - varToFormulas.get(a)!.length) || a.localeCompare(b));
     const compFormulas = compFormulaIndices.map((idx) => activeFormulas[idx]!);
-    if (!solveGuardComponent(compFormulas, compVars, baseAssignment)) return false;
+    if (!solveGuardComponent(compFormulas, compVars, baseAssignment, meter)) return false;
   }
   return true;
 }
 
-function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map<string, boolean>): boolean {
+function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map<string, boolean>, meter: SourceSemanticResourceLedger): boolean {
   let changed = true;
   while (changed) {
     changed = false;
     for (const expr of formulas) {
-      const val = evalGuard3(expr, state);
+      const val = evalGuard3(expr, state, meter);
       if (val === "false") return false;
       if (val === "true") continue;
       if (expr.op === "var" && !state.has(expr.var_id)) {
@@ -269,6 +280,7 @@ function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map
         changed = true;
       } else if (expr.op === "and") {
         for (const child of expr.args) {
+          meter.charge(1, 0, "guard propagation");
           if (child.op === "var" && !state.has(child.var_id)) {
             state.set(child.var_id, true);
             changed = true;
@@ -278,7 +290,7 @@ function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map
           }
         }
       } else if (expr.op === "or") {
-        const unknownArgs = expr.args.filter((child) => evalGuard3(child, state) === "unknown");
+        const unknownArgs = expr.args.filter((child) => evalGuard3(child, state, meter) === "unknown");
         if (unknownArgs.length === 1) {
           const unit = unknownArgs[0]!;
           if (unit.op === "var" && !state.has(unit.var_id)) {
@@ -295,7 +307,9 @@ function propagateFormulaUnits(formulas: readonly PremiseGuardExpr[], state: Map
   return true;
 }
 
-function collectPolarities(expr: PremiseGuardExpr, polarity: boolean, state: ReadonlyMap<string, boolean>, pos: Set<string>, neg: Set<string>): void {
+function collectPolarities(expr: PremiseGuardExpr, polarity: boolean, state: ReadonlyMap<string, boolean>,
+  pos: Set<string>, neg: Set<string>, meter: SourceSemanticResourceLedger): void {
+  meter.charge(1, 0, "guard polarity");
   switch (expr.op) {
     case "const":
       return;
@@ -305,32 +319,28 @@ function collectPolarities(expr: PremiseGuardExpr, polarity: boolean, state: Rea
       else neg.add(expr.var_id);
       return;
     case "not":
-      collectPolarities(expr.arg, !polarity, state, pos, neg);
+      collectPolarities(expr.arg, !polarity, state, pos, neg, meter);
       return;
     case "and":
     case "or":
-      for (const child of expr.args) collectPolarities(child, polarity, state, pos, neg);
+      for (const child of expr.args) collectPolarities(child, polarity, state, pos, neg, meter);
   }
 }
 
 function solveGuardComponent(
   formulas: readonly PremiseGuardExpr[],
   orderedVars: readonly string[],
-  baseState: ReadonlyMap<string, boolean>
+  baseState: ReadonlyMap<string, boolean>,
+  meter: SourceSemanticResourceLedger
 ): boolean {
-  let remainingNodes = 65_536;
   const search = (current: Map<string, boolean>): boolean => {
-    if (remainingNodes <= 0) {
-      // Conservative soundness for unproven guarded candidate retention: never falsify satisfiability when search cap hits.
-      return true;
-    }
-    remainingNodes -= 1;
-    if (!propagateFormulaUnits(formulas, current)) return false;
-    const unresolved = formulas.filter((expr) => evalGuard3(expr, current) !== "true");
+    meter.charge(1 + orderedVars.length, 64 + 32 * (orderedVars.length + baseState.size), "guard satisfiability search");
+    if (!propagateFormulaUnits(formulas, current, meter)) return false;
+    const unresolved = formulas.filter((expr) => evalGuard3(expr, current, meter) !== "true");
     if (unresolved.length === 0) return true;
 
     const pos = new Set<string>(), neg = new Set<string>();
-    for (const expr of unresolved) collectPolarities(expr, true, current, pos, neg);
+    for (const expr of unresolved) collectPolarities(expr, true, current, pos, neg, meter);
     let assignedPure = false;
     for (const v of orderedVars) {
       if (current.has(v)) continue;
@@ -343,7 +353,7 @@ function solveGuardComponent(
     const nextVar = orderedVars.find((v) => !current.has(v) && (pos.has(v) || neg.has(v)))
       ?? orderedVars.find((v) => !current.has(v));
     if (nextVar === undefined) {
-      return unresolved.every((expr) => evalGuard(expr, current));
+      return unresolved.every((expr) => evalGuard(expr, current, meter));
     }
     const branchTrue = new Map(current);
     branchTrue.set(nextVar, true);

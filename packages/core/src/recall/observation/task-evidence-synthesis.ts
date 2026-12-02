@@ -31,6 +31,7 @@ type SynthesisEvidence = Readonly<{
   diffEdges: readonly GroundedDifferenceEdge[];
   exposures: readonly SourceExposureDescriptor[];
   guardModel: GuardWorldModel;
+  feasibleGuardModel: GuardWorldModel;
   semanticStatus: SemanticStatus;
   scopeStatus: TaskEvidenceReduction["scope_status"];
   observedCountBounds?: Readonly<{ min: number; max: number }>;
@@ -125,17 +126,20 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const latest = state.resolutions.length > 0 ? state.primary : latestFallback;
   const extensiveSums = groupExtensiveSums(
     components,
-    diffEdges,
-    scopeStatus === "exhausted_under_contract" && candidates.length === 0,
-    mayEqEdges,
-    observations.map((o) => o.observation_id),
-    eqEdges,
-    input.meter
+    {
+      scopeComplete: scopeStatus === "exhausted_under_contract" && candidates.length === 0,
+      mustEqual: eqEdges,
+      mayEqual: horizon.inHorizonEqEdges.filter((edge) => !established(edge)),
+      mustDiffer: diffEdges,
+      mayDiffer: horizon.inHorizonDiffEdges.filter((edge) => !established(edge)),
+      guardModel: input.feasibleGuardModel,
+      ...(input.meter === undefined ? {} : { meter: input.meter })
+    }
   );
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter);
+  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter, input.feasibleGuardModel);
   const identityEntries = contract.identity_sort === undefined
     ? []
     : observations.map((observation) => ({
