@@ -17,6 +17,7 @@ import {
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
+import { passageEnrichmentRowCharge } from "../runtime/passage-match-budget.js";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
@@ -145,7 +146,8 @@ function verifyCompanionWireForPassage(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire,
   workspaceId: string, meter: SourceSemanticResourceLedger,
-  companionProjectionOptions?: ProjectPassageRecallOptions
+  companionProjectionOptions: ProjectPassageRecallOptions | undefined,
+  maxRowBytes: number
 ): Readonly<{ ok: boolean; withinBudget: boolean }> {
   meter.charge(1 + companionWire.results.length, 64, "receipt companion row decode");
   const companion = extractOrdinaryWire(companionWire, workspaceId, meter, undefined, true);
@@ -178,7 +180,7 @@ function verifyCompanionWireForPassage(
       const expectedBytes = framing.measure(expected) - projectionBytes - passageBytes;
       return framing.withMaterialization(expectedBytes + passageBytes, "receipt companion canonical comparison",
         () => equalCanonicalPassages(expected, passage), 2 * (suppliedMaxString + framing.maxStringBytes) + 256);
-    });
+    }, projectionBytes * 2);
     if (!matches) {
       return { ok: false, withinBudget: false };
     }
@@ -186,7 +188,42 @@ function verifyCompanionWireForPassage(
     if (error instanceof SourceSemanticResourceExhausted) throw error;
     return { ok: false, withinBudget: false };
   }
-  return { ok: true, withinBudget: companion.within_budget_rows === true };
+  const withinBudget = companion.within_budget_rows === true && fitsPassageEnrichmentRows(
+    passage, companionWire, projectionData, projectionBytes, passageBytes, maxRowBytes, framing
+  );
+  return { ok: true, withinBudget };
+}
+
+function fitsPassageEnrichmentRows(
+  passage: SoulRecallPassageResponse, wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions,
+  projectionBytes: number, passageBytes: number, maxRowBytes: number, framing: RecallEnvelopeFraming
+): boolean {
+  const enrichment = options.enrichmentByEntryKey;
+  if (enrichment === undefined) return true;
+  const entries = wire.index?.entries ?? [];
+  let hasExtras = false;
+  for (const [index, entry] of entries.entries()) {
+    const extras = enrichment[indexEntryCacheKey(entry)]?.extra_fragments;
+    if (extras === undefined || extras.length === 0) continue;
+    hasExtras = true;
+    const item = passage.items[index];
+    if (item?.kind !== "source_passage" || extras.some((extra) => !item.fragments.some((fragment) =>
+      fragment.start_byte === extra.start_byte && fragment.end_byte === extra.end_byte && fragment.text === extra.text))) return false;
+  }
+  if (!hasExtras) return true;
+  const rowBytes = wire.results.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
+  const projectSize = (opts: ProjectPassageRecallOptions): number => framing.withMaterialization(projectionBytes,
+    "receipt passage enrichment projection", () => {
+      const before = framing.measuredBytes;
+      return framing.measure(projectPassageRecallResponse(wire, opts)) - before;
+    });
+  const carriesSpans = passage.items.some((item) => item.kind === "source_passage"
+    && item.fragments.some((fragment) => fragment.issued_spans !== undefined));
+  return passageEnrichmentRowCharge({
+    enrichment,
+    jsonBytes: carriesSpans ? projectSize(options) : passageBytes,
+    projectBaselineJsonBytes: (addressOnly) => projectSize({ ...options, enrichmentByEntryKey: addressOnly })
+  }) <= Math.max(0, maxRowBytes - rowBytes);
 }
 
 function equalCanonicalPassages(left: SoulRecallPassageResponse, right: SoulRecallPassageResponse): boolean {
@@ -204,11 +241,12 @@ export function extractPassageWire(
   companionWire: SoulMemorySearchResponseWire | undefined,
   workspaceId: string, meter: SourceSemanticResourceLedger,
   companionProjectionOptions: ProjectPassageRecallOptions | undefined,
-  taskObservations: readonly GroundedObservation[]
+  taskObservations: readonly GroundedObservation[],
+  maxRowBytes: number
 ): ExtractedWireDelivery {
   const compCheck = companionWire === undefined
     ? undefined
-    : verifyCompanionWireForPassage(passage, companionWire, workspaceId, meter, companionProjectionOptions);
+    : verifyCompanionWireForPassage(passage, companionWire, workspaceId, meter, companionProjectionOptions, maxRowBytes);
   if (compCheck !== undefined && !compCheck.ok) {
     return {
       encoder_id: "passage_v1", delivery_id: passage.delivery_id, delivered_slot_count: passage.items.length,

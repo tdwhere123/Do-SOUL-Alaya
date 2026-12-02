@@ -12,7 +12,8 @@ afterAll(() => isolation.restore());
 
 import {
   SoulOpenPointerPassageResponseSchema,
-  SoulRecallPassageResponseSchema
+  SoulRecallPassageResponseSchema,
+  SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import {
   EventPublisher,
@@ -27,6 +28,31 @@ import { callToolJson, withMcpClient } from "./public-issued-spans-mcp.test-supp
 import { CLOCK, WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
 
 describe("MCP public issued_spans and server-side proposal binding over stdio", () => {
+  it("charges the base and issued-span final verification to the same request", async () => {
+    await withIndexedSources([{ id: "src-pooled", text: "Annual inventory totals. Quarterly inventory costs.", vector: [1, 0, 0] }], async (fixture) => {
+      await withMcpClient(fixture, async (client) => {
+        const charges = vi.spyOn(SourceSemanticResourceLedger.prototype, "charge");
+        const result = await callToolJson(client, "soul.recall", {
+          ...capableRecallConsumerDeclaration(), query: "Annual inventory totals", scope_class: "project",
+          response_view: "passage", max_results: 2, include_issued_spans: true,
+          task_evidence: { mode: "select", contract: { objective: { kind: "exact_count" } } }
+        });
+        const page = SoulRecallPassageResponseSchema.parse(result);
+        const verification = charges.mock.calls.flatMap(([work, , phase], i) =>
+          phase === "recall receipt verification" ? [{ work, meter: charges.mock.contexts[i] }] : []);
+        const hostAttempts = verification.slice(-2);
+        expect(hostAttempts).toHaveLength(2);
+        expect(hostAttempts[0]?.meter).toBe(hostAttempts[1]?.meter);
+        expect(hostAttempts.every(({ work }) => work > 0)).toBe(true);
+        expect(page.items.some((item) => item.kind === "source_passage" &&
+          item.fragments.some((fragment) => (fragment.issued_spans?.length ?? 0) > 0))).toBe(true);
+        expect(page.task_delivery_receipt?.resource_vector.work_units_spent).toBeGreaterThan(
+          hostAttempts.reduce((sum, { work }) => sum + work, 0));
+        expect(page.task_delivery_receipt?.resource_vector.wire_bytes).toBe(Buffer.byteLength(JSON.stringify(page)));
+      });
+    });
+  });
+
   it("omits issued_spans by default, emits them on request in recall + open_pointer, and binds pure JSON proposals server-side", async () => {
     const turn0Text = "Project Alpha compute spend is 120 EUR in quarterly ledger.";
     const turn1Text = "Project Beta compute spend is 80 EUR in quarterly ledger.";

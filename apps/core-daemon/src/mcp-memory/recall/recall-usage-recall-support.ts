@@ -181,6 +181,14 @@ function filterPassageEnrichment(
   return Object.keys(filtered).length === 0 ? undefined : filtered;
 }
 
+function issuedSpansFit(view: "page" | "passage", fits: boolean, receipt?: TaskDeliveryReceipt): void {
+  if (fits) return;
+  if (receipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
+    throw new AlayaError("CONFLICT", "Recall exhausted its resource allowance while verifying requested issued_spans");
+  }
+  throw new AlayaError("VALIDATION", `Requested issued_spans exceed max_encoded_bytes for the selected recall ${view}; omit include_issued_spans or reduce max_results`);
+}
+
 export function prepareFinalPassageResponse(input: Readonly<{
   readonly deliveryId: string;
   readonly encodedResults: readonly RecallSearchResult[];
@@ -243,7 +251,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
       if (receipt !== undefined && !receipt.within_wire_budget) return undefined;
       if (receipt === undefined && (Buffer.byteLength(JSON.stringify(passage), "utf8") > maxEncodedBytes
         || Buffer.byteLength(renderPassageRecallText(passage), "utf8") > maxEncodedBytes)) return undefined;
-      if (enrichment !== undefined) {
+      if (receipt === undefined && enrichment !== undefined) {
         const enrichRowCharge = passageEnrichmentRowCharge({
           enrichment,
           jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
@@ -294,9 +302,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
       const spansFit = receiptWithSpans?.within_wire_budget ?? (
         Buffer.byteLength(JSON.stringify(passageWithSpans), "utf8") <= maxEncodedBytes
         && Buffer.byteLength(renderPassageRecallText(passageWithSpans), "utf8") <= maxEncodedBytes);
-      if (!spansFit) {
-        throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall passage; omit include_issued_spans or reduce max_results");
-      }
+      issuedSpansFit("passage", spansFit, receiptWithSpans);
       return {
         wire: measured.wire,
         passage: passageWithSpans,
@@ -332,17 +338,13 @@ export function prepareFinalStandardResponse(input: Readonly<{
       const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
       const receiptWithSpans = buildReceipt(wireWithSpans, wireWithSpans);
       const envelopeWithSpans = { ...wireWithSpans, task_delivery_receipt: receiptWithSpans };
-      if (!receiptWithSpans.within_wire_budget) {
-        throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall page; omit include_issued_spans or reduce max_results");
-      }
+      issuedSpansFit("page", receiptWithSpans.within_wire_budget, receiptWithSpans);
       return { wire: wireWithSpans, envelope: envelopeWithSpans };
     }
     if (Buffer.byteLength(JSON.stringify(basePayload), "utf8") > maxEncodedBytes) continue;
     if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: basePayload };
     const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
-    if (Buffer.byteLength(JSON.stringify(wireWithSpans), "utf8") > maxEncodedBytes) {
-      throw new AlayaError("VALIDATION", "Requested issued_spans exceed max_encoded_bytes for the selected recall page; omit include_issued_spans or reduce max_results");
-    }
+    issuedSpansFit("page", Buffer.byteLength(JSON.stringify(wireWithSpans), "utf8") <= maxEncodedBytes);
     return { wire: wireWithSpans, envelope: wireWithSpans };
   }
   throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
