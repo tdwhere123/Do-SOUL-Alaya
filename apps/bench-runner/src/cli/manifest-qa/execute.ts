@@ -337,7 +337,10 @@ export function mergeMemberIndex(
   const entries: QaMemberIndexLine[] = [];
   for (const recall of recalls) {
     for (const entry of publicRecallReaderExtras(recall).memberIndex ?? []) {
-      if (!seen.has(entry.line)) { seen.add(entry.line); entries.push(entry); }
+      const key = entry.deliveryId !== undefined && entry.label !== undefined
+        ? JSON.stringify(["slot", entry.deliveryId, entry.label])
+        : JSON.stringify(["details", entry.deliveryId ?? null, entry.label ?? null, entry.date ?? null, entry.line]);
+      if (!seen.has(key)) { seen.add(key); entries.push(entry); }
     }
   }
   if (!mapInvoked && entries.length <= 24) return entries;

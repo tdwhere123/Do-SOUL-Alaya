@@ -100,23 +100,6 @@ export function compactTextWithSegments(cand: QaDeliveredCandidate, headChars: n
   return { ...cand, content: `${cand.content.slice(0, headEnd)}${sep}${cand.content.slice(tailStart)}`, ...(sourceSegments === undefined ? {} : { sourceSegments }) };
 }
 
-export function buildCandidateSourceSegments(
-  content: string, frags: readonly { readonly startByte: number; readonly endByte: number; readonly text: string }[],
-  pin: Omit<PhysicalByteInterval, "start_byte" | "end_byte">
-): QaVerbatimSourceSegment[] | undefined {
-  if (frags.length === 0) return undefined;
-  const out: QaVerbatimSourceSegment[] = [];
-  let cursor = 0;
-  for (const frag of frags) {
-    if (frag.endByte <= frag.startByte || Buffer.byteLength(frag.text, "utf8") !== frag.endByte - frag.startByte) continue;
-    const idx = content.indexOf(frag.text, cursor);
-    if (idx < 0) continue;
-    out.push({ ...pin, char_start: idx, char_end: idx + frag.text.length, start_byte: frag.startByte, end_byte: frag.endByte });
-    cursor = idx + frag.text.length;
-  }
-  return out.length > 0 ? out : undefined;
-}
-
 export function areSourceSegmentsPhysicallySubsumed(
   shorter: QaDeliveredCandidate,
   longer: QaDeliveredCandidate,
@@ -233,7 +216,7 @@ export function collectVisibleIntervalsFromExposures(
   return intervals;
 }
 
-export function parseGuardWitnessSpans(rawGuards: unknown): PhysicalByteInterval[] {
+function parseGuardWitnessSpans(rawGuards: unknown): PhysicalByteInterval[] {
   const spans: PhysicalByteInterval[] = [];
   for (const rawGuard of Array.isArray(rawGuards) ? rawGuards : []) {
     const prov = asRecord(asRecord(rawGuard)?.provenance);
@@ -286,6 +269,28 @@ function buildProofBundleFromReceipt(receipt: Record<string, unknown>): QaCalcul
 
 export const getCalculationProofBundle = (calc: QaPublicCalculationDisclosure | undefined): QaCalculationProofBundle | undefined =>
   calc === undefined ? undefined : CALC_PROOF_BUNDLES.get(calc);
+export function readReaderTaskReceipt(response: unknown): Record<string, unknown> | undefined {
+  const record = asRecord(response);
+  return asRecord(record?.task_delivery_receipt) ?? asRecord(asRecord(record?.execution_receipt)?.task_delivery_receipt);
+}
+export function readCalculationProofBundle(raw: unknown): QaCalculationProofBundle | undefined {
+  const receipt = asRecord(raw);
+  return receipt === undefined ? undefined : buildProofBundleFromReceipt(receipt);
+}
+const scopeInventoryInterval = (pin: ScopeInventoryPin): PhysicalByteInterval => ({
+  workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version, content_digest: pin.content_digest,
+  start_byte: 0, end_byte: pin.byte_length
+});
+export const operandProofPins = (bundle: QaCalculationProofBundle): PhysicalByteInterval[] =>
+  bundle.recoverableObservationIds.flatMap((id) => bundle.operandPins.get(id) ?? []);
+export function calculationProofPins(bundle: QaCalculationProofBundle): PhysicalByteInterval[] {
+  return [
+    ...operandProofPins(bundle),
+    ...bundle.recoverableEdgeIds.flatMap((id) => (bundle.edgePins.get(id) ?? []).flatMap((entry) => entry.spans)),
+    ...bundle.guardSourceSpans,
+    ...(bundle.scopeStatus === "exhausted_under_contract" ? bundle.scopeInventoryPins.filter((pin) => pin.byte_length > 0).map(scopeInventoryInterval) : [])
+  ];
+}
 const hasLegacyMissingPins = (b: QaCalculationProofBundle): boolean =>
   (b.recoverableObservationIds.length > 0 && !b.hasOperandPins) || (b.recoverableEdgeIds.length > 0 && !b.hasEdgePins);
 
@@ -343,27 +348,32 @@ export function attachReceiptProofBundle(calc: QaPublicCalculationDisclosure | u
 }
 
 function sanitizeOpenCalculation(base: QaPublicCalculationDisclosure, synRest: Record<string, unknown>): QaPublicCalculationDisclosure {
+  // Core's open-scope positive threshold proof only depends on its checked operands.
+  const openPositive = base.scope_status === "open" && base.semantic_status === "certified_complete" &&
+    base.task_answer_bounds?.singleton_answer === "true" && base.task_answer_bounds.max === "unbounded";
+  const { has_informative_bound, ...disclosure } = base;
   const sanitizeStates = (arr: unknown[]) => arr.map((item) => { const r = asRecord(item); return r?.status === "certified" ? { ...r, status: "unique_observed" } : item; });
   const sanitizeSums = (arr: unknown[]) => arr.map((item) => {
     const s = asRecord(item);
     return s !== undefined && (s.certified_complete === true || (s.total !== undefined && s.total !== null)) ? { ...s, total: null, certified_complete: false } : item;
   });
   const nextSyn = {
-    ...synRest, ...(synRest.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
+    ...synRest, ...(!openPositive && synRest.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
     ...(Array.isArray(synRest.intensive_state_resolutions) ? { intensive_state_resolutions: sanitizeStates(synRest.intensive_state_resolutions) } : {}),
     ...(Array.isArray(synRest.extensive_sums) ? { extensive_sums: sanitizeSums(synRest.extensive_sums) } : {})
   };
   return {
-    ...base, scope_status: "open", ...(base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
-    ...(base.task_answer_bounds === undefined ? {} : { task_answer_bounds: { min: base.task_answer_bounds.min, max: "unbounded" as const } }),
+    ...disclosure, scope_status: "open",
+    ...(!openPositive && base.semantic_status === "certified_complete" ? { semantic_status: "partial_with_bounds" } : {}),
+    ...(base.task_answer_bounds === undefined || openPositive ? {} : { task_answer_bounds: { min: base.task_answer_bounds.min, max: "unbounded" as const } }),
+    ...(has_informative_bound !== undefined && base.scope_status === "open" && (openPositive || base.task_answer_bounds?.max === "unbounded") ? { has_informative_bound } : {}),
     ...(base.evidence_synthesis === undefined && Object.keys(nextSyn).length === 0 ? {} : { evidence_synthesis: nextSyn })
   };
 }
 
 /** Exposes Core's verified calculation under closed scope, or payload-relative grounded synthesis under open scope. */
 export function selectReaderCalculationDisclosure(recallResult: unknown): QaPublicCalculationDisclosure | undefined {
-  const record = asRecord(recallResult);
-  const receipt = asRecord(record?.task_delivery_receipt ?? asRecord(record?.execution_receipt)?.task_delivery_receipt);
+  const receipt = readReaderTaskReceipt(recallResult);
   const base = attachReceiptProofBundle(readPublicCalculationDisclosure(receipt), receipt);
   if (base === undefined) return undefined;
   const bundle = CALC_PROOF_BUNDLES.get(base);
@@ -406,9 +416,7 @@ function filterRelationalJoin(
   const partOk = partial.every((p) => compOk(asRecord(p)?.component_id));
   const coveredAlts = alts.filter((a) => {
     const ar = asRecord(a);
-    const eps = Array.isArray(ar?.endpoints) && ar.endpoints.length > 0 && ar.endpoints.every((ep) => typeof asRecord(ep)?.observation_id === "string" && obsCovered(asRecord(ep)!.observation_id as string));
-    const gs = Array.isArray(ar?.guards) ? ar.guards.every((gd) => typeof asRecord(gd)?.observation_id === "string" && obsCovered(asRecord(gd)!.observation_id as string)) : true;
-    return eps && gs;
+    return conditionalAlternativeCovered(ar, obsCovered);
   });
   const hasWitnessed = sat.some((g) => Array.isArray(asRecord(g)?.component_ids) && (asRecord(g)!.component_ids as unknown[]).length > 0) || partial.length > 0;
   const needsWitnessed = (Array.isArray(rj.joined_bindings) && rj.joined_bindings.length > 0) || rj.goal_pair_day_delta != null || rj.goal_pair_day_range != null;
@@ -419,9 +427,19 @@ function filterRelationalJoin(
   return needsWitnessed || partial.length > 0 ? rjRest : undefined;
 }
 
+function conditionalAlternativeCovered(alternative: Record<string, unknown> | undefined, obsCovered: (id: string) => boolean): boolean {
+  const endpoints = alternative?.endpoints;
+  if (!Array.isArray(endpoints) || endpoints.length === 0) return false;
+  return [endpoints, alternative?.guards, alternative?.premises].every((rows) => rows === undefined || (
+    Array.isArray(rows) && rows.every((row) => {
+      const id = asRecord(row)?.observation_id;
+      return typeof id === "string" && obsCovered(id);
+    })
+  ));
+}
+
 export function verifyAndFilterCalculationForVisibleBytes(
-  calculation: QaPublicCalculationDisclosure, bundle: QaCalculationProofBundle, visibleIntervals: readonly PhysicalByteInterval[],
-  nonEmpty: readonly QaDeliveredCandidate[], exposures: readonly { readonly includedContentChars: number }[]
+  calculation: QaPublicCalculationDisclosure, bundle: QaCalculationProofBundle, visibleIntervals: readonly PhysicalByteInterval[]
 ): QaPublicCalculationDisclosure | undefined {
   if (hasLegacyMissingPins(bundle)) return undefined;
   const ws = bundle.workspaceId ?? "", merged = mergeVersionedPhysicalIntervals(visibleIntervals, ws);
@@ -429,24 +447,17 @@ export function verifyAndFilterCalculationForVisibleBytes(
   const obsCovered = (id: string): boolean => { const sp = bundle.operandPins.get(id); return sp !== undefined && sp.length > 0 && sp.every(spanOk); };
   const edgeCovered = (id: string): boolean => { const entries = bundle.edgePins.get(id); return entries !== undefined && entries.length > 0 && entries.every((e) => e.spans.every(spanOk)); };
   const allGuardsOk = bundle.guardSourceSpans.every(spanOk), allEdgesOk = bundle.recoverableEdgeIds.every(edgeCovered), allObsOk = bundle.recoverableObservationIds.every(obsCovered);
-  const allGlobalOk = allGuardsOk && allEdgesOk && allObsOk;
-
-  const isRootIntact = (rootId: string): boolean => nonEmpty.some((cand, idx) =>
-    (exposures[idx]?.includedContentChars ?? 0) >= cand.content.length && (cand.sourceSegments?.some((s) => s.root_id === rootId) === true || cand.objectId === rootId));
-  const pinnedClipped = nonEmpty.some((cand, idx) =>
-    (cand.sourceSegments?.length ?? 0) > 0 && (exposures[idx]?.includedContentChars ?? 0) < cand.content.length &&
-    (bundle.selectedRoots.length === 0 || cand.sourceSegments!.some((s) => bundle.selectedRoots.includes(s.root_id))));
+  const alternatives = asRecord(asRecord(calculation.evidence_synthesis)?.relational_join)?.conditional_endpoint_alternatives;
+  const allAlternativesOk = !Array.isArray(alternatives) || alternatives.every((alternative) => conditionalAlternativeCovered(asRecord(alternative), obsCovered));
+  const allGlobalOk = allGuardsOk && allEdgesOk && allObsOk && allAlternativesOk;
+  const visibleRoots = new Set(visibleIntervals.map((span) => span.root_id));
+  for (const pin of bundle.scopeInventoryPins) if (pin.byte_length === 0) visibleRoots.add(pin.root_id);
   const inventoryIntact = calculation.scope_status !== "exhausted_under_contract" || (
     bundle.hasScopeInventoryPins &&
     bundle.scopeInventoryPins.length > 0 &&
-    bundle.scopeInventoryPins.every((pin) =>
-      pin.byte_length === 0 || spanOk({
-        workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version,
-        content_digest: pin.content_digest, start_byte: 0, end_byte: pin.byte_length
-      })
-    )
+    bundle.scopeInventoryPins.every((pin) => pin.byte_length === 0 || spanOk(scopeInventoryInterval(pin)))
   );
-  const closedIntact = allGlobalOk && !pinnedClipped && inventoryIntact && bundle.selectedRoots.every(isRootIntact);
+  const closedIntact = allGlobalOk && inventoryIntact && bundle.selectedRoots.every((id) => visibleRoots.has(id));
 
   let next: QaPublicCalculationDisclosure = calculation;
   if (!allGlobalOk) {
@@ -478,7 +489,7 @@ export function verifyAndFilterCalculationForVisibleBytes(
       const dropped = Array.isArray(unres.dropped_or_stale_observation_ids) ? unres.dropped_or_stale_observation_ids.filter((id): id is string => typeof id === "string") : [];
       return { ...unres, recoverable_observation_ids: rec.filter(obsCovered), dropped_or_stale_observation_ids: [...new Set([...dropped, ...rec.filter((id) => !obsCovered(id))])] };
     })() : undefined;
-    const { observed_count_bounds: _ob, task_answer_bounds: _tb, evidence_synthesis: _es, ...rest } = calculation;
+    const { observed_count_bounds: _ob, task_answer_bounds: _tb, evidence_synthesis: _es, has_informative_bound: _ib, semantic_status: _ss, ...rest } = calculation;
     next = { ...rest, ...(nextSyn !== undefined && Object.keys(nextSyn).length > 0 ? { evidence_synthesis: nextSyn } : {}), ...(nextUnres !== undefined ? { unresolved: nextUnres } : {}) };
   }
   if (next.scope_status === "exhausted_under_contract" && !closedIntact) {

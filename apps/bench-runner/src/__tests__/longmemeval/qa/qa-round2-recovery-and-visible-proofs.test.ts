@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { issuePublicSpansForSlice } from "@do-soul/alaya-core";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt, selectReaderCalculationDisclosure } from "../../../runs/qa/qa-answer-context.js";
 import { compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits } from "../../../runs/qa/qa-navigator-pack.js";
@@ -19,14 +20,18 @@ describe("qa round-2 recovery and visible-proof verification", () => {
       ...Array.from({ length: 9 }, (_, i) => ({
         kind: "source_passage", rank: i + 1, label: `R${String(i + 1).padStart(2, "0")}`,
         source_time: { kind: "known", at: `2023-05-0${Math.min(9, i + 1)}T10:00:00.000Z` }, payload_available: true,
-        target: { kind: "source_evidence", root_kind: "source_record", root_id: `r-fill-${i + 1}`, source_version: "v1", content_digest: digest },
-        fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(fillerBody(i + 1), "utf8"), text: fillerBody(i + 1), issued_spans: [{ span_id: `sp_${String(i + 1).repeat(16).slice(0, 16)}_S1`, kind: "sentence", text: fillerBody(i + 1).slice(0, 60) }] }]
+        fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(fillerBody(i + 1), "utf8"), text: fillerBody(i + 1) }]
       })),
       {
         kind: "source_passage", rank: 10, label: "R10",
         source_time: { kind: "known", at: "2023-05-04T15:00:00.000Z" }, payload_available: true,
-        target: { kind: "source_evidence", root_kind: "source_record", root_id: "r-rank10-witness", source_version: "v1", content_digest: digest },
-        fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(witnessText, "utf8"), text: witnessText, issued_spans: [{ span_id: "sp_abababababababab_S1", kind: "sentence", text: witnessText }] }]
+        fragments: [{
+          start_byte: 0, end_byte: Buffer.byteLength(witnessText, "utf8"), text: witnessText,
+          issued_spans: issuePublicSpansForSlice({
+            workspaceId: "ws-nav-proof", rootId: "r-rank10-witness", sourceVersion: "v1", contentDigest: digest,
+            startByte: 0, endByte: Buffer.byteLength(witnessText, "utf8"), text: witnessText
+          })
+        }]
       }
     ];
     const proofStart = Buffer.byteLength("User: On May 4 I visited the ", "utf8");
@@ -66,7 +71,7 @@ describe("qa round-2 recovery and visible-proof verification", () => {
       runOpenPointer: vi.fn(async () => ({ object_kind: "source_evidence", target: { root_id: "r-fill-1", source_version: "v1", content_digest: digest }, content: { content: fillerBody(1), span: { content_start: 0, content_end: fillerBody(1).length, content_complete: true } } }))
     });
     expect(nav.mapInvoked).toBe(true);
-    expect(nav.distilledPassages.some((p) => p.objectId === "r-rank10-witness")).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.objectId === "del-task:R10" && p.sourceSegments?.some((segment) => segment.root_id === "r-rank10-witness"))).toBe(true);
     const readerCtx = buildQaAnswerContextReceipt(nav.distilledPassages, {
       calculation: selectReaderCalculationDisclosure(nav.finalRecall)
     });
@@ -305,21 +310,26 @@ describe("qa round-2 recovery and visible-proof verification", () => {
     const digest = `sha256:${"a".repeat(64)}`;
     const firstText = "User: I ran 5 miles from home to the park";
     const secondText = "User: I ran 5 miles from home to the park\nAssistant: Great job!";
+    const slice = (text: string, start_byte: number) => {
+      const end_byte = start_byte + Buffer.byteLength(text, "utf8");
+      return { start_byte, end_byte, text, issued_spans: issuePublicSpansForSlice({
+        workspaceId: "ws-dup", rootId: "r-dup", sourceVersion: "v1", contentDigest: digest, startByte: start_byte, endByte: end_byte, text
+      }) };
+    };
     const packed = packDeliveredPassagesForReader({
       workspaceId: "ws-dup",
+      recoverableOperandPins: [{ workspace_id: "ws-dup", root_id: "r-dup", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: 300 }],
       finalRecall: {
         response_view: "passage",
         delivery_id: "del-dup",
         items: [
           {
             kind: "source_passage", rank: 1, label: "R01", payload_available: true,
-            target: { kind: "source_evidence", root_kind: "source_record", workspace_id: "ws-dup", root_id: "r-dup", source_version: "v1", content_digest: digest },
-            fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(firstText, "utf8"), text: firstText }]
+            fragments: [slice(firstText, 0)]
           },
           {
             kind: "source_passage", rank: 2, label: "R02", payload_available: true,
-            target: { kind: "source_evidence", root_kind: "source_record", workspace_id: "ws-dup", root_id: "r-dup", source_version: "v1", content_digest: digest },
-            fragments: [{ start_byte: 200, end_byte: 200 + Buffer.byteLength(secondText, "utf8"), text: secondText }]
+            fragments: [slice(secondText, 200)]
           }
         ]
       }
@@ -366,8 +376,7 @@ describe("qa round-2 recovery and visible-proof verification", () => {
     };
 
     const downgraded = verifyAndFilterCalculationForVisibleBytes(
-      calc, bundle, collectVisibleIntervalsFromExposures([shortCand], [{ includedContentChars: shortCand.content.length }]),
-      [shortCand], [{ includedContentChars: shortCand.content.length }]
+      calc, bundle, collectVisibleIntervalsFromExposures([shortCand], [{ includedContentChars: shortCand.content.length }])
     );
     expect(downgraded).toMatchObject({
       scope_status: "open",
@@ -389,8 +398,7 @@ describe("qa round-2 recovery and visible-proof verification", () => {
       sourceSegments: [{ workspace_id: "ws-1", root_id: "r1", source_version: "v1", content_digest: digest, char_start: 0, char_end: 300, start_byte: 0, end_byte: 300 }]
     };
     const intact = verifyAndFilterCalculationForVisibleBytes(
-      calc, bundle, collectVisibleIntervalsFromExposures([fullCand], [{ includedContentChars: fullCand.content.length }]),
-      [fullCand], [{ includedContentChars: fullCand.content.length }]
+      calc, bundle, collectVisibleIntervalsFromExposures([fullCand], [{ includedContentChars: fullCand.content.length }])
     );
     expect(intact).toMatchObject({
       scope_status: "exhausted_under_contract",

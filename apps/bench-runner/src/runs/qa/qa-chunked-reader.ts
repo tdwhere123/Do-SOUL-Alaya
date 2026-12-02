@@ -2,6 +2,8 @@ import { ftsSurfaceTokens, normalizeObservationInstantToUtc } from "@do-soul/ala
 import type { QaChatFn } from "./qa-chat.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildQaAnswerContextReceipt, formatPassageHeaderParts, parseUtcCalendarDayMs, type QaAnswerContextExtras, type QaContextExposure } from "./qa-answer-context.js";
+import { buildPostMergePinnedExcerpts, mergeTopAnchorsWithMapHits } from "./qa-navigator-pack.js";
+import { calculationProofPins, getCalculationProofBundle } from "./qa-visible-calculation.js";
 
 const FAST_PATH_MAX_PASSAGES = 64, FAST_PATH_MAX_CONTEXT_CHARS = 42_000;
 const MAP_CHUNK_MAX_PASSAGES = 12, MAP_CHUNK_MAX_CHARS = 9_500, MAP_CONCURRENCY = 3;
@@ -469,10 +471,16 @@ export async function buildDistilledQaAnswerContext(input: {
   }
   const converged = await convergeQaCandidates({ delivered: nonEmpty, question: input.question, questionDate: input.questionDate, chat: input.chat });
   if (!converged.mapInvoked) return fullReceipt;
-  return buildQaAnswerContextReceipt(converged.candidates, {
+  const bundle = getCalculationProofBundle(extras.calculation);
+  const proofPins = bundle === undefined ? [] : calculationProofPins(bundle);
+  const candidates = proofPins.length === 0 ? converged.candidates : mergeTopAnchorsWithMapHits(
+    converged.candidates, nonEmpty, converged.matchedQuotes, { recoverableProofPins: proofPins, ...(bundle?.workspaceId === undefined ? {} : { workspaceId: bundle.workspaceId }) }
+  );
+  const pinnedExcerpts = proofPins.length === 0 ? converged.pinnedExcerpts : buildPostMergePinnedExcerpts(candidates, converged.matchedQuotes, input.questionDate);
+  return buildQaAnswerContextReceipt(candidates, {
     ...(extras.memberIndex === undefined ? {} : { memberIndex: extras.memberIndex }),
     ...(extras.calculation === undefined ? {} : { calculation: extras.calculation }),
-    ...(converged.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: converged.pinnedExcerpts }),
+    ...(pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts }),
     questionDate: input.questionDate,
     maxChars: MAX_DISTILLED_CONTEXT_CHARS
   });
