@@ -302,7 +302,7 @@ export function retainCommittedRevisions(
   };
 }
 
-export function revisionRetentionBytes(prior: EmittedRevisions, committed: EmittedRevisions, first: boolean): number {
+function revisionRetentionBytes(prior: EmittedRevisions, committed: EmittedRevisions, first: boolean): number {
   return revisionKeyRetentionBytes(prior, Object.keys(committed), first);
 }
 
