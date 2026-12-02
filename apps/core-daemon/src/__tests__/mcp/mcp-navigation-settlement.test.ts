@@ -52,9 +52,10 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
   const prefix = "Inventory header";
   const independent = "Independent inventory source";
   const tail = "Inventory tail witness";
+  const interpretationId = "i-settlement";
   const frames = InformationIndexSchema.parse({
     schema_version: 1, result_version: "ordinary-native-field.v16", query_id: "q-settlement", snapshot_id: DIGEST,
-    interpretation_id: "i-settlement", as_of: TIME, order_status: "complete", continuation: null,
+    interpretation_id: interpretationId, as_of: TIME, order_status: "complete", continuation: null,
     completeness: { schema_version: 1, logical_index: "complete", transport: "complete", payload: "complete",
       observed_coverage: "complete", representation: "complete" },
     representation: { schema_version: 1, policy: "construct_index_then_page_then_payload", identity_tie_break: "serialization",
@@ -101,8 +102,8 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
     const prepared = prepareFinalPassageResponse({
       deliveryId: DELIVERY, encodedResults: rows, encodedIndex: frames,
       recallResult: { index: frames, candidates: [], active_constraints: [], active_constraints_count: 0,
-        active_constraints_completeness: "complete", degradation_reason: null, passage_enrichment: enrichment } as
-        Parameters<typeof prepareFinalPassageResponse>[0]["recallResult"],
+        active_constraints_completeness: "complete", degradation_reason: null, passage_enrichment: enrichment,
+        total_scanned: rows.length, coarse_filter_count: rows.length, fine_assessment_count: rows.length },
       explainabilityPartial: false, workspaceId: WORKSPACE, includeIssuedSpans: false,
       policyOverride: { ...policy, fine_assessment: { ...policy.fine_assessment,
         budgets: { ...policy.fine_assessment.budgets, max_total_tokens: maxTotalTokens } } },
@@ -141,7 +142,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
           schema_version: 1, workspace_id: WORKSPACE, requested_budget: input.budget,
           compile_input: { source: "ordinary", text: input.query_text, snapshot_id: DIGEST,
             budget: input.budget, interpretation_clock: TIME },
-          query_id: frames.query_id, interpretation_id: frames.interpretation_id, snapshot_id: DIGEST, interpretation_clock: TIME,
+          query_id: frames.query_id, interpretation_id: interpretationId, snapshot_id: DIGEST, interpretation_clock: TIME,
           verified_session: verifiedSession, verified_navigation_gains: verifiedNavigationGains
         } satisfies ConditionalFieldExecutionReceipt);
         return { index: frames, previews: Object.fromEntries(previews), preparation_id: "navigation-prepare",
