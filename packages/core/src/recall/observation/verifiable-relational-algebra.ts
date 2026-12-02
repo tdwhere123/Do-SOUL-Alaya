@@ -7,10 +7,10 @@ import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model
 import {
   evaluateSingleObservationDimensions, resolveExplicitObservationInterval, type WorldEvalContext
 } from "./mention-component-contraction.js";
-import { buildComponentAliasCanonicalizer, type BindingCanonicalizer } from "./observation-identity-quotient.js";
+import type { BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
-import type { RelationalProofDependencies } from "./relational-proof-dependencies.js";
+import { evaluatePremiseGoalRow, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
+import type { RelationalBindingAlias, RelationalProofDependencies, RelationalProofWitness } from "./relational-proof-dependencies.js";
 
 type Bindings = Readonly<VariableBindings>;
 type DayWindow = readonly [string, string];
@@ -29,7 +29,8 @@ type GoalRow = Readonly<{
 export type GoalRelation = Readonly<{ goal_id: string; join_vars: readonly string[]; rows: readonly GoalRow[] }>;
 type EndpointAlternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
 type EndpointCondition = EndpointAlternative["guards"][number];
-type GoalSupport = Readonly<{ obs: GroundedObservation; conditions: readonly EndpointCondition[] }>;
+type GoalSupport = RelationalProofWitness & Readonly<{ conditions: readonly EndpointCondition[] }>;
+type JoinedPremise = GoalSupport & Readonly<{ goalId: string }>;
 
 export function mergeConsistentBindings(
   observations: readonly GroundedObservation[],
@@ -63,24 +64,23 @@ function canonicalizeObsBindings(obs: GroundedObservation, canonicalize: Binding
 export function summarizePremiseJoin(
   contract: TaskContract,
   components: readonly RelationalComponent[],
-  guardModel?: GuardWorldModel,
-  canonicalizeArg?: BindingCanonicalizer,
-  meter?: SourceSemanticResourceLedger,
-  feasibleGuardModel = guardModel,
+  ctx: WorldEvalContext,
+  canonicalize: BindingCanonicalizer,
+  feasibleGuardModel: GuardWorldModel,
+  meter: SourceSemanticResourceLedger | undefined,
   attributeProof?: RelationalProofDependencies
 ) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
   const endpoints = selectEndpointGoals(goals);
-  const ctx = endpoints === null ? undefined : worldEvalContextFromGuardModel(guardModel);
-  const canonicalize = canonicalizeArg ?? buildComponentAliasCanonicalizer(components.map((component) => component.viable), contract.identity_sort);
   const counts = new Map<string, number>();
   for (const goal of goals) {
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   const relations = goals.map((goal) => {
     const vars = [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort();
-    return buildGoalRelation(goal, vars, contract, components, canonicalize, ctx, endpoints?.includes(goal) ?? false, meter);
+    return buildGoalRelation(goal, vars, contract, components, canonicalize, endpoints === null ? undefined : ctx, endpoints?.includes(goal) ?? false,
+      attributeProof !== undefined, meter);
   });
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const matched = hasSharedVariables ? joinWitnessedRelations(relations, meter) : [];
@@ -126,20 +126,6 @@ export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [Pr
     goals.every((goal) => (goal.join_vars?.length ?? 0) === 0) ? [goals[0]!, goals[1]!] : null;
 }
 
-function worldEvalContextFromGuardModel(guardModel?: GuardWorldModel): WorldEvalContext {
-  if (guardModel === undefined) return { kind: "conservative", forcedLiterals: new Map() };
-  if (guardModel.mode === "sound_interval_only") {
-    return { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
-  }
-  if (guardModel.worlds.length === 0) return { kind: "conservative", forcedLiterals: new Map() };
-  const first = guardModel.worlds[0]!;
-  if (guardModel.worlds.length === 1) return { kind: "exact", assignment: first };
-  return {
-    kind: "conservative",
-    forcedLiterals: new Map([...first].filter(([key, value]) => guardModel.worlds.every((world) => world.get(key) === value)))
-  };
-}
-
 function resolveGoalDayRange(
   endpoints: readonly [PremiseGoal, PremiseGoal] | null, relations: readonly GoalRelation[],
   guardModel: GuardWorldModel | undefined, suppliedMeter?: SourceSemanticResourceLedger, attributeProof?: RelationalProofDependencies
@@ -174,16 +160,15 @@ function resolveGoalDayRange(
             return;
           }
           meter.charge(1 + guards.length + premises.length, 128 + 24 * (guards.length + premises.length), "relational conditional tuple");
-          const proof = attributeProof?.([
-            start.obs.observation_id, end.obs.observation_id, ...premises.map(({ observation_id }) => observation_id)
-          ], meter);
+          const proof = attributeProof?.([start, end, ...premises], guardExpressions(guards), meter);
           const alternative: EndpointAlternative = {
             bindings: joinedBindings, day_range: range,
             endpoints: [
               { goal_id: startGoal.goal_id, observation_id: start.obs.observation_id, day_interval: start.interval },
               { goal_id: endGoal.goal_id, observation_id: end.obs.observation_id, day_interval: end.interval }
             ],
-            ...(premises.length === 0 ? {} : { premises: [...premises] }),
+            ...(premises.length === 0 ? {} : { premises: premises.map(({ goalId, obs }) =>
+              ({ goal_id: goalId, observation_id: obs.observation_id })) }),
             guards: [...new Map(guards.map((condition) => [
               canonicalJson([condition.observation_id, condition.kind, condition.required_value]), condition
             ])).values()],
@@ -204,14 +189,12 @@ function bindingsCompatible(left: Bindings, right: Bindings, meter: SourceSemant
   });
 }
 
-type PremiseRef = NonNullable<EndpointAlternative["premises"]>[number];
-
 function searchPremiseTuples(
   relations: readonly GoalRelation[], initialBindings: Bindings, endpointConditions: readonly EndpointCondition[],
   guardModel: GuardWorldModel | undefined, meter: SourceSemanticResourceLedger, retainAlternatives: boolean,
-  emit: (bindings: Bindings, conditions: readonly EndpointCondition[], premises: readonly PremiseRef[]) => void
+  emit: (bindings: Bindings, conditions: readonly EndpointCondition[], premises: readonly JoinedPremise[]) => void
 ): void {
-  const premises: PremiseRef[] = [], conditions = [...endpointConditions];
+  const premises: JoinedPremise[] = [], conditions = [...endpointConditions];
   const expressions = guardExpressions(conditions);
   if (!areGuardsJointlySatisfiable(expressions, guardModel, meter)) return;
   const search = (index: number, bindings: Bindings): boolean => {
@@ -231,7 +214,7 @@ function searchPremiseTuples(
         meter.charge(1 + support.conditions.length, 32 + 32 * support.conditions.length, "relational premise tuple");
         expressions.push(...guardExpressions(support.conditions));
         if (expressions.length === priorExpressions || areGuardsJointlySatisfiable(expressions, guardModel, meter)) {
-          premises.push({ goal_id: relation.goal_id, observation_id: support.obs.observation_id });
+          premises.push({ ...support, goalId: relation.goal_id });
           conditions.push(...support.conditions);
           if (search(index + 1, nextBindings)) return true;
           conditions.length = priorLength;
@@ -288,13 +271,14 @@ function collectUnresolvedConditions(
 }
 
 function endpointRows(relation: GoalRelation, meter: SourceSemanticResourceLedger) {
-  return relation.rows.flatMap(({ bindings, support }) => support.flatMap(({ obs, conditions }) => {
+  return relation.rows.flatMap(({ bindings, support }) => support.flatMap((witness) => {
+    const { obs, conditions } = witness;
     meter.charge(1, 0, "relational endpoint row");
     if (conditions.length > 0 && obs.temporal_reading.kind !== "interval") return [];
     const interval = observationDayWindow(obs);
     if (interval === null) return [];
     meter.charge(1, 64, "relational endpoint row");
-    return [{ obs, bindings, conditions, interval }];
+    return [{ ...witness, bindings, interval }];
   }));
 }
 
@@ -330,7 +314,8 @@ export function observationDayWindow(obs: GroundedObservation): DayWindow | null
 
 function buildGoalRelation(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
-  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext | undefined, endpoint: boolean, meter?: SourceSemanticResourceLedger
+  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext | undefined, endpoint: boolean, traceProof: boolean,
+  meter?: SourceSemanticResourceLedger
 ): GoalRelation {
   const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
   const deduped = new Map<string, {
@@ -350,25 +335,56 @@ function buildGoalRelation(
       const days = isConfirmed ? observationDayWindow(obs) : null;
       const anchored = !endpoint || joinVars.length > 0 ||
         readJoinDomainValue(obsBindings, "actor") !== undefined || readJoinDomainValue(obsBindings, "referent") !== undefined;
-      const conditions = ctx === undefined || match.status !== "witnessed" || missing.length > 0 ? null
-        : isConfirmed ? [] : collectUnresolvedConditions(obs, contract, evaluateSingleObservationDimensions(obs, contract, ctx), anchored);
-      if (conditions !== null) meter?.charge(1, 48 + 40 * conditions.length, "relational goal support");
+      const qualification = ctx === undefined || match.status !== "witnessed" || missing.length > 0 ? null
+        : qualifyGoalSupport(obs, contract, ctx, isConfirmed, anchored, traceProof);
+      const support: GoalSupport | null = qualification === null ? null : {
+        ...qualification, aliases: traceProof ? usedBindingAliases(obs, obsBindings, bindings, meter) : []
+      };
+      if (support !== null) {
+        meter?.charge(1 + support.establishedGuards.length, 48 + 40 * (support.conditions.length + support.establishedGuards.length), "relational goal support");
+      }
       const key = canonicalJson([summary.component_id, status, bindings, missing]);
       const existing = deduped.get(key);
       if (existing !== undefined) {
         existing.observation_ids.push(obs.observation_id);
         if (days !== null) existing.windows.push(days);
-        if (conditions !== null) existing.support.push({ obs, conditions });
+        if (support !== null) existing.support.push(support);
       } else {
         deduped.set(key, {
           component_id: summary.component_id, status, observation_ids: [obs.observation_id],
           windows: days === null ? [] : [days], bindings, ...(missing.length === 0 ? {} : { missing_vars: missing }),
-          support: conditions === null ? [] : [{ obs, conditions }]
+          support: support === null ? [] : [support]
         });
       }
     }
   }
   return { goal_id: goal.goal_id, join_vars: joinVars, rows: [...deduped.values()] };
+}
+
+function qualifyGoalSupport(
+  obs: GroundedObservation, contract: TaskContract, ctx: WorldEvalContext, confirmed: boolean, anchored: boolean, traceProof: boolean
+): Omit<GoalSupport, "aliases"> | null {
+  const establishedGuards: PremiseGuardExpr[] = [];
+  if (confirmed && !traceProof) return { obs, conditions: [], establishedGuards };
+  const dimensions = evaluateSingleObservationDimensions(obs, contract, ctx, traceProof ? establishedGuards : undefined);
+  const conditions = confirmed ? [] : collectUnresolvedConditions(obs, contract, dimensions, anchored);
+  return conditions === null ? null : { obs, conditions, establishedGuards };
+}
+
+function usedBindingAliases(
+  obs: GroundedObservation, canonicalized: Bindings, projected: Bindings, meter?: SourceSemanticResourceLedger
+): readonly RelationalBindingAlias[] {
+  const aliases: RelationalBindingAlias[] = [];
+  for (const [key, emitted] of Object.entries(projected)) {
+    meter?.charge(1, 0, "relational alias attribution");
+    const literal = readJoinDomainValue(obs.bindings, key);
+    const canonical = canonicalized[key]!;
+    if (literal === undefined || literal === canonical || normalizeBindingValue(literal) === emitted) continue;
+    // The identity graph uses the canonicalizer's values before projection normalizes them again.
+    meter?.charge(0, 32, "relational alias attribution");
+    aliases.push({ key, literal, canonical });
+  }
+  return aliases;
 }
 
 function joinWitnessedRelations(

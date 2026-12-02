@@ -1,161 +1,234 @@
 import {
-  canonicalJson, type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
-  type GuardConstraint, type ObservationIdentitySort, type RelationalJoinSummary,
-  type SourceSemanticResourceLedger
+  AlayaError, canonicalJson, type GroundedEqualityEdge, type GroundedObservation, type GuardConstraint,
+  type ObservationIdentitySort, type PremiseGuardExpr, type RelationalJoinSummary, type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
-import { collectEvidenceGuards, collectGuardVariables } from "./guard-model.js";
-import {
-  buildPairUnionFind, canCanonicalizeObservationKey, sortedIdentityKey, type BindingCanonicalizer
-} from "./observation-identity-quotient.js";
+import { areGuardsJointlySatisfiable, collectGuardVariables } from "./guard-model.js";
+import { canCanonicalizeObservationKey } from "./observation-identity-quotient.js";
 import { readJoinDomainValue } from "./premise-bindings.js";
 
-type Edge = GroundedEqualityEdge | GroundedDifferenceEdge;
 type Alternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
+export type RelationalBindingAlias = Readonly<{ key: string; literal: string; canonical: string }>;
+export type RelationalProofWitness = Readonly<{
+  obs: GroundedObservation;
+  aliases: readonly RelationalBindingAlias[];
+  establishedGuards: readonly PremiseGuardExpr[];
+}>;
 export type RelationalProofDependencies = (
-  witnesses: readonly string[], meter: SourceSemanticResourceLedger
+  witnesses: readonly RelationalProofWitness[], hypotheses: readonly PremiseGuardExpr[], meter: SourceSemanticResourceLedger
 ) => NonNullable<Alternative["proof_dependencies"]>;
 
-type ProofInputs = Readonly<{
+type AliasEvidence = Readonly<{
   observations: readonly GroundedObservation[];
   equality: readonly GroundedEqualityEdge[];
-  differences: readonly GroundedDifferenceEdge[];
-  aliasGroups: readonly (readonly GroundedObservation[])[];
-  canonicalize: BindingCanonicalizer;
+  sortEquality: readonly GroundedEqualityEdge[];
   identitySort: ObservationIdentitySort | undefined;
-  constraints: readonly GuardConstraint[];
-  receiptConstraints: readonly GuardConstraint[];
 }>;
 
-/** Take a closed slice of the tuple's equality, alias and guard dependencies.
- * Feasibility was already checked with one joint world. Disconnected constraints
- * restrict other coordinates of that world, while guards in this slice may
- * have made a referenced row or equality unconditional in the projection.
- */
-export function attributeRelationalProof(input: ProofInputs): RelationalProofDependencies {
-  let index: ReturnType<typeof buildDependencyIndex> | undefined;
-  return (witnesses, meter) => {
-    index ??= buildDependencyIndex(input, meter);
-    const { componentOf, components, aliasTargets, aliasSources, guardIndices } = index;
-    const pending = new Set(witnesses.map(componentOf));
-    const witnessIds = new Set(witnesses), observationIds = new Set<string>(), edgeIds = new Set<string>();
-    const variables = new Set<string>();
-    for (const component of pending) {
-      const { observations, edges, guardVars } = components.get(component)!;
-      meter.charge(1 + observations.length + edges.length + guardVars.length, 32, "relational proof component");
-      for (const obs of observations) {
-        if (!witnessIds.has(obs.observation_id)) observationIds.add(obs.observation_id);
-        for (const alias of aliasTargets.get(obs.observation_id) ?? []) {
-          for (const source of aliasSources.get(alias) ?? []) {
-            meter.charge(1, 8, "relational proof alias dependency");
-            pending.add(source);
-          }
+export function attributeRelationalProof(
+  aliasEvidence: AliasEvidence,
+  constraints: readonly GuardConstraint[],
+  receiptConstraints: readonly GuardConstraint[]
+): RelationalProofDependencies {
+  const aliasGraphs = new Map<string, ReturnType<typeof buildAliasGraph>>();
+  let guardIndex: ReturnType<typeof indexGuardPremises> | undefined;
+  return (witnesses, hypotheses, meter) => {
+    meter.charge(witnesses.length, witnesses.length * 24, "relational proof witnesses");
+    const observationIds = new Set<string>(), edgeIds = new Set<string>();
+    const established = new Set<PremiseGuardExpr>();
+    for (const { aliases, establishedGuards } of witnesses) {
+      for (const guard of establishedGuards) established.add(guard);
+      for (const { key, literal, canonical } of aliases) {
+        meter.charge(1, 0, "relational proof binding");
+        let graph = aliasGraphs.get(key);
+        if (graph === undefined) {
+          graph = buildAliasGraph(aliasEvidence, key, meter);
+          aliasGraphs.set(key, graph);
+        }
+        for (const { node, edge } of graph(literal, canonical)) {
+          meter.charge(1, 16, "relational alias dependency");
+          if (node.observationId !== undefined) observationIds.add(node.observationId);
+          if (edge === undefined) continue;
+          edgeIds.add(edge.edge_id);
+          if (edge.guard !== undefined) established.add(edge.guard);
         }
       }
-      for (const edge of edges) edgeIds.add(edge.edge_id);
-      for (const variable of guardVars) variables.add(variable);
     }
+    for (const { obs } of witnesses) observationIds.delete(obs.observation_id);
+    if (established.size > 0) guardIndex ??= indexGuardPremises(constraints, receiptConstraints, meter);
     return {
       observation_ids: [...observationIds].sort(), edge_ids: [...edgeIds].sort(),
-      guard_condition_indices: guardIndices(variables, meter)
+      guard_condition_indices: established.size === 0 ? [] : guardIndex!(established, hypotheses)
     };
   };
 }
 
-function buildDependencyIndex(input: ProofInputs, meter: SourceSemanticResourceLedger) {
-  const { observations, equality, differences, identitySort } = input;
-  meter.charge(observations.length + equality.length + differences.length, 64 * (observations.length + equality.length + differences.length),
-    "relational proof graph");
-  const ids = observations.map(({ observation_id }) => observation_id);
-  const uf = buildPairUnionFind(ids, equality.map((edge) => [edge.left_observation_id, edge.right_observation_id]), meter);
-  const firstOfIdentity = new Map<string, string>();
-  for (const obs of observations) {
-    const key = identitySort === undefined ? undefined : sortedIdentityKey(identitySort, obs);
-    if (key === undefined) continue;
-    const first = firstOfIdentity.get(key);
-    if (first === undefined) firstOfIdentity.set(key, obs.observation_id);
-    else uf.union(first, obs.observation_id);
+type AliasNode = { observationId?: string; links: AliasStep[] };
+type AliasStep = Readonly<{ node: AliasNode; edge?: GroundedEqualityEdge }>;
+const compareIds = (a: string, b: string): number => a < b ? -1 : Number(a > b);
+
+/** Explain a canonicalization Core already made using a shortest path through its
+ * selected equality links and the literal values those observations actually bind.
+ */
+function buildAliasGraph(input: AliasEvidence, key: string, meter: SourceSemanticResourceLedger) {
+  const { observations, equality, sortEquality, identitySort } = input;
+  const size = observations.length + equality.length + sortEquality.length;
+  meter.charge(size, size * 128, "relational alias graph");
+  const byId = new Map<string, AliasNode>(), byValue = new Map<string, AliasNode>();
+  const link = (left: AliasNode, right: AliasNode, edge?: GroundedEqualityEdge): void => {
+    left.links.push({ node: right, ...(edge === undefined ? {} : { edge }) });
+    right.links.push({ node: left, ...(edge === undefined ? {} : { edge }) });
+  };
+  const orderedObservations = [...observations].sort((a, b) => {
+    meter.charge(1, 0, "relational alias graph order");
+    return compareIds(a.observation_id, b.observation_id);
+  });
+  for (const obs of orderedObservations) {
+    const node: AliasNode = { observationId: obs.observation_id, links: [] };
+    byId.set(obs.observation_id, node);
+    if (!canCanonicalizeObservationKey(obs, key, identitySort)) continue;
+    const value = readJoinDomainValue(obs.bindings, key);
+    if (value === undefined) continue;
+    const valueNode = byValue.get(value) ?? { links: [] };
+    link(valueNode, node);
+    byValue.set(value, valueNode);
   }
-  const grouped = new Map<string, { observations: GroundedObservation[]; edges: Edge[] }>();
-  for (const obs of observations) {
-    const component = uf.find(obs.observation_id);
-    const group = grouped.get(component) ?? { observations: [], edges: [] };
-    group.observations.push(obs);
-    grouped.set(component, group);
+  // An identity sort's generated star is one typed identity. Its arbitrary
+  // representative need not be visible to match two other members of the star.
+  const sortGroups = new Map<string, AliasNode>();
+  for (const edge of sortEquality) {
+    let identity = sortGroups.get(edge.left_observation_id);
+    if (identity === undefined) {
+      identity = { links: [] };
+      sortGroups.set(edge.left_observation_id, identity);
+      link(identity, byId.get(edge.left_observation_id)!);
+    }
+    link(identity, byId.get(edge.right_observation_id)!);
   }
-  // A difference constrains join feasibility when its endpoints can contract.
-  // Differences across separate components only enter whole-evidence bounds.
-  for (const edge of [...equality, ...differences]) {
-    const component = uf.find(edge.left_observation_id);
-    if (component === uf.find(edge.right_observation_id)) grouped.get(component)!.edges.push(edge);
+  const orderedEdges = [...equality].sort((a, b) => {
+    meter.charge(1, 0, "relational alias graph order");
+    return Number(a.guard !== undefined) - Number(b.guard !== undefined) || compareIds(a.edge_id, b.edge_id);
+  });
+  for (const edge of orderedEdges) {
+    const left = byId.get(edge.left_observation_id), right = byId.get(edge.right_observation_id);
+    if (left !== undefined && right !== undefined) link(left, right, edge);
   }
-  const components = new Map([...grouped].map(([id, group]) => [id, {
-    ...group, guardVars: collectGuardVariables(collectEvidenceGuards(group.observations, group.edges), meter)
-  }]));
-  return {
-    componentOf: uf.find, components, ...indexAliasDependencies(input, uf.find, meter),
-    guardIndices: indexGuardDependencies(input.constraints, input.receiptConstraints, meter)
+
+  const searches = new Map<string, ReturnType<typeof createAliasSearch>>();
+  return (literal: string, canonical: string): readonly AliasStep[] => {
+    const origin = byValue.get(canonical), target = byValue.get(literal);
+    if (origin === undefined || target === undefined) {
+      throw new AlayaError("RELATIONAL_PROOF_INVARIANT", "Missing operands for a synthesized alias");
+    }
+    let search = searches.get(canonical);
+    if (search === undefined) {
+      search = createAliasSearch(origin, meter);
+      searches.set(canonical, search);
+    }
+    return search(target);
   };
 }
 
-function indexAliasDependencies(input: ProofInputs, componentOf: (id: string) => string, meter: SourceSemanticResourceLedger) {
-  const aliasTargets = new Map<string, string[]>(), aliasSources = new Map<string, Set<string>>();
-  for (const group of input.aliasGroups) {
-    const values = new Map<string, string>();
-    for (const obs of group) {
-      for (const key of Object.keys(obs.bindings ?? {})) {
-        meter.charge(1, 16, "relational proof alias index");
-        const value = readJoinDomainValue(obs.bindings, key);
-        if (value === undefined || !canCanonicalizeObservationKey(obs, key, input.identitySort)) continue;
-        const canonical = input.canonicalize(key, value, obs);
-        if (canonical === undefined) continue;
-        const alias = canonicalJson([key, canonical]);
-        if (canonical !== value) {
-          const targets = aliasTargets.get(obs.observation_id) ?? [];
-          targets.push(alias);
-          aliasTargets.set(obs.observation_id, targets);
-        }
-        // A group establishes an alias union only if it contains distinct values.
-        const previous = values.get(alias);
-        if (previous !== undefined && previous !== value) {
-          const sources = aliasSources.get(alias) ?? new Set<string>();
-          sources.add(componentOf(obs.observation_id));
-          aliasSources.set(alias, sources);
-        }
-        values.set(alias, value);
+function createAliasSearch(start: AliasNode, meter: SourceSemanticResourceLedger) {
+  meter.charge(1, 64, "relational alias search");
+  const queue = [start];
+  const towardCanonical = new Map<AliasNode, AliasStep>([[start, { node: start }]]);
+  let cursor = 0;
+  return (target: AliasNode): readonly AliasStep[] => {
+    while (cursor < queue.length && !towardCanonical.has(target)) {
+      const node = queue[cursor++]!;
+      for (const hop of node.links) {
+        meter.charge(1, 0, "relational alias path search");
+        if (towardCanonical.has(hop.node)) continue;
+        meter.charge(0, 32, "relational alias path search");
+        towardCanonical.set(hop.node, hop.edge === undefined ? { node } : { node, edge: hop.edge });
+        queue.push(hop.node);
       }
     }
-  }
-  return { aliasTargets, aliasSources };
+    if (!towardCanonical.has(target)) throw new AlayaError("RELATIONAL_PROOF_INVARIANT", "Missing path for a synthesized alias");
+    const path: AliasStep[] = [];
+    for (let node = target; node !== start;) {
+      const step = towardCanonical.get(node)!;
+      meter.charge(1, 16, "relational alias path");
+      path.push(step);
+      node = step.node;
+    }
+    return path;
+  };
 }
 
-function indexGuardDependencies(
+function indexGuardPremises(
   constraints: readonly GuardConstraint[], receiptConstraints: readonly GuardConstraint[], meter: SourceSemanticResourceLedger
 ) {
-  meter.charge(receiptConstraints.length, 24 * receiptConstraints.length, "relational proof guard references");
+  const size = constraints.length + receiptConstraints.length;
+  meter.charge(size, 32 * size, "relational guard premises");
   const receiptIndex = new Map(receiptConstraints.map((constraint, index) => [constraint, index]));
-  const byVariable = new Map<string, { variables: readonly string[]; sourceIndex?: number }[]>();
-  for (const constraint of constraints) {
-    const variables = collectGuardVariables([constraint.expr], meter);
-    const sourceIndex = constraint.provenance.kind === "source_witness" ? receiptIndex.get(constraint)! : undefined;
-    const entry = { variables, ...(sourceIndex === undefined ? {} : { sourceIndex }) };
-    for (const variable of variables) {
-      meter.charge(1, 16, "relational proof guard index");
-      const list = byVariable.get(variable) ?? [];
-      list.push(entry);
-      byVariable.set(variable, list);
+  const entries = constraints.map((constraint) => {
+    const sourceIndex = constraint.provenance.kind === "source_witness" ? receiptIndex.get(constraint) : undefined;
+    if (constraint.provenance.kind === "source_witness" && sourceIndex === undefined) {
+      throw new AlayaError("RELATIONAL_PROOF_INVARIANT", "Missing receipt reference for a source-backed guard");
     }
-  }
-  return (variables: Set<string>, proofMeter: SourceSemanticResourceLedger): number[] => {
-    const indices = new Set<number>(), visited = new Set<object>();
+    return { expr: constraint.expr, variables: collectGuardVariables([constraint.expr], meter), sourceIndex };
+  });
+  const byVariable = new Map<string, number[]>();
+  entries.forEach(({ variables }, index) => {
     for (const variable of variables) {
-      for (const entry of byVariable.get(variable) ?? []) {
-        proofMeter.charge(1, 0, "relational proof guard traversal");
-        if (visited.has(entry)) continue;
-        visited.add(entry);
-        if (entry.sourceIndex !== undefined) indices.add(entry.sourceIndex);
-        for (const next of entry.variables) variables.add(next);
+      meter.charge(1, 16, "relational guard premise index");
+      const indices = byVariable.get(variable) ?? [];
+      indices.push(index);
+      byVariable.set(variable, indices);
+    }
+  });
+
+  const proofs = new Map<string, readonly number[]>();
+  return (required: ReadonlySet<PremiseGuardExpr>, hypotheses: readonly PremiseGuardExpr[]): readonly number[] => {
+    const obligations = [...required];
+    meter.charge(1, 32, "relational guard proof");
+    const counterexample: PremiseGuardExpr = { op: "not", arg: { op: "and", args: obligations } };
+    const probe = [...hypotheses, counterexample];
+    meter.retain(probe, "relational guard proof key", "borrow");
+    const key = canonicalJson(probe);
+    const cached = proofs.get(key);
+    if (cached !== undefined) return cached;
+    const variables = new Set(collectGuardVariables(probe, meter));
+    const connected = new Set<number>();
+    for (const variable of variables) {
+      for (const index of byVariable.get(variable) ?? []) {
+        meter.charge(1, 0, "relational guard premise traversal");
+        if (connected.has(index)) continue;
+        meter.charge(1, 16, "relational guard premise traversal");
+        connected.add(index);
+        for (const next of entries[index]!.variables) variables.add(next);
       }
     }
-    return [...indices].sort((a, b) => a - b);
+    const priors: PremiseGuardExpr[] = [], sources: { expr: PremiseGuardExpr; index: number }[] = [];
+    for (const index of connected) {
+      const entry = entries[index]!;
+      if (entry.sourceIndex === undefined) priors.push(entry.expr);
+      else sources.push({ expr: entry.expr, index: entry.sourceIndex });
+    }
+    const indices = selectGuardWitnesses([...probe, ...priors], sources, meter);
+    proofs.set(key, indices);
+    return indices;
   };
+}
+
+/** The branch is a hypothesis. Only source premises needed to entail the
+ * qualifications and edge activations that Core left implicit are dependencies.
+ */
+function selectGuardWitnesses(
+  counterexample: readonly PremiseGuardExpr[],
+  sources: { expr: PremiseGuardExpr; index: number }[],
+  meter: SourceSemanticResourceLedger
+): number[] {
+  if (!areGuardsJointlySatisfiable(counterexample, undefined, meter)) return [];
+  sources.sort((a, b) => a.index - b.index);
+  const selected = new Set(sources);
+  for (let i = sources.length - 1; i >= 0; i -= 1) {
+    const source = sources[i]!;
+    meter.charge(selected.size, 24 + 8 * (counterexample.length + selected.size), "relational guard support probe");
+    selected.delete(source);
+    const probe = [...counterexample, ...[...selected].map(({ expr }) => expr)];
+    if (areGuardsJointlySatisfiable(probe, undefined, meter)) selected.add(source);
+  }
+  return [...selected].map(({ index }) => index).sort((a, b) => a - b);
 }
