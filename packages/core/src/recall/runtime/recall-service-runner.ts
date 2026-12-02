@@ -55,7 +55,7 @@ import {
   preparedFieldDeadline,
   pendingIssuedDeliveryOf
 } from "./recall-index-commit.js";
-import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
+import type { ConditionalFieldExecutionReceipt, VerifiedRecallDelivery } from "./conditional-field-execution-receipt.js";
 import { attachIncurredExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
 import { captureRecallData, captureRecallRequest, withRecallEnvironment } from "./captured-recall-request.js";
@@ -114,7 +114,8 @@ export type ConditionalFieldRecallResult = RecallResult & Readonly<{
     index: InformationIndex,
     previews: ReadonlyMap<string, string>,
     passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null,
-    passageProjection?: PassageProjectionChoice
+    passageProjection?: PassageProjectionChoice,
+    verifiedDelivery?: VerifiedRecallDelivery
   ) => Promise<void>;
   readonly discard_delivery?: () => Promise<void>;
 }>;
@@ -141,7 +142,8 @@ export type ConditionalFieldRecallPort = Readonly<{
     previews: ReadonlyMap<string, string>,
     signal?: AbortSignal,
     passageEnrichment?: Readonly<Record<string, PassageItemEnrichment>> | null,
-    passageProjection?: PassageProjectionChoice
+    passageProjection?: PassageProjectionChoice,
+    verifiedDelivery?: VerifiedRecallDelivery
   ): Promise<ConditionalFieldExecutionReceipt | void>;
   discard?(preparationId: string): Promise<void>;
   recall(
@@ -211,19 +213,20 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
         if (response.preparation_id !== undefined) {
           const preparationId = response.preparation_id;
           if (port.acknowledge === undefined || port.discard === undefined) throw new Error("Recall delivery acknowledgment port missing");
-          acknowledge = async (issued, captured, settledEnrichment, passageProjection) => {
+          acknowledge = async (issued, captured, settledEnrichment, passageProjection, verifiedDelivery) => {
             params.abortSignal?.throwIfAborted();
             const settled = await port.acknowledge!(
-              preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection
+              preparationId, issued, captured, params.abortSignal, settledEnrichment, passageProjection, verifiedDelivery
             );
-            if (settled !== undefined && executionReceipt !== undefined) {
+            if (executionReceipt !== undefined) {
               const verifiedTaskReceipt = executionReceipt.task_delivery_receipt;
               const verifiedSession = executionReceipt.verified_session;
               Object.assign(
                 executionReceipt,
                 settled,
                 verifiedTaskReceipt === undefined ? {} : { task_delivery_receipt: verifiedTaskReceipt },
-                verifiedSession === undefined ? {} : { verified_session: verifiedSession }
+                verifiedSession === undefined ? {} : { verified_session: verifiedSession },
+                verifiedDelivery === undefined ? {} : { ...verifiedDelivery, verified_session: verifiedDelivery.verified_session }
               );
             }
           };
@@ -252,11 +255,14 @@ async function executeCapturedRecall(context: RecallExecutionContext, params: Re
       return recalled;
     }, params.continuation?.continuation_id);
     const encoded = encodeRecallResult(index, previews, governance, sourceMetadata);
-    acknowledge ??= async (issued, captured, settledEnrichment) => {
+    acknowledge ??= async (issued, captured, settledEnrichment, _passageProjection, verifiedDelivery) => {
       params.abortSignal?.throwIfAborted();
       const effectiveEnrichment = settledEnrichment !== undefined ? settledEnrichment : passageEnrichment;
       issueDeferred?.({ index: issued, previews: captured, metadata: sourceMetadata,
         ...(effectiveEnrichment === undefined ? {} : { passageEnrichment: effectiveEnrichment }) });
+      if (executionReceipt !== undefined && verifiedDelivery !== undefined) {
+        Object.assign(executionReceipt, verifiedDelivery, { verified_session: verifiedDelivery.verified_session });
+      }
     };
     const settledDeliveryId = preparedId ?? issuedDeliveryIdOf(index);
     const actual = executionReceipt?.actual;
