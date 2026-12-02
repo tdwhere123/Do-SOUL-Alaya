@@ -48,6 +48,14 @@ describe("manifest-qa args", () => {
     expect(parsed.questionIds).toEqual(["q1", "q2"]);
     expect(parsed.limit).toBe(3);
     expect(parsed.usdCap).toBe(1.5);
+    expect(parsed.jobs).toBeUndefined();
+    const withJobs = parseManifestQaArgs([
+      "--manifest", "/tmp/m.json", "--out", "/tmp/out", "--jobs", "2", "--shard-budget-sqlite", "/tmp/budget.sqlite"
+    ]);
+    expect(withJobs.jobs).toBe(2);
+    expect(withJobs.shardBudgetSqlite).toBe("/tmp/budget.sqlite");
+    expect(() => parseManifestQaArgs(["--manifest", "/tmp/m.json", "--out", "/tmp/out", "--jobs", "0"]))
+      .toThrow(/positive integer/);
     expect(() => parseManifestQaArgs(["--manifest", "/tmp/m.json", "--out", "/tmp/out", "--max-observation-steps", "2"]))
       .toThrow(/unknown flag/);
   });

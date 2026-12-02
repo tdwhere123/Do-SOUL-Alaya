@@ -14,6 +14,8 @@ export interface ManifestQaArgs {
   readonly limit?: number;
   readonly cacheSqlite?: string;
   readonly usdCap?: number;
+  readonly jobs?: number;
+  readonly shardBudgetSqlite?: string;
 }
 
 export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs {
@@ -24,6 +26,8 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
   let limit: number | undefined;
   let cacheSqlite: string | undefined;
   let usdCap: number | undefined;
+  let jobs: number | undefined;
+  let shardBudgetSqlite: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
     if (matchFlagToken(token, "--manifest")) {
@@ -64,6 +68,21 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
       index = nextIndex(index, token);
       continue;
     }
+    if (matchFlagToken(token, "--jobs")) {
+      jobs = parsePositiveInt(
+        readRequiredFlagValue(args, index, token, "--jobs", "--jobs requires a positive integer"),
+        "--jobs"
+      );
+      index = nextIndex(index, token);
+      continue;
+    }
+    if (matchFlagToken(token, "--shard-budget-sqlite")) {
+      shardBudgetSqlite = readRequiredFlagValue(
+        args, index, token, "--shard-budget-sqlite", "--shard-budget-sqlite requires a path"
+      );
+      index = nextIndex(index, token);
+      continue;
+    }
     throw new AlayaError("VALIDATION", `unknown flag '${token}'`);
   }
   if (manifest === undefined || out === undefined) {
@@ -76,7 +95,9 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
     ...(questionIds === undefined ? {} : { questionIds }),
     ...(limit === undefined ? {} : { limit }),
     ...(cacheSqlite === undefined ? {} : { cacheSqlite }),
-    ...(usdCap === undefined ? {} : { usdCap })
+    ...(usdCap === undefined ? {} : { usdCap }),
+    ...(jobs === undefined ? {} : { jobs }),
+    ...(shardBudgetSqlite === undefined ? {} : { shardBudgetSqlite })
   };
 }
 

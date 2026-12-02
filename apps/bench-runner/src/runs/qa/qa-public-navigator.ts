@@ -70,6 +70,19 @@ function buildPublicRecallArgs(
   };
 }
 
+async function runRecallWithSpanFallback(
+  runRecall: RunPublicQaNavigationInput["runRecall"], query: string, isoClock: string | undefined, maxResults: number,
+  options?: Readonly<{ queryCoordinates?: CallerQueryCoordinates; taskEvidence?: CallerTaskEvidenceRequest }>
+): Promise<unknown> {
+  try {
+    return await runRecall(buildPublicRecallArgs(query, isoClock, maxResults, { ...options, includeIssuedSpans: true }));
+  } catch (err) {
+    const code = recoverableTaskCode(err);
+    if (code !== "RESOURCE_EXHAUSTED" && code !== "VALIDATION") throw err;
+    return runRecall(buildPublicRecallArgs(query, isoClock, Math.min(maxResults, 16), { ...options, includeIssuedSpans: false }));
+  }
+}
+
 type TaskRecallRun = Readonly<{ response: unknown; effective: CallerTaskEvidenceRequest; recovery?: ProposalRecovery }>;
 
 async function runTaskEvidenceRecallWithContractFallback(
@@ -237,16 +250,15 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, recoverab
 
 async function readFirstTaskPage(input: RunPublicQaNavigationInput, plan: NavigationPlan, coords: CallerQueryCoordinates | undefined): Promise<unknown> {
   if (plan.status === "fallback") return undefined;
-  const options = { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
+  const options = coords === undefined ? {} : { queryCoordinates: coords };
   try {
-    return await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, {
+    return await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, {
       ...options, taskEvidence: buildTaskEvidenceContractRequest(plan)
-    }));
+    });
   } catch (error) {
     if (recoverableTaskCode(error) === undefined) throw error;
-    // The coordinate read predates task contracts and can still supply source bytes.
     if (coords === undefined) return undefined;
-    return input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, options));
+    return runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, options);
   }
 }
 
@@ -279,8 +291,12 @@ async function acquireFirstRound(
   const readQueries = new Set(round1Queries.map((query) => query.toLowerCase()));
   for (const rq of plan.bridgeQueries) {
     if (readQueries.has(rq.toLowerCase())) continue;
-    const br = await recallBridge(rq);
-    round1Queries.push(rq); plannerBridgeResponses.push(br); bridgeResponses.push(br);
+    try {
+      const br = await recallBridge(rq);
+      round1Queries.push(rq); plannerBridgeResponses.push(br); bridgeResponses.push(br);
+    } catch (err) {
+      if (recoverableTaskCode(err) === undefined) throw err;
+    }
   }
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
   if (nativeAcquisitionCovered) {
@@ -326,7 +342,7 @@ async function acquireFirstRound(
 
 /** Executes 2-round receipt-driven closed-loop public navigation, TaskContract compilation, and packing. */
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
-  const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
+  const initialRecall = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24);
   const plan = await planPublicRecallNavigation({
     question: input.question, questionDate: input.questionDate,
     ...(input.isoClock === undefined ? {} : { isoClock: input.isoClock }), initialRecall, chat: input.chat
@@ -335,13 +351,17 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
   const recallBridge = (query: string) => {
     const coords = adaptCoordinatesForQuery(queryCoordinates, query);
-    return input.runRecall(buildPublicRecallArgs(query, input.isoClock, 24, {
-      includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords })
-    }));
+    return runRecallWithSpanFallback(input.runRecall, query, input.isoClock, 24, coords === undefined ? undefined : { queryCoordinates: coords });
   };
   const adjacentPointerActions = new Map<unknown, Record<string, unknown>>();
   const openFullPointer = async (args: Record<string, unknown>) => {
-    const response = await input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
+    let response: unknown;
+    try {
+      response = await input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
+    } catch (err) {
+      if (recoverableTaskCode(err) !== "RESOURCE_EXHAUSTED") throw err;
+      response = await input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: false });
+    }
     if (typeof args.adjacent_turns === "number" && args.adjacent_turns > 0) adjacentPointerActions.set(response, args);
     return response;
   };
@@ -429,13 +449,12 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ? mergeTopAnchorsWithMapHits(converged.candidates, packed.passages, converged.matchedQuotes, proofOpts) : [...packed.passages];
   const distilledPassages = converged.mapInvoked
     ? compactPostMapDistilledPassages(rawDistilledPassages, packed.tierByObjectId, converged.matchedQuotes, undefined, proofOpts) : rawDistilledPassages;
-  if (converged.mapInvoked && totalPackedChars <= 22_000) {
+  if (converged.mapInvoked) {
     const seenOrigins = new Set<QaDeliveredCandidate>(distilledPassages.map(resolveCandidateOrigin));
     let chars = distilledPassages.reduce((s, p) => s + p.content.length, 0);
-    const unseen = packed.passages.map((p, idx) => ({ p, idx, tier: packed.tierByObjectId.get(p.objectId) ?? 2 }))
-      .filter(({ p }) => !seenOrigins.has(p)).sort((a, b) => a.tier - b.tier || a.idx - b.idx);
-    for (const { p } of unseen) {
-      if (distilledPassages.length < 56 && chars + p.content.length <= 15_500) {
+    for (const p of packed.passages) {
+      if ((packed.tierByObjectId.get(p.objectId) ?? 2) !== 0 || seenOrigins.has(p)) continue;
+      if (distilledPassages.length < 24 && chars + p.content.length <= 12_000) {
         distilledPassages.push(p); seenOrigins.add(p); chars += p.content.length;
       }
     }

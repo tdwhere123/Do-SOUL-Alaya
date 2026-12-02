@@ -165,7 +165,8 @@ describe("public recall passages reach the reader intact", () => {
     expect(formatted.context).toContain("execution_stop_reason=budget_exhausted");
     expect(formatted.context).toContain("evidence_synthesis.extensive_sums:");
     expect(formatted.context).toContain("- EUR: total=200 bounds=[200, 200]");
-    expect(formatted.context).toContain("unresolved.operand_gaps=[{\"kind\":\"missing_time_anchor\",\"observation_id\":\"obs-1\"}]");
+    expect(formatted.context).toContain("unresolved.operand_gap_count=1");
+    expect(formatted.context).not.toContain("unresolved.operand_gaps=");
   });
 
   it("does not invent a calculation block when none is attached", () => {
@@ -910,7 +911,7 @@ describe("chunked map-reduce reader", () => {
         }
       }
     });
-    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=holder_item_class range=[2, 2] witnessed=[P:art, Q:tea]");
+    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=holder_item_class verified_min=2 (open_subset) witnessed=[P:art, Q:tea]");
     expect(receipt.context).toContain("evidence_synthesis.confirmed_components:");
     expect(receipt.context).toContain('bindings=venue=neurips,date=2023-05-17]: "NeurIPS submission deadline is May 17."');
     expect(receipt.context).toContain('evidence_synthesis.relational_join.joined_bindings=[{"venue":"neurips"}]');
@@ -1094,7 +1095,7 @@ describe("chunked map-reduce reader", () => {
       }
     );
     expect(receipt.context.indexOf("[Public calculation]")).toBe(0);
-    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot range=[4, 4] distinct_count=4 witnessed=[2, 3, 4, 6]");
+    expect(receipt.context).toContain("evidence_synthesis.identity_quotient: sort=recurrence_slot verified_min=4 (open_subset) distinct_count=4 witnessed=[2, 3, 4, 6]");
     expect(receipt.context).not.toContain("[Verified Synthesis Recap]");
     const memberIdx = receipt.context.indexOf("[Member Index]");
     expect(memberIdx).toBeGreaterThan(0);
@@ -1197,9 +1198,9 @@ describe("chunked map-reduce reader", () => {
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.partial_bindings=");
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.goal_satisfaction=");
 
-    expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(1_500);
+    expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(2_500);
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"must_abstain":boolean,"final_answer":string}');
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope_status=open");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "4 distinct weekdays",
@@ -1396,7 +1397,7 @@ describe("chunked map-reduce reader", () => {
     expect(mapSystemPrompt).toContain("negative preference/restriction/exclusion");
     expect(mapSystemPrompt).toContain("date, speaker, quantity, completed work");
 
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("state specifically WHICH person, topic, or detail is missing");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("state specifically what is missing or contradicted");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("open recommendation/idea/preference questions");
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "Memories only cover Caroline's pet, not Melanie's hobby.",

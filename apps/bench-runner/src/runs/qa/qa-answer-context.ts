@@ -130,7 +130,7 @@ function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[])
   if (alts.length > 0) lines.push(`evidence_synthesis.relational_join.conditional_endpoint_alternatives=${JSON.stringify(alts.slice(0, 6))}`);
 }
 
-function renderEvidenceSynthesis(synthesis: unknown): string[] {
+function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): string[] {
   if (synthesis === undefined) return [];
   const rec = asRecord(synthesis);
   if (rec === undefined) return assignedLine("evidence_synthesis", synthesis);
@@ -139,8 +139,12 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
   if (iq !== undefined) {
     const range = Array.isArray(iq.observed_count_range) ? iq.observed_count_range : [];
     const keys = Array.isArray(iq.witnessed) ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }) : [];
-    const distinctPart = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k)) && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
-    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]${distinctPart} witnessed=[${keys.join(", ")}]`);
+    const weekdayRecurrence = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k) || k.includes("weekday:"));
+    const distinctPart = weekdayRecurrence && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
+    const rangePart = isOpenPartial
+      ? `verified_min=${String(range[0] ?? "")} (open_subset)`
+      : `range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]`;
+    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]`);
   }
   for (const [label, arr, forceChat] of [["confirmed_components", rec.confirmed_components, false], ["candidate_components", rec.candidate_components, true]] as const) {
     if (!Array.isArray(arr) || arr.length === 0) continue;
@@ -187,7 +191,13 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
     for (const rawRes of rec.intensive_state_resolutions) {
       const r = asRecord(rawRes); if (!r) continue;
       const when = formatIsoWithUtcWeekday(typeof r.effective_iso === "string" ? r.effective_iso : undefined) ?? "undated";
-      lines.push(`  - ${String(r.state_key ?? "")}=${String(r.value ?? "")}${typeof r.unit === "string" && r.unit.length > 0 ? ` ${r.unit}` : ""} (${String(r.status ?? "")}, ${when}): "${String(r.representative_quote ?? "")}"`);
+      const alts = Array.isArray(r.maximal_alternatives) && r.maximal_alternatives.length > 1
+        ? r.maximal_alternatives.flatMap((a) => {
+          const ar = asRecord(a);
+          return ar && typeof ar.value === "string" ? [`${ar.value}(${String(ar.qualification ?? "unknown")})`] : [];
+        }).join(", ")
+        : "";
+      lines.push(`  - ${String(r.state_key ?? "")}=${String(r.value ?? "")}${typeof r.unit === "string" && r.unit.length > 0 ? ` ${r.unit}` : ""} (${String(r.status ?? "")}, ${when})${alts.length > 0 ? ` | alternatives=[${alts}]` : ""}: "${String(r.representative_quote ?? "")}"`);
     }
   }
   const latest = asRecord(rec.latest_active_component);
@@ -212,16 +222,17 @@ function renderEvidenceSynthesis(synthesis: unknown): string[] {
 function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
   if (calculation === undefined) return "";
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
+  const isOpenPartial = calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete";
   const lines = [
-    ...(calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete"
+    ...(isOpenPartial
       ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
-    ...(ob === undefined ? [] : [...assignedLine("observed_count_bounds.min", ob.min), ...assignedLine("observed_count_bounds.max", ob.max), ...assignedLine("observed_count_bounds.bound_status", ob.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", ob.feasible_counts)]),
+    ...(ob === undefined ? [] : [...assignedLine("observed_count_bounds.min", ob.min), ...(isOpenPartial ? [] : [...assignedLine("observed_count_bounds.max", ob.max), ...assignedLine("observed_count_bounds.bound_status", ob.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", ob.feasible_counts)])]),
     ...(ab === undefined ? [] : [...assignedLine("task_answer_bounds.min", ab.min), ...assignedLine("task_answer_bounds.max", ab.max), ...assignedLine("task_answer_bounds.singleton_answer", ab.singleton_answer)]),
-    ...renderEvidenceSynthesis(calculation.evidence_synthesis),
-    ...(u === undefined ? [] : [...assignedLine("unresolved.dropped_or_stale_observation_ids", u.dropped_or_stale_observation_ids), ...assignedLine("unresolved.unopened_directory_labels", u.unopened_directory_labels), ...assignedLine("unresolved.recoverable_observation_ids", u.recoverable_observation_ids), ...assignedLine("unresolved.rejected_observation_proposals", u.rejected_observation_proposals), ...assignedLine("unresolved.operand_gaps", u.operand_gaps)])
+    ...renderEvidenceSynthesis(calculation.evidence_synthesis, isOpenPartial),
+    ...(u === undefined ? [] : [...assignedLine("unresolved.dropped_or_stale_observation_ids", u.dropped_or_stale_observation_ids), ...assignedLine("unresolved.unopened_directory_labels", u.unopened_directory_labels), ...assignedLine("unresolved.recoverable_observation_ids", u.recoverable_observation_ids), ...assignedLine("unresolved.rejected_observation_proposals", u.rejected_observation_proposals), ...(Array.isArray(u.operand_gaps) && u.operand_gaps.length > 0 ? [`unresolved.operand_gap_count=${u.operand_gaps.length}`] : [])])
   ];
   return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
 }

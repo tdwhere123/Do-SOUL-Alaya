@@ -510,15 +510,15 @@ describe("qa-public-navigator", () => {
 
   it("keeps all 14 Map-quoted candidates alongside 2 unquoted anchors within MAX_DISTILLED_UNION_PASSAGES/CHARS", () => {
     expect(MAX_DISTILLED_UNION_PASSAGES).toBe(32);
-    expect(MAX_DISTILLED_UNION_CHARS).toBe(26_000);
+    expect(MAX_DISTILLED_UNION_CHARS).toBe(22_000);
     const anchors = Array.from({ length: 2 }, (_, i) => ({
       objectId: `anchor-${i + 1}`,
-      content: `User: Unquoted anchor ${i + 1} `.padEnd(1_500, "a"),
+      content: `User: Unquoted anchor ${i + 1} `.padEnd(1_200, "a"),
       sourceRank: i + 1
     }));
     const quoted = Array.from({ length: 14 }, (_, i) => ({
       objectId: `quoted-${i + 1}`,
-      content: `User: Map-quoted candidate ${i + 1} `.padEnd(1_500, "b"),
+      content: `User: Map-quoted candidate ${i + 1} `.padEnd(1_200, "b"),
       sourceRank: 10 + i
     }));
     const allPacked = [...anchors, ...quoted];
@@ -535,7 +535,7 @@ describe("qa-public-navigator", () => {
     // Near char ceiling: unquoted anchors must NOT evict Map-quoted candidates
     const tightQuoted = Array.from({ length: 18 }, (_, i) => ({
       objectId: `tight-q-${i + 1}`,
-      content: `User: Tight quote ${i + 1} `.padEnd(1_400, "c"),
+      content: `User: Tight quote ${i + 1} `.padEnd(1_200, "c"),
       sourceRank: 10 + i
     }));
     const tightAnchors = Array.from({ length: 2 }, (_, i) => ({
@@ -1660,7 +1660,7 @@ describe("qa-public-navigator", () => {
     });
   });
 
-  it("invokes Map on >54 compact passages (<=22000 chars), orders Map hits first, tops up unseen passages <=56/<=15500 chars, and emits pinnedExcerpts", async () => {
+  it("invokes Map on >54 compact passages, orders Map hits first, tops up only unseen tier-0 witnesses <=24/<=12000 chars, and emits pinnedExcerpts", async () => {
     const digestB = `sha256:${"b".repeat(64)}`;
     const makeRow = (idx: number) => {
       const body = idx === 40
@@ -1711,8 +1711,8 @@ describe("qa-public-navigator", () => {
     expect(nav.pinnedExcerpts.join("\n")).toContain("#KP-409");
     // Top 2 recall anchors stay [0..1], and the Map-quoted rank-40 hit promotes immediately after them at index 2
     expect(nav.distilledPassages[2]!.objectId).toBe("sha256:compact58-40");
-    expect(nav.distilledPassages.length).toBe(56);
-    expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(15_500);
+    expect(nav.distilledPassages.length).toBeLessThanOrEqual(24);
+    expect(nav.distilledPassages.reduce((s, p) => s + p.content.length, 0)).toBeLessThanOrEqual(12_000);
   });
 
   it("retains unseen second disjoint span sharing root_id, sourceRank=5, date, and session during compact top-up", async () => {
@@ -1739,8 +1739,25 @@ describe("qa-public-navigator", () => {
       };
     });
     // Place span1 at row index 4 (sourceRank=5) of initialRecall and span2 at row index 4 (sourceRank=5) of bridgeRecall with identical root_id/date/session
+    const dualPins = {
+      workspace_id: "ws-dual",
+      operand_pins: [{
+        observation_id: "obs-dual",
+        spans: [
+          {
+            workspace_id: "ws-dual", root_id: "sha256:dual-span-root", source_version: "v1",
+            content_digest: digestD, start_byte: 0, end_byte: Buffer.byteLength(span1Text, "utf8")
+          },
+          {
+            workspace_id: "ws-dual", root_id: "sha256:dual-span-root", source_version: "v1",
+            content_digest: digestD, start_byte: 700, end_byte: 700 + Buffer.byteLength(span2Text, "utf8")
+          }
+        ]
+      }]
+    };
     const recall1 = {
       response_view: "full", delivery_id: "del-span1",
+      task_delivery_receipt: dualPins,
       results: [
         ...makeFiller("a", 4),
         {
@@ -1753,6 +1770,7 @@ describe("qa-public-navigator", () => {
     };
     const recallBridge = {
       response_view: "full", delivery_id: "del-span2",
+      task_delivery_receipt: dualPins,
       results: [
         ...makeFiller("b", 4),
         {
@@ -1765,6 +1783,7 @@ describe("qa-public-navigator", () => {
     };
     const recallFinal = {
       response_view: "full", delivery_id: "del-span-final",
+      task_delivery_receipt: dualPins,
       results: makeFiller("c", 46),
       directory: []
     };
@@ -1779,8 +1798,12 @@ describe("qa-public-navigator", () => {
         if (user.includes("Candidate spans:")) {
           return JSON.stringify({ directory_refs: [], followup_queries: [], observations: [] });
         }
-        const m = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*Annex #A1/u.exec(user);
-        return JSON.stringify(m ? { hits: [{ handle: m[1]!, quote: span1Text }] } : { hits: [] });
+        const hits: Array<{ handle: string; quote: string }> = [];
+        const annex = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*Annex #A1/u.exec(user);
+        if (annex !== null) hits.push({ handle: annex[1]!, quote: span1Text });
+        const keycode = /\[(B\d+)\s*\|[^\]]*\]\n[^\n]*keycode #K92/u.exec(user);
+        if (keycode !== null) hits.push({ handle: keycode[1]!, quote: span2Text });
+        return JSON.stringify({ hits });
       }),
       runRecall: vi.fn(async () => {
         recallCount += 1;

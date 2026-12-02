@@ -13,6 +13,7 @@ import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js"
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
 import type { ManifestQaArgs } from "./args.js";
 import {
+  addCompletionCacheStats,
   estimateCompletionUsd,
   openCompletionCache,
   requireQaModelPricing,
@@ -21,6 +22,7 @@ import {
   type CompletionCacheKey,
   type QaModelPricing
 } from "./cache.js";
+import { runManifestQaParallelShards } from "./parallel-shards.js";
 import { assertNotHeldOut, isKernelContainedPath, isKernelPhysicalNamedPath } from "./held-out.js";
 import type { ManifestQaItem, OpenAdmittedRegularFile } from "./items.js";
 import {
@@ -80,25 +82,41 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     const grouped = bindManifestQaGroups(admitted.preflighted, boundOut, scratch);
     closeAllOpenSnapshots(openSnapshots);
 
-    cache = openCompletionCache(admitted.boundCacheSqlite);
+    cache = openCompletionCache(
+      admitted.boundCacheSqlite,
+      rawArgs.shardBudgetSqlite !== undefined && rawArgs.usdCap !== undefined
+        ? { path: rawArgs.shardBudgetSqlite, usdCap: rawArgs.usdCap }
+        : undefined
+    );
     outputsReady = true;
-    const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, ANSWER_MAX_OUTPUT_TOKENS, true);
-    const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, JUDGE_MAX_OUTPUT_TOKENS, false);
-    for (const [groupIndex, group] of grouped.entries()) {
-      const groupSessionRoot = join(
-        sessionsRoot,
-        `group-${String(groupIndex + 1).padStart(4, "0")}-${chainIdentity(group.config).slice(0, 16)}`
-      );
-      ensureContainedPhysicalDirectory(boundOut, groupSessionRoot, "group session", true);
-      await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
-        for (const item of group.items) {
-          const verdict = await evaluateItem(
-            daemon, item, group.config.interpretation_clock, answer, judge,
-            (receiptRow) => receipts.push(receiptRow)
-          );
-          verdicts.push(verdict);
-        }
+    if ((rawArgs.jobs ?? 1) >= 2 && grouped.length >= 2) {
+      const merged = await runManifestQaParallelShards({
+        rawArgs, boundOut, grouped, plannedItems,
+        ...(admitted.boundCacheSqlite === undefined ? {} : { boundCacheSqlite: admitted.boundCacheSqlite })
       });
+      verdicts.push(...merged.verdicts);
+      receipts.push(...merged.receipts);
+      addCompletionCacheStats(cache.stats, merged.stats);
+      if (merged.failed !== undefined) throw new AlayaError("CONFLICT", merged.failed);
+    } else {
+      const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, ANSWER_MAX_OUTPUT_TOKENS, true);
+      const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, JUDGE_MAX_OUTPUT_TOKENS, false);
+      for (const [groupIndex, group] of grouped.entries()) {
+        const groupSessionRoot = join(
+          sessionsRoot,
+          `group-${String(groupIndex + 1).padStart(4, "0")}-${chainIdentity(group.config).slice(0, 16)}`
+        );
+        ensureContainedPhysicalDirectory(boundOut, groupSessionRoot, "group session", true);
+        await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
+          for (const item of group.items) {
+            const verdict = await evaluateItem(
+              daemon, item, group.config.interpretation_clock, answer, judge,
+              (receiptRow) => receipts.push(receiptRow)
+            );
+            verdicts.push(verdict);
+          }
+        });
+      }
     }
     if (verdicts.some((row) => !isValidEvaluatedVerdict(row))) {
       throw new AlayaError("CONFLICT", "manifest-qa encountered malformed or empty judge verdicts");

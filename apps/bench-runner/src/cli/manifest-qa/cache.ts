@@ -118,8 +118,19 @@ const CREATE_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_completion_cache (
   created_at TEXT NOT NULL
 )`;
 
-export function openCompletionCache(path: string | undefined): CompletionCache {
-  const stats: CompletionCacheStats = {
+const BUDGET_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_shared_budget (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  reserved_usd REAL NOT NULL
+)`;
+
+interface SharedBudgetLedger {
+  reserve(upperUsd: number): void;
+  settle(reservedUsd: number, actualUsd: number): void;
+  close(): void;
+}
+
+export function emptyCompletionCacheStats(): CompletionCacheStats {
+  return {
     api_calls: 0,
     unmetered_calls: 0,
     failed_attempts: 0,
@@ -128,16 +139,28 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
     completion_tokens: 0,
     estimated_usd: 0
   };
-  if (path === undefined) return memoryCache(stats);
+}
+
+export function addCompletionCacheStats(target: CompletionCacheStats, extra: CompletionCacheStats): void {
+  target.api_calls += extra.api_calls;
+  target.unmetered_calls += extra.unmetered_calls;
+  target.failed_attempts += extra.failed_attempts;
+  target.cache_hits += extra.cache_hits;
+  target.prompt_tokens += extra.prompt_tokens;
+  target.completion_tokens += extra.completion_tokens;
+  target.estimated_usd += extra.estimated_usd;
+}
+
+function openVerifiedSqlite(path: string, label: string) {
   for (const candidate of [path, `${path}-wal`, `${path}-shm`, `${path}-journal`]) {
     assertNotHeldOut(candidate);
     for (const target of [candidate, resolveKernelPath(candidate)]) {
       const entry = lstatSync(target, { throwIfNoEntry: false });
       if (entry?.isSymbolicLink() === true) {
-        throw new AlayaError("CONFLICT", `refusing symlink completion cache path: ${target}`);
+        throw new AlayaError("CONFLICT", `refusing symlink ${label} path: ${target}`);
       }
       if (entry !== undefined && !entry.isDirectory() && entry.nlink !== 1) {
-        throw new AlayaError("CONFLICT", `refusing hard-linked completion cache path: ${target}`);
+        throw new AlayaError("CONFLICT", `refusing hard-linked ${label} path: ${target}`);
       }
     }
   }
@@ -150,11 +173,83 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
     const afterStat = lstatSync(resolvedPath);
     if (afterStat.isSymbolicLink() || !afterStat.isFile() || afterStat.nlink !== 1 ||
         (beforeStat !== undefined && (afterStat.dev !== beforeStat.dev || afterStat.ino !== beforeStat.ino))) {
-      throw new AlayaError("CONFLICT", `completion cache inode verification failed: ${resolvedPath}`);
+      throw new AlayaError("CONFLICT", `${label} inode verification failed: ${resolvedPath}`);
     }
+    db.pragma("journal_mode = WAL");
+    db.pragma("busy_timeout = 15000");
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+}
+
+export function openSharedBudgetLedger(budgetSqlitePath: string, usdCap: number): SharedBudgetLedger {
+  const db = openVerifiedSqlite(budgetSqlitePath, "shared budget ledger");
+  try {
+    db.exec(BUDGET_SQL);
+    db.prepare("INSERT OR IGNORE INTO bench_qa_shared_budget (id, reserved_usd) VALUES (1, 0)").run();
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const select = db.prepare("SELECT reserved_usd FROM bench_qa_shared_budget WHERE id = 1");
+  const update = db.prepare("UPDATE bench_qa_shared_budget SET reserved_usd = ? WHERE id = 1");
+  const reserveTx = db.transaction((upperUsd: number) => {
+    const row = select.get() as { reserved_usd: number } | undefined;
+    const current = row?.reserved_usd ?? 0;
+    if (current + upperUsd > usdCap) {
+      throw new AlayaError("CONFLICT", `usd cap cannot fund paid attempt: ${current} + ${upperUsd} > ${usdCap}`);
+    }
+    update.run(current + upperUsd);
+  });
+  const settleTx = db.transaction((reservedUsd: number, actualUsd: number) => {
+    const row = select.get() as { reserved_usd: number } | undefined;
+    const current = row?.reserved_usd ?? 0;
+    update.run(Math.max(0, current - reservedUsd) + actualUsd);
+  });
+  return {
+    reserve(upperUsd) { reserveTx.immediate(upperUsd); },
+    settle(reservedUsd, actualUsd) { settleTx.immediate(reservedUsd, actualUsd); },
+    close() { db.close(); }
+  };
+}
+
+function attachSharedBudget(cache: CompletionCache, budget: SharedBudgetLedger | undefined): CompletionCache {
+  if (budget === undefined) return cache;
+  return {
+    stats: cache.stats,
+    get: (input) => cache.get(input),
+    put: (input, content, usage) => cache.put(input, content, usage),
+    reserveAttemptUsd(upperUsd) {
+      budget.reserve(upperUsd);
+      cache.reserveAttemptUsd(upperUsd);
+    },
+    settleReservedAttempt(reservedUsd, usage, actualUsd) {
+      budget.settle(reservedUsd, actualUsd);
+      cache.settleReservedAttempt(reservedUsd, usage, actualUsd);
+    },
+    settleUnmeteredAttempt() { cache.settleUnmeteredAttempt(); },
+    failReservedAttempt() { cache.failReservedAttempt(); },
+    close() {
+      try { cache.close(); } finally { budget.close(); }
+    }
+  };
+}
+
+export function openCompletionCache(
+  path: string | undefined,
+  sharedBudget?: Readonly<{ readonly path: string; readonly usdCap: number }>
+): CompletionCache {
+  const stats = emptyCompletionCacheStats();
+  const budget = sharedBudget === undefined ? undefined : openSharedBudgetLedger(sharedBudget.path, sharedBudget.usdCap);
+  if (path === undefined) return attachSharedBudget(memoryCache(stats), budget);
+  const db = openVerifiedSqlite(path, "completion cache");
+  try {
     db.exec(CREATE_SQL);
   } catch (error) {
     db.close();
+    budget?.close();
     throw error;
   }
   const select = db.prepare(
@@ -165,7 +260,7 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
       (cache_key, model, temperature, max_tokens, messages_json, content, prompt_tokens, completion_tokens, created_at)
       VALUES (@cache_key, @model, @temperature, @max_tokens, @messages_json, @content, @prompt_tokens, @completion_tokens, @created_at)`
   );
-  return {
+  return attachSharedBudget({
     stats,
     get(input) {
       const row = select.get(cacheKey(input)) as { content?: string } | undefined;
@@ -205,7 +300,7 @@ export function openCompletionCache(path: string | undefined): CompletionCache {
     close() {
       db.close();
     }
-  };
+  }, budget);
 }
 
 export function estimateCompletionUsd(usage: CompletionCacheUsage, pricing: QaModelPricing): number {

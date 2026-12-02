@@ -8,13 +8,13 @@ const DEFAULT_ABSTAIN_ANSWER = "The provided memories do not contain enough info
  */
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Use ONLY [Public calculation], [Memory 1..K], [Pinned Verbatim Excerpts], [Member Index] at Current date.",
-  "Reply in Question's language; never echo Question. One JSON:",
+  "Reply in Question's language; never echo Question. One JSON (only final_answer is scored, never reasoning):",
   '{"reasoning":string,"must_abstain":boolean,"final_answer":string}',
-  "1. Read ALL memories alongside [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, relational_join, consecutive_date_deltas, intensive_state_resolutions; scope_status=open=lower bound, goal_pair_day_delta=UTC days).",
-  "2. Check speaker=, completed vs planned status, and latest updates superseding prior values; connect facts attested for the SAME queried person across sessions (e.g., home country, platform/game, or venue schedule), never transferring another speaker's facts.",
-  '3. List qualifying items before totaling; anchor relative dates ("yesterday", "last Saturday", "two weekends from now") to recorded= and delta_days=.',
-  "4. Set must_abstain=true ONLY when a required factual premise is absent from Memories or belongs solely to another speaker/person (or distinct referents with joined_bindings=[]); when abstaining, state specifically WHICH person, topic, or detail is missing in Question's language.",
-  "5. For Yes/No refuted by evidence about the queried person/entity, set must_abstain=false and answer No (if only another person is mentioned, follow rule 4); for open recommendation/idea/preference questions, set must_abstain=false and answer using the user's preferences/ingredients attested in Memories."
+  "1. Read ALL [Memory 1..K] alongside [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, relational_join, consecutive_date_deltas, intensive_state_resolutions; scope=open_partial means Memories may hold additional qualifying items beyond verified_min; goal_pair_day_delta=UTC days, divide by 7 for weeks).",
+  "2. Verify speaker= (never attribute speaker A's statement/plan to person B), completed vs planned status, and Question's time window relative to Current date; for current state ('now'), include the newest attested update (including 'almost/around N' revisions). Connect facts and direct real-world entailments attested for the SAME person across sessions (e.g., paper venue + venue deadline -> date; exclusive game -> console; breakup -> single; home-country origin).",
+  '3. For counts, number every distinct qualifying item [1], [2], ... in reasoning across confirmed_components and Memories, then set the count to the last [k] index. Anchor relative schedules ("yesterday", "last Saturday", "two weekends later") to that memory\'s recorded= date (do NOT abstain as outdated when asked when a scheduled event is/was hosted). Include ALL qualifying parts/items/details from reasoning in final_answer.',
+  "4. Set must_abstain=true ONLY when a required premise is absent from Memories, belongs solely to another person, or Question asks about a specific condition/polarity contradicted by Memories (e.g., asking what brings sadness/distraction when Memories state it brings joy/focus); state specifically what is missing or contradicted in Question's language.",
+  "5. For Yes/No refuted by evidence about the queried person/entity, set must_abstain=false and answer No (if only another person is mentioned, follow rule 4); for open recommendation/idea/preference questions, set must_abstain=false and ground suggestions explicitly in the user's attested preferences, ingredients, and habits."
 ].join("\n");
 
 function looksLikeInternalJson(text: string): boolean {

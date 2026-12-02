@@ -16,7 +16,7 @@ export interface DistilledProofOptions {
 
 export const TOP_TIER_ANCHOR_PASSAGES = 2;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
-export const MAX_DISTILLED_UNION_CHARS = 26_000;
+export const MAX_DISTILLED_UNION_CHARS = 22_000;
 const MAX_SINGLE_UNION_PASSAGE_CHARS = 10_000;
 const MAX_POST_MERGE_PINNED_QUOTES = 24;
 const MAX_POST_MERGE_QUOTE_CHARS = 280;
@@ -318,7 +318,12 @@ export function compactPostMapDistilledPassages(
     const candQuotes = matchedQuotes.filter(
       (q) => q.candidate === cand || (origin !== undefined && q.candidate === origin) || (q.candidate === undefined && q.objectId === cand.objectId)
     );
-    if (candQuotes.length === 0) { prepared.push(cand); unquoted.push(cand); return false; }
+    if (candQuotes.length === 0) {
+      const nextUnquoted = compactLongAssistantTurns
+        ? compactAssistantTurnsIfUnquoted(cand, [], extractProtectedProofCharRanges(cand, proofPins, ws))
+        : cand;
+      prepared.push(nextUnquoted); unquoted.push(nextUnquoted); return false;
+    }
     const nextCand = compactLongAssistantTurns ? compactAssistantTurnsIfUnquoted(cand, candQuotes, extractProtectedProofCharRanges(cand, proofPins, ws)) : cand;
     prepared.push(nextCand);
     quotedChars += nextCand.content.length;
