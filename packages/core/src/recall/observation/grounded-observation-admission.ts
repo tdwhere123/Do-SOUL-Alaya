@@ -106,7 +106,7 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const temporal = resolveTemporalReading(candidate, spanMap, options);
+  const temporal = resolveTemporalReading(candidate, spanMap, options, exposure);
   if ("reason" in temporal) return temporal;
   const operandFailure = verifyExplicitNumericMeasure(candidate, [mentionSpan, ...supporting.spans], options);
   if (operandFailure !== null) return operandFailure;
@@ -371,21 +371,26 @@ function resolveEffectiveAtIso(
 function resolveTemporalReading(
   candidate: GroundedObservationInput,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  options?: ObservationAdmissionOptions
+  options?: ObservationAdmissionOptions,
+  exposure?: SourceExposureDescriptor
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
   if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
   const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
   if (timeSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${candidate.temporal_reading.time_span_id} not in catalog`);
   if (options?.allow_ungrounded_temporal_span !== true) {
     const quote = candidate.temporal_reading.caller_time_quote;
-    if (options?.verify_proposal_operands === true && quote === undefined) {
-      return { reading: { kind: "undated" } };
-    }
+    if (options?.verify_proposal_operands === true && quote === undefined) return { reading: { kind: "undated" } };
     if (quote !== undefined) {
       const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter);
-      if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) {
-        return { reading: { kind: "undated" } };
-      }
+      if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) return { reading: { kind: "undated" } };
+    }
+  }
+  if (options?.verify_proposal_operands === true && exposure?.recorded_at !== undefined
+      && (candidate.realization_state === "realized_current" || candidate.realization_state === "realized_historical")) {
+    const recMs = Date.parse(exposure.recorded_at), startMs = Date.parse(candidate.temporal_reading.start_iso);
+    if (Number.isFinite(recMs) && Number.isFinite(startMs) && startMs > recMs + 86_400_000
+        && !/\b\d{4}\b/u.test(candidate.temporal_reading.caller_time_quote ?? "")) {
+      return { reading: { kind: "undated" } };
     }
   }
   return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
@@ -446,11 +451,8 @@ function applyDisjointSiblingTemporalLocality(
 
 function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {
   return {
-    kind: "pinned_source",
-    workspace_id: exposure.workspace_id,
-    root_id: exposure.root_id,
-    source_version: exposure.source_version,
-    content_digest: exposure.content_digest,
+    kind: "pinned_source", workspace_id: exposure.workspace_id, root_id: exposure.root_id,
+    source_version: exposure.source_version, content_digest: exposure.content_digest,
     ...(exposure.delivery_slot === undefined ? {} : { delivery_id: exposure.delivery_slot.delivery_id, label: exposure.delivery_slot.label })
   };
 }

@@ -154,9 +154,10 @@ function routeOpenScopeDiscovery(
   input: OperandRoute,
   gap: Extract<TaskOperandGap, { kind: "open_scope_discovery_obligation" }>
 ): ObservationOpportunity[] {
-  if (input.reduction.scope_status !== "open" || input.observations.length === 0 || (input.hints?.length ?? 0) > 0) return [];
+  const objKind = input.contract.objective.kind;
+  if (input.reduction.scope_status !== "open" || (objKind !== "enumerate" && objKind !== "exact_count") || input.observations.length === 0 || (input.hints?.length ?? 0) > 0) return [];
   const viable = input.observations.filter((o) => o.subject_match !== "false" && o.category_match !== "false");
-  if (viable.length === 0) return [];
+  if (viable.length === 0 || viable.length > 2) return [];
   const queryTokenSet = new Set((input.contract.query_tokens ?? []).flatMap(tokenizeNeutral));
   const isGenericRole = (t: string): boolean => t === "caller" || t === "user" || t === "assistant";
   const actorOrHolderTokens = viable.flatMap((o) => [o.bindings?.actor, o.bindings?.holder]
@@ -170,7 +171,7 @@ function routeOpenScopeDiscovery(
   if (action === null) return [];
   return [{
     obligation: gap.gap_id, action, cited: viable.map((o) => o.observation_id),
-    distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.86, tieScore: 8
+    distinction: "unread_span", disagreement: UNREAD_DISAGREEMENT, incidence: 0.78, tieScore: 8
   }];
 }
 
