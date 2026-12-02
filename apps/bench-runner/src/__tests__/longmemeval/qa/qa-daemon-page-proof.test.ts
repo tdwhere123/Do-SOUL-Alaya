@@ -70,7 +70,7 @@ describe("public passage evidence in the answer context", () => {
     });
   }, 60_000);
 
-  it("delivers the source selected by a contract-guided bridge under the one-slot public budget", async () => {
+  it("retains the contract-guided bridge witness across one and two native actions under the one-slot public budget", async () => {
     const documents = [
       "On June 5, Elena sketched pottery at The Art Cube venue.",
       ...Array.from({ length: 24 }, (_, index) => `Routine studio note #${index + 1}: weekday open log.`),
@@ -83,21 +83,24 @@ describe("public passage evidence in the answer context", () => {
     });
     try {
       await withSemanticChainDaemon(snapshot.config, join(snapshot.root, "daemon-native-bridge"), async (daemon) => {
-        const page = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
+        const request = {
           query: "What weekday is Elena's pottery venue open?", max_results: 1, scope_class: "project",
           enumeration_policy: "native_query", result_kind_view: "source_only", response_view: "passage",
-          include_issued_spans: true, protocol_version: 1, supports_source_evidence: true,
-          task_evidence: { mode: "select", max_observation_steps: 1, contract: {
-            objective: { kind: "open_qa" },
-            premise_goals: [
-              { goal_id: "place", predicate: "Elena's pottery venue", join_vars: ["venue"], focus_tokens: ["pottery", "venue"] },
-              { goal_id: "hours", predicate: "weekday the venue opens", join_vars: ["venue"], focus_tokens: ["weekday", "opens"] }
-            ]
-          } }
-        }));
-        const fragments = page.items.flatMap((item) => item.kind === "source_passage" ? item.fragments : []);
-        expect(fragments.map((fragment) => fragment.text).join("\n")).toContain("open every Friday for electric kiln work");
-        expect(page.task_delivery_receipt).toMatchObject({ within_wire_budget: true, recoverable_observation_ids: [] });
+          include_issued_spans: true, protocol_version: 1, supports_source_evidence: true
+        };
+        const contract = { objective: { kind: "open_qa" }, premise_goals: [
+          { goal_id: "place", predicate: "Elena's pottery venue", join_vars: ["venue"], focus_tokens: ["pottery", "venue"] },
+          { goal_id: "hours", predicate: "weekday the venue opens", join_vars: ["venue"], focus_tokens: ["weekday", "opens"] }
+        ] };
+        for (const steps of [1, 2]) {
+          const page = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
+            ...request, task_evidence: { mode: "select", max_observation_steps: steps, contract }
+          }));
+          const fragments = page.items.flatMap((item) => item.kind === "source_passage" ? item.fragments : []);
+          expect(fragments.map((fragment) => fragment.text).join("\n")).toContain("open every Friday for electric kiln work");
+          expect(page.task_delivery_receipt).toMatchObject({ within_wire_budget: true, recoverable_observation_ids: [],
+            resource_vector: { open_actions_taken: steps } });
+        }
       });
     } finally {
       rmSync(snapshot.root, { recursive: true, force: true });
