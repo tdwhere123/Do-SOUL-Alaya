@@ -16,7 +16,7 @@ import {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
-import { directoryOpeningOffset } from "./task-gap-routing.js";
+import { directoryOpeningWindow } from "./task-gap-routing.js";
 
 export type DeliveredByteFragment = Readonly<{
   workspace_id: string;
@@ -223,16 +223,13 @@ function extractDirectoryClue(
   attribution: PassageDirectoryAttribution | undefined,
   target: RecallMemberIndexLine["source_target"]
 ): DirectoryClueEntry {
-  const startByte = directoryOpeningOffset(attribution);
   return {
     label: entry.label, line: entry.line, delivery_id: deliveryId, workspace_id: workspaceId,
     ...(entry.statement_ids === undefined ? {} : { statement_ids: entry.statement_ids }),
     ...(attribution?.opening_quote === undefined ? {} : { opening_quote: attribution.opening_quote }),
     ...(target === undefined ? {} : { opening: {
       pin: { workspace_id: workspaceId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest },
-      start_byte: startByte,
-      ...(attribution?.status === "quoted" && attribution.start_byte !== undefined && attribution.end_byte !== undefined
-        ? { end_byte: attribution.end_byte } : {})
+      ...directoryOpeningWindow(attribution)
     } })
   };
 }

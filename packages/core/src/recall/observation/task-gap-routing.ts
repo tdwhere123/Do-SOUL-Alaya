@@ -116,13 +116,21 @@ export function directoryActionKey(target: RoutableObservationReadTarget): strin
   return canonicalJson(["open_directory_entry", target]);
 }
 
-export function directoryOpeningOffset(attribution: PassageDirectoryAttribution | undefined): number {
-  return attribution?.status === "quoted" ? attribution.start_byte ?? 0 : 0;
+export function directoryOpeningWindow(attribution: PassageDirectoryAttribution | undefined): Readonly<{ start_byte: number; end_byte?: number }> {
+  if (attribution?.status !== "quoted") return { start_byte: 0 };
+  const start = attribution.start_byte ?? 0;
+  return {
+    start_byte: start,
+    ...(attribution.end_byte === undefined || attribution.end_byte <= start ? {} : { end_byte: attribution.end_byte })
+  };
 }
 
 export function directoryOpeningActionKey(entry: DirectoryClueLike): string | undefined {
   const opening = entry.opening;
   if (opening === undefined) return undefined;
+  if (opening.end_byte !== undefined) {
+    return canonicalJson(["open_directory_window", versionedPinKey(opening.pin), opening.start_byte, opening.end_byte]);
+  }
   return computeActionKey({
     kind: "open_at", root_id: opening.pin.root_id, byte_offset: opening.start_byte,
     target: { kind: "pinned_source", ...opening.pin }

@@ -12,7 +12,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import type { SourceRootHydrateObserverPage, SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
-import { directoryOpeningOffset, tokenizeNeutral } from "../observation/task-gap-routing.js";
+import { directoryOpeningWindow, tokenizeNeutral } from "../observation/task-gap-routing.js";
 import { MEMORY_PAYLOAD_READ_RESERVE } from "./index-payload.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -210,10 +210,7 @@ function executeOpenDirectoryEntry(
   if (available < 1 || remBytes < 1) {
     return noActionProgress("resource_limited", 0);
   }
-  const offset = directoryOpeningOffset(attribution);
-  const openingEnd = attribution?.status === "quoted" && attribution.end_byte !== undefined && attribution.end_byte > offset
-    ? attribution.end_byte
-    : Infinity;
+  const { start_byte: offset, end_byte: openingEnd = Infinity } = directoryOpeningWindow(attribution);
   const byteLimit = Math.min(16_384, budgetMaxTokens, remBytes, openingEnd - offset);
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind: srcTarget.root_kind, rootId: srcTarget.root_id,

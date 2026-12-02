@@ -205,7 +205,8 @@ function runRepackSelection(params: Readonly<{
     },
     fit_pack: (selected) => {
       const assemblyWork = Math.max(1, selected.length);
-      if (repackMeter.work < assemblyWork) return false;
+      const verifyWork = selected.length + 1;
+      repackMeter.reserve(assemblyWork + verifyWork, 0, "repack fit_pack");
       repackMeter.charge(assemblyWork, 0, "repack fit_pack candidate assembly");
       const selectedRoots = selected.map((c) => c.root_id);
       const selectedSlots = new Map<string, PoolSlot>();
@@ -214,11 +215,6 @@ function runRepackSelection(params: Readonly<{
         if (slot !== undefined) selectedSlots.set(c.root_id, slot);
       }
       const trial = assemble(selectedRoots, selectedSlots);
-      const verifyWork = Math.max(1, selectedRoots.length + 1);
-      if (repackMeter.work < verifyWork) {
-        if (repackMeter.work > 0) repackMeter.charge(repackMeter.work, 0, "repack fit_pack exhausted");
-        return false;
-      }
       repackMeter.charge(verifyWork, 0, "repack fit_pack receipt verification");
       try { return fitCandidate(trial, selectedRoots); }
       catch { return false; }
@@ -295,16 +291,13 @@ function tryIncrementalRepackFallback(params: Readonly<{
         : (fallbackMeter.work < singleTrialWork * 3 && fitted.length === 3 ? [fitted[0]!, fitted[2]!, fitted[1]!] : fitted);
       for (const { roots: trialRoots, slotMap } of slotTrials) {
         const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
+        const assemblyWork = Math.max(1, trialCands.length);
+        const verifyWork = Math.max(1, trialRoots.length + 1);
+        if (fallbackMeter.work < assemblyWork + verifyWork) continue;
         const trialScore = evaluatePack(trialCands, taskContext, undefined, fallbackMeter);
         if (trialScore === null || (incumbentScore !== null && !isStrictlyBetter(trialScore, incumbentScore, true,
           baseTask.contract.objective, hasPremiseGoals, explicitEndpoints))) continue;
-        const assemblyWork = Math.max(1, trialCands.length);
-        const verifyWork = Math.max(1, trialRoots.length + 1);
-        if (fallbackMeter.work < assemblyWork + verifyWork) {
-          if (fallbackMeter.work > 0) fallbackMeter.charge(fallbackMeter.work, 0, "repack fallback fit exhausted");
-          syncFallbackWork();
-          continue;
-        }
+        if (fallbackMeter.work < assemblyWork + verifyWork) continue;
         fallbackMeter.charge(assemblyWork, 0, "repack fallback candidate assembly");
         const trial = assemble(trialRoots, slotMap);
         fallbackMeter.charge(verifyWork, 0, "repack fallback receipt verification");

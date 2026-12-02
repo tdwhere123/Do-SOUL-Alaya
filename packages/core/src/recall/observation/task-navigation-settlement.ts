@@ -38,6 +38,7 @@ type DeliveryProgress = Readonly<{
   intervals: MergedVersionedIntervalMap;
   observations: ReadonlySet<string>;
 }>;
+type ByteRange = NonNullable<ReturnType<MergedVersionedIntervalMap["get"]>>[number];
 
 export function decodedDeliveryProgress(delivery: VerifiedDecodedDelivery): DeliveryProgress | undefined {
   if (!delivery.receipt.within_wire_budget || delivery.verified_intervals === undefined) return undefined;
@@ -70,14 +71,7 @@ export function settleFinalObservationDelivery(
       const finalRanges = delivered.intervals.get(pin);
       if (finalRanges === undefined) continue;
       const prior = seenIntervals.get(pin) ?? [];
-      for (const range of ranges) {
-        for (const final of finalRanges) {
-          const start = Math.max(range.start_byte, final.start_byte), end = Math.min(range.end_byte, final.end_byte);
-          if (start >= end) continue;
-          const priorBytes = prior.reduce((sum, r) => sum + Math.max(0, Math.min(end, r.end_byte) - Math.max(start, r.start_byte)), 0);
-          coveredBytes += end - start - priorBytes;
-        }
-      }
+      coveredBytes += newlyDeliveredBytes(ranges, finalRanges, prior);
       seenIntervals.set(pin, mergeExposureRanges([...prior, ...ranges]));
     }
     for (const id of attempt.progress.observations) {
@@ -87,4 +81,26 @@ export function settleFinalObservationDelivery(
     session = settleTaskObservationDelivery(session, attempt.action_key, coveredBytes, admittedCount, attempt.outcome);
   }
   return session;
+}
+
+/** Intersect the attempted and delivered runs, subtracting prior coverage in the same byte order. */
+function newlyDeliveredBytes(candidate: readonly ByteRange[], delivered: readonly ByteRange[], prior: readonly ByteRange[]): number {
+  let total = 0, c = 0, d = 0, p = 0;
+  while (c < candidate.length && d < delivered.length) {
+    const trial = candidate[c]!, final = delivered[d]!;
+    const start = Math.max(trial.start_byte, final.start_byte), end = Math.min(trial.end_byte, final.end_byte);
+    if (start < end) {
+      while (p < prior.length && prior[p]!.end_byte <= start) p += 1;
+      total += end - start;
+      while (p < prior.length && prior[p]!.start_byte < end) {
+        const seen = prior[p]!;
+        total -= Math.min(end, seen.end_byte) - Math.max(start, seen.start_byte);
+        if (seen.end_byte > end) break;
+        p += 1;
+      }
+    }
+    if (trial.end_byte <= final.end_byte) c += 1;
+    if (final.end_byte <= trial.end_byte) d += 1;
+  }
+  return total;
 }

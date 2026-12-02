@@ -1,5 +1,5 @@
 import {
-  projectPassageRecallResponse,
+  projectPassageRecallResponse, sourceRecallTarget,
   type MemorySearchPageResultWire, type ProjectPassageRecallOptions, type RecallMemberIndexLine,
   type SoulMemorySearchResponseWire, type SourceOpenTarget, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
@@ -97,7 +97,7 @@ describe("navigation from decoded passage delivery", () => {
       member_index: [directoryRow("R02", record)]
     }, { directoryAttributionByLabel: { R02: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote } } });
     const firstAction = initial.receipt.next_actions?.find(({ legal_action }) => legal_action.kind === "open_directory_entry");
-    if (firstAction === undefined) throw new Error("expected an unopened directory slot");
+    if (firstAction?.legal_action.kind !== "open_directory_entry") throw new Error("expected an unopened directory slot");
     expect(firstAction.legal_action.target).toEqual({ kind: "delivery_slot", workspace_id: WORKSPACE, delivery_id: "directory-first", label: "R02" });
     const attemptIdentity = navigationActionIdentity(initial.directory_entries, [WORKSPACE])(firstAction.legal_action);
     const session = advanceTaskObservationSession(createTaskObservationSession({ total_budget: 100, max_steps: 8 }), {
@@ -105,19 +105,20 @@ describe("navigation from decoded passage delivery", () => {
       newly_covered_bytes: 0, newly_admitted_count: 0
     });
     const reranked = verifyPage({
-      delivery_id: "directory-second", total_count: 5,
+      delivery_id: "directory-second", total_count: 6,
       results: [sourceRow(exposed, quote)],
       member_index: [directoryRow("R02", sourceVersion), directoryRow("R03", record),
-        directoryRow("R04", source("separate-record")), directoryRow("R05", record)]
+        directoryRow("R04", source("separate-record")), directoryRow("R05", record), directoryRow("R06", record)]
     }, { directoryAttributionByLabel: {
       R02: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
       R03: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
       R04: { status: "quoted", start_byte: 20, end_byte: 45, opening_quote: quote },
-      R05: { status: "quoted", start_byte: 90, end_byte: 115, opening_quote: quote }
+      R05: { status: "quoted", start_byte: 90, end_byte: 115, opening_quote: quote },
+      R06: { status: "quoted", start_byte: 20, end_byte: 65, opening_quote: quote }
     } }, session);
     expect(reranked.passage.directory?.every((dir) => !("source_target" in dir))).toBe(true);
     expect(reranked.receipt.next_actions?.flatMap(({ legal_action }) =>
-      legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort()).toEqual(["R02", "R04", "R05"]);
+      legal_action.kind === "open_directory_entry" ? [legal_action.label] : []).sort()).toEqual(["R02", "R04", "R05", "R06"]);
   });
 
   it("publishes another executable action after a valid empty read or a failed read", () => {
@@ -140,7 +141,11 @@ describe("navigation from decoded passage delivery", () => {
     }
   });
 
-  it.each([false, true])("moves from an empty or unavailable neighbor to a delivered directory window (unavailable=%s)", (unavailable) => {
+  it.each([
+    { unavailable: false, rollback: false },
+    { unavailable: true, rollback: false },
+    { unavailable: false, rollback: true }
+  ])("settles the delivered result after empty or failed adjacency ({ unavailable: $unavailable, rollback: $rollback })", ({ unavailable, rollback }) => {
     const seed = source("inventory-seed");
     const directory = source("inventory-opening", "v1", "b");
     const seedText = "inventory?";
@@ -154,6 +159,11 @@ describe("navigation from decoded passage delivery", () => {
     });
     const seedRow = row(seed, seedText, 0);
     const directorySource = row(directory, openingText, openingOffset);
+    const seedExposure = {
+      workspace_id: WORKSPACE, root_id: seed.root_id, source_version: seed.source_version,
+      content_digest: seed.content_digest, text: seedText, start_byte: 0, end_byte: Buffer.byteLength(seedText)
+    };
+    const seedObservation = admitObs(catWith(seedExposure, [seedText]), "inventory-seed-observation", seedText);
     const exposure = {
       workspace_id: WORKSPACE, root_id: directory.root_id, source_version: directory.source_version,
       content_digest: directory.content_digest, text: openingText, start_byte: openingOffset,
@@ -162,18 +172,23 @@ describe("navigation from decoded passage delivery", () => {
     const observation = admitObs(catWith(exposure, [openingText]), "observed-inventory", openingText);
     const request: ConditionalFieldRecallRequest = {
       workspace_id: WORKSPACE, query_text: "inventory", authorized_scopes: ["project"], snapshot_id: SNAPSHOT_ID,
-      interpretation_clock: AT, as_of: AT, expires_at: FAR_FUTURE_EXPIRY, result_kind_view: "source_only",
-      budget: defaultBudget({ work_units: 64_000, memory_bytes: 256_000, page_budget: 2 }),
-      delivery_budget: { max_total_tokens: 4_096, max_encoded_bytes: 32_768 },
+      interpretation_clock: AT, as_of: AT, expires_at: FAR_FUTURE_EXPIRY,
+      budget: defaultBudget({ work_units: 64_000, memory_bytes: 256_000, page_budget: 2, finalization_reserve: 50, min_envelope: 5 }),
+      delivery_budget: { max_total_tokens: 8_192, max_encoded_bytes: 32_768 },
       enumeration_policy: "native_query", response_view: "passage",
-      interpretation_proposal: { schema_version: 1, evidence_conditions: [] },
       readers: {
         sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: seedText.length, rowsRead: 1,
           bytesRead: seedText.length, truncated: false, unavailable: false }),
         sourceRoot: () => ({ row: seedRow, rowsRead: 1, bytesRead: seedText.length, unavailable: false })
       }
     };
-    const initial = runConditionalFieldRecallWithReceipt(request);
+    const initial = runConditionalFieldRecallWithReceipt({
+      ...request, response_view: "full",
+      readers: { ...request.readers, nominateSources: () => ({ result: null, witness: [],
+        admitted_roots: [sourceRecallTarget({ ...seed, workspace_id: WORKSPACE, evidence_object_id: null })] }) },
+      task_evidence: { mode: "select", contract, observations: [seedObservation], max_observation_steps: 0 }
+    }, { issue: "defer" });
+    expect(initial.index.entries.map(({ target }) => target.kind === "source_evidence" ? target.root_id : target.kind)).toEqual([seed.root_id]);
     const nativeCalls: (readonly [string, number])[] = [];
     const cost = new RequestCostLedger();
     const result = runTaskEvidenceObservationLoop({
@@ -181,12 +196,19 @@ describe("navigation from decoded passage delivery", () => {
         ...request,
         readers: {
           ...request.readers,
-          renderMemberIndex: ({ deliveredRootIds }) => ({
-            continuity_by_label: { R01: { has_next_turn: true } },
-            member_index: deliveredRootIds.includes(directory.root_id) ? [] : [directoryRow("R02", directory)],
-            directory_attribution_by_label: { R02: { status: "quoted", start_byte: openingOffset,
-              end_byte: exposure.end_byte, opening_quote: openingText } }
-          }),
+          renderMemberIndex: ({ deliveredRootIds }) => {
+            const directoryDelivered = deliveredRootIds.includes(directory.root_id);
+            const overflow = rollback && directoryDelivered ? Array.from({ length: 12 }, (_, i) => ({
+              ...directoryRow(`R${String(i + 3).padStart(2, "0")}`, source(`overflow-${i}`)),
+              line: "following inventory row ".repeat(140)
+            })) : [];
+            return {
+              continuity_by_label: { R01: { has_next_turn: true } },
+              member_index: directoryDelivered ? overflow : [directoryRow("R02", directory)],
+              directory_attribution_by_label: { R02: { status: "quoted", start_byte: openingOffset,
+                end_byte: exposure.end_byte, opening_quote: openingText } }
+            };
+          },
           adjacentSourceRoots: ({ rootId, steps }) => {
             nativeCalls.push([rootId, steps]);
             return { rows: [], unavailable, rowsRead: 0, nativeWork: 2, bytesRead: 0 };
@@ -208,6 +230,13 @@ describe("navigation from decoded passage delivery", () => {
     expect(session?.steps_taken).toBe(2);
     expect(session?.spent_budget).toBe(cost.totalBudgetWork());
     expect(session?.failed_action_keys).toHaveLength(unavailable ? 1 : 0);
+    if (rollback) {
+      expect(session?.delivered_action_gains ?? []).toEqual([]);
+      expect(result.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toEqual([]);
+      expect(result.index.entries).toEqual(initial.index.entries);
+      expect(session?.zero_gain_action_keys).toHaveLength(2);
+      return;
+    }
     expect(session?.zero_gain_action_keys ?? []).toHaveLength(unavailable ? 0 : 1);
     expect(session?.delivered_action_gains).toEqual([
       expect.objectContaining({ covered_bytes: Buffer.byteLength(openingText), admitted_observations: 1 })
