@@ -8,7 +8,10 @@ import type { PackAnytimeBounds, TaskObservationSessionSchema } from "./task-del
 import { ObservationSupportRoleSchema, VariableBindingsSchema } from "./observation-operand.js";
 
 export * from "./task-reduction-authority.js";
-export { ObservationMeasureSchema, VariableBindingsSchema, type ObservationMeasure, type VariableBindings } from "./observation-operand.js";
+export {
+  ObservationMeasureSchema, ProposalVariableBindingsSchema, VariableBindingsSchema,
+  type ObservationMeasure, type ProposalVariableBindings, type VariableBindings
+} from "./observation-operand.js";
 
 export const RecallLabelSchema = z.string().regex(/^R\d{2,4}$/u);
 

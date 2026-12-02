@@ -344,7 +344,8 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
           : undefined;
         expect(bridgeSpan?.span_id).toMatch(/^sp_[0-9a-f]{16}_S1$/u);
 
-        const tightenedPage = SoulRecallPassageResponseSchema.parse(
+        // 4a. Untyped difference_proposals claiming structural_exact are downgraded to conditional_hypothesis and keep conservative [1, 2].
+        const downgradedDiffPage = SoulRecallPassageResponseSchema.parse(
           await callToolJson(client, "soul.recall", {
             ...baseRecallArgs,
             task_evidence: {
@@ -353,10 +354,44 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
               observation_proposals: obsProposals,
               difference_proposals: [
                 {
+                  edge_id: "diff-1-2-untyped",
+                  left_observation_id: "obs-1",
+                  right_observation_id: "obs-2",
+                  supporting_span_ids: [span1.span_id, span2.span_id, bridgeSpan!.span_id],
+                  epistemic_status: "structural_exact",
+                  reason: "untyped difference proposal cannot assert structural_exact"
+                }
+              ]
+            }
+          })
+        );
+        expect(downgradedDiffPage.task_delivery_receipt?.within_wire_budget).toBe(true);
+        expect(downgradedDiffPage.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
+
+        const typedObsProposals = [
+          {
+            ...obsProposals[0]!,
+            bindings: { entity: isAlphaFirst ? "alpha-spend" : "beta-spend" }
+          },
+          {
+            ...obsProposals[1]!,
+            bindings: { entity: isAlphaFirst ? "beta-spend" : "alpha-spend" }
+          }
+        ];
+        const tightenedPage = SoulRecallPassageResponseSchema.parse(
+          await callToolJson(client, "soul.recall", {
+            ...baseRecallArgs,
+            task_evidence: {
+              mode: "select",
+              contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+              observation_proposals: typedObsProposals,
+              difference_proposals: [
+                {
                   edge_id: "diff-1-2",
                   left_observation_id: "obs-1",
                   right_observation_id: "obs-2",
                   supporting_span_ids: [span1.span_id, span2.span_id, bridgeSpan!.span_id],
+                  epistemic_status: "structural_exact",
                   reason: "distinct projects"
                 }
               ]
@@ -574,7 +609,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
               mode: "select",
               contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
               observation_proposals: [
-                obsProposals[0]!,
+                typedObsProposals[0]!,
                 {
                   observation_id: "obs-bad-span",
                   delivery_id: spansPage.delivery_id,
@@ -582,7 +617,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
                   mention_span_id: span1.span_id,
                   caller_quote: "mismatch quote never present in source"
                 },
-                obsProposals[1]!
+                typedObsProposals[1]!
               ],
               difference_proposals: [
                 {
@@ -590,6 +625,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
                   left_observation_id: "obs-1",
                   right_observation_id: "obs-bad-span",
                   supporting_span_ids: [span1.span_id],
+                  epistemic_status: "structural_exact",
                   reason: "references rejected observation"
                 },
                 {
@@ -597,6 +633,7 @@ describe("MCP public issued_spans and server-side proposal binding over stdio", 
                   left_observation_id: "obs-1",
                   right_observation_id: "obs-2",
                   supporting_span_ids: [span1.span_id, span2.span_id, bridgeSpan!.span_id],
+                  epistemic_status: "structural_exact",
                   reason: "valid pair must survive"
                 }
               ]

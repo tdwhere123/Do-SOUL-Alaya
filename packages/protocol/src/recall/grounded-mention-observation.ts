@@ -10,7 +10,7 @@ import {
 } from "../shared/schema-primitives.js";
 import { utf8ByteLength } from "../shared/utf8-byte-length.js";
 import { TypedEvidenceLocatorSchema, type TypedEvidenceLocator } from "./multimodal-evidence-locator.js";
-import { DeliverySlotSchema, ObservationMeasureSchema, ObservationReadTargetSchema, PremiseGoalSchema, VariableBindingsSchema } from "./task-observation-planning.js";
+import { DeliverySlotSchema, ObservationMeasureSchema, ObservationReadTargetSchema, PremiseGoalSchema, ProposalVariableBindingsSchema, VariableBindingsSchema } from "./task-observation-planning.js";
 
 import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
 
@@ -271,8 +271,8 @@ export const GroundedObservationInputSchema = z.object({
   realization_state: ObservationRealizationStateSchema, realization_guard: PremiseGuardExprSchema.optional(),
   temporal_reading: TemporalReadingInputSchema, state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: ObservationInstantStringSchema.optional(), recorded_at: z.string().min(1).max(128).optional(),
-  bindings: VariableBindingsSchema.optional(), goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
-  binding_assertions: VariableBindingsSchema.optional(),
+  bindings: ProposalVariableBindingsSchema.optional(), goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
+  binding_assertions: ProposalVariableBindingsSchema.optional(),
   measure: ObservationMeasureSchema.optional(),
   support_role: ObservationSupportRoleSchema.optional(),
   referent_resolution: ObservationReferentResolutionSchema.optional(),

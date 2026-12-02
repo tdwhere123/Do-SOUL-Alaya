@@ -1,6 +1,6 @@
 import { ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectDirectoryRows } from "./qa-public-recall.js";
+import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows } from "./qa-public-recall.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
@@ -94,14 +94,15 @@ function resolveSliceSpeaker(primary: Record<string, unknown>, fallback?: Record
 
 export function collectCandidateSpanMenu(
   passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>,
-  excludeSpanKeys?: ReadonlySet<string>
+  excludeSpanKeys?: ReadonlySet<string>, extraFocusBySource?: ReadonlyMap<unknown, ReadonlySet<string>>
 ): CandidateSpanMenuEntry[] {
   const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
   const seenSpanIds = new Set<string>();
   const processSlice = (
     rawSpans: unknown,
     base: Omit<CandidateSpanMenuEntry, "ref" | "spanId" | "text" | "speaker">,
-    sliceSpeaker: string | undefined
+    sliceSpeaker: string | undefined,
+    bridgeFocus?: ReadonlySet<string>
   ): void => {
     if (!Array.isArray(rawSpans)) return;
     type ParsedSpan = { readonly idx: number; readonly spanId: string; readonly text: string; readonly trimmed: string; readonly kind: unknown; readonly overlap: number; readonly score: number };
@@ -111,10 +112,14 @@ export function collectCandidateSpanMenu(
       if (typeof sp?.span_id !== "string" || typeof sp.text !== "string" || seenSpanIds.has(sp.span_id) || excludeSpanKeys?.has(sp.span_id)) continue;
       const trimmed = sp.text.trim();
       if (trimmed.length < MIN_SPAN_MENU_CHARS || trimmed.length > 420) continue;
-      let overlap = 0;
-      for (const tok of surfaceTokenSet(trimmed)) if (focusTokens.has(tok)) overlap += 1;
+      let primaryHits = 0, bridgeOnlyHits = 0;
+      for (const tok of surfaceTokenSet(trimmed)) {
+        if (focusTokens.has(tok)) primaryHits += 1;
+        else if (bridgeFocus?.has(tok) === true) bridgeOnlyHits += 1;
+      }
+      const overlap = primaryHits + bridgeOnlyHits;
       const kindBonus = sp.kind === "sentence" || sp.kind === "clause" ? 2 : sp.kind === "line" ? 1 : 0;
-      const parsed: ParsedSpan = { idx, spanId: sp.span_id, text: sp.text, trimmed, kind: sp.kind, overlap, score: overlap * 3 + kindBonus };
+      const parsed: ParsedSpan = { idx, spanId: sp.span_id, text: sp.text, trimmed, kind: sp.kind, overlap, score: primaryHits * 3 + bridgeOnlyHits * 2 + kindBonus };
       if (overlap > 0) hits.push(parsed);
       else if ((sp.kind === "sentence" || sp.kind === "clause" || sp.kind === "line") && trimmed.length <= 240) {
         if (/\d/u.test(trimmed)) zeroNumericSiblings.push(parsed);
@@ -144,6 +149,7 @@ export function collectCandidateSpanMenu(
   for (const recall of passageRecalls) {
     const rec = asPublicRecord(recall);
     if (rec === undefined) continue;
+    const bridgeFocus = extraFocusBySource?.get(recall);
     const deliveryId = typeof rec.delivery_id === "string" ? rec.delivery_id : undefined;
     const sharedDisclosure = asPublicRecord(rec.shared_qualifiers)?.source_disclosure;
     const dirSpeakers = extractDirectorySpeakers(rec);
@@ -158,7 +164,7 @@ export function collectCandidateSpanMenu(
           if (typeof frag?.start_byte !== "number" || typeof frag?.end_byte !== "number" || !Array.isArray(frag.issued_spans)) continue;
           const recordedAt = extractRecordedAt(frag, item, sharedDisclosure) ?? itemRecordedAt;
           const speaker = resolveSliceSpeaker(frag, item, dirSpeakers.get(label), typeof frag.text === "string" ? frag.text : "");
-          processSlice(frag.issued_spans, { deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, ...(recordedAt === undefined ? {} : { recordedAt }) }, speaker);
+          processSlice(frag.issued_spans, { deliveryId, label, startByte: frag.start_byte, endByte: frag.end_byte, ...(recordedAt === undefined ? {} : { recordedAt }) }, speaker, bridgeFocus);
         }
       }
     }
@@ -177,19 +183,20 @@ export function collectCandidateSpanMenu(
         const base = deliveryId !== undefined
           ? { deliveryId, label, startByte: span.content_start, endByte: span.content_end, ...(recordedAt === undefined ? {} : { recordedAt }) }
           : { sourceTarget: cleanTarget!, startByte: span.content_start, endByte: span.content_end, ...(recordedAt === undefined ? {} : { recordedAt }) };
-        processSlice(row.issued_spans, base, speaker);
+        processSlice(row.issued_spans, base, speaker, bridgeFocus);
       }
     }
   }
   for (const ptr of pointerResponses) {
     const rec = asPublicRecord(ptr);
     if (rec === undefined) continue;
+    const bridgeFocus = extraFocusBySource?.get(ptr);
     const collectPtrSlice = (rawTarget: unknown, holder: Record<string, unknown> | undefined, fallback?: Record<string, unknown>): void => {
       const target = parseCleanSourceTarget(rawTarget), span = asPublicRecord(holder?.span);
       if (target === undefined || typeof span?.content_start !== "number" || typeof span?.content_end !== "number" || !Array.isArray(holder?.issued_spans)) return;
       const recordedAt = extractRecordedAt(holder!, fallback);
       const speaker = resolveSliceSpeaker(holder!, fallback, undefined, typeof holder!.content === "string" ? holder!.content : "");
-      processSlice(holder!.issued_spans, { sourceTarget: target, startByte: span.content_start, endByte: span.content_end, ...(recordedAt === undefined ? {} : { recordedAt }) }, speaker);
+      processSlice(holder!.issued_spans, { sourceTarget: target, startByte: span.content_start, endByte: span.content_end, ...(recordedAt === undefined ? {} : { recordedAt }) }, speaker, bridgeFocus);
     };
     collectPtrSlice(rec.target, asPublicRecord(rec.content), rec);
     for (const rawAdj of Array.isArray(rec.adjacent_context) ? rec.adjacent_context : []) {
@@ -202,7 +209,7 @@ export function collectCandidateSpanMenu(
   }));
 }
 
-/** Collects up to 24 unique unopened out-of-pool directory lines round-robin across recall pages (`D01..D24`). */
+/** Collects up to 24 unique unopened undelivered directory lines round-robin across recall pages (`D01..D24`). */
 export function collectUnopenedDirectoryMenu(
   recalls: readonly unknown[], openedSlotKeys: ReadonlySet<string>
 ): readonly UnopenedDirectoryMenuEntry[] {
@@ -212,11 +219,12 @@ export function collectUnopenedDirectoryMenu(
     const rec = asPublicRecord(recall);
     const deliveryId = typeof rec?.delivery_id === "string" && rec.delivery_id.length > 0 ? rec.delivery_id : undefined;
     if (deliveryId === undefined) continue;
+    const deliveredLabels = collectDeliveredLabelsForRecall(recall);
     const items: RawMenuEntry[] = [];
     for (const entry of collectDirectoryRows(recall)) {
       const label = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
       const line = typeof entry.line === "string" ? entry.line.trim() : "";
-      if (label === undefined || line.length === 0 || entry.in_pool === true) continue;
+      if (label === undefined || line.length === 0 || deliveredLabels.has(label)) continue;
       const date = typeof entry.date === "string" && entry.date.trim().length > 0 ? entry.date.trim().slice(0, 10) : undefined;
       const rawIds = entry.statement_ids;
       const stmtKey = Array.isArray(rawIds) && rawIds.length > 0 && rawIds.every((s): s is string => typeof s === "string" && s.length > 0)

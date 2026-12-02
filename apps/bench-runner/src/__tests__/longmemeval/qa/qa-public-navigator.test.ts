@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { TaskDeliveryReceiptSchema } from "@do-soul/alaya-protocol";
+import { AlayaError, TaskDeliveryReceiptSchema } from "@do-soul/alaya-protocol";
 import {
   admitGroundedObservations, bindCallerTaskEvidence, issueHostSpanCatalog, reduceTaskEvidence
 } from "@do-soul/alaya-core";
@@ -354,13 +354,7 @@ describe("qa-public-navigator", () => {
     const coordRecalls = recallCalls.filter((c) => c.query_coordinates !== undefined);
     expect(coordRecalls).toHaveLength(2);
     expect(coordRecalls[0]?.query_coordinates).toEqual({ question_time: { intervals: [{ start: "2020-01-01", end: "2020-03-31" }] } });
-    expect(nav.taskEvidence.contract.temporal_requirement).toEqual({
-      kind: "within_window",
-      start_iso: "2020-01-01T00:00:00.000Z",
-      end_iso: "2020-03-31T23:59:59.999Z",
-      intervals: [{ start_iso: "2020-01-01T00:00:00.000Z", end_iso: "2020-03-31T23:59:59.999Z" }],
-      interpretation_clock: "2023-05-30T00:00:00.000Z"
-    });
+    expect(nav.taskEvidence.contract.temporal_requirement).toEqual({ kind: "any" });
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
     expect(recallCalls.some((c) => c.response_view === "passage" && (c.task_evidence as { max_observation_steps?: number } | undefined)?.max_observation_steps === 4)).toBe(true);
     expect(nav.mapInvoked).toBe(false);
@@ -2326,20 +2320,20 @@ describe("qa-public-navigator", () => {
     expect(props[2]?.bindings).toEqual({ entity: "boston", actor: "caroline", state_key: "home-city" });
     expect(props[3]?.supersedes_observation_id).toBe("prop-3");
 
-    // Witnessed equality_proposals: same-slice cites both mention_span_ids, cross-slice omits supporting_span_ids
+    // Witnessed equality_proposals emit retractable conditional_hypothesis; same-slice cites both mention_span_ids, cross-slice omits supporting_span_ids
     expect(built.request.equality_proposals).toEqual([
       {
         edge_id: "eq-1",
         left_observation_id: "prop-2",
         right_observation_id: "prop-1",
         supporting_span_ids: ["sp_1111222233334444_S2", "sp_1111222233334444_S1"],
-        epistemic_status: "structural_exact"
+        epistemic_status: "conditional_hypothesis"
       },
       {
         edge_id: "eq-2",
         left_observation_id: "prop-4",
         right_observation_id: "prop-1",
-        epistemic_status: "structural_exact"
+        epistemic_status: "conditional_hypothesis"
       }
     ]);
 
@@ -2564,7 +2558,7 @@ describe("qa-public-navigator", () => {
       return;
     }
     expect(nav.taskEvidence.equality_proposals).toEqual([
-      { edge_id: "eq-1", left_observation_id: "prop-2", right_observation_id: "prop-1", epistemic_status: "structural_exact" }
+      { edge_id: "eq-1", left_observation_id: "prop-2", right_observation_id: "prop-1", epistemic_status: "conditional_hypothesis" }
     ]);
     expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
   });
@@ -3198,5 +3192,195 @@ describe("qa-public-navigator", () => {
     expect(call2Prompts[1]).toContain("[Receipt gaps]");
     expect(nav.taskEvidence.observation_proposals).toHaveLength(2);
     expect((nav.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
+  });
+
+  it("grounds explicit state holder and passes up to 64 distinct bindings without pre-truncating at 16", async () => {
+    const built = await buildTaskEvidenceProposals({
+      question: "What is the current battery charge of the blue sedan?",
+      questionDate: "2023-06-20",
+      objective: { kind: "latest", as_of_iso: "2023-06-20T00:00:00.000Z" },
+      priorQueries: [],
+      menu: [
+        { ref: "C01", spanId: "sp_1111222233334444_S1", startByte: 0, endByte: 55, deliveryId: "del-1", label: "R01", text: "The blue sedan had battery charge 40% on June 5." },
+        { ref: "C02", spanId: "sp_2222333344445555_S1", startByte: 0, endByte: 58, deliveryId: "del-1", label: "R02", text: "The red coupe had battery charge 90% on June 8." },
+        { ref: "C03", spanId: "sp_3333444455556666_S1", startByte: 0, endByte: 56, deliveryId: "del-1", label: "R03", text: "The blue sedan charged to 85% on June 10." }
+      ],
+      dirMenu: [],
+      chat: async () => JSON.stringify({
+        observations: [
+          { ref: "C01", holder: "Blue Sedan", state_key: "battery_charge", state_value: "40%", subject_match: "true", category_match: "true", realization_state: "realized_historical" },
+          { ref: "C02", holder: "Red Coupe", state_key: "battery_charge", state_value: "90%", subject_match: "true", category_match: "true", realization_state: "realized_current", supersedes_ref: "C01" },
+          { ref: "C03", holder: "Blue Sedan", state_key: "battery_charge", state_value: "85%", subject_match: "true", category_match: "true", realization_state: "realized_current", supersedes_ref: "C01" },
+          { ref: "C03", bindings: Object.fromEntries(Array.from({ length: 18 }, (_, i) => [`k_${i}`, `v_${i}`])) }
+        ]
+      })
+    });
+    const props = built.request.observation_proposals ?? [];
+    expect(props[0]?.bindings).toMatchObject({ holder: "blue-sedan", state_key: "battery-charge" });
+    // Distinct holders (red-coupe vs blue-sedan) cannot supersede across holder domains; matching holder supersedes cleanly.
+    expect(props[1]?.supersedes_observation_id).toBeUndefined();
+    expect(props[2]?.supersedes_observation_id).toBe("prop-1");
+    expect(Object.keys(props[3]?.bindings ?? {})).toHaveLength(18);
+  });
+
+  it("reserves space in mergeTopAnchorsWithMapHits for unquoted rank-10 receipt proof witnesses above 22,000 packed chars", async () => {
+    const digest = `sha256:${"d".repeat(64)}`;
+    const fillerBody = (idx: number) => `User: Routine filler entry #${idx} about daily chores and weather notes. ${"x".repeat(2_750)}`;
+    const witnessText = "User: On May 4 I visited the Botanical Conservatory and sketched orchids.";
+    const items = [
+      ...Array.from({ length: 9 }, (_, i) => ({
+        kind: "source_passage", rank: i + 1, label: `R${String(i + 1).padStart(2, "0")}`,
+        source_time: { kind: "known", at: `2023-05-0${Math.min(9, i + 1)}T10:00:00.000Z` }, payload_available: true,
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: `r-fill-${i + 1}`, source_version: "v1", content_digest: digest },
+        fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(fillerBody(i + 1), "utf8"), text: fillerBody(i + 1), issued_spans: [{ span_id: `sp_${String(i + 1).repeat(16).slice(0, 16)}_S1`, kind: "sentence", text: fillerBody(i + 1).slice(0, 60) }] }]
+      })),
+      {
+        kind: "source_passage", rank: 10, label: "R10",
+        source_time: { kind: "known", at: "2023-05-04T15:00:00.000Z" }, payload_available: true,
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: "r-rank10-witness", source_version: "v1", content_digest: digest },
+        fragments: [{ start_byte: 0, end_byte: Buffer.byteLength(witnessText, "utf8"), text: witnessText, issued_spans: [{ span_id: "sp_abababababababab_S1", kind: "sentence", text: witnessText }] }]
+      }
+    ];
+    const proofStart = Buffer.byteLength("User: On May 4 I visited the ", "utf8");
+    const proofEnd = Buffer.byteLength("User: On May 4 I visited the Botanical Conservatory", "utf8");
+    const receipt = {
+      schema_version: 1,
+      workspace_id: "ws-nav-proof",
+      scope_status: "open",
+      semantic_status: "partial_with_bounds",
+      recoverable_observation_ids: ["prop-1"],
+      recoverable_edge_ids: [],
+      operand_pins: [{ observation_id: "prop-1", spans: [{ workspace_id: "ws-nav-proof", root_id: "r-rank10-witness", source_version: "v1", content_digest: digest, start_byte: proofStart, end_byte: proofEnd }] }],
+      edge_pins: [],
+      observed_count_bounds: { min: 1, max: 1, bound_status: "exact_chromatic" },
+      evidence_synthesis: {
+        confirmed_component_count: 1,
+        has_any_non_disqualified_evidence: true,
+        confirmed_components: [{
+          component_id: "c1", canonical_key: "botanical-conservatory", qualification: "true", observation_ids: ["prop-1"],
+          representative_quote: "Botanical Conservatory", speaker: "user", state_values: [], numeric_value: null, bindings: {}, measure: null,
+          effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false
+        }]
+      }
+    };
+    const nav = await runPublicQaNavigation({
+      question: "Where did I sketch orchids?",
+      questionDate: "2023-05-20T00:00:00.000Z",
+      workspaceId: "ws-nav-proof",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) return JSON.stringify({ bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        if (user.includes("Candidate spans:")) return JSON.stringify({ observations: [{ ref: "C01", actor: "User", entity_slug: "Botanical Conservatory", subject_match: "true", category_match: "true", realization_state: "realized_current" }] });
+        // Map LLM deliberately quotes ONLY B1 (ignoring rank-10 witness)!
+        return JSON.stringify({ hits: [{ handle: "B1", quote: "Routine filler entry #1" }] });
+      }),
+      runRecall: vi.fn(async (args) => args.task_evidence !== undefined
+        ? { response_view: "passage", delivery_id: "del-task", items, task_delivery_receipt: receipt }
+        : { response_view: "passage", delivery_id: "del-init", items }),
+      runOpenPointer: vi.fn(async () => ({ object_kind: "source_evidence", target: { root_id: "r-fill-1", source_version: "v1", content_digest: digest }, content: { content: fillerBody(1), span: { content_start: 0, content_end: fillerBody(1).length, content_complete: true } } }))
+    });
+    expect(nav.mapInvoked).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.objectId === "r-rank10-witness")).toBe(true);
+    const { selectReaderCalculationDisclosure } = await import("../../../runs/qa/qa-answer-context.js");
+    const readerCtx = buildQaAnswerContextReceipt(nav.distilledPassages, {
+      calculation: selectReaderCalculationDisclosure(nav.finalRecall)
+    });
+    expect(readerCtx.calculationDisclosed).toBe(true);
+    expect(readerCtx.context).toContain("[Public calculation]");
+    expect(readerCtx.context).toContain("Botanical Conservatory");
+
+    // Also verify mergeTopAnchorsWithMapHits directly when the unquoted witness is at index 9 (rank 10) in >25k allPacked.
+    const packedRank10 = [
+      ...Array.from({ length: 9 }, (_, i) => ({
+        objectId: `f-${i + 1}`, content: fillerBody(i + 1), sourceRank: i + 1,
+        sourceSegments: [{ workspace_id: "ws-nav-proof", root_id: `f-${i + 1}`, source_version: "v1", content_digest: digest, char_start: 0, char_end: fillerBody(i + 1).length, start_byte: 0, end_byte: Buffer.byteLength(fillerBody(i + 1), "utf8") }]
+      })),
+      {
+        objectId: "r-rank10-witness", content: witnessText, sourceRank: 10,
+        sourceSegments: [{ workspace_id: "ws-nav-proof", root_id: "r-rank10-witness", source_version: "v1", content_digest: digest, char_start: 0, char_end: witnessText.length, start_byte: 0, end_byte: Buffer.byteLength(witnessText, "utf8") }]
+      }
+    ];
+    const proofPins = receipt.operand_pins[0]!.spans;
+    const mergedRank10 = mergeTopAnchorsWithMapHits(packedRank10.slice(0, 8), packedRank10, [{ objectId: "f-1", quote: "Routine filler entry #1", candidate: packedRank10[0]! }], { recoverableProofPins: proofPins, workspaceId: "ws-nav-proof" });
+    const compactedRank10 = compactPostMapDistilledPassages(mergedRank10, new Map(packedRank10.map((p) => [p.objectId, p.objectId === "r-rank10-witness" ? 0 as const : 2 as const])), [], 22_000, { recoverableProofPins: proofPins, workspaceId: "ws-nav-proof" });
+    expect(compactedRank10.some((p) => p.objectId === "r-rank10-witness")).toBe(true);
+    expect(buildQaAnswerContextReceipt(compactedRank10, { calculation: selectReaderCalculationDisclosure(nav.finalRecall) }).calculationDisclosed).toBe(true);
+  });
+
+  it("handles Round-2 per-action recoverable errors (VALIDATION/RESOURCE_EXHAUSTED) while rejecting on AbortError or transport errors", async () => {
+    const digest = `sha256:${"c".repeat(64)}`;
+    const makeRound1Receipt = () => ({
+      delivery_id: "del-r1-task",
+      semantic_status: "partial_with_bounds",
+      scope_status: "open",
+      unopened_directory_labels: [],
+      dropped_or_stale_observation_ids: [],
+      unresolved_residuals: [],
+      next_actions: [
+        { gap_id: "g-1", action_key: "a-1", task_revision: "t1", cited_observation_ids: ["prop-1"], disagreement: ["a", "b"], missing_distinction: "missing_bridge", legal_action: { kind: "bridge_recall", bridge_tokens: ["pottery"], query_hint: "pottery studio" }, evidence_weight: 0 },
+        { gap_id: "g-2", action_key: "a-2", task_revision: "t1", cited_observation_ids: ["prop-1"], disagreement: ["a", "b"], missing_distinction: "missing_bridge", legal_action: { kind: "bridge_recall", bridge_tokens: ["kiln"], query_hint: "kiln schedule" }, evidence_weight: 0 }
+      ]
+    });
+    const runNavWithRound2Fault = (faultMode: "partial_bridge" | "all_bridges" | "abort" | "transport_ptr") => runPublicQaNavigation({
+      question: "Which pottery kiln fires on Fridays?",
+      questionDate: "2023-06-20T00:00:00.000Z",
+      chat: vi.fn(async (_sys, user) => {
+        if (user.includes("Directory lines:")) return JSON.stringify({ bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
+        if (user.includes("Candidate spans:")) {
+          return JSON.stringify({
+            observations: [{ ref: "C01", actor: "Elena", entity_slug: user.includes("[Receipt gaps]") ? "Kiln Schedule" : "Pottery Studio", subject_match: "true", category_match: "true", realization_state: "realized_current" }]
+          });
+        }
+        return JSON.stringify({ hits: [] });
+      }),
+      runRecall: vi.fn(async (args) => {
+        const te = args.task_evidence as { observation_proposals?: unknown[] } | undefined;
+        if (te !== undefined) {
+          if ((te.observation_proposals?.length ?? 0) === 1) {
+            const receipt = makeRound1Receipt();
+            if (faultMode === "transport_ptr") {
+              (receipt.next_actions as unknown[]).push({ gap_id: "g-3", action_key: "a-3", task_revision: "t1", cited_observation_ids: ["prop-1"], disagreement: ["a", "b"], missing_distinction: "unread_span", legal_action: { kind: "open_directory_entry", label: "R09", matched_tokens: ["kiln"], target: { kind: "delivery_slot", workspace_id: "ws", delivery_id: "del-r1-task", label: "R09" } }, evidence_weight: 0 });
+            }
+            return { response_view: "passage", delivery_id: "del-r1-task", items: [], task_delivery_receipt: receipt };
+          }
+          return { response_view: "passage", delivery_id: "del-r2-final", items: [], task_delivery_receipt: { semantic_status: "certified_complete", scope_status: "exhausted_under_contract" } };
+        }
+        if (args.query === "pottery") {
+          if (faultMode === "abort") throw Object.assign(new Error("aborted"), { name: "AbortError" });
+          if (faultMode === "partial_bridge" || faultMode === "all_bridges") throw new AlayaError("VALIDATION", "oversized issued spans");
+        }
+        if (args.query === "kiln") {
+          if (faultMode === "all_bridges") throw new AlayaError("RESOURCE_EXHAUSTED", "rate limit");
+          const kilnText = "User: Kiln schedule is Friday nights.";
+          return {
+            response_view: "passage", delivery_id: "del-bridge-kiln",
+            items: [{ kind: "source_passage", rank: 1, label: "R02", payload_available: true, target: { kind: "source_evidence", root_kind: "source_record", root_id: "r-kiln", source_version: "v1", content_digest: digest }, fragments: [{ start_byte: 0, end_byte: kilnText.length, text: kilnText, issued_spans: [{ span_id: "sp_4444555566667777_S1", kind: "sentence", text: kilnText }] }] }]
+          };
+        }
+        const initText = "User: Elena visited Pottery Studio.";
+        return {
+          response_view: "passage", delivery_id: "del-init",
+          items: [{ kind: "source_passage", rank: 1, label: "R01", payload_available: true, target: { kind: "source_evidence", root_kind: "source_record", root_id: "r-init", source_version: "v1", content_digest: digest }, fragments: [{ start_byte: 0, end_byte: initText.length, text: initText, issued_spans: [{ span_id: "sp_1111222233334444_S1", kind: "sentence", text: initText }] }] }]
+        };
+      }),
+      runOpenPointer: vi.fn(async (args) => {
+        if (faultMode === "transport_ptr" && args.label === "R09") throw new Error("ECONNRESET");
+        const initText = "User: Elena visited Pottery Studio.";
+        return { object_kind: "source_evidence", target: { root_id: "r-init", source_version: "v1", content_digest: digest }, content: { content: initText, span: { content_start: 0, content_end: initText.length, content_complete: true } } };
+      })
+    });
+
+    const partial = await runNavWithRound2Fault("partial_bridge");
+    expect((partial.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r2-final");
+    expect(partial.stats.retained_first_round).toBeUndefined();
+    expect(partial.stats.proposalRecovery).not.toBe("retained_first_round");
+    expect(partial.stats.round2PartialRecoveryCode).toBe("VALIDATION");
+
+    const allFailed = await runNavWithRound2Fault("all_bridges");
+    expect((allFailed.finalRecall as { delivery_id?: string }).delivery_id).toBe("del-r1-task");
+    expect(allFailed.stats.retained_first_round).toBe(true);
+    expect(allFailed.stats.proposalRecovery).toBe("retained_first_round");
+
+    await expect(runNavWithRound2Fault("abort")).rejects.toThrow("aborted");
+    await expect(runNavWithRound2Fault("transport_ptr")).rejects.toThrow("ECONNRESET");
   });
 });

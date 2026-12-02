@@ -253,7 +253,7 @@ export function upperBoundDistinctWithIdentitySort(
   return sort.kind === "recurrence_slot" && sort.projection === "weekday" ? Math.min(7, raw) : raw;
 }
 
-function sortedIdentityKey(sort: ObservationIdentitySort, observation: GroundedObservation): string | undefined {
+export function sortedIdentityKey(sort: ObservationIdentitySort, observation: GroundedObservation): string | undefined {
   if (observation.referent_resolution === "collective_or_deictic") return undefined;
   const binding = (key: string) => readJoinDomainValue(observation.bindings, key);
   if (sort.kind === "entity" || sort.kind === "event_instance") return binding(sort.kind);

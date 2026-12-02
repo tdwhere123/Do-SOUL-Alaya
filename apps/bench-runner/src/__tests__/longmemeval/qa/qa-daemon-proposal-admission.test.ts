@@ -272,6 +272,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           "art-cube-studio"
         ]);
         expect(built.request.equality_proposals).toHaveLength(1);
+        expect(built.request.equality_proposals?.[0]?.epistemic_status).toBe("conditional_hypothesis");
 
         const endpoints = await planPublicRecallNavigation({
           question: "How many days between my visit to The Art Cube and my visit to the Natural History Museum?",
@@ -300,8 +301,28 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           })
         );
         expect(finalRecall.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2", "prop-3"]);
-        // Cross-slice equality_proposals contracts prop-1 (the-art-cube) and prop-3 (art-cube-studio) into 2 distinct venues instead of 3!
-        expect(finalRecall.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
+        // Conditional same_as_ref across distinct slugs ("the-art-cube" vs "art-cube-studio") keeps [2, 3] bounds and does not merge confirmed_components.
+        expect(finalRecall.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 3 });
+        expect(finalRecall.task_delivery_receipt?.evidence_synthesis?.confirmed_components.map((c) => c.observation_ids)).toEqual([["prop-1"], ["prop-2"]]);
+        expect(finalRecall.task_delivery_receipt?.evidence_synthesis?.candidate_components.map((c) => c.observation_ids)).toEqual([["prop-3"]]);
+
+        // When two mentions share identical typed entity identity ("art-cube"), [2, 2] is structurally proven.
+        const [cubeObs, museumObs, studioObs] = built.request.observation_proposals!;
+        const structuralRecall = SoulRecallPassageResponseSchema.parse(
+          await callMcpTool(daemon.mcpClient, "soul.recall", {
+            ...baseArgs,
+            include_issued_spans: false,
+            task_evidence: {
+              ...built.request,
+              observation_proposals: [
+                (() => { const { binding_assertions: _drop, ...rest } = cubeObs!; return { ...rest, canonical_key: "art-cube", bindings: { actor: "user", entity: "art-cube" } }; })(),
+                museumObs!,
+                { ...studioObs!, canonical_key: "art-cube", bindings: { actor: "user", entity: "art-cube" } }
+              ]
+            }
+          })
+        );
+        expect(structuralRecall.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
       });
     } finally {
       rmSync(museumSnap.root, { recursive: true, force: true });

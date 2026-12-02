@@ -190,8 +190,20 @@ export function collectDirectoryRows(recall: unknown): readonly Record<string, u
   const record = asPublicRecord(recall);
   if (record === undefined) return [];
   const members = collectRecordArray(record.member_index);
-  if (members.length > 0) return members;
-  return collectRecordArray(record.directory);
+  return members.length > 0 ? members : collectRecordArray(record.directory);
+}
+
+/** Returns `R\\d{2,4}` labels actually delivered in `recall.items` / `recall.results` with non-empty content. */
+export function collectDeliveredLabelsForRecall(recall: unknown): Set<string> {
+  const labels = new Set<string>();
+  const rec = asPublicRecord(recall);
+  if (rec === undefined) return labels;
+  const idxEntries = collectRecordArray(asPublicRecord(rec.index)?.entries);
+  for (const [idx, row] of [...collectRecordArray(rec.items), ...collectRecordArray(rec.results)].entries()) {
+    const rawLbl = typeof row.label === "string" ? row.label : typeof idxEntries[idx]?.label === "string" ? idxEntries[idx]!.label : undefined;
+    if (typeof rawLbl === "string" && /^R\d{2,4}$/u.test(rawLbl) && row.payload_available !== false && publicRecallContentText(row).trim().length > 0) labels.add(rawLbl);
+  }
+  return labels;
 }
 
 export function rowHasSourceEvidencePin(row: Record<string, unknown>): boolean {

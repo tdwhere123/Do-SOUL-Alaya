@@ -212,7 +212,7 @@ export function normalizeBindingValueForKey(key: string, rawVal: unknown): strin
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
   weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined,
-  customBindings: unknown
+  customBindings: unknown, holder?: string
 ): Pick<CallerObservationProposal, "bindings" | "binding_assertions"> {
   const bindings: Record<string, string> = {};
   if (identitySort?.kind === "event_instance") {
@@ -224,6 +224,7 @@ export function buildSortAlignedBindings(
     bindings.entity = slug;
   }
   if (actor !== undefined) bindings.actor = actor;
+  if (holder !== undefined) bindings.holder = holder;
   if (weekday !== undefined) bindings.weekday = weekday;
   if (stateKey !== undefined) bindings.state_key = stateKey;
   const values = new Map(Object.entries(bindings));
@@ -235,20 +236,18 @@ export function buildSortAlignedBindings(
     if (value === undefined) continue;
     const first = values.get(key);
     if (first === undefined) {
-      values.set(key, value);
-      // Seventeen distinct names already prove that this row exceeds the wire's combined role limit.
-      if (values.size > 16) break;
-    } else {
+      // Keep up to 64 distinct keys visible to Core for per-row too_many_bindings (>16) and conflict reconciliation.
+      if (values.size < 64) values.set(key, value);
+    } else if (assertions.size < 64) {
       const previous = assertions.get(key);
       if (previous === undefined || normalizeBindingValue(previous) === normalizeBindingValue(first)) assertions.set(key, value);
     }
   }
   const entries = [...values];
-  // Keep an excess name or a differing assertion visible to Core, even if a later spelling repeats the first value.
-  const independent = [...entries.slice(16), ...assertions].slice(0, 16);
+  const assertionEntries = [...assertions];
   return {
-    ...(entries.length ? { bindings: Object.fromEntries(entries.slice(0, 16)) } : {}),
-    ...(independent.length ? { binding_assertions: Object.fromEntries(independent) } : {})
+    ...(entries.length ? { bindings: Object.fromEntries(entries) } : {}),
+    ...(assertionEntries.length ? { binding_assertions: Object.fromEntries(assertionEntries) } : {})
   };
 }
 
@@ -306,7 +305,7 @@ export function resolveWitnessedEqualityProposals(
       : undefined;
     const parsed = CallerEqualityEdgeProposalSchema.safeParse({
       edge_id: `eq-${edges.length + 1}`, left_observation_id: left.observation_id, right_observation_id: rightId,
-      ...(support === undefined ? {} : { supporting_span_ids: support }), epistemic_status: "structural_exact"
+      ...(support === undefined ? {} : { supporting_span_ids: support }), epistemic_status: "conditional_hypothesis"
     });
     if (parsed.success) { seenPairs.add(pairKey); edges.push(parsed.data); }
   };

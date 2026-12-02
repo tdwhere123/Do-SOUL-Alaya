@@ -1,4 +1,13 @@
-import { VariableBindingsSchema, type DisqualificationReason, type GroundedObservation, type GroundedObservationInput, type PremiseGoal, type VariableBindings } from "@do-soul/alaya-protocol";
+import {
+  VariableBindingsSchema,
+  type DisqualificationReason,
+  type GroundedObservation,
+  type GroundedObservationInput,
+  type ObservationIdentitySort,
+  type PremiseGoal,
+  type ProposalVariableBindings,
+  type VariableBindings
+} from "@do-soul/alaya-protocol";
 
 type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role"> & Readonly<{
   temporal_reading?: GroundedObservation["temporal_reading"];
@@ -10,9 +19,102 @@ export function normalizeBindingValue(value: string): string {
   return value.normalize("NFKC").trim().toLowerCase().replace(/[\s_-]+/gu, "-");
 }
 
+function toDisplaySlug(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+}
+
+const WEEKDAY_TOKENS: Readonly<Record<string, string>> = {
+  "1": "1", monday: "1", mon: "1",
+  "2": "2", tuesday: "2", tue: "2", tues: "2",
+  "3": "3", wednesday: "3", wed: "3",
+  "4": "4", thursday: "4", thu: "4", thur: "4", thurs: "4",
+  "5": "5", friday: "5", fri: "5",
+  "6": "6", saturday: "6", sat: "6",
+  "7": "7", sunday: "7", sun: "7"
+};
+
+function parseWeekdayToken(raw: string): string | undefined {
+  return WEEKDAY_TOKENS[toDisplaySlug(raw)];
+}
+
+function compatibleDisplayKey(canonicalKey: string, typedValue: string): boolean {
+  if (normalizeBindingValue(canonicalKey) === normalizeBindingValue(typedValue)) return true;
+  const leftSlug = toDisplaySlug(canonicalKey);
+  return leftSlug.length > 0 && leftSlug === toDisplaySlug(typedValue);
+}
+
+function checkCanonicalKeyCompatibility(
+  canonicalKey: string | undefined,
+  entries: ReadonlyMap<string, string>,
+  measure: GroundedObservationInput["measure"],
+  identitySort?: ObservationIdentitySort
+): string | undefined {
+  if (canonicalKey === undefined) return undefined;
+  if (identitySort?.kind === "entity") {
+    const entity = entries.get("entity");
+    return entity !== undefined && !compatibleDisplayKey(canonicalKey, entity)
+      ? "canonical_key contradicts entity binding" : undefined;
+  }
+  if (identitySort?.kind === "event_instance") {
+    const eventInstance = entries.get("event_instance");
+    return eventInstance !== undefined && !compatibleDisplayKey(canonicalKey, eventInstance)
+      ? "canonical_key contradicts event_instance binding" : undefined;
+  }
+  if (identitySort?.kind === "recurrence_slot") {
+    if (identitySort.projection === "weekday") {
+      const weekday = entries.get("weekday");
+      const ckDay = parseWeekdayToken(canonicalKey);
+      const boundDay = weekday === undefined ? undefined : parseWeekdayToken(weekday);
+      return ckDay !== undefined && boundDay !== undefined && ckDay !== boundDay
+        ? "canonical_key contradicts weekday binding" : undefined;
+    }
+    const activity = entries.get("activity");
+    return activity !== undefined && !compatibleDisplayKey(canonicalKey, activity)
+      ? "canonical_key contradicts activity binding" : undefined;
+  }
+  if (identitySort?.kind === "holder_item_class") {
+    const itemClass = entries.get("item_class");
+    if (itemClass === undefined) return undefined;
+    const holder = entries.get("holder");
+    const ok = compatibleDisplayKey(canonicalKey, itemClass)
+      || (holder !== undefined && compatibleDisplayKey(canonicalKey, `${holder}-${itemClass}`));
+    return ok ? undefined : "canonical_key contradicts item_class binding";
+  }
+  const hasStateKey = measure?.state_key !== undefined || entries.get("state_key") !== undefined;
+  const entity = entries.get("entity");
+  if (entity !== undefined) {
+    return compatibleDisplayKey(canonicalKey, entity) ? undefined : "canonical_key contradicts entity binding";
+  }
+  if (hasStateKey) return undefined;
+  const eventInstance = entries.get("event_instance");
+  if (eventInstance !== undefined) {
+    return compatibleDisplayKey(canonicalKey, eventInstance) ? undefined : "canonical_key contradicts event_instance binding";
+  }
+  const weekday = entries.get("weekday");
+  if (weekday !== undefined) {
+    const ckDay = parseWeekdayToken(canonicalKey);
+    const boundDay = parseWeekdayToken(weekday);
+    if (ckDay !== undefined && boundDay !== undefined && ckDay !== boundDay) {
+      return "canonical_key contradicts weekday binding";
+    }
+  }
+  return undefined;
+}
+
+type BindingReconciliationCandidate = Pick<GroundedObservationInput, "measure" | "canonical_key"> & Readonly<{
+  bindings?: VariableBindings | ProposalVariableBindings;
+  binding_assertions?: VariableBindings | ProposalVariableBindings;
+}>;
+
 /** Admission compares independent assertions before a single binding can enter a join or an identity quotient. */
-export function reconcileObservationBindings(candidate: Pick<GroundedObservationInput, "bindings" | "binding_assertions" | "measure">):
-  { bindings: VariableBindings | undefined } | { reason: "conflicting_bindings" | "too_many_bindings"; detail: string } {
+export function reconcileObservationBindings(
+  candidate: BindingReconciliationCandidate,
+  identitySort?: ObservationIdentitySort
+): { bindings: VariableBindings | undefined } | { reason: "conflicting_bindings" | "too_many_bindings"; detail: string } {
   const entries = new Map(Object.entries(candidate.bindings ?? {}));
   for (const [key, value] of Object.entries(candidate.binding_assertions ?? {})) {
     const first = entries.get(key);
@@ -26,7 +128,13 @@ export function reconcileObservationBindings(candidate: Pick<GroundedObservation
   if (measureKey !== undefined && boundKey !== undefined && normalizeBindingValue(measureKey) !== normalizeBindingValue(boundKey)) {
     return { reason: "conflicting_bindings", detail: "measure and binding disagree on state_key" };
   }
-  if (candidate.binding_assertions === undefined) return { bindings: candidate.bindings };
+  const identityConflict = checkCanonicalKeyCompatibility(candidate.canonical_key, entries, candidate.measure, identitySort);
+  if (identityConflict !== undefined) {
+    return { reason: "conflicting_bindings", detail: identityConflict };
+  }
+  if (candidate.bindings === undefined && candidate.binding_assertions === undefined) {
+    return { bindings: undefined };
+  }
   const combined = VariableBindingsSchema.safeParse(Object.fromEntries(entries));
   return combined.success ? { bindings: combined.data } : { reason: "too_many_bindings", detail: "combined bindings exceed the observation limit" };
 }
@@ -72,29 +180,57 @@ function goalLexicalTokens(goal: PremiseGoal): Set<string> {
   return new Set(tokens.filter((token) => !constants.has(token)));
 }
 
-function lacksDistinguishingSourceToken(premise: BoundPremise, goal: PremiseGoal, allGoals: readonly PremiseGoal[]): boolean {
+function englishInflectionStem(token: string): string {
+  if (!/^[a-z]+$/u.test(token)) return token;
+  const match = /^([a-z]+?)(ing|ed|es|s)$/u.exec(token);
+  if (match === null) return token;
+  const [, rawStem, suffix] = match;
+  if (rawStem!.length < 4) return token;
+  if ((suffix === "ing" || suffix === "ed") && /([bdgmnprt])\1$/u.test(rawStem!)) {
+    const dedoubled = rawStem!.slice(0, -1);
+    if (dedoubled.length >= 4) return dedoubled;
+  }
+  return rawStem!;
+}
+
+function lexicalTokenMatches(source: string, token: string): boolean {
+  return source === token ||
+    (CJK_RE.test(token) && CJK_RE.test(source) && (source.includes(token) || token.includes(source))) ||
+    englishInflectionStem(source) === englishInflectionStem(token);
+}
+
+function classifySiblingGoalLexicalEvidence(
+  premise: BoundPremise,
+  goal: PremiseGoal,
+  allGoals: readonly PremiseGoal[]
+): "matched" | "undecided" | "contradicted" {
   if ((goal.endpoint_order === 0 || goal.endpoint_order === 1) &&
     premise.goal_ids?.length === 1 && premise.goal_ids[0] === goal.goal_id &&
     premise.temporal_reading?.kind === "interval" &&
     allGoals.some((other) => other.goal_id !== goal.goal_id &&
       (other.endpoint_order === 0 || other.endpoint_order === 1) &&
       other.endpoint_order !== goal.endpoint_order)) {
-    return false;
+    return "matched";
   }
   const text = premise.verbatim_text;
-  if (allGoals.length < 2 || text === undefined || text.trim().length === 0) return false;
+  if (allGoals.length < 2 || text === undefined || text.trim().length === 0) return "matched";
+  const ownTokens = goalLexicalTokens(goal);
   const siblingTokens = new Set(allGoals.filter((other) =>
     other.goal_id !== goal.goal_id && sameRequiredBindings(goal.required_bindings, other.required_bindings)
   ).flatMap((other) => [...goalLexicalTokens(other)]));
-  if (siblingTokens.size === 0) return false;
-  const distinguishing = [...goalLexicalTokens(goal)].filter((token) => !siblingTokens.has(token));
-  if (distinguishing.length === 0) return false;
+  if (siblingTokens.size === 0) return "matched";
+  const distinguishing = [...ownTokens].filter((token) => !siblingTokens.has(token));
+  if (distinguishing.length === 0) return "matched";
   const sourceTokens = lexicalTokens([text, ...(premise.supporting_spans ?? []).map((span) => span.text)].join(" "));
-  return !distinguishing.some((token) => sourceTokens.some((source) =>
-    source === token ||
-    (CJK_RE.test(token) && CJK_RE.test(source) && (source.includes(token) || token.includes(source))) ||
-    (token.length >= 4 && source.length >= 4 && token.slice(0, 4) === source.slice(0, 4))
-  ));
+  if (distinguishing.some((token) => sourceTokens.some((source) => lexicalTokenMatches(source, token)))) {
+    return "matched";
+  }
+  const siblingOnlyTokens = [...siblingTokens].filter((token) => !ownTokens.has(token));
+  const matchesSibling = siblingOnlyTokens.some((token) => sourceTokens.some((source) => lexicalTokenMatches(source, token)));
+  if (matchesSibling || (premise.goal_ids?.length ?? 0) !== 1 || premise.goal_ids?.[0] !== goal.goal_id) {
+    return "contradicted";
+  }
+  return "undecided";
 }
 
 export function evaluatePremiseGoalRow(
@@ -105,8 +241,9 @@ export function evaluatePremiseGoalRow(
     ? premise.goal_ids.includes(goal.goal_id)
     : required.some((key) => readBinding(premise.bindings, key) !== undefined) &&
       allGoals.filter((other) => sameRequiredBindings(goal.required_bindings, other.required_bindings)).length <= 1;
+  const lexicalEvidence = classifySiblingGoalLexicalEvidence(premise, goal, allGoals);
   const targeted = citedOrInferred && conflictingKeys(premise, goal).length === 0 &&
-    !lacksDistinguishingSourceToken(premise, goal, allGoals);
+    lexicalEvidence !== "contradicted";
   const missing_bindings = required.filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
   const missing_output_vars = (goal.output_vars ?? []).filter((key) => readJoinDomainValue(premise.bindings, key) === undefined);
   if (!targeted || missing_bindings.length > 0 ||
@@ -117,7 +254,9 @@ export function evaluatePremiseGoalRow(
   const unresolvedReferent = premise.referent_resolution === "collective_or_deictic" &&
     ((goal.output_vars?.length ?? 0) > 0 || joinVars.length === 0 ||
       joinVars.some((key) => readJoinDomainValue(premise.bindings, key) === undefined));
-  const status = missing_output_vars.length > 0 || unresolvedReferent ? "candidate" : "witnessed";
+  const status = lexicalEvidence === "undecided" || missing_output_vars.length > 0 || unresolvedReferent
+    ? "candidate"
+    : "witnessed";
   return { status, targeted, missing_bindings, missing_output_vars };
 }
 

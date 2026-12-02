@@ -14,7 +14,7 @@ import {
   findMaxTimestamp, hasStructuralSubgraphConflict, partitionEvidenceByLatestAsOf,
   partitionObservationsByEquality, type ComponentEvaluation, type WorldEvalContext
 } from "./mention-component-contraction.js";
-import { projectIdentityQuotient, sortStructuralEdges } from "./observation-identity-quotient.js";
+import { projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges } from "./observation-identity-quotient.js";
 import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals
@@ -235,7 +235,20 @@ function evaluateExactWorld(
   let canonicalSet: readonly string[] | null = null;
   if (!hasUnknown && minDistinct === maxDistinct) {
     if (holderIdentity !== undefined) canonicalSet = holderIdentity.witnessed.map(({ key }) => key);
-    else if (!detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
+    else if (contract.identity_sort !== undefined) {
+      const resolvedKeys: string[] = [];
+      let allTyped = true;
+      for (const idx of detIndices) {
+        const compKeys = new Set<string>();
+        for (const obs of groups[idx]!) {
+          const k = sortedIdentityKey(contract.identity_sort, obs);
+          if (k !== undefined) compKeys.add(k);
+        }
+        if (compKeys.size === 0) { allTyped = false; break; }
+        resolvedKeys.push([...compKeys].sort()[0]!);
+      }
+      if (allTyped) canonicalSet = resolvedKeys.sort();
+    } else if (!detIndices.some((idx) => compEval[idx]!.has_distinct_member_canonical_keys)) {
       canonicalSet = detIndices.map((idx) => compEval[idx]!.canonical_key).sort();
     }
   }

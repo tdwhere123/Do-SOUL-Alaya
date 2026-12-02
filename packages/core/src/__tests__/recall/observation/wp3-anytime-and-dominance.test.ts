@@ -95,7 +95,8 @@ describe("WP3 Shared-Source Dominance, Encoder Fit & Anytime Bounds", () => {
     const wide: PackScore = {
       certified_complete: false, scope_closed: true, min_distinct: 3, max_distinct: 5, ambiguity_width: 2,
       temporal_grounded_count: 0, residual_count: 1, latest_support: 0,
-      joined_binding_count: 0, endpoint_delta_resolved: 0, witnessed_goal_count: 0, latest_order_key: "",
+      joined_binding_count: 0, endpoint_delta_resolved: 0, endpoint_evidence_tier: 0, endpoint_temporal_witness_count: 0,
+      witnessed_goal_count: 0, latest_order_key: "",
       unlocked_component_count: 0,
       obligation_count: 0, covered_obligations: [], slot_count: 1, interval_union_bytes: 10,
       access_position_sum: 0, has_tentative_conflict: false

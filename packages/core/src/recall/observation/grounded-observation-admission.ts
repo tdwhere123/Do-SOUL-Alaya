@@ -9,6 +9,7 @@ import {
   type IssuedSpanEntry,
   type ObservationAdmissionRefusalReason,
   type ObservationAdmissionResult,
+  type ObservationIdentitySort,
   type ObservationReadTarget,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
@@ -24,6 +25,7 @@ export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
   allow_ungrounded_temporal_span?: boolean;
   verify_proposal_operands?: boolean;
+  identity_sort?: ObservationIdentitySort;
   meter?: SourceSemanticResourceLedger;
 }>;
 
@@ -80,7 +82,7 @@ function admitObservationWithVerifiedCatalog(
   if ("reason" in temporal) return temporal;
   const operandFailure = verifyExplicitNumericMeasure(candidate, [mentionSpan, ...supporting.spans], options);
   if (operandFailure !== null) return operandFailure;
-  const bindingResult = reconcileObservationBindings(candidate);
+  const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
 

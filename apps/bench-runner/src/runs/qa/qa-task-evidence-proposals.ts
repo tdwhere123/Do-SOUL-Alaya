@@ -24,14 +24,26 @@ const MAX_DIRECTORY_LABELS = 4;
 const MAX_FOLLOWUP_QUERIES = 2;
 const DIRECTORY_REF_RE = /^D\d{2,4}$/u;
 
+const BARE_DEMONSTRATIVE_PLURAL_RE = /^(?:those|these|both|several|some|various|multiple)[-_\s]+[a-z0-9]+s$/iu;
+const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+function resolveReferentResolution(raw: unknown, rawSlug: unknown, slug: string | undefined, targetText: string): "concrete" | "collective_or_deictic" | undefined {
+  if (raw === "collective_or_deictic" || raw === "concrete") return raw;
+  if (typeof rawSlug === "string" && BARE_DEMONSTRATIVE_PLURAL_RE.test(rawSlug.trim())) return "collective_or_deictic";
+  if (slug !== undefined && /[a-z0-9]s$/iu.test(slug) && new RegExp(`\\b(?:those|these|both|several|some|various|multiple)\\s+${escapeRegExp(slug.replace(/[-_]/gu, " "))}\\b`, "iu").test(targetText)) {
+    return "collective_or_deictic";
+  }
+  return BARE_DEMONSTRATIVE_PLURAL_RE.test(targetText.trim().replace(/[.!?]+$/u, "")) ? "collective_or_deictic" : undefined;
+}
+
 const PROPOSAL_GROUNDING_SYSTEM = [
   "Select unopened directory refs [D01..Dm], optional followup_queries, and candidate span observations over [C01..Ck] for Question.",
   "Return ONE JSON object only:",
-  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}]}',
+  '{"directory_refs":[string],"followup_queries":[string],"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"holder":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"referent_resolution":"concrete"|"collective_or_deictic","goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}]}',
   "1. directory_refs: Pick 1..4 D<m> refs from Unopened directory lines with concrete instances, items, events, or status clues not yet in Candidate spans ([] only when none apply).",
   "2. followup_queries: Emit 0..2 concise <=8-word queries (distinct from prior queries, or []) ONLY when Candidate spans expose an unresolved intermediate referent, work, organization, event, or alias.",
-  "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person/holder, entity_slug for the referenced object/place/event, state_key for intensive attributes, and bindings for named Premise goal variables.",
-  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent), give its value in bindings only when the source supports that role. Leave unknown roles absent. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
+  "3. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' whenever a fact belongs to another speaker/person; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for the specific entity/asset/account/vehicle/person holding a mutable state_key/state_value when explicitly stated in the span (omit when unknown), entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' for plural demonstrative/unenumerated collective mentions (e.g. 'those paintings', 'these workshops', 'both books') when individual referents are not named.",
+  "4. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent/holder), give its value only when the source supports that role; leave unknown roles absent. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value for the same holder & state_key, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event."
 ].join("\n");
 
 export interface BuiltTaskEvidenceProposals {
@@ -64,6 +76,7 @@ function parseObservationProposals(
     const slug = normalizeCanonicalEntitySlug(obs?.entity_slug);
     const entity = slug === undefined ? undefined : normalizeBindingValueForKey("entity", obs?.entity_slug);
     const actor = normalizeBindingValueForKey("actor", obs?.actor);
+    const holder = normalizeBindingValueForKey("holder", obs?.holder);
     const topStateKey = normalizeBindingValueForKey("state_key", obs?.state_key);
     const recurrenceSlot = normalizeBindingValueForKey("recurrence_slot", obs?.recurrence_slot);
     const rawState = typeof obs?.state_value === "string" ? obs.state_value.trim() : "";
@@ -109,15 +122,17 @@ function parseObservationProposals(
     const supRef = typeof obs?.supersedes_ref === "string" ? obs.supersedes_ref.trim().toUpperCase()
       : typeof obs?.supersedes_observation_id === "string" ? obs.supersedes_observation_id.trim() : "";
     const sameAsRef = typeof obs?.same_as_ref === "string" ? obs.same_as_ref.trim().toUpperCase() : "";
+    const referentResolution = resolveReferentResolution(obs?.referent_resolution, obs?.entity_slug, slug, target.text);
 
     for (const weekday of weekdaySlots) {
       if (staged.length >= MAX_OBSERVATION_PROPOSALS) break;
       const bindingFields = buildSortAlignedBindings(
-        identitySort, entity, actor, weekday, recurrenceSlot, effectiveStateKey, obs?.bindings
+        identitySort, entity, actor, weekday, recurrenceSlot, effectiveStateKey, obs?.bindings, holder
       );
       const canonicalKey = isWeekdaySort ? bindingFields.bindings?.weekday : slug;
       const operandKey = canonicalJson([
-        ref, subj, cat, real, actor ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
+        ref, subj, cat, real, actor ?? "", holder ?? "", canonicalKey ?? "", weekday ?? "", recurrenceSlot ?? "", effectiveStateKey ?? "", stateValue ?? "",
+        referentResolution ?? "", supRef, sameAsRef,
         temporalReading.kind === "interval" ? `${temporalReading.start_iso}..${temporalReading.end_iso}` : "",
         measure === undefined ? null : [measure.value, measure.unit, measure.kind, measure.basis ?? "", measure.state_key ?? ""],
         goalIds,
@@ -134,7 +149,8 @@ function parseObservationProposals(
         ...bindingFields,
         ...(goalIds.length === 0 ? {} : { goal_ids: goalIds }),
         ...(measure === undefined ? {} : { measure }),
-        ...(stateValue === undefined ? {} : { state_value: stateValue })
+        ...(stateValue === undefined ? {} : { state_value: stateValue }),
+        ...(referentResolution === undefined ? {} : { referent_resolution: referentResolution })
       });
       if (!cand.success) continue;
       seenOperands.add(operandKey);
@@ -232,7 +248,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
     objective: input.objective,
     ...(input.identitySort === undefined ? {} : { identity_sort: input.identitySort }),
     ...(input.subjectRequirement === undefined ? {} : { subject_requirement: input.subjectRequirement }),
-    ...(input.temporalRequirement === undefined ? {} : { temporal_requirement: input.temporalRequirement }),
+    temporal_requirement: input.temporalRequirement ?? { kind: "any" },
     ...(input.allowedRealizationStates === undefined ? {} : { allowed_realization_states: input.allowedRealizationStates }),
     ...(input.premiseGoals === undefined || input.premiseGoals.length === 0 ? {} : { premise_goals: input.premiseGoals })
   };
@@ -253,7 +269,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
     ? `\n\n[Prior observations]\n${input.priorProposals.map((p, i) => {
       const sk = observationStateKey(p);
       const val = p.state_value ?? (p.measure !== undefined ? `${p.measure.value} ${p.measure.unit}` : "");
-      return `P${String(i + 1).padStart(2, "0")} | key=${p.canonical_key ?? ""}${sk ? ` | state_key=${sk}` : ""}${p.bindings?.actor ? ` | actor=${p.bindings.actor}` : ""}${val ? ` | val=${val}` : ""}`;
+      return `P${String(i + 1).padStart(2, "0")} | key=${p.canonical_key ?? ""}${sk ? ` | state_key=${sk}` : ""}${p.bindings?.holder ? ` | holder=${p.bindings.holder}` : ""}${p.bindings?.actor ? ` | actor=${p.bindings.actor}` : ""}${val ? ` | val=${val}` : ""}`;
     }).join("\n")}` : "";
   const gapsSection = input.receiptGaps !== undefined && input.receiptGaps.length > 0 ? `\n\n${input.receiptGaps}` : "";
   const dirSection = input.dirMenu.length > 0

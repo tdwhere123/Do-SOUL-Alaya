@@ -17,7 +17,7 @@ import {
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";
 import { selectEndpointGoals } from "./verifiable-relational-algebra.js";
-import { defaultWorkspaceForContext, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
+import { defaultWorkspaceForContext, hasExplicitEndpointOrder, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
 
 export type SuffixInteractionIndex = Readonly<{
@@ -280,7 +280,9 @@ export function isDominatedByBucket(
       if (a1.unlocked_component_count === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
       return true;
     }
-    if (a1.joined_binding_count < a2.joined_binding_count || a1.endpoint_delta_resolved < a2.endpoint_delta_resolved ||
+    if (a1.endpoint_evidence_tier < a2.endpoint_evidence_tier ||
+      a1.endpoint_temporal_witness_count < a2.endpoint_temporal_witness_count ||
+      a1.joined_binding_count < a2.joined_binding_count || a1.endpoint_delta_resolved < a2.endpoint_delta_resolved ||
       a1.witnessed_goal_count < a2.witnessed_goal_count || a1.latest_order_key < a2.latest_order_key) continue;
     if (a1.scope_closed !== a2.scope_closed || (a2.certified_complete && !a1.certified_complete) || a1.latest_support < a2.latest_support) continue;
     if (a1.residual_count > a2.residual_count || a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
@@ -368,6 +370,19 @@ function checkPremiseGoalUpperBound(
   const goals = taskContext.contract.premise_goals ?? [];
   if (goals.length === 0) return "tie";
   if ((taskContext.equality_edges?.length ?? 0) > 0) return "beat";
+  const explicitEndpoints = hasExplicitEndpointOrder(goals);
+  const endpoints = selectEndpointGoals(goals);
+  const hasResolvedTemporal = (obs: PackTaskContext["observations"][number]) =>
+    obs.temporal_reading.kind === "interval" || obs.effective_at_iso !== undefined;
+  if (explicitEndpoints) {
+    const anchorsGoal = (obs: PackTaskContext["observations"][number], goal: NonNullable<typeof endpoints>[number]) =>
+      hasResolvedTemporal(obs) && evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed";
+    const maxReachableTier: 0 | 2 = endpoints !== null &&
+      coverableObs.some((obs) => anchorsGoal(obs, endpoints[0])) &&
+      coverableObs.some((obs) => anchorsGoal(obs, endpoints[1])) ? 2 : 0;
+    if (maxReachableTier < best.endpoint_evidence_tier) return "prune";
+    if (maxReachableTier > best.endpoint_evidence_tier || maxReachableTier === 2) return "beat";
+  }
   const reachableGoalIds = new Set<string>();
   for (const goal of goals) {
     if (coverableObs.some((obs) => evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed")) reachableGoalIds.add(goal.goal_id);
@@ -376,10 +391,20 @@ function checkPremiseGoalUpperBound(
     goals.some((g2, j) => j !== i && reachableGoalIds.has(g2.goal_id) && (g2.join_vars ?? []).some((v) => (g.join_vars ?? []).includes(v))));
   if (canJoin) return "beat";
   if (best.joined_binding_count > 0) return "prune";
-  const endpoints = selectEndpointGoals(goals);
-  const canResolveDelta: 0 | 1 = endpoints !== null && reachableGoalIds.has(endpoints[0].goal_id) && reachableGoalIds.has(endpoints[1].goal_id) ? 1 : 0;
-  if (canResolveDelta !== best.endpoint_delta_resolved) return canResolveDelta > best.endpoint_delta_resolved ? "beat" : "prune";
+  if (!explicitEndpoints) {
+    const canResolveDelta: 0 | 1 = endpoints !== null && reachableGoalIds.has(endpoints[0].goal_id) && reachableGoalIds.has(endpoints[1].goal_id) ? 1 : 0;
+    if (canResolveDelta !== best.endpoint_delta_resolved) return canResolveDelta > best.endpoint_delta_resolved ? "beat" : "prune";
+  }
   if (reachableGoalIds.size !== best.witnessed_goal_count) return reachableGoalIds.size > best.witnessed_goal_count ? "beat" : "prune";
+  if (explicitEndpoints) {
+    const endpointGoals = goals.filter((g) => g.endpoint_order === 0 || g.endpoint_order === 1);
+    const maxTemporalWitnesses = coverableObs.filter((obs) =>
+      hasResolvedTemporal(obs) && endpointGoals.some((g) => evaluatePremiseGoalRow(obs, g, goals).status !== "unwitnessed")
+    ).length;
+    if (maxTemporalWitnesses !== best.endpoint_temporal_witness_count) {
+      return maxTemporalWitnesses > best.endpoint_temporal_witness_count ? "beat" : "prune";
+    }
+  }
   return "tie";
 }
 

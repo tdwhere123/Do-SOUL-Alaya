@@ -1,30 +1,93 @@
 import {
+  canonicalJson,
   compareObservationInstants, observationInstantOrderKey,
   type GroundedEqualityEdge, type GroundedObservation, type IntensiveStateResolution,
   type SemanticStatus, type StateRevisionSummary, type SynthesizedComponentSummary, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
-import { evaluatePremiseGoalRow, matchesPremiseGoal, normalizeBindingValue } from "./premise-bindings.js";
+import { evaluatePremiseGoalRow, matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import type { RelationalComponent } from "./verifiable-relational-algebra.js";
 
 type StateEntry = Readonly<{ obs: GroundedObservation; qualification: "true" | "unknown" }>;
-type StateGroup = Readonly<{ key: string; entries: readonly StateEntry[] }>;
+type StateGroup = Readonly<{ key: string; normDim: string; holder: string | undefined; entries: readonly StateEntry[] }>;
 type StateOrder = Readonly<{ ordered: readonly StateEntry[]; superseded: ReadonlySet<string>; cyclic: boolean }>;
 type OccurrenceInterval = Readonly<{ start_iso: string; end_iso: string }>;
 
-type RevisionOperand = Pick<GroundedObservation, "measure" | "bindings" | "canonical_key">;
+type RevisionOperand = Pick<GroundedObservation, "measure" | "bindings" | "canonical_key">
+  & Partial<Pick<GroundedObservation, "observation_id" | "state_value" | "subject_match">>;
 
 function explicitStateKey(obs: RevisionOperand): string | undefined {
   return obs.measure?.state_key ?? obs.bindings?.state_key;
 }
 
-export function sameStateRevisionDomain(next: RevisionOperand, prior: RevisionOperand): boolean {
+export function resolveStateHolderKey(
+  obs: RevisionOperand,
+  contract?: Pick<TaskContract, "subject_requirement">
+): string | undefined {
+  const explicitHolder = readJoinDomainValue(obs.bindings, "holder");
+  if (explicitHolder !== undefined) return explicitHolder;
+  const stateValNorm = obs.state_value === undefined ? undefined : normalizeBindingValue(obs.state_value);
+  const stateKeyRaw = explicitStateKey(obs);
+  const stateKeyNorm = stateKeyRaw === undefined ? undefined : normalizeBindingValue(stateKeyRaw);
+  for (const key of ["entity", "event_instance", "activity"] as const) {
+    const val = readJoinDomainValue(obs.bindings, key);
+    if (val === undefined) continue;
+    if ((stateValNorm === undefined || val !== stateValNorm) && (stateKeyNorm === undefined || val !== stateKeyNorm)) {
+      return val;
+    }
+  }
+  if (contract?.subject_requirement === "attributed_match" && obs.subject_match === "true") {
+    return readJoinDomainValue(obs.bindings, "actor");
+  }
+  return undefined;
+}
+
+function areConnectedByEqualityEdges(leftId: string | undefined, rightId: string | undefined, equalities?: readonly GroundedEqualityEdge[]): boolean {
+  if (leftId === undefined || rightId === undefined || equalities === undefined || equalities.length === 0) return false;
+  if (leftId === rightId) return true;
+  const parent = new Map<string, string>();
+  const find = (id: string): string => {
+    if (!parent.has(id)) parent.set(id, id);
+    let cur = id;
+    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    let node = id;
+    while (node !== cur) {
+      const next = parent.get(node)!;
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  for (const edge of equalities) {
+    const a = find(edge.left_observation_id), b = find(edge.right_observation_id);
+    if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
+  }
+  return parent.has(leftId) && parent.has(rightId) && find(leftId) === find(rightId);
+}
+
+export function sameStateRevisionDomain(
+  next: RevisionOperand,
+  prior: RevisionOperand,
+  contract?: Pick<TaskContract, "subject_requirement">,
+  equalities?: readonly GroundedEqualityEdge[]
+): boolean {
   const nextKey = explicitStateKey(next), priorKey = explicitStateKey(prior);
   if (nextKey !== undefined || priorKey !== undefined) {
-    return nextKey !== undefined && priorKey !== undefined && normalizeBindingValue(nextKey) === normalizeBindingValue(priorKey);
+    if (nextKey === undefined || priorKey === undefined || normalizeBindingValue(nextKey) !== normalizeBindingValue(priorKey)) {
+      return false;
+    }
+  } else {
+    const left = next.canonical_key, right = prior.canonical_key;
+    const dimOk = left === undefined || right === undefined ? left === right : normalizeBindingValue(left) === normalizeBindingValue(right);
+    if (!dimOk) return false;
   }
-  const left = next.canonical_key, right = prior.canonical_key;
-  return left === undefined || right === undefined ? left === right : normalizeBindingValue(left) === normalizeBindingValue(right);
+  const hNext = resolveStateHolderKey(next, contract);
+  const hPrior = resolveStateHolderKey(prior, contract);
+  if (hNext !== undefined && hPrior !== undefined) return hNext === hPrior;
+  if (hNext !== undefined || hPrior !== undefined) {
+    return areConnectedByEqualityEdges(next.observation_id, prior.observation_id, equalities);
+  }
+  return true;
 }
 
 function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntry | undefined {
@@ -37,7 +100,7 @@ function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntr
 }
 
 function stateGroups(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, useObjectiveCutoff = false): StateGroup[] {
-  const byId = new Map<string, { key: string; explicit: boolean; entries: StateEntry[] }>();
+  const byId = new Map<string, { key: string; normDim: string; holder: string | undefined; explicit: boolean; entries: StateEntry[] }>();
   const byKey = new Map<string, NonNullable<ReturnType<typeof byId.get>>>();
   const cutoff = useObjectiveCutoff && contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
   for (const original of entries) {
@@ -48,26 +111,36 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     const explicit = explicitStateKey(obs);
     // A legacy scalar task has one state dimension even when its values have distinct display keys.
     const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
-    const normalizedKey = normalizeBindingValue(key);
-    const group = byKey.get(normalizedKey) ?? { key, explicit: false, entries: [] };
+    const normDim = normalizeBindingValue(key);
+    const holder = resolveStateHolderKey(obs, contract);
+    const groupKey = canonicalJson([holder ?? null, normDim]);
+    const group = byKey.get(groupKey) ?? { key, normDim, holder, explicit: false, entries: [] };
     group.explicit ||= explicit !== undefined;
     group.entries.push(entry);
-    byKey.set(normalizedKey, group);
+    byKey.set(groupKey, group);
     byId.set(obs.observation_id, group);
   }
-  const connect = (leftId: string, rightId: string): void => {
+  const connect = (leftId: string, rightId: string, viaEqualityEdge: boolean): void => {
     const left = byId.get(leftId), right = byId.get(rightId);
-    if (left === undefined || right === undefined || left === right || (left.explicit && right.explicit)) return;
-    const keep = right.explicit ? right : left, move = keep === left ? right : left;
+    if (left === undefined || right === undefined || left === right) return;
+    if (left.explicit && right.explicit && left.normDim !== right.normDim) return;
+    if (left.holder !== undefined && right.holder !== undefined && left.holder !== right.holder) return;
+    if ((left.holder !== undefined) !== (right.holder !== undefined) && !viaEqualityEdge) return;
+    const keep = left.holder !== undefined ? left : right.holder !== undefined ? right : right.explicit ? right : left;
+    const move = keep === left ? right : left;
+    keep.holder ??= move.holder;
+    keep.explicit ||= move.explicit;
     for (const entry of move.entries) byId.set(entry.obs.observation_id, keep);
     keep.entries.push(...move.entries);
   };
+  for (const edge of equalities) connect(edge.left_observation_id, edge.right_observation_id, true);
   const operands = new Map(entries.map(({ obs }) => [obs.observation_id, obs]));
   for (const { obs } of entries) {
     const prior = obs.supersedes_observation_id === undefined ? undefined : operands.get(obs.supersedes_observation_id);
-    if (prior !== undefined && sameStateRevisionDomain(obs, prior)) connect(obs.observation_id, prior.observation_id);
+    if (prior !== undefined && sameStateRevisionDomain(obs, prior, contract, equalities)) {
+      connect(obs.observation_id, prior.observation_id, false);
+    }
   }
-  for (const edge of equalities) connect(edge.left_observation_id, edge.right_observation_id);
   return [...new Set(byId.values())].map((group) => {
     const values = group.entries.filter(({ obs }) => obs.measure?.kind === "intensive" || hasDistinctStateValue(obs, group.key));
     return values.length === 0 ? group : { ...group, entries: values };
@@ -110,16 +183,21 @@ function hasUnanchoredSupersession(obs: GroundedObservation, prior: GroundedObse
   return explicitOccurrenceInterval(obs) === undefined && explicitOccurrenceInterval(prior) !== undefined;
 }
 
-export function isEffectiveSupersession(obs: GroundedObservation, prior: GroundedObservation | undefined): boolean {
-  return prior !== undefined && sameStateRevisionDomain(obs, prior) && !hasUnanchoredSupersession(obs, prior);
+export function isEffectiveSupersession(
+  obs: GroundedObservation,
+  prior: GroundedObservation | undefined,
+  contract?: Pick<TaskContract, "subject_requirement">,
+  equalities?: readonly GroundedEqualityEdge[]
+): boolean {
+  return prior !== undefined && sameStateRevisionDomain(obs, prior, contract, equalities) && !hasUnanchoredSupersession(obs, prior);
 }
 
-function orderRevisions(group: StateGroup): StateOrder {
+function orderRevisions(group: StateGroup, contract: TaskContract, equalities: readonly GroundedEqualityEdge[]): StateOrder {
   const byId = new Map(group.entries.map((entry) => [entry.obs.observation_id, entry]));
   const children = new Map<string, StateEntry[]>(), ready: StateEntry[] = [];
   for (const entry of group.entries) {
     const prior = entry.obs.supersedes_observation_id;
-    if (prior === undefined || !isEffectiveSupersession(entry.obs, byId.get(prior)?.obs)) ready.push(entry);
+    if (prior === undefined || !isEffectiveSupersession(entry.obs, byId.get(prior)?.obs, contract, equalities)) ready.push(entry);
     else {
       const bucket = children.get(prior) ?? [];
       bucket.push(entry);
@@ -133,7 +211,7 @@ function orderRevisions(group: StateGroup): StateOrder {
     ordered.push(entry);
     ready.push(...(children.get(entry.obs.observation_id) ?? []));
     const prior = entry.obs.supersedes_observation_id;
-    if (entry.qualification === "true" && prior !== undefined && isEffectiveSupersession(entry.obs, byId.get(prior)?.obs)) {
+    if (entry.qualification === "true" && prior !== undefined && isEffectiveSupersession(entry.obs, byId.get(prior)?.obs, contract, equalities)) {
       superseded.add(prior);
     }
   }
@@ -178,7 +256,7 @@ function selectPrimaryGroup(groups: readonly StateGroup[], contract: TaskContrac
   return best.group;
 }
 
-function selectActiveRevision(order: StateOrder) {
+function selectActiveRevision(order: StateOrder, contract: TaskContract, equalities: readonly GroundedEqualityEdge[]) {
   const active = order.ordered.filter(({ obs }) => !order.superseded.has(obs.observation_id));
   const confirmed = active.filter((entry) => entry.qualification === "true");
   const maximal = active.filter((entry) => !confirmed.some((other) => {
@@ -194,7 +272,9 @@ function selectActiveRevision(order: StateOrder) {
   const ties = maximal.filter((other) => other !== winner && stateValue(other.obs) !== stateValue(winner.obs));
   const blocked = winner.qualification === "unknown" || ties.some((entry) => entry.qualification === "unknown") ||
     order.ordered.some(({ obs }) =>
-      obs.supersedes_observation_id === winner.obs.observation_id && sameStateRevisionDomain(obs, winner.obs) && hasUnanchoredSupersession(obs, winner.obs));
+      obs.supersedes_observation_id === winner.obs.observation_id
+      && sameStateRevisionDomain(obs, winner.obs, contract, equalities)
+      && hasUnanchoredSupersession(obs, winner.obs));
   return { winner, ties, blocked, maximal };
 }
 
@@ -202,8 +282,8 @@ export function evaluateScopedLatest(entries: readonly StateEntry[], equalities:
   const groups = stateGroups(entries, equalities, contract, true);
   const primary = selectPrimaryGroup(groups, contract);
   if (primary === undefined) return { stateValue: null, blockedByUnknown: groups.length > 0, tieIds: [] };
-  const order = orderRevisions(primary);
-  const { winner, blocked, ties } = selectActiveRevision(order);
+  const order = orderRevisions(primary, contract, equalities);
+  const { winner, blocked, ties } = selectActiveRevision(order, contract, equalities);
   const undated = resolveEffectiveObservationInstant(winner.obs) === undefined;
   return {
     stateValue: order.cyclic || blocked || undated || ties.length > 0 ? null : stateValue(winner.obs),
@@ -229,17 +309,26 @@ export function resolveIntensiveStates(
     }
   }
   const groups = stateGroups(entries, equalities, contract, true);
+  const holdersByDim = new Map<string, Set<string>>();
+  for (const group of groups) {
+    if (group.holder === undefined) continue;
+    const set = holdersByDim.get(group.normDim) ?? new Set<string>();
+    set.add(group.holder);
+    holdersByDim.set(group.normDim, set);
+  }
   const primaryGroup = selectPrimaryGroup(groups, contract);
   const revisions: StateRevisionSummary[] = [], resolutions: IntensiveStateResolution[] = [];
   let primary: SynthesizedComponentSummary | null = null;
   for (const group of groups) {
-    const order = orderRevisions(group);
-    const { winner, ties, blocked, maximal } = selectActiveRevision(order);
+    const order = orderRevisions(group, contract, equalities);
+    const { winner, ties, blocked, maximal } = selectActiveRevision(order, contract, equalities);
     const source = byId.get(winner.obs.observation_id)!.summary;
     const summary = { ...summarize(source, winner.obs), qualification: winner.qualification, superseded: false };
     if (group === primaryGroup && !order.cyclic && ties.length === 0 && !blocked) primary = summary;
+    const stateKey = group.holder !== undefined && (holdersByDim.get(group.normDim)?.size ?? 0) > 1
+      ? `${group.holder}:${group.key}` : group.key;
     resolutions.push({
-      state_key: group.key, active_component_id: summary.component_id, value: stateValue(winner.obs),
+      state_key: stateKey, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,
       effective_iso: summary.effective_iso, recorded_at: summary.recorded_at, representative_quote: summary.representative_quote,
       status: order.cyclic || ties.length > 0 || blocked ? "ambiguous" : summary.effective_iso === null ? "undated"
@@ -256,7 +345,7 @@ export function resolveIntensiveStates(
       const instant = resolveEffectiveObservationInstant(obs);
       if (instant === undefined) continue;
       revisions.push({
-        observation_id: obs.observation_id, state_key: group.key, effective_iso: instant, state_value: obs.state_value ?? null,
+        observation_id: obs.observation_id, state_key: stateKey, effective_iso: instant, state_value: obs.state_value ?? null,
         measure: obs.measure ?? null, superseded: order.superseded.has(obs.observation_id), qualification
       });
     }

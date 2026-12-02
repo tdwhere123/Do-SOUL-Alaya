@@ -1404,4 +1404,129 @@ describe("chunked map-reduce reader", () => {
       final_answer: "Memories lack enough information about Melanie's weekend hobby."
     }))).toBe("Memories lack enough information about Melanie's weekend hobby.");
   });
+
+  it("suppresses [Public calculation] when calculation prefix pushes a tail witness past maxChars, while keeping it when clipping an unrelated tail distractor", () => {
+    const digest = `sha256:${"a".repeat(64)}`;
+    const distText = `User: ${"z".repeat(380)}`;
+    const witText = "User: Visited Clay Studio.";
+    const witStart = Buffer.byteLength("User: ", "utf8");
+    const witEnd = Buffer.byteLength("User: Visited Clay Studio", "utf8");
+    const distCand = {
+      objectId: "r-dist", content: distText, sourceRank: 1,
+      sourceSegments: [{ workspace_id: "ws-clip", root_id: "r-dist", source_version: "v1", content_digest: digest, char_start: 0, char_end: distText.length, start_byte: 0, end_byte: Buffer.byteLength(distText, "utf8") }]
+    };
+    const witCand = {
+      objectId: "r-wit", content: witText, sourceRank: 2,
+      sourceSegments: [{ workspace_id: "ws-clip", root_id: "r-wit", source_version: "v1", content_digest: digest, char_start: 0, char_end: witText.length, start_byte: 0, end_byte: Buffer.byteLength(witText, "utf8") }]
+    };
+    const calculation = selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        schema_version: 1, workspace_id: "ws-clip", scope_status: "open", semantic_status: "partial_with_bounds",
+        recoverable_observation_ids: ["obs-1"], recoverable_edge_ids: [],
+        operand_pins: [{ observation_id: "obs-1", spans: [{ workspace_id: "ws-clip", root_id: "r-wit", source_version: "v1", content_digest: digest, start_byte: witStart, end_byte: witEnd }] }],
+        edge_pins: [],
+        observed_count_bounds: { min: 1, max: 1, bound_status: "exact_chromatic" },
+        evidence_synthesis: {
+          confirmed_component_count: 1, has_any_non_disqualified_evidence: true,
+          confirmed_components: [{ component_id: "c1", canonical_key: "clay-studio", qualification: "true", observation_ids: ["obs-1"], representative_quote: "Visited Clay Studio", speaker: "user", state_values: [], numeric_value: null, bindings: {}, measure: null, effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false }]
+        }
+      }
+    });
+
+    const tailWitnessClipped = buildQaAnswerContextReceipt([distCand, witCand], { calculation, maxChars: 600 });
+    expect(tailWitnessClipped.calculationDisclosed).toBe(false);
+    expect(tailWitnessClipped.context).not.toContain("[Public calculation]");
+    expect(tailWitnessClipped.context).toContain(witText);
+
+    const tailDistractorClipped = buildQaAnswerContextReceipt([{ ...witCand, sourceRank: 1 }, { ...distCand, sourceRank: 2 }], { calculation, maxChars: 600 });
+    expect(tailDistractorClipped.calculationDisclosed).toBe(true);
+    expect(tailDistractorClipped.context).toContain("[Public calculation]");
+    expect(tailDistractorClipped.clipped).toBe(true);
+  });
+
+  it("verifies CJK and 4-byte emoji UTF-8 byte spans, avoids surrogate splits, rejects version/digest mismatches, and never substitutes pinnedExcerpts", () => {
+    const digestA = `sha256:${"a".repeat(64)}`, digestB = `sha256:${"b".repeat(64)}`;
+    const text = "User: 在景德镇陶艺展买了🎨🏺陶瓷杯。";
+    const spanStart = Buffer.byteLength("User: 在景德镇陶艺展买了", "utf8");
+    const spanEnd = Buffer.byteLength("User: 在景德镇陶艺展买了🎨🏺陶瓷杯", "utf8");
+    const makeCand = (source_version: string, content_digest: string) => ({
+      objectId: "r-cjk", content: text, sourceRank: 1,
+      sourceSegments: [{ workspace_id: "ws-utf8", root_id: "r-cjk", source_version, content_digest, char_start: 0, char_end: text.length, start_byte: 0, end_byte: Buffer.byteLength(text, "utf8") }]
+    });
+    const calculation = selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        schema_version: 1, workspace_id: "ws-utf8", scope_status: "open", semantic_status: "partial_with_bounds",
+        recoverable_observation_ids: ["obs-cjk"], recoverable_edge_ids: [],
+        operand_pins: [{ observation_id: "obs-cjk", spans: [{ workspace_id: "ws-utf8", root_id: "r-cjk", source_version: "v1", content_digest: digestA, start_byte: spanStart, end_byte: spanEnd }] }],
+        edge_pins: [],
+        observed_count_bounds: { min: 1, max: 1, bound_status: "exact_chromatic" },
+        evidence_synthesis: {
+          confirmed_component_count: 1, has_any_non_disqualified_evidence: true,
+          confirmed_components: [{ component_id: "c1", canonical_key: "ceramic-cup", qualification: "true", observation_ids: ["obs-cjk"], representative_quote: "🎨🏺陶瓷杯", speaker: "user", state_values: [], numeric_value: null, bindings: {}, measure: null, effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false }]
+        }
+      }
+    });
+
+    const unclipped = buildQaAnswerContextReceipt([makeCand("v1", digestA)], { calculation });
+    expect(unclipped.calculationDisclosed).toBe(true);
+    const contentOffset = unclipped.context.indexOf(text);
+    expect(contentOffset).toBeGreaterThan(0);
+
+    // Clipping mid-surrogate of '🏺' (char 18) or 1 char inside the span (char 21) fails closed without lone UTF-16 surrogates.
+    const clippedMidEmoji = buildQaAnswerContextReceipt([makeCand("v1", digestA)], { calculation, maxChars: contentOffset + 18 });
+    expect(clippedMidEmoji.calculationDisclosed).toBe(false);
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(clippedMidEmoji.context)).toBe(false);
+
+    const clipped1Char = buildQaAnswerContextReceipt([makeCand("v1", digestA)], { calculation, maxChars: contentOffset + 21 });
+    expect(clipped1Char.calculationDisclosed).toBe(false);
+
+    // Different source_version or content_digest + pinnedExcerpts summary NEVER satisfies the proof pin.
+    const wrongVersion = buildQaAnswerContextReceipt([makeCand("v2", digestA)], {
+      calculation, pinnedExcerpts: ['[Memory 1 | speaker=User]: "🎨🏺陶瓷杯"']
+    });
+    expect(wrongVersion.calculationDisclosed).toBe(false);
+    const wrongDigest = buildQaAnswerContextReceipt([makeCand("v1", digestB)], {
+      calculation, pinnedExcerpts: ['[Memory 1 | speaker=User]: "🎨🏺陶瓷杯"']
+    });
+    expect(wrongDigest.calculationDisclosed).toBe(false);
+  });
+
+  it("suppresses observed_count_bounds and extensive_sums when edge_pins bridgeSpan is dropped even if both observation operands are visible", () => {
+    const digest = `sha256:${"e".repeat(64)}`;
+    const t1 = "User: Bought a mug for $20.", t2 = "User: Bought a vase for $30.", t3 = "User: Mug and vase were separate orders.";
+    const makeC = (id: string, text: string, rank: number) => ({
+      objectId: id, content: text, sourceRank: rank,
+      sourceSegments: [{ workspace_id: "ws-edge", root_id: id, source_version: "v1", content_digest: digest, char_start: 0, char_end: text.length, start_byte: 0, end_byte: Buffer.byteLength(text, "utf8") }]
+    });
+    const calculation = selectReaderCalculationDisclosure({
+      task_delivery_receipt: {
+        schema_version: 1, workspace_id: "ws-edge", scope_status: "open", semantic_status: "partial_with_bounds",
+        recoverable_observation_ids: ["obs-1", "obs-2"], recoverable_edge_ids: ["diff-1-2"],
+        operand_pins: [
+          { observation_id: "obs-1", spans: [{ workspace_id: "ws-edge", root_id: "r1", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: Buffer.byteLength(t1, "utf8") }] },
+          { observation_id: "obs-2", spans: [{ workspace_id: "ws-edge", root_id: "r2", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: Buffer.byteLength(t2, "utf8") }] }
+        ],
+        edge_pins: [{ edge_id: "diff-1-2", spans: [{ workspace_id: "ws-edge", root_id: "r3", source_version: "v1", content_digest: digest, start_byte: 0, end_byte: Buffer.byteLength(t3, "utf8") }] }],
+        observed_count_bounds: { min: 2, max: 2, bound_status: "exact_chromatic" },
+        evidence_synthesis: {
+          confirmed_component_count: 2, has_any_non_disqualified_evidence: true,
+          confirmed_components: [
+            { component_id: "c1", canonical_key: "mug", qualification: "true", observation_ids: ["obs-1"], representative_quote: t1, speaker: "user", state_values: [], numeric_value: 20, bindings: {}, measure: { value: 20, unit: "USD", kind: "extensive" }, effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false },
+            { component_id: "c2", canonical_key: "vase", qualification: "true", observation_ids: ["obs-2"], representative_quote: t2, speaker: "user", state_values: [], numeric_value: 30, bindings: {}, measure: { value: 30, unit: "USD", kind: "extensive" }, effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false }
+          ],
+          extensive_sums: [{ unit: "USD", total: 50, lower_bound: 50, upper_bound: 50, terms: [{ component_id: "c1", canonical_key: "mug", value: 20 }, { component_id: "c2", canonical_key: "vase", value: 30 }], distinctness: "delta_certified", certified_complete: true }]
+        }
+      }
+    });
+
+    const missingBridge = buildQaAnswerContextReceipt([makeC("r1", t1, 1), makeC("r2", t2, 2)], { calculation });
+    expect(missingBridge.calculationDisclosed).toBe(false);
+    expect(missingBridge.context).not.toContain("observed_count_bounds");
+    expect(missingBridge.context).not.toContain("extensive_sums");
+
+    const withBridge = buildQaAnswerContextReceipt([makeC("r1", t1, 1), makeC("r2", t2, 2), makeC("r3", t3, 3)], { calculation });
+    expect(withBridge.calculationDisclosed).toBe(true);
+    expect(withBridge.context).toContain("observed_count_bounds.min=2");
+    expect(withBridge.context).toContain("evidence_synthesis.extensive_sums:");
+  });
 });

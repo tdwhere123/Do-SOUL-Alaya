@@ -13,6 +13,8 @@ import {
   type GroundedEqualityEdge,
   type GroundedObservation,
   type IssuedSpanEntry,
+  type ObservationAdmissionRefusalReason,
+  type ObservationIdentitySort,
   type PhysicalByteInterval,
   type QuestionTimePreference,
   type RecallTaskEvidenceContext,
@@ -29,11 +31,13 @@ import {
 } from "@do-soul/alaya-protocol";
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { canIndependentlyQualify } from "./mention-component-contraction.js";
+import { sortedIdentityKey } from "./observation-identity-quotient.js";
 import {
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
+import { readJoinDomainValue, reconcileObservationBindings } from "./premise-bindings.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -76,6 +80,80 @@ function compileQuestionTimeRequirement(
   return parsed.success ? parsed.data : undefined;
 }
 
+function resolveEffectiveEdgeIdentitySort(
+  contract: TaskContract,
+  left: GroundedObservation,
+  right: GroundedObservation
+): ObservationIdentitySort | undefined {
+  if (contract.identity_sort !== undefined) return contract.identity_sort;
+  if (left.referent_resolution === "collective_or_deictic" || right.referent_resolution === "collective_or_deictic") {
+    return undefined;
+  }
+  const leftEntity = readJoinDomainValue(left.bindings, "entity");
+  const rightEntity = readJoinDomainValue(right.bindings, "entity");
+  if (leftEntity !== undefined && rightEntity !== undefined) return { kind: "entity" };
+  if (leftEntity === undefined && rightEntity === undefined) {
+    const leftEvent = readJoinDomainValue(left.bindings, "event_instance");
+    const rightEvent = readJoinDomainValue(right.bindings, "event_instance");
+    if (leftEvent !== undefined && rightEvent !== undefined) return { kind: "event_instance" };
+  }
+  return undefined;
+}
+
+function sameMentionSpanWithoutBindingConflict(left: GroundedObservation, right: GroundedObservation): boolean {
+  if (versionedPinKey(left) !== versionedPinKey(right)) return false;
+  if (left.mention_span.abs_start !== right.mention_span.abs_start || left.mention_span.abs_end !== right.mention_span.abs_end) {
+    return false;
+  }
+  const leftBindings = left.bindings ?? {};
+  const rightBindings = right.bindings ?? {};
+  for (const key of Object.keys(leftBindings)) {
+    const lVal = readJoinDomainValue(leftBindings, key);
+    const rVal = readJoinDomainValue(rightBindings, key);
+    if (lVal !== undefined && rVal !== undefined && lVal !== rVal) return false;
+  }
+  return true;
+}
+
+function verifyCallerEqualityEdgeCredibility(
+  edge: GroundedEqualityEdge,
+  contract: TaskContract,
+  obsById: ReadonlyMap<string, GroundedObservation>
+): GroundedEqualityEdge {
+  if (edge.epistemic_status !== "structural_exact") return edge;
+  const left = obsById.get(edge.left_observation_id);
+  const right = obsById.get(edge.right_observation_id);
+  if (left !== undefined && right !== undefined) {
+    const effectiveSort = resolveEffectiveEdgeIdentitySort(contract, left, right);
+    if (effectiveSort !== undefined) {
+      const leftKey = sortedIdentityKey(effectiveSort, left);
+      const rightKey = sortedIdentityKey(effectiveSort, right);
+      if (leftKey !== undefined && leftKey === rightKey) return edge;
+    }
+    if (sameMentionSpanWithoutBindingConflict(left, right)) return edge;
+  }
+  return { ...edge, epistemic_status: "conditional_hypothesis" };
+}
+
+function verifyCallerDifferenceEdgeCredibility(
+  edge: GroundedDifferenceEdge,
+  contract: TaskContract,
+  obsById: ReadonlyMap<string, GroundedObservation>
+): GroundedDifferenceEdge {
+  if (edge.epistemic_status !== "structural_exact") return edge;
+  const left = obsById.get(edge.left_observation_id);
+  const right = obsById.get(edge.right_observation_id);
+  if (left !== undefined && right !== undefined) {
+    const effectiveSort = resolveEffectiveEdgeIdentitySort(contract, left, right);
+    if (effectiveSort !== undefined && effectiveSort.kind !== "holder_item_class") {
+      const leftKey = sortedIdentityKey(effectiveSort, left);
+      const rightKey = sortedIdentityKey(effectiveSort, right);
+      if (leftKey !== undefined && rightKey !== undefined && leftKey !== rightKey) return edge;
+    }
+  }
+  return { ...edge, epistemic_status: "conditional_hypothesis" };
+}
+
 /** Binds untrusted MCP caller task_evidence proposals without trusting caller scope certificates or sessions. */
 export function bindCallerTaskEvidence(
   caller: CallerTaskEvidenceRequest,
@@ -96,9 +174,9 @@ export function bindCallerTaskEvidence(
   const derivedTokens = caller.contract.query_tokens === undefined && options?.queryText !== undefined && options.queryText.length > 0
     ? [...new Set(tokenizeNeutral(options.queryText))].map((t) => t.slice(0, 256)).filter((t) => t.length > 0).slice(0, 64)
     : undefined;
-  const compiledTemporal = caller.contract.temporal_requirement.kind === "any"
-    ? compileQuestionTimeRequirement(options?.questionTime, rawClock)
-    : undefined;
+  const boundTemporal = caller.contract.temporal_requirement === undefined
+    ? (compileQuestionTimeRequirement(options?.questionTime, rawClock) ?? { kind: "any" as const })
+    : caller.contract.temporal_requirement;
   const boundObjective = caller.contract.objective.kind === "latest"
     && caller.contract.objective.as_of_iso === undefined
     && rawClock !== undefined
@@ -108,19 +186,37 @@ export function bindCallerTaskEvidence(
   const contract: TaskContract = {
     ...caller.contract,
     objective: boundObjective,
+    temporal_requirement: boundTemporal,
     query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
-    ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {}),
-    ...(compiledTemporal === undefined ? {} : { temporal_requirement: compiledTemporal })
+    ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {})
   };
-  const observations = [...(caller.observations ?? []), ...(options?.resolvedObservations ?? [])];
+  const validDirectObs: GroundedObservation[] = [];
+  const rejectedDirectIds = new Set<string>();
+  const rejectedDirect: Array<{ observation_id: string; reason: ObservationAdmissionRefusalReason }> = [];
+  for (const obs of caller.observations ?? []) {
+    const checked = reconcileObservationBindings(obs, contract.identity_sort);
+    if ("reason" in checked) {
+      rejectedDirectIds.add(obs.observation_id);
+      rejectedDirect.push({ observation_id: obs.observation_id, reason: checked.reason });
+    } else {
+      validDirectObs.push(obs);
+    }
+  }
+  const observations = [...validDirectObs, ...(options?.resolvedObservations ?? [])];
+  const obsById = new Map(observations.map((obs) => [obs.observation_id, obs]));
+  const rawEqualityEdges = [...(caller.equality_edges ?? []), ...(options?.resolvedEqualityEdges ?? [])]
+    .filter((edge) => !rejectedDirectIds.has(edge.left_observation_id) && !rejectedDirectIds.has(edge.right_observation_id));
+  const rawDifferenceEdges = [...(caller.difference_edges ?? []), ...(options?.resolvedDifferenceEdges ?? [])]
+    .filter((edge) => !rejectedDirectIds.has(edge.left_observation_id) && !rejectedDirectIds.has(edge.right_observation_id));
   const hasEquality = caller.equality_edges !== undefined || (options?.resolvedEqualityEdges?.length ?? 0) > 0;
   const hasDifference = caller.difference_edges !== undefined || (options?.resolvedDifferenceEdges?.length ?? 0) > 0;
-  const equalityEdges = [...(caller.equality_edges ?? []), ...(options?.resolvedEqualityEdges ?? [])];
-  const differenceEdges = [...(caller.difference_edges ?? []), ...(options?.resolvedDifferenceEdges ?? [])];
+  const equalityEdges = rawEqualityEdges.map((edge) => verifyCallerEqualityEdgeCredibility(edge, contract, obsById));
+  const differenceEdges = rawDifferenceEdges.map((edge) => verifyCallerDifferenceEdgeCredibility(edge, contract, obsById));
   return {
     mode: caller.mode,
     contract,
     observations,
+    ...(rejectedDirect.length > 0 ? { rejected_observation_proposals: rejectedDirect } : {}),
     ...(hasEquality ? { equality_edges: equalityEdges } : {}),
     ...(hasDifference ? { difference_edges: differenceEdges } : {}),
     ...(caller.guard_constraints === undefined ? {} : { guard_constraints: caller.guard_constraints }),

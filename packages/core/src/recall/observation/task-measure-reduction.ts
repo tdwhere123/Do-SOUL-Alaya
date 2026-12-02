@@ -1,7 +1,7 @@
 import {
   canonicalJson,
   type AuthoritativeEvidenceSynthesis, type ExtensiveSum, type GroundedDifferenceEdge,
-  type SynthesizedComponentSummary
+  type GroundedEqualityEdge, type SynthesizedComponentSummary
 } from "@do-soul/alaya-protocol";
 import { observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
 import { readJoinDomainValue } from "./premise-bindings.js";
@@ -24,7 +24,8 @@ export function parsePureCardinalState(raw: string | undefined): number | null {
 
 export function groupExtensiveSums(
   components: readonly RelationalComponent[],
-  differences: readonly GroundedDifferenceEdge[], scopeComplete: boolean
+  differences: readonly GroundedDifferenceEdge[], scopeComplete: boolean,
+  mayEqEdges: readonly GroundedEqualityEdge[] = []
 ): readonly ExtensiveSum[] {
   const different = new Map<string, Set<string>>();
   for (const edge of differences) {
@@ -50,11 +51,14 @@ export function groupExtensiveSums(
   }
   const hasDifference = (left: MeasuredTerm, right: MeasuredTerm): boolean =>
     left.component.observation_ids.some((id) => right.component.observation_ids.some((other) => different.get(id)?.has(other)));
-  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete));
+  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, mayEqEdges));
 }
 
 function reduceExtensiveGroup(
-  terms: readonly MeasuredTerm[], hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean, scopeComplete: boolean
+  terms: readonly MeasuredTerm[],
+  hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean,
+  scopeComplete: boolean,
+  mayEqEdges: readonly GroundedEqualityEdge[]
 ): ExtensiveSum {
   const groups: TermGroup[] = [];
   for (const term of terms) {
@@ -66,18 +70,55 @@ function reduceExtensiveGroup(
   const distinct = (left: TermGroup, right: TermGroup): boolean =>
     left.some((term) => right.some((other) => hasDifference(term, other)));
   const batches = groups.filter(([term]) => !isSingular(term!));
-  let min = 0, max = 0;
+  let max = 0;
+  const minContribs: number[] = [];
   for (const group of groups) {
     const term = group[0]!;
     max += term.measure.value;
-    if (!isSingular(term) || batches.every((batch) => distinct(group, batch) || disjointDays(term.window, batch[0]!.window))) {
-      min += term.measure.value;
+    minContribs.push(
+      !isSingular(term) || batches.every((batch) => distinct(group, batch) || disjointDays(term.window, batch[0]!.window))
+        ? term.measure.value : 0
+    );
+  }
+  const groupIdxByObs = new Map<string, number>();
+  groups.forEach((group, idx) => {
+    for (const term of group) {
+      for (const obsId of term.component.observation_ids) groupIdxByObs.set(obsId, idx);
+    }
+  });
+  const parent = groups.map((_, idx) => idx);
+  const find = (idx: number): number => {
+    while (parent[idx] !== idx) idx = parent[idx] = parent[parent[idx]!]!;
+    return idx;
+  };
+  for (const edge of mayEqEdges) {
+    const l = groupIdxByObs.get(edge.left_observation_id);
+    const r = groupIdxByObs.get(edge.right_observation_id);
+    if (l === undefined || r === undefined || l === r || distinct(groups[l]!, groups[r]!)) continue;
+    const ra = find(l), rb = find(r);
+    if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+  }
+  const clusters = new Map<number, number[]>();
+  for (let i = 0; i < groups.length; i += 1) {
+    const root = find(i);
+    const list = clusters.get(root) ?? [];
+    list.push(i);
+    clusters.set(root, list);
+  }
+  let min = 0;
+  let hasCrossGroupMayEq = false;
+  for (const members of clusters.values()) {
+    if (members.length > 1) {
+      hasCrossGroupMayEq = true;
+      min += Math.max(...members.map((idx) => minContribs[idx]!));
+    } else {
+      min += minContribs[members[0]!]!;
     }
   }
   const deduped = groups.length < terms.length;
   const deltaCertified = groups.every((left, index) => groups.slice(index + 1).every((right) => distinct(left, right)));
   const { unit, state_key } = terms[0]!.measure;
-  const total = Number.isFinite(min) ? min : null;
+  const total = !Number.isFinite(min) || (hasCrossGroupMayEq && min !== max) ? null : min;
   return {
     unit, ...(state_key === undefined ? {} : { state_key }), total, lower_bound: min, upper_bound: max,
     terms: groups.map(([term]) => {
@@ -86,7 +127,7 @@ function reduceExtensiveGroup(
       return { component_id, canonical_key, value, ...(basis === undefined ? {} : { basis }) };
     }),
     distinctness: deduped ? "restatement_deduped" : deltaCertified ? "delta_certified" : "e_quotient_distinct",
-    certified_complete: scopeComplete && deltaCertified && !deduped && total !== null && min === max
+    certified_complete: scopeComplete && deltaCertified && !deduped && !hasCrossGroupMayEq && total !== null && min === max
   };
 }
 

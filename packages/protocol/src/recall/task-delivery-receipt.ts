@@ -22,6 +22,7 @@ import {
   PhysicalByteIntervalSchema,
   PremiseGoalSchema,
   PremiseGuardExprSchema,
+  ProposalVariableBindingsSchema,
   QualificationTruthSchema,
   RealizationStateSchema,
   RecallLabelSchema,
@@ -33,8 +34,7 @@ import {
   TaskExecutionStopReasonSchema,
   TaskObjectiveSchema,
   TaskTemporalRequirementSchema,
-  TemporalReadingInputSchema,
-  VariableBindingsSchema
+  TemporalReadingInputSchema
 } from "./grounded-mention-observation.js";
 import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
 import { TaskObservationGapSchema } from "./task-observation-planning.js";
@@ -56,7 +56,7 @@ export const CallerTaskContractInputSchema = z.object({
   identity_sort: ObservationIdentitySortSchema.optional(),
   premise_goals: z.array(PremiseGoalSchema).max(16).readonly().optional(),
   subject_requirement: z.enum(["any", "attributed_match"]).default("any"),
-  temporal_requirement: TaskTemporalRequirementSchema.default({ kind: "any" }),
+  temporal_requirement: TaskTemporalRequirementSchema.optional(),
   allowed_realization_states: z.array(RealizationStateSchema).min(1).max(3).readonly().default(["realized_current", "realized_historical"]),
   declared_scope: TaskDeclaredScopeSchema.default({ domain_id: "recall-open", scope_kind: "open_corpus" })
 }).strict().readonly();
@@ -84,8 +84,8 @@ export const CallerObservationProposalSchema = z.object({
   temporal_reading: TemporalReadingInputSchema.default({ kind: "undated" }),
   state_value: NonEmptyStringSchema.max(1024).optional(),
   effective_at_iso: ObservationInstantStringSchema.optional(),
-  bindings: VariableBindingsSchema.optional(),
-  binding_assertions: VariableBindingsSchema.optional(),
+  bindings: ProposalVariableBindingsSchema.optional(),
+  binding_assertions: ProposalVariableBindingsSchema.optional(),
   goal_ids: z.array(BoundedIdSchema).max(16).readonly().optional(),
   measure: ObservationMeasureSchema.optional(),
   support_role: ObservationSupportRoleSchema.optional(),
@@ -113,7 +113,7 @@ export const CallerEqualityEdgeProposalSchema = z.object({
   edge_id: BoundedIdSchema, left_observation_id: BoundedIdSchema, right_observation_id: BoundedIdSchema,
   supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
   guard: PremiseGuardExprSchema.optional(),
-  epistemic_status: EpistemicStatusSchema.default("structural_exact"),
+  epistemic_status: EpistemicStatusSchema.default("conditional_hypothesis"),
   compatibility_keys: z.array(BoundedIdSchema).max(32).readonly().optional()
 }).strict().readonly();
 export type CallerEqualityEdgeProposal = z.infer<typeof CallerEqualityEdgeProposalSchema>;
@@ -122,7 +122,7 @@ export const CallerDifferenceEdgeProposalSchema = z.object({
   edge_id: BoundedIdSchema, left_observation_id: BoundedIdSchema, right_observation_id: BoundedIdSchema,
   supporting_span_ids: z.array(BoundedIdSchema).max(32).readonly().optional(),
   guard: PremiseGuardExprSchema.optional(),
-  epistemic_status: EpistemicStatusSchema.default("structural_exact"),
+  epistemic_status: EpistemicStatusSchema.default("conditional_hypothesis"),
   reason: NonEmptyStringSchema.max(256).optional()
 }).strict().readonly();
 export type CallerDifferenceEdgeProposal = z.infer<typeof CallerDifferenceEdgeProposalSchema>;
@@ -310,6 +310,9 @@ export const TaskDeliveryReceiptSchema = z
     operand_pins: z.array(z.object({
       observation_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()
     }).strict()).readonly().optional(),
+    edge_pins: z.array(z.object({
+      edge_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()
+    }).strict()).readonly().optional(),
     guard_conditions: z.array(GuardConstraintSchema).readonly().optional(),
     conditional_on_extraction: z.boolean().optional(),
     unresolved_residuals: z.array(TaskOperandGapSchema).readonly().optional(),
@@ -323,3 +326,11 @@ export const TaskDeliveryReceiptSchema = z
   .strict()
   .readonly();
 export type TaskDeliveryReceipt = z.infer<typeof TaskDeliveryReceiptSchema>;
+
+export const BridgePreflightCostSchema = z.object({
+  work_units_spent: NonNegativeIntSchema,
+  memory_bytes_spent: NonNegativeIntSchema,
+  exhausted: z.boolean(),
+  remaining_subset_count: NonNegativeIntSchema
+}).strict().readonly();
+export type BridgePreflightCost = z.infer<typeof BridgePreflightCostSchema>;

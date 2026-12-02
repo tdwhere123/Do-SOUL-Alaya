@@ -361,8 +361,8 @@ export { assertSourceSemanticAccounting, sourceSemanticEvidenceClosure } from ".
 export { SOURCE_INTERPRETATION_DEPENDENCY_CONTRACTS, sourceInterpretationDependsOnRecord } from "./garden/source-interpretation-dependency.js";
 export * from "./recall/grounded-mention-observation.js";
 export {
-  ObservationMeasureSchema, PremiseGoalSchema, RecallLabelSchema, SourceOpenTargetSchema, VariableBindingsSchema,
-  type ObservationMeasure, type PremiseGoal, type SourceOpenTarget, type VariableBindings
+  ObservationMeasureSchema, ProposalVariableBindingsSchema, PremiseGoalSchema, RecallLabelSchema, SourceOpenTargetSchema, VariableBindingsSchema,
+  type ObservationMeasure, type ProposalVariableBindings, type PremiseGoal, type SourceOpenTarget, type VariableBindings
 } from "./recall/task-observation-planning.js";
 export {
   TextUtf8SpanLocatorSchema,

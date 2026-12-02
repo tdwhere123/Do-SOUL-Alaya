@@ -357,6 +357,13 @@ export function runConditionalFieldRecallWithReceipt(
         max_encoded_bytes: requestedBudget.memory_bytes } }
       : {})
   });
+  const preflightCost = input.prepared_query?.bridge_preflight_cost;
+  const preflightWork = preflightCost?.work_units_spent ?? 0;
+  const preflightMem = preflightCost?.memory_bytes_spent ?? 0;
+  if (preflightCost !== undefined && (preflightWork > 0 || preflightMem > 0)) {
+    cost.add("compile", { budget_work: preflightWork, charged_retained_bytes: preflightMem });
+    cost.recordReservedBudgetWork(preflightWork);
+  }
   const hasEvidenceConditions =
     (input.interpretation_proposal?.evidence_conditions?.length ?? 0) >= 1;
   const availableRelationKinds = options?.structural_discovery !== "member_index"
@@ -369,7 +376,9 @@ export function runConditionalFieldRecallWithReceipt(
     source: "ordinary" as const,
     text: input.query_text,
     snapshot_id: input.snapshot_id,
-    budget: input.budget,
+    budget: preflightWork > 0
+      ? { ...input.budget, work_units: Math.max(0, input.budget.work_units - preflightWork) }
+      : input.budget,
     interpretation_clock: input.interpretation_clock,
     ...(availableRelationKinds === undefined || availableRelationKinds.length === 0
       ? {}

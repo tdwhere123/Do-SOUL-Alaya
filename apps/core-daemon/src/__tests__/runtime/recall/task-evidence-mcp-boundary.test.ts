@@ -125,6 +125,7 @@ function admitMeasureObservation(params: Readonly<{
   measureValue?: number;
   measureUnit?: string;
   stateValue?: string;
+  bindings?: Record<string, string>;
   temporal?:
     | Readonly<{ kind: "undated" }>
     | Readonly<{ kind: "interval"; startIso: string; endIso: string; timeSubspan: string }>;
@@ -147,6 +148,7 @@ function admitMeasureObservation(params: Readonly<{
       ? { kind: "interval", start_iso: params.temporal.startIso, end_iso: params.temporal.endIso, time_span_id: timeSpan!.span_id }
       : { kind: "undated" },
     ...(params.stateValue === undefined ? {} : { state_value: params.stateValue }),
+    ...(params.bindings === undefined ? {} : { bindings: params.bindings }),
     ...(params.measureValue === undefined
       ? {}
       : { measure: { kind: "extensive" as const, value: params.measureValue, unit: params.measureUnit ?? "EUR" } })
@@ -276,10 +278,18 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
       const cat2 = catalogForSubspans(exp2, ["80 EUR"]);
       const obs1 = admitMeasureObservation({
         catalog: cat1, observationId: "obs-alpha", subspan: "120 EUR", taskRevision: "rev-boundary-1",
-        canonicalKey: "alpha-spend", measureValue: 120, measureUnit: "EUR"
+        canonicalKey: "alpha-spend", bindings: { entity: "alpha-spend" }, measureValue: 120, measureUnit: "EUR"
       });
       const obs2 = admitMeasureObservation({
         catalog: cat2, observationId: "obs-beta", subspan: "80 EUR", taskRevision: "rev-boundary-1",
+        canonicalKey: "beta-spend", bindings: { entity: "beta-spend" }, measureValue: 80, measureUnit: "EUR"
+      });
+      const obs1Untyped = admitMeasureObservation({
+        catalog: cat1, observationId: "obs-alpha-untyped", subspan: "120 EUR", taskRevision: "rev-boundary-1",
+        canonicalKey: "alpha-spend", measureValue: 120, measureUnit: "EUR"
+      });
+      const obs2Untyped = admitMeasureObservation({
+        catalog: cat2, observationId: "obs-beta-untyped", subspan: "80 EUR", taskRevision: "rev-boundary-1",
         canonicalKey: "beta-spend", measureValue: 80, measureUnit: "EUR"
       });
       const diffEdge = {
@@ -317,6 +327,36 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         });
         const plainParsed = SoulMemorySearchResponseSchema.parse(plainRaw);
         expect(plainParsed.task_delivery_receipt).toBeUndefined();
+
+        // Untrusted structural_exact edges without complete typed identity are downgraded to conditional_hypothesis
+        const downgradedRaw = await callSoulRecall(client, {
+          ...capableRecallConsumerDeclaration(),
+          query: "Project compute spend EUR",
+          scope_class: "project",
+          dimension: null,
+          domain_tags: null,
+          max_results: 4,
+          task_evidence: {
+            mode: "select",
+            contract: baseContract,
+            observations: [obs1Untyped, obs2Untyped],
+            equality_edges: [{
+              edge_id: "eq-untyped-claim", left_observation_id: obs1Untyped.observation_id, right_observation_id: obs2Untyped.observation_id,
+              supporting_spans: [obs1Untyped.mention_span, obs2Untyped.mention_span], epistemic_status: "structural_exact"
+            }],
+            difference_edges: [{
+              edge_id: "diff-untyped-claim", left_observation_id: obs1Untyped.observation_id, right_observation_id: obs2Untyped.observation_id,
+              supporting_spans: [obs1Untyped.mention_span, obs2Untyped.mention_span], epistemic_status: "structural_exact"
+            }],
+            max_observation_steps: 0
+          }
+        });
+        const downgradedParsed = SoulMemorySearchResponseSchema.parse(downgradedRaw);
+        expect(downgradedParsed.task_delivery_receipt?.semantic_status).toBe("partial_with_bounds");
+        expect(downgradedParsed.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 1, max: 2 });
+        expect(downgradedParsed.task_delivery_receipt?.evidence_synthesis?.extensive_sums[0]).toMatchObject({
+          total: null, lower_bound: 120, upper_bound: 200
+        });
 
         // Open-scope sum through full, compact, and passage views
         const fullRaw = await callSoulRecall(client, {
@@ -432,11 +472,11 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
       const exp1 = exposureForTarget(target1, r1Text);
       const obs0 = admitMeasureObservation({
         catalog: catalogForSubspans(exp0, ["batch A"]), observationId: "obs-r0", subspan: "batch A",
-        taskRevision: "rev-closed-1", canonicalKey: "batch-A"
+        taskRevision: "rev-closed-1", canonicalKey: "batch-A", bindings: { entity: "batch-A" }
       });
       const obs1 = admitMeasureObservation({
         catalog: catalogForSubspans(exp1, ["batch B"]), observationId: "obs-r1", subspan: "batch B",
-        taskRevision: "rev-closed-1", canonicalKey: "batch-B"
+        taskRevision: "rev-closed-1", canonicalKey: "batch-B", bindings: { entity: "batch-B" }
       });
       const diffClosed = {
         edge_id: "diff-r0-r1", left_observation_id: obs0.observation_id, right_observation_id: obs1.observation_id,
@@ -675,12 +715,12 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
       const obs0 = admitMeasureObservation({
         catalog: catalogForSubspans(exp0, ["initial batch voucher"]),
         observationId: "obs-split-0", subspan: "initial batch voucher", taskRevision: "rev-split-1",
-        canonicalKey: "batch-voucher", temporal: { kind: "undated" }
+        canonicalKey: "batch-voucher", bindings: { entity: "batch-voucher" }, temporal: { kind: "undated" }
       });
       const obs1 = admitMeasureObservation({
         catalog: catalogForSubspans(exp1, ["Voucher batch date", "2026-09-14"]),
         observationId: "obs-split-1", subspan: "Voucher batch date", taskRevision: "rev-split-1",
-        canonicalKey: "batch-voucher",
+        canonicalKey: "batch-voucher", bindings: { entity: "batch-voucher" },
         temporal: { kind: "interval", startIso: "2026-09-14T00:00:00Z", endIso: "2026-09-14T23:59:59Z", timeSubspan: "2026-09-14" }
       });
 
@@ -841,12 +881,12 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
         const obs1 = admitMeasureObservation({
           catalog: catalogForSubspans(exposureForTarget(target1, c.t1), [c.s1]),
           observationId: `obs-${c.lang}-1`, subspan: c.s1, taskRevision: "rev-poly-1",
-          canonicalKey: "spend-base", measureValue: 30, measureUnit: "EUR"
+          canonicalKey: "spend-base", bindings: { entity: "spend-base" }, measureValue: 30, measureUnit: "EUR"
         });
         const obs2 = admitMeasureObservation({
           catalog: catalogForSubspans(exposureForTarget(target2, c.t2), [c.s2]),
           observationId: `obs-${c.lang}-2`, subspan: c.s2, taskRevision: "rev-poly-1",
-          canonicalKey: "spend-extra", measureValue: 20, measureUnit: "EUR"
+          canonicalKey: "spend-extra", bindings: { entity: "spend-extra" }, measureValue: 20, measureUnit: "EUR"
         });
         const workerClient = await fixture.openClient();
         await withMcpClient(fixture.database, workerClient, async (client) => {

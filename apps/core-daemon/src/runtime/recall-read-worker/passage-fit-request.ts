@@ -31,6 +31,9 @@ export function capturePassageFitRequest(payload: ConditionalFieldRecallWorkerPa
     ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(captureRoute) }),
     ...(prepared_query.bridge_routes === undefined ? {} : {
       bridge_routes: Object.fromEntries(Object.entries(prepared_query.bridge_routes).map(([k, r]) => [k, captureRoute(r)]))
+    }),
+    ...(prepared_query.bridge_preflight_cost === undefined ? {} : {
+      bridge_preflight_cost: prepared_query.bridge_preflight_cost
     })
   } }) };
 }
@@ -43,6 +46,9 @@ export function restorePassageFitRequest(capture: ReturnType<typeof capturePassa
     ...(prepared_query.evidence === undefined ? {} : { evidence: prepared_query.evidence.map(restoreRoute) }),
     ...(prepared_query.bridge_routes === undefined ? {} : {
       bridge_routes: Object.fromEntries(Object.entries(prepared_query.bridge_routes).map(([k, r]) => [k, restoreRoute(r)]))
+    }),
+    ...(prepared_query.bridge_preflight_cost === undefined ? {} : {
+      bridge_preflight_cost: prepared_query.bridge_preflight_cost
     })
   } }) });
 }

@@ -6,7 +6,7 @@ import {
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
 import { normalizeBindingValueForKey, normalizePremiseVarKey } from "./qa-proposal-grounding.js";
-import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
+import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 import { parseJsonLenient, parseValidIsoDate } from "./qa-task-evidence-proposals.js";
 
@@ -20,10 +20,10 @@ const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_
 export const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
-  "1. question_time_intervals: DEFAULT TO []. Emit [{\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}] ONLY when Question restricts a recent relative window anchored to Current date (widen +-3 days); NEVER for open-ended When/Where/How-many or historical years.",
+  '{"question_time_intervals":[],"qualifying_time_intervals":[],"as_of_date":"YYYY-MM-DD"|null,"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
+  '1. question_time_intervals, qualifying_time_intervals, & as_of_date: question_time_intervals is a relaxable retrieval preference ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}], widened +-3 days when helpful for retrieval; [] otherwise). qualifying_time_intervals is the exact unpadded hard qualifying window ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]) emitted ONLY when Question explicitly requires qualifying events/counts to fall inside a stated date range/month/period (NEVER widen +-3 days; [] when Question has no hard window). as_of_date is "YYYY-MM-DD" or null, emitted ONLY when Question asks for state/residence/role/count as of or prior to a specific historical cutoff date earlier than Current date (omit/null for current state as of Current date).',
   "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
-  "3. directory_labels (0..4 labels like R25): Select Directory labels not yet in pool, or Initial snippet labels needing adjacent turns.",
+  "3. directory_labels (0..4 labels like R17): Select unread Directory labels (e.g. R17), or Initial snippet labels needing adjacent turns.",
   "4. evidence_conditions (0..4 items): Expected atomic statement(s) with speaker ('user' or 'assistant') and 1..4 exact anchor words.",
   "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
   "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
@@ -98,10 +98,41 @@ export function adaptCoordinatesForQuery(
   return { ...coords, evidence_conditions: kept };
 }
 
-export function compileTemporalRequirement(
-  coords: CallerQueryCoordinates | undefined, clockIso: string | undefined
+const MONTH_INDEX_BY_NAME: Readonly<Record<string, number>> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4, may: 5, jun: 6, june: 6,
+  jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12
+};
+const EN_AS_OF_RE = /\bas of\s+(?:([A-Za-z]+)\s+(\d{1,2})(?:,\s*(\d{4}))?|(\d{4})-(\d{2})-(\d{2})|(\d{1,2})\/(\d{1,2})(?:\/(\d{4}))?)\b/iu;
+const CJK_AS_OF_RE = /截至\s*(\d{4})?[年/-]?(\d{1,2})[月/-](\d{1,2})/u;
+
+export function extractExplicitAsOfDate(question: string, clockIso?: string): string | undefined {
+  const defaultYear = clockIso !== undefined && /^\d{4}/u.test(clockIso) ? Number(clockIso.slice(0, 4)) : undefined;
+  const maxIsoDate = clockIso !== undefined && /^\d{4}-\d{2}-\d{2}/u.test(clockIso) ? clockIso.slice(0, 10) : undefined;
+  let y: number | undefined, m: number | undefined, d: number | undefined;
+  const en = EN_AS_OF_RE.exec(question);
+  if (en !== null) {
+    if (en[1] !== undefined && en[2] !== undefined) { m = MONTH_INDEX_BY_NAME[en[1].toLowerCase()]; d = Number(en[2]); y = en[3] !== undefined ? Number(en[3]) : defaultYear; }
+    else if (en[4] !== undefined && en[5] !== undefined && en[6] !== undefined) { y = Number(en[4]); m = Number(en[5]); d = Number(en[6]); }
+    else if (en[7] !== undefined && en[8] !== undefined) { m = Number(en[7]); d = Number(en[8]); y = en[9] !== undefined ? Number(en[9]) : defaultYear; }
+  } else {
+    const cjk = CJK_AS_OF_RE.exec(question);
+    if (cjk !== null) { y = cjk[1] !== undefined ? Number(cjk[1]) : defaultYear; m = Number(cjk[2]); d = Number(cjk[3]); }
+  }
+  if (y === undefined || m === undefined || d === undefined) return undefined;
+  const iso = parseValidIsoDate(`${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`);
+  return iso !== undefined && (maxIsoDate === undefined || iso <= maxIsoDate) ? iso : undefined;
+}
+
+function parseDateIntervals(raw: unknown): Array<{ readonly start: string; readonly end: string }> {
+  return (Array.isArray(raw) ? raw : []).map(asPublicRecord).flatMap((iv) => {
+    const s = parseValidIsoDate(iv?.start), e = parseValidIsoDate(iv?.end);
+    return s !== undefined && e !== undefined && s <= e ? [{ start: s, end: e }] : [];
+  }).slice(0, 4);
+}
+
+function compileTemporalRequirementFromIntervals(
+  intervals: readonly Readonly<{ start: string; end: string }>[] | undefined, clockIso: string | undefined
 ): TaskTemporalRequirement | undefined {
-  const intervals = coords?.question_time?.intervals;
   if (intervals === undefined || intervals.length === 0 || clockIso === undefined) return undefined;
   const isoIntervals = intervals.slice(0, 16).map((iv) => ({
     start_iso: `${iv.start}T00:00:00.000Z`, end_iso: `${iv.end}T23:59:59.999Z`
@@ -112,6 +143,12 @@ export function compileTemporalRequirement(
     kind: "within_window", start_iso: startIso, end_iso: endIso, intervals: isoIntervals, interpretation_clock: clockIso
   });
   return parsed.success ? parsed.data : undefined;
+}
+
+export function compileTemporalRequirement(
+  coords: CallerQueryCoordinates | undefined, clockIso: string | undefined
+): TaskTemporalRequirement | undefined {
+  return compileTemporalRequirementFromIntervals(coords?.question_time?.intervals, clockIso);
 }
 
 function dedupeStatements(items: readonly unknown[]): string[] {
@@ -217,8 +254,9 @@ function formatPlannerInput(question: string, questionDate: string, initialRecal
     const date = st?.kind === "known" && typeof st.at === "string" ? st.at.slice(0, 10) : "";
     return `[${label}${date ? ` | date=${date}` : ""}] ${publicRecallContentText(row).replace(/\s+/gu, " ").trim().slice(0, 280)}`;
   });
+  const deliveredLabels = collectDeliveredLabelsForRecall(initialRecall);
   const dirLines = collectDirectoryRows(initialRecall)
-    .filter((entry) => entry.in_pool !== true && typeof entry.label === "string" && typeof entry.line === "string")
+    .filter((entry) => typeof entry.label === "string" && !deliveredLabels.has(entry.label) && typeof entry.line === "string")
     .slice(0, 28)
     .map((entry) => `[${String(entry.label)}${typeof entry.date === "string" ? ` | date=${entry.date.slice(0, 10)}` : ""}] ${String(entry.line).slice(0, 200)}`);
   return [
@@ -240,13 +278,8 @@ export function parseNavigationPlan(
 ): NavigationPlan {
   const rec = parseJsonLenient(raw);
   if (rec === undefined) return fallbackNavigationPlan();
-  const intervals = (Array.isArray(rec.question_time_intervals) ? rec.question_time_intervals : [])
-    .map(asPublicRecord)
-    .flatMap((iv) => {
-      const s = parseValidIsoDate(iv?.start), e = parseValidIsoDate(iv?.end);
-      return s !== undefined && e !== undefined && s <= e ? [{ start: s, end: e }] : [];
-    })
-    .slice(0, 4);
+  const intervals = parseDateIntervals(rec.question_time_intervals);
+  const qualifyingIntervals = parseDateIntervals(rec.qualifying_time_intervals);
   const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
     .flatMap((rawCond) => {
       const cond = asPublicRecord(rawCond);
@@ -272,10 +305,14 @@ export function parseNavigationPlan(
   const directoryLabels = (Array.isArray(rec.directory_labels) ? rec.directory_labels : [])
     .filter((l): l is string => typeof l === "string" && RECALL_LABEL_RE.test(l) && validLabels.has(l))
     .slice(0, MAX_DIRECTORY_LABELS);
+  const explicitAsOf = extractExplicitAsOfDate(question, clockIso);
+  const asOfDate = parseValidIsoDate(rec.as_of_date) ?? explicitAsOf;
   const objRaw = rec.objective_kind;
-  const objective: TaskObjective = objRaw === "latest"
-    ? { kind: "latest", ...(clockIso === undefined ? {} : { as_of_iso: clockIso }) }
-    : objRaw === "exact_count" || objRaw === "enumerate" ? { kind: objRaw } : { kind: "open_qa" };
+  const objective: TaskObjective = asOfDate !== undefined && (objRaw === "latest" || (objRaw === "open_qa" && explicitAsOf !== undefined))
+    ? { kind: "latest", as_of_iso: `${asOfDate}T23:59:59.999Z` }
+    : objRaw === "latest"
+      ? { kind: "latest", ...(clockIso === undefined ? {} : { as_of_iso: clockIso }) }
+      : objRaw === "exact_count" || objRaw === "enumerate" ? { kind: objRaw } : { kind: "open_qa" };
   const sortRaw = rec.identity_sort;
   const identitySort: ObservationIdentitySort | undefined = sortRaw === "event_instance" ? { kind: "event_instance" }
     : sortRaw === "weekday_slot" ? { kind: "recurrence_slot", projection: "weekday" }
@@ -283,14 +320,14 @@ export function parseNavigationPlan(
         : sortRaw === "entity" ? { kind: "entity" } : undefined;
   const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
-  const temporalRequirement = compileTemporalRequirement(queryCoordinates, clockIso);
+  const temporalRequirement: TaskTemporalRequirement = (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" };
   const { premiseGoals, premiseDescriptions } = compilePremiseGoals(rec, validConditions);
   return {
     status: "ok",
     ...(queryCoordinates === undefined ? {} : { queryCoordinates }),
     bridgeQueries, directoryLabels, objective, subjectRequirement, allowedRealizationStates,
     ...(identitySort === undefined ? {} : { identitySort }),
-    ...(temporalRequirement === undefined ? {} : { temporalRequirement }),
+    temporalRequirement,
     ...(premiseGoals === undefined ? {} : { premiseGoals }),
     ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
   };
@@ -301,7 +338,7 @@ export async function planPublicRecallNavigation(
   input: Readonly<{ question: string; questionDate: string; isoClock?: string; initialRecall: unknown; chat: QaChatFn }>
 ): Promise<NavigationPlan> {
   const validLabels = new Set<string>([
-    ...collectDirectoryRows(input.initialRecall).filter((r) => r.in_pool !== true && typeof r.label === "string").map((r) => String(r.label)),
+    ...collectDirectoryRows(input.initialRecall).filter((r) => typeof r.label === "string").map((r) => String(r.label)),
     ...collectPublicRecallRows(input.initialRecall).map((r, i) => typeof r.label === "string" ? r.label : `R${String(i + 1).padStart(2, "0")}`)
   ]);
   const clockIso = resolveContractClockIso(input.isoClock, input.questionDate);

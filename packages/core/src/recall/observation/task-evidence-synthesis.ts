@@ -10,7 +10,7 @@ import {
   partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import {
-  buildComponentAliasCanonicalizer, projectIdentityQuotient, sortStructuralEdges, type BindingCanonicalizer
+  buildComponentAliasCanonicalizer, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
 } from "./observation-identity-quotient.js";
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
@@ -61,7 +61,20 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       : evalGuard3(guard, guardModel.forcedLiterals) === "true";
   };
   const diffEdges = horizon.inHorizonDiffEdges.filter(established);
-  const eqEdges = selectSynthesisEqualityEdges(observations, horizon.inHorizonEqEdges, horizon.inHorizonDiffEdges, contract, guardModel, established);
+  const eqEdges = selectSynthesisEqualityEdges(observations, horizon.inHorizonEqEdges, established);
+  const obsIdSet = new Set(observations.map((obs) => obs.observation_id));
+  const establishedDiffPairs = new Set(diffEdges.flatMap((d) => [
+    `${d.left_observation_id}\0${d.right_observation_id}`, `${d.right_observation_id}\0${d.left_observation_id}`
+  ]));
+  const mayEqEdges = horizon.inHorizonEqEdges.filter((edge) => {
+    if (established(edge)) return false;
+    if (!obsIdSet.has(edge.left_observation_id) || !obsIdSet.has(edge.right_observation_id)) return false;
+    if (establishedDiffPairs.has(`${edge.left_observation_id}\0${edge.right_observation_id}`)) return false;
+    if (edge.guard === undefined) return true;
+    return guardModel.mode === "exact_under_guard_model"
+      ? guardModel.worlds.some((world) => evalGuard(edge.guard!, world))
+      : evalGuard3(edge.guard, guardModel.forcedLiterals) !== "false";
+  });
   const ctx = synthesisContext(guardModel);
   const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exposure of input.exposures) {
@@ -107,7 +120,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
   const latest = state.resolutions.length > 0 ? state.primary : latestFallback;
   const extensiveSums = groupExtensiveSums(components, diffEdges,
-    scopeStatus === "exhausted_under_contract" && candidates.length === 0);
+    scopeStatus === "exhausted_under_contract" && candidates.length === 0, mayEqEdges);
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
@@ -117,20 +130,12 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) })),
     eqEdges
   );
-  const identityQuotient = rawIdentity !== undefined && input.observedCountBounds !== undefined &&
-    contract.identity_sort?.kind !== "holder_item_class"
-    ? {
-        ...rawIdentity,
-        observed_count_range: [
-          Math.max(rawIdentity.observed_count_range[0], input.observedCountBounds.min),
-          Math.min(rawIdentity.observed_count_range[1], input.observedCountBounds.max)
-        ] as const
-      }
-    : rawIdentity;
+  const identityQuotient = refineIdentityQuotientWithMayEq(rawIdentity, observations, eqEdges, mayEqEdges, input.observedCountBounds, contract.identity_sort);
+  const confirmedCanonicalKeys = confirmedCanonicalKeysForSynthesis(contract, components, confirmed);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
     confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,
-    confirmed_canonical_keys: confirmed.map((c) => c.canonical_key), confirmed_components: confirmed,
+    confirmed_canonical_keys: confirmedCanonicalKeys, confirmed_components: confirmed,
     candidate_components: candidates, disqualified_mentions: disqualified, chronological_timeline: timeline,
     ordered_state_revisions: state.revisions, intensive_state_resolutions: state.resolutions,
     latest_active_component: latest, earliest_active_component: earliest,
@@ -181,7 +186,7 @@ function summarizeComponents(
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
     qualifications.get(obs) === "true" &&
     completedByLatestCutoff(obs) &&
-    isEffectiveSupersession(obs, byId.get(obs.supersedes_observation_id)) ? [obs.supersedes_observation_id] : []));
+    isEffectiveSupersession(obs, byId.get(obs.supersedes_observation_id), contract, eqEdges) ? [obs.supersedes_observation_id] : []));
   const components: RelationalComponent[] = [];
   const disqualified: DisqualifiedMentionSummary[] = postCutoffObservations.map((obs) => {
     const verifiedQuote = quoteFor(obs);
@@ -247,32 +252,75 @@ function summarizeComponents(
   return { components, disqualified, canonicalize };
 }
 
+function confirmedCanonicalKeysForSynthesis(
+  contract: TaskContract,
+  components: readonly RelationalComponent[],
+  confirmed: readonly SynthesizedComponentSummary[]
+): readonly string[] {
+  const sort = contract.identity_sort;
+  if (sort === undefined) return confirmed.map((c) => c.canonical_key);
+  const keys: string[] = [];
+  for (const comp of components) {
+    if (comp.summary.qualification !== "true") continue;
+    const memberKeys = new Set<string>();
+    for (const obs of comp.confirmed) {
+      const k = sortedIdentityKey(sort, obs);
+      if (k !== undefined) memberKeys.add(k);
+    }
+    if (memberKeys.size > 0) keys.push([...memberKeys].sort()[0]!);
+  }
+  return keys;
+}
+
+function refineIdentityQuotientWithMayEq(
+  rawIdentity: AuthoritativeEvidenceSynthesis["identity_quotient"] | undefined,
+  observations: readonly GroundedObservation[],
+  eqEdges: readonly GroundedEqualityEdge[],
+  mayEqEdges: readonly GroundedEqualityEdge[],
+  observedCountBounds: Readonly<{ min: number; max: number }> | undefined,
+  identitySort: TaskContract["identity_sort"]
+): AuthoritativeEvidenceSynthesis["identity_quotient"] | undefined {
+  if (rawIdentity === undefined || observedCountBounds === undefined || identitySort?.kind === "holder_item_class") {
+    return rawIdentity;
+  }
+  const nextRange = [observedCountBounds.min, observedCountBounds.max] as const;
+  if (mayEqEdges.length === 0) return { ...rawIdentity, observed_count_range: nextRange };
+  const parent = new Map<string, string>(observations.map((obs) => [obs.observation_id, obs.observation_id]));
+  const find = (id: string): string => {
+    if (!parent.has(id)) parent.set(id, id);
+    let cur = id;
+    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    let node = id;
+    while (node !== cur) {
+      const next = parent.get(node)!;
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  for (const edge of [...eqEdges, ...mayEqEdges]) {
+    const a = find(edge.left_observation_id), b = find(edge.right_observation_id);
+    if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
+  }
+  const keyCountByRoot = new Map<string, number>();
+  const rowRoots = rawIdentity.witnessed.map((row) => {
+    const root = find(row.observation_ids[0]!);
+    keyCountByRoot.set(root, (keyCountByRoot.get(root) ?? 0) + 1);
+    return { row, root };
+  });
+  const filtered = rowRoots.filter(({ root }) => (keyCountByRoot.get(root) ?? 0) <= 1).map(({ row }) => row);
+  return { ...rawIdentity, witnessed: filtered, observed_count_range: nextRange };
+}
+
 function selectSynthesisEqualityEdges(
-  observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[],
-  allDiffEdges: readonly GroundedDifferenceEdge[], contract: TaskContract, guardModel: GuardWorldModel,
+  observations: readonly GroundedObservation[],
+  eqEdges: readonly GroundedEqualityEdge[],
   established: (edge: GroundedEqualityEdge | GroundedDifferenceEdge) => boolean
 ): readonly GroundedEqualityEdge[] {
-  const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
-  const diffPairs = new Set(allDiffEdges.flatMap((d) => [
-    `${d.left_observation_id}\0${d.right_observation_id}`, `${d.right_observation_id}\0${d.left_observation_id}`
-  ]));
-  const goals = contract.premise_goals ?? [];
-  return eqEdges.filter((edge) => {
-    if (established(edge)) return true;
-    if (edge.guard !== undefined) {
-      const guardTrue = guardModel.mode === "exact_under_guard_model"
-        ? guardModel.worlds.every((world) => evalGuard(edge.guard!, world))
-        : evalGuard3(edge.guard, guardModel.forcedLiterals) === "true";
-      if (!guardTrue) return false;
-    }
-    if (diffPairs.has(`${edge.left_observation_id}\0${edge.right_observation_id}`)) return false;
-    const left = byId.get(edge.left_observation_id), right = byId.get(edge.right_observation_id);
-    if (left === undefined || right === undefined) return false;
-    if ((left.subject_match === "false") !== (right.subject_match === "false")) return false;
-    if ((left.category_match === "false") !== (right.category_match === "false")) return false;
-    if ((premiseBindingConflict(left, goals) !== undefined) !== (premiseBindingConflict(right, goals) !== undefined)) return false;
-    return true;
-  });
+  const obsIds = new Set(observations.map((obs) => obs.observation_id));
+  return eqEdges.filter((edge) =>
+    established(edge) && obsIds.has(edge.left_observation_id) && obsIds.has(edge.right_observation_id)
+  );
 }
 
 function classifyDisqualification(obs: GroundedObservation, contract: TaskContract, ctx: WorldEvalContext): DisqualifiedMentionSummary["reason"] {

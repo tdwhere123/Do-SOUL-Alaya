@@ -26,6 +26,7 @@ import {
 import {
   emptyPackScore,
   evaluatePack,
+  hasExplicitEndpointOrder,
   isStrictlyBetter,
   scalarUtility,
   upperGainForCandidate,
@@ -90,6 +91,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
   const dominanceBuckets = new Map<string, DominanceEntry[]>();
   const objective = ctx?.contract.objective;
   const hasPremiseGoals = (ctx?.contract.premise_goals?.length ?? 0) > 0;
+  const explicitEndpoints = hasExplicitEndpointOrder(ctx?.contract.premise_goals);
   const hasEncoderFit = input.fit_pack !== undefined;
   const paidFitCache = new Map<string, boolean>();
   const paidFit = (pack: readonly PackCandidatePassage[]): boolean => {
@@ -162,7 +164,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     }
     if (incumbent.length > 0) {
       const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
-      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective, hasPremiseGoals))) {
+      if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
         bestSelected = init.selected;
         bestScore = init.score;
         scoreVerified = true;
@@ -189,7 +191,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
         fitsEncoder = currentScore !== null && paidFit(frame.current);
         if (currentScore !== null && fitsEncoder &&
-          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals))) {
+          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
           bestSelected = [...frame.current];
           bestScore = currentScore;
           scoreVerified = true;
@@ -321,6 +323,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
   const { incumbent, paidFit, taskContext, meter } = params;
   const objective = taskContext?.contract.objective;
   const hasPremiseGoals = (taskContext?.contract.premise_goals?.length ?? 0) > 0;
+  const explicitEndpoints = hasExplicitEndpointOrder(taskContext?.contract.premise_goals);
   let selected: PackCandidatePassage[] = [];
   let score: PackScore | null = null;
   let exhausted = false;
@@ -330,7 +333,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
       if (!paidFit(prefix)) continue;
       const prefixScore = evaluatePack(prefix, taskContext, undefined, meter);
       if (prefixScore === null) continue;
-      if (score === null || isStrictlyBetter(prefixScore, score, taskContext !== undefined, objective, hasPremiseGoals)) {
+      if (score === null || isStrictlyBetter(prefixScore, score, taskContext !== undefined, objective, hasPremiseGoals, explicitEndpoints)) {
         selected = prefix;
         score = prefixScore;
       }

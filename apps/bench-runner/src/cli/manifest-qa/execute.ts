@@ -284,6 +284,7 @@ async function evaluateItem(
     within_wire_budget: taskReceipt?.within_wire_budget,
     ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
     recoverable_observation_ids: taskReceipt?.recoverable_observation_ids,
+    recoverable_edge_ids: taskReceipt?.recoverable_edge_ids,
     dropped_or_stale_observation_ids: taskReceipt?.dropped_or_stale_observation_ids,
     selected_roots: taskReceipt?.selected_roots,
     anytime_bounds: taskReceipt?.anytime_bounds,

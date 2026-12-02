@@ -1,6 +1,8 @@
 import {
   observationInstantOrderKey,
+  type GroundedObservation,
   type PackCandidatePassage,
+  type PremiseGoal,
   type SourceSemanticResourceLedger,
   type TaskEvidenceReduction,
   type TaskObjective
@@ -9,12 +11,15 @@ import { canIndependentlyQualify } from "./mention-component-contraction.js";
 import {
   computeVersionedIntervalUnionBytes,
   inferDefaultWorkspaceId,
+  isEdgePhysicallyCovered,
+  isObservationPhysicallyCovered,
   mergeVersionedPhysicalIntervals,
   observationOperandSpans,
   observationSpanMatchesPin,
   spanOverlapsMergedIntervals,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
+import { evaluatePremiseGoalRow } from "./premise-bindings.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
 
@@ -29,6 +34,8 @@ export type PackScore = Readonly<{
   latest_support: number;
   joined_binding_count: number;
   endpoint_delta_resolved: 0 | 1;
+  endpoint_evidence_tier: 0 | 1 | 2;
+  endpoint_temporal_witness_count: number;
   witnessed_goal_count: number;
   latest_order_key: string;
   residual_count: number;
@@ -68,7 +75,8 @@ export function emptyPackScore(hasTaskContext: boolean): PackScore {
   return {
     certified_complete: false, unlocked_component_count: 0, min_distinct: 0, max_distinct: 0,
     ambiguity_width: 0, scope_closed: false, temporal_grounded_count: 0,
-    latest_support: 0, joined_binding_count: 0, endpoint_delta_resolved: 0, witnessed_goal_count: 0, latest_order_key: "",
+    latest_support: 0, joined_binding_count: 0, endpoint_delta_resolved: 0, endpoint_evidence_tier: 0,
+    endpoint_temporal_witness_count: 0, witnessed_goal_count: 0, latest_order_key: "",
     residual_count: hasTaskContext ? 1 : 0, obligation_count: 0,
     slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: [],
     has_tentative_conflict: false
@@ -135,6 +143,10 @@ export function evaluatePack(
     reduction.observed_count_bounds.min > 0 && res.ambiguous_or_undated_temporal_ids.length === 0 &&
     res.latest_tie_observation_ids.length === 0 ? 1 : 0;
   const join = reduction.evidence_synthesis.relational_join;
+  const endpointEvidenceTier: 0 | 1 | 2 =
+    join !== null && (join.goal_pair_day_delta !== null || join.goal_pair_day_range !== null) ? 2
+      : join !== null && (join.conditional_endpoint_alternatives?.length ?? 0) > 0 ? 1
+        : 0;
   return {
     certified_complete: reduction.semantic_status === "certified_complete",
     unlocked_component_count: unlockedCount,
@@ -146,6 +158,8 @@ export function evaluatePack(
     latest_support: latestSupport,
     joined_binding_count: join?.joined_bindings.length ?? 0,
     endpoint_delta_resolved: join !== null && (join.goal_pair_day_delta !== null || join.goal_pair_day_range !== null) ? 1 : 0,
+    endpoint_evidence_tier: endpointEvidenceTier,
+    endpoint_temporal_witness_count: countEndpointTemporalWitnesses(scopedObservations, selected, taskContext),
     witnessed_goal_count: join?.goal_satisfaction.filter((g) => g.status === "witnessed").length ?? 0,
     latest_order_key: computeLatestOrderKey(reduction.evidence_synthesis),
     residual_count: residualCount,
@@ -156,6 +170,41 @@ export function evaluatePack(
     covered_obligations: covered,
     has_tentative_conflict: reduction.conflicts.some((c) => c.kind === "tentative_merge_conflict")
   };
+}
+
+function countEndpointTemporalWitnesses(
+  scopedObservations: readonly GroundedObservation[],
+  selected: readonly PackCandidatePassage[],
+  taskContext: PackTaskContext
+): number {
+  const goals = taskContext.contract.premise_goals ?? [];
+  const endpointGoals = goals.filter((g) => g.endpoint_order === 0 || g.endpoint_order === 1);
+  if (endpointGoals.length === 0) return 0;
+  const deliveredIntervals = selected.flatMap((item) => item.intervals);
+  const defaultWs = inferDefaultWorkspaceId(scopedObservations, taskContext.contract.declared_scope.authorized_inventory_pins);
+  const merged = mergeVersionedPhysicalIntervals(deliveredIntervals, defaultWs);
+  const coveredObs = scopedObservations.filter((obs) =>
+    obs.observation_kind === "instance_mention" && isObservationPhysicallyCovered(obs, merged, defaultWs)
+  );
+  const coveredIds = new Set(coveredObs.map((obs) => obs.observation_id));
+  const equalityEndpoints = new Set<string>();
+  for (const edge of taskContext.equality_edges ?? []) {
+    if (!isEdgePhysicallyCovered(edge, coveredIds, merged, defaultWs)) continue;
+    equalityEndpoints.add(edge.left_observation_id);
+    equalityEndpoints.add(edge.right_observation_id);
+  }
+  const seen = new Set<string>();
+  for (const obs of coveredObs) {
+    if (!equalityEndpoints.has(obs.observation_id) && !canIndependentlyQualify(obs, taskContext.contract)) continue;
+    if (obs.temporal_reading.kind !== "interval" && obs.effective_at_iso === undefined) continue;
+    if (!endpointGoals.some((goal) => evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed")) continue;
+    seen.add(obs.observation_id);
+  }
+  return seen.size;
+}
+
+export function hasExplicitEndpointOrder(goals: readonly PremiseGoal[] | undefined): boolean {
+  return (goals ?? []).some((g) => g.endpoint_order === 0 || g.endpoint_order === 1);
 }
 
 export function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {
@@ -190,18 +239,34 @@ export function isStrictlyBetter(
   incumbent: PackScore,
   hasTaskContext: boolean,
   objective?: TaskObjective,
-  hasPremiseGoals = false
+  hasPremiseGoals = false,
+  explicitEndpoints = false
 ): boolean {
   if (!hasTaskContext) return compareUntypedNavigation(candidate, incumbent);
   if (hasPremiseGoals) {
-    if (candidate.joined_binding_count !== incumbent.joined_binding_count) {
-      return candidate.joined_binding_count > incumbent.joined_binding_count;
-    }
-    if (candidate.endpoint_delta_resolved !== incumbent.endpoint_delta_resolved) {
-      return candidate.endpoint_delta_resolved > incumbent.endpoint_delta_resolved;
-    }
-    if (candidate.witnessed_goal_count !== incumbent.witnessed_goal_count) {
-      return candidate.witnessed_goal_count > incumbent.witnessed_goal_count;
+    if (explicitEndpoints) {
+      if (candidate.endpoint_evidence_tier !== incumbent.endpoint_evidence_tier) {
+        return candidate.endpoint_evidence_tier > incumbent.endpoint_evidence_tier;
+      }
+      if (candidate.joined_binding_count !== incumbent.joined_binding_count) {
+        return candidate.joined_binding_count > incumbent.joined_binding_count;
+      }
+      if (candidate.witnessed_goal_count !== incumbent.witnessed_goal_count) {
+        return candidate.witnessed_goal_count > incumbent.witnessed_goal_count;
+      }
+      if (candidate.endpoint_temporal_witness_count !== incumbent.endpoint_temporal_witness_count) {
+        return candidate.endpoint_temporal_witness_count > incumbent.endpoint_temporal_witness_count;
+      }
+    } else {
+      if (candidate.joined_binding_count !== incumbent.joined_binding_count) {
+        return candidate.joined_binding_count > incumbent.joined_binding_count;
+      }
+      if (candidate.endpoint_delta_resolved !== incumbent.endpoint_delta_resolved) {
+        return candidate.endpoint_delta_resolved > incumbent.endpoint_delta_resolved;
+      }
+      if (candidate.witnessed_goal_count !== incumbent.witnessed_goal_count) {
+        return candidate.witnessed_goal_count > incumbent.witnessed_goal_count;
+      }
     }
   }
   if (objective?.kind === "at_least_k") return compareAtLeastK(candidate, incumbent, objective.threshold_k);

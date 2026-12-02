@@ -33,6 +33,21 @@ export { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer };
 const JUDGE_SYSTEM =
   "You are a strict grader for a question-answering system. Follow the instruction exactly and reply with one word: yes or no.";
 
+/** Verifiable physical source byte slice mapped to UTF-16 code-unit offsets inside `candidate.content`. */
+export interface QaVerbatimSourceSegment {
+  readonly workspace_id?: string;
+  readonly root_id: string;
+  readonly source_version: string;
+  readonly content_digest: string;
+  /** Inclusive start code-unit index in `candidate.content`. */
+  readonly char_start: number;
+  /** Exclusive end code-unit index in `candidate.content`. */
+  readonly char_end: number;
+  /** Exact UTF-8 start byte in the pinned source version (`utf8ByteLen(content.slice(char_start, char_end)) === end_byte - start_byte`). */
+  readonly start_byte: number;
+  readonly end_byte: number;
+}
+
 /** One delivered recall result with its issued passage, in rank order. */
 export interface QaDeliveredCandidate {
   readonly objectId: string;
@@ -62,6 +77,7 @@ export interface QaDeliveredCandidate {
   };
   readonly source_disclosure?: unknown;
   readonly recorded_at?: string | null;
+  readonly sourceSegments?: readonly QaVerbatimSourceSegment[];
 }
 
 export interface QaQuestionInput {

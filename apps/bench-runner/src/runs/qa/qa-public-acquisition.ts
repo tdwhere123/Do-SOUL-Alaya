@@ -1,6 +1,7 @@
 import { SourceOpenTargetSchema, ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import {
   asPublicRecord,
+  collectDeliveredLabelsForRecall,
   collectDirectoryRows,
   collectOpenPointerRows,
   collectPublicRecallRows,
@@ -146,7 +147,7 @@ function collectIncompleteContinuations(
 
 function collectDirectoryOpens(
   directoryRows: readonly Record<string, unknown>[],
-  inPoolLabels: ReadonlySet<string>,
+  deliveredRowLabels: ReadonlySet<string>,
   questionTokens: ReadonlySet<string>,
   preferredLabels: readonly string[],
   deliveryId: string,
@@ -154,16 +155,16 @@ function collectDirectoryOpens(
   maxDirectoryOpens = MAX_DIRECTORY_OPENS
 ): PlannedOpenPointerCall[] {
   const dirCap = Math.max(0, maxDirectoryOpens);
-  const dirOutOfPool = new Set<string>();
+  const dirLabels = new Set<string>();
   for (const entry of directoryRows) {
     const label = validLabel(entry.label);
-    if (label !== undefined && entry.in_pool !== true) dirOutOfPool.add(label);
+    if (label !== undefined) dirLabels.add(label);
   }
   const out: PlannedOpenPointerCall[] = [];
   for (const raw of preferredLabels) {
     if (out.length >= dirCap) break;
     const label = validLabel(raw);
-    if (label === undefined || usedLabels.has(label) || (!dirOutOfPool.has(label) && !inPoolLabels.has(label))) continue;
+    if (label === undefined || usedLabels.has(label) || (!dirLabels.has(label) && !deliveredRowLabels.has(label))) continue;
     usedLabels.add(label);
     out.push({
       kind: "open_directory",
@@ -175,8 +176,7 @@ function collectDirectoryOpens(
     .map((entry, idx) => {
       const label = validLabel(entry.label);
       const line = typeof entry.line === "string" ? entry.line : "";
-      const inPool = entry.in_pool === true;
-      const score = label !== undefined && !inPool && line.length > 0
+      const score = label !== undefined && !deliveredRowLabels.has(label) && line.length > 0
         ? countOverlap(surfaceTokens(line), questionTokens)
         : 0;
       return { label, idx, score };
@@ -353,13 +353,11 @@ export function planDeterministicOpenPointers(
   if (deliveryId === undefined || maxCalls <= 0) return [];
   const usedLabels = new Set<string>();
   const rows = collectPublicRecallRows(initialRecall);
-  const inPoolLabels = new Set(
-    rows.map((row, index) => validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`)
-  );
+  const deliveredRowLabels = collectDeliveredLabelsForRecall(initialRecall);
   const continuations = collectIncompleteContinuations(rows, deliveryId, usedLabels, preferZeroStartUnderBytes);
   const directoryOpens = collectDirectoryOpens(
     collectDirectoryRows(initialRecall),
-    inPoolLabels,
+    deliveredRowLabels,
     surfaceTokens(question),
     preferredDirectoryLabels,
     deliveryId,

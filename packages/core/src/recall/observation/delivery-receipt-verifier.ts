@@ -192,6 +192,19 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     ...(plan.gaps.length > 0 ? { next_actions: plan.gaps.slice(0, 8) } : {}),
     evidence_synthesis: reduction.evidence_synthesis,
     operand_pins: recoverableObs.map((obs) => ({ observation_id: obs.observation_id, spans: observationOperandPins(obs, input.workspace_id) })),
+    edge_pins: [...recoverableEq, ...recoverableDiff]
+      .sort((a, b) => a.edge_id.localeCompare(b.edge_id))
+      .map((edge) => ({
+        edge_id: edge.edge_id,
+        spans: edge.supporting_spans.map((span) => ({
+          workspace_id: span.workspace_id ?? input.workspace_id,
+          root_id: span.root_id,
+          source_version: span.source_version,
+          content_digest: span.content_digest,
+          start_byte: span.abs_start,
+          end_byte: span.abs_end
+        }))
+      })),
     guard_conditions: recoverableGuards,
     conditional_on_extraction:
       reduction.certificate_assumptions.includes("conditional_on_extraction:true") ||

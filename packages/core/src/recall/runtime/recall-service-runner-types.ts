@@ -29,6 +29,7 @@ export type ConditionalFieldRecallRequest = Readonly<{
       readonly vector: import("@do-soul/alaya-protocol").SourceIndexQueryVector;
       readonly receipt: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
     }>>>;
+    readonly bridge_preflight_cost?: import("@do-soul/alaya-protocol").BridgePreflightCost;
   };
   readonly requested_budget?: RequestBudget;
   readonly delivery_context?: string;

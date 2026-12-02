@@ -212,7 +212,11 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const rejections: Array<NonNullable<RecallTaskEvidenceContext["rejected_observation_proposals"]>[number]> = [];
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
-      const batch = admitGroundedObservations(group.catalog, candidates, { meter, verify_proposal_operands: true });
+      const batch = admitGroundedObservations(group.catalog, candidates, {
+        meter,
+        verify_proposal_operands: true,
+        ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort })
+      });
       for (let i = 0; i < batch.results.length; i += 1) {
         const res = batch.results[i]!;
         if (res.status === "rejected") {
@@ -262,9 +266,11 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     const resolvedDifferenceEdges: GroundedDifferenceEdge[] = activeDiffProposals.map((edge) =>
       admitGroundedDifferenceEdge(edge, allObservations, catalogs, { meter, catalogIndex })
     );
+    const boundRaw = bindCallerTaskEvidence(caller, { ...bindOptions, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges });
+    const allRejections = [...(boundRaw.rejected_observation_proposals ?? []), ...rejections];
     const bound = {
-      ...bindCallerTaskEvidence(caller, { ...bindOptions, resolvedObservations, resolvedEqualityEdges, resolvedDifferenceEdges }),
-      ...(rejections.length > 0 ? { rejected_observation_proposals: rejections } : {})
+      ...boundRaw,
+      ...(allRejections.length > 0 ? { rejected_observation_proposals: allRejections } : {})
     };
     if (caller.max_source_bytes === undefined) {
       return { taskEvidence: bound, nativeBytesRead, workUnitsSpent: meter.spentWork, memoryBytesSpent: meter.spentBytes };

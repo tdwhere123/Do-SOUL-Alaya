@@ -45,25 +45,48 @@ function mergeScores(existing: readonly number[] | undefined, incoming: readonly
   });
 }
 
-function selectPendingVictim(pending: readonly PendingConditionKey[]): number {
+function selectPendingVictim(candidates: readonly PendingConditionKey[]): number {
   const protectedIndices = new Set<number>();
-  const conditionCount = pending.reduce((max, row) => Math.max(max, row.scores.length), 0);
+  const conditionCount = candidates.reduce((max, row) => Math.max(max, row.scores.length), 0);
   for (let c = 0; c < conditionCount; c++) {
     let bestIdx = -1;
-    for (let i = 0; i < pending.length; i++) {
-      const score = pending[i]!.scores[c] ?? -Infinity;
+    for (let i = 0; i < candidates.length; i++) {
+      const score = candidates[i]!.scores[c] ?? -Infinity;
       if (!Number.isFinite(score) || score <= 0) continue;
-      if (bestIdx === -1 || score > (pending[bestIdx]!.scores[c] ?? -Infinity)
-        || (score === pending[bestIdx]!.scores[c] && pending[i]!.cosine > pending[bestIdx]!.cosine)) {
+      if (bestIdx === -1) {
+        bestIdx = i;
+        continue;
+      }
+      const bestScore = candidates[bestIdx]!.scores[c] ?? -Infinity;
+      if (score > bestScore || (score === bestScore && candidates[i]!.cosine > candidates[bestIdx]!.cosine)) {
         bestIdx = i;
       }
     }
     if (bestIdx !== -1) protectedIndices.add(bestIdx);
   }
-  for (let i = pending.length - 1; i >= 0; i--) {
-    if (!protectedIndices.has(i)) return i;
+  const pickWeakest = (indices: readonly number[]): number => {
+    let victimIdx = indices[0]!;
+    let victimRank = maxFiniteScore(candidates[victimIdx]!.scores);
+    let victimCos = candidates[victimIdx]!.cosine;
+    for (let k = 1; k < indices.length; k++) {
+      const i = indices[k]!;
+      const rank = maxFiniteScore(candidates[i]!.scores);
+      const cos = candidates[i]!.cosine;
+      if (rank < victimRank || (rank === victimRank && (cos < victimCos || (cos === victimCos && i > victimIdx)))) {
+        victimIdx = i;
+        victimRank = rank;
+        victimCos = cos;
+      }
+    }
+    return victimIdx;
+  };
+  const unprotected: number[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (!protectedIndices.has(i)) unprotected.push(i);
   }
-  return pending.length - 1;
+  return unprotected.length > 0
+    ? pickWeakest(unprotected)
+    : pickWeakest(candidates.map((_, i) => i));
 }
 
 function selectVerifiedKeys(
@@ -296,13 +319,12 @@ export class StatementKeyRetention {
       return;
     }
     const cleanScores = sanitizeScores(scores);
-    const candRank = maxFiniteScore(cleanScores);
     let victimIdx = -1;
     if (pending.length >= PENDING_CONDITION_KEYS_PER_ROOT) {
-      victimIdx = selectPendingVictim(pending);
-      const victim = pending[victimIdx]!;
-      const victimRank = maxFiniteScore(victim.scores);
-      if (candRank < victimRank || (candRank === victimRank && cosine <= victim.cosine)) return;
+      const incomingIdx = pending.length;
+      const incomingCandidate: PendingConditionKey = { cosine, embedding, key, scores: cleanScores };
+      victimIdx = selectPendingVictim([...pending, incomingCandidate]);
+      if (victimIdx === incomingIdx) return;
     }
     if (!alreadyFunded) {
       if (!this.fund(embedding.length, retentionBytes(embedding.length), "statement condition candidate retention")) return;

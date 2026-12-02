@@ -83,7 +83,7 @@ export function summarizePremiseJoin(
     goal_id,
     status: rows.some((row) => row.status === "witnessed") ? "witnessed" as const
       : rows.length > 0 ? "candidate" as const : "unwitnessed" as const,
-    component_ids: rows.map((row) => row.component_id)
+    component_ids: [...new Set(rows.map((row) => row.component_id))]
   }));
   const partialBindings = relations.flatMap((relation) => relation.rows
     .filter((row) => row.missing_vars !== undefined || (relation.join_vars.length > 0 && !joinedRows.has(row)))
@@ -220,12 +220,11 @@ function endpointRows(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
   canonicalize: BindingCanonicalizer
 ): EndpointRow[] {
-  return components.flatMap(({ summary, viable, confirmed, confirmed_bindings }) => viable.flatMap((obs) => {
+  return components.flatMap(({ summary, viable, confirmed }) => viable.flatMap((obs) => {
     const interval = observationDayWindow(obs);
     const witnessed = summary.qualification === "true" && confirmed.includes(obs);
-    const rawEffectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...obs.bindings };
-    const effectiveBindings = { ...(witnessed ? confirmed_bindings : summary.bindings), ...canonicalizeObsBindings(obs, canonicalize) };
-    const row = evaluatePremiseGoalRow({ ...obs, bindings: rawEffectiveBindings }, goal, contract.premise_goals ?? []);
+    const effectiveBindings = canonicalizeObsBindings(obs, canonicalize);
+    const row = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
     if (interval === null || row.status !== "witnessed" ||
       joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
     const anchoredCandidate = obs.category_match !== "false" &&
@@ -278,31 +277,35 @@ function buildGoalRelation(
   goal: PremiseGoal, allGoals: readonly PremiseGoal[], joinVars: readonly string[], components: readonly RelationalComponent[],
   canonicalize: BindingCanonicalizer
 ): GoalRelation {
-  const rows: GoalRow[] = [];
-  for (const { summary, viable, confirmed, confirmed_bindings } of components) {
-    const evaluate = (obs: GroundedObservation, bindings: Bindings) =>
-      evaluatePremiseGoalRow({ ...obs, bindings: { ...bindings, ...obs.bindings } }, goal, allGoals);
-    const witnesses = summary.qualification === "true"
-      ? confirmed.filter((obs) => evaluate(obs, confirmed_bindings).status === "witnessed") : [];
-    const candidates = viable.map((obs) => ({ obs, match: evaluate(obs, summary.bindings) }))
-      .filter(({ match }) => match.status !== "unwitnessed");
-    if (witnesses.length === 0 && candidates.length === 0) continue;
-    const witnessed = witnesses.length > 0;
-    const witnessBindings = witnessed
-      ? { ...confirmed_bindings, ...mergeConsistentBindings(witnesses, canonicalize) }
-      : { ...summary.bindings, ...mergeConsistentBindings(candidates.map((c) => c.obs), canonicalize) };
-    const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
-    const bindings = projectBindings(witnessBindings, operands);
-    const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
-    rows.push({
-      component_id: summary.component_id, status: witnessed && missing.length === 0 ? "witnessed" : "candidate",
-      observation_ids: witnessed ? witnesses.map((obs) => obs.observation_id) : candidates.map(({ obs }) => obs.observation_id),
-      windows: witnesses.flatMap((obs) => { const days = observationDayWindow(obs); return days === null ? [] : [days]; }),
-      bindings,
-      ...(missing.length === 0 ? {} : { missing_vars: missing })
-    });
+  const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
+  const deduped = new Map<string, {
+    component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
+    observation_ids: string[]; windows: DayWindow[]; missing_vars?: readonly string[];
+  }>();
+  for (const { summary, viable, confirmed } of components) {
+    for (const obs of viable) {
+      const match = evaluatePremiseGoalRow(obs, goal, allGoals);
+      if (match.status === "unwitnessed") continue;
+      const isConfirmed = summary.qualification === "true" && confirmed.includes(obs);
+      const obsBindings = canonicalizeObsBindings(obs, canonicalize);
+      const bindings = projectBindings(obsBindings, operands);
+      const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
+      const status: "witnessed" | "candidate" = isConfirmed && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
+      const days = isConfirmed ? observationDayWindow(obs) : null;
+      const key = canonicalJson([summary.component_id, status, bindings, missing]);
+      const existing = deduped.get(key);
+      if (existing !== undefined) {
+        existing.observation_ids.push(obs.observation_id);
+        if (days !== null) existing.windows.push(days);
+      } else {
+        deduped.set(key, {
+          component_id: summary.component_id, status, observation_ids: [obs.observation_id],
+          windows: days === null ? [] : [days], bindings, ...(missing.length === 0 ? {} : { missing_vars: missing })
+        });
+      }
+    }
   }
-  return { goal_id: goal.goal_id, join_vars: joinVars, rows };
+  return { goal_id: goal.goal_id, join_vars: joinVars, rows: [...deduped.values()] };
 }
 
 function joinWitnessedRelations(relations: readonly GoalRelation[]): readonly Bindings[] {

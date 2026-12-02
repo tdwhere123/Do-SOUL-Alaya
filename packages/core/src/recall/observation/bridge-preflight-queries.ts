@@ -1,5 +1,7 @@
 import {
-  bridgeRecallQuery, type GroundedObservation, type IssuedSpanEntry, type PhysicalByteInterval, type RecallTaskEvidenceContext, type SourceExposureDescriptor
+  bridgeRecallQuery, SourceSemanticResourceExhausted, SourceSemanticResourceLedger,
+  type GroundedObservation, type IssuedSpanEntry, type PhysicalByteInterval,
+  type RecallTaskEvidenceContext, type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import {
   inferDefaultWorkspaceId, isEdgePhysicallyCovered, isObservationPhysicallyCovered, isSpanPhysicallyCovered,
@@ -31,8 +33,17 @@ function collectCoveredExposures(
   return exposures;
 }
 
+export type BridgePreflightPlanResult = Readonly<{
+  queries: readonly string[];
+  work_units_spent: number;
+  memory_bytes_spent: number;
+  exhausted: boolean;
+  remaining_subset_count: number;
+}>;
+
 function collectSubsetBridgeQueries(
-  te: RecallTaskEvidenceContext, subsetObs: readonly GroundedObservation[], addQuery: (query: string) => void, rootId?: string
+  te: RecallTaskEvidenceContext, subsetObs: readonly GroundedObservation[], addQuery: (query: string) => void,
+  rootId?: string, meter?: SourceSemanticResourceLedger
 ): void {
   const obsIds = new Set(subsetObs.map((obs) => obs.observation_id));
   const edgeMatches = (edge: NonNullable<RecallTaskEvidenceContext["equality_edges"]>[number]) =>
@@ -51,6 +62,11 @@ function collectSubsetBridgeQueries(
     ...[...(eqEdges ?? []), ...(diffEdges ?? [])].flatMap((edge) => edge.supporting_spans.map(spanInterval)),
     ...(guards ?? []).flatMap((g) => (g.provenance.kind === "source_witness" ? g.provenance.supporting_spans.map(spanInterval) : []))
   ];
+  meter?.charge(
+    1 + subsetObs.length + (eqEdges?.length ?? 0) + (diffEdges?.length ?? 0) + (guards?.length ?? 0),
+    128 + delivered_intervals.length * 32,
+    "bridge preflight subset"
+  );
   const merged = mergeVersionedPhysicalIntervals(delivered_intervals, defaultWs);
   const coveredObs = subsetObs.filter((obs) => isObservationPhysicallyCovered(obs, merged, defaultWs));
   const coveredIds = new Set(coveredObs.map((obs) => obs.observation_id));
@@ -65,8 +81,10 @@ function collectSubsetBridgeQueries(
     ...(coveredDiff === undefined ? {} : { difference_edges: coveredDiff }),
     ...(coveredGuards === undefined ? {} : { guard_constraints: coveredGuards }),
     ...(te.scope_certificate === undefined ? {} : { scope_certificate: te.scope_certificate }),
-    delivered_intervals, exposures
+    delivered_intervals, exposures,
+    ...(meter === undefined ? {} : { meter })
   });
+  meter?.charge(1 + coveredObs.length + exposures.length, 64, "bridge preflight plan");
   const plan = planTaskObservations({
     contract: te.contract, reduction, observations: coveredObs, exposures,
     ...(coveredEq === undefined ? {} : { equality_edges: coveredEq }), allow_open_scope_bridge: true
@@ -78,37 +96,74 @@ function collectSubsetBridgeQueries(
   }
 }
 
-/** Plans up to `maxQueries` preflight bridge_recall queries over physically covered operand pins without mutating taskEvidence. */
-export function planBridgePreflightQueries(taskEvidence: RecallTaskEvidenceContext, maxQueries = 8): readonly string[] {
-  if (taskEvidence.mode === "produce_only" || (taskEvidence.max_observation_steps ?? 0) <= 0 || maxQueries <= 0) return [];
+function buildPreflightSubsets(taskEvidence: RecallTaskEvidenceContext): Array<Readonly<{ subsetObs: readonly GroundedObservation[]; rootId?: string }>> {
+  const subsets: Array<Readonly<{ subsetObs: readonly GroundedObservation[]; rootId?: string }>> = [{ subsetObs: [] }];
+  if (taskEvidence.observations.length === 0) return subsets;
+  subsets.push({ subsetObs: taskEvidence.observations });
+  for (const goal of (taskEvidence.contract.premise_goals ?? []).slice(0, 4)) {
+    const subsetObs = taskEvidence.observations.filter((obs) => !(obs.goal_ids ?? []).includes(goal.goal_id));
+    if (subsetObs.length > 0 && subsetObs.length < taskEvidence.observations.length) subsets.push({ subsetObs });
+  }
+  const distinctRoots = [...new Set(taskEvidence.observations.map((obs) => obs.root_id))];
+  if (distinctRoots.length >= 2 && distinctRoots.length <= 4) {
+    for (const rootId of distinctRoots) {
+      const subsetObs = taskEvidence.observations.filter((obs) => observationOperandPins(obs, obs.workspace_id).every((pin) => pin.root_id === rootId));
+      if (subsetObs.length > 0 && subsetObs.length < taskEvidence.observations.length) subsets.push({ subsetObs, rootId });
+    }
+  }
+  if (taskEvidence.observations.length > 1) {
+    for (const obs of taskEvidence.observations.slice(0, 4)) {
+      subsets.push({ subsetObs: [obs] });
+    }
+  }
+  return subsets;
+}
+
+/** Plans up to `maxQueries` preflight bridge_recall queries under a shared resource ledger without mutating taskEvidence. */
+export function planBridgePreflightWithBudget(
+  taskEvidence: RecallTaskEvidenceContext,
+  options?: Readonly<{ maxQueries?: number; meter?: SourceSemanticResourceLedger }>
+): BridgePreflightPlanResult {
+  const maxQueries = options?.maxQueries ?? 8;
+  if (taskEvidence.mode === "produce_only" || (taskEvidence.max_observation_steps ?? 0) <= 0 || maxQueries <= 0) {
+    return { queries: [], work_units_spent: 0, memory_bytes_spent: 0, exhausted: false, remaining_subset_count: 0 };
+  }
+  const meter = options?.meter ?? new SourceSemanticResourceLedger({ work_units: Number.MAX_SAFE_INTEGER, memory_bytes: Number.MAX_SAFE_INTEGER });
+  const initialWork = meter.spentWork;
+  const initialBytes = meter.spentBytes;
   const queries: string[] = [];
   const seen = new Set<string>();
   const addQuery = (query: string) => {
     if (queries.length >= maxQueries || query.trim().length === 0 || seen.has(query)) return;
     seen.add(query); queries.push(query);
   };
-  collectSubsetBridgeQueries(taskEvidence, [], addQuery);
-  if (queries.length < maxQueries && taskEvidence.observations.length > 0) {
-    collectSubsetBridgeQueries(taskEvidence, taskEvidence.observations, addQuery);
-    for (const goal of (taskEvidence.contract.premise_goals ?? []).slice(0, 4)) {
-      if (queries.length >= maxQueries) break;
-      const subsetObs = taskEvidence.observations.filter((obs) => !(obs.goal_ids ?? []).includes(goal.goal_id));
-      if (subsetObs.length > 0 && subsetObs.length < taskEvidence.observations.length) collectSubsetBridgeQueries(taskEvidence, subsetObs, addQuery);
-    }
-    const distinctRoots = [...new Set(taskEvidence.observations.map((obs) => obs.root_id))];
-    if (distinctRoots.length >= 2 && distinctRoots.length <= 4) {
-      for (const rootId of distinctRoots) {
-        if (queries.length >= maxQueries) break;
-        const subsetObs = taskEvidence.observations.filter((obs) => observationOperandPins(obs, obs.workspace_id).every((pin) => pin.root_id === rootId));
-        if (subsetObs.length > 0 && subsetObs.length < taskEvidence.observations.length) collectSubsetBridgeQueries(taskEvidence, subsetObs, addQuery, rootId);
+  const subsets = buildPreflightSubsets(taskEvidence);
+  let exhausted = false;
+  let remaining_subset_count = 0;
+  for (let i = 0; i < subsets.length; i += 1) {
+    if (queries.length >= maxQueries) break;
+    const { subsetObs, rootId } = subsets[i]!;
+    try {
+      collectSubsetBridgeQueries(taskEvidence, subsetObs, addQuery, rootId, meter);
+    } catch (error) {
+      if (error instanceof SourceSemanticResourceExhausted) {
+        exhausted = true;
+        remaining_subset_count = subsets.length - i;
+        break;
       }
-    }
-    if (taskEvidence.observations.length > 1) {
-      for (const obs of taskEvidence.observations.slice(0, 4)) {
-        if (queries.length >= maxQueries) break;
-        collectSubsetBridgeQueries(taskEvidence, [obs], addQuery);
-      }
+      throw error;
     }
   }
-  return queries;
+  return {
+    queries,
+    work_units_spent: meter.spentWork - initialWork,
+    memory_bytes_spent: meter.spentBytes - initialBytes,
+    exhausted,
+    remaining_subset_count
+  };
+}
+
+/** Plans up to `maxQueries` preflight bridge_recall queries over physically covered operand pins without mutating taskEvidence. */
+export function planBridgePreflightQueries(taskEvidence: RecallTaskEvidenceContext, maxQueries = 8): readonly string[] {
+  return planBridgePreflightWithBudget(taskEvidence, { maxQueries }).queries;
 }

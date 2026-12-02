@@ -78,13 +78,24 @@ function capturePreparedQueryWithBridgeRoutes(
   prepared: NonNullable<ConditionalFieldRecallRequest["prepared_query"]>
 ): NonNullable<ConditionalFieldRecallRequest["prepared_query"]> {
   const base = SourceIndexAcquisition.capturePreparedQuery(prepared);
-  if (prepared.bridge_routes === undefined) return base;
-  const routes: Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>> = {};
-  for (const [query, route] of Object.entries(prepared.bridge_routes)) {
-    const captured = SourceIndexAcquisition.capturePreparedQuery({ vector: route.vector, receipt: route.receipt });
-    routes[query] = Object.freeze({ vector: captured.vector, receipt: captured.receipt });
+  if (prepared.bridge_routes === undefined && prepared.bridge_preflight_cost === undefined) return base;
+  let routes: Readonly<Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>>> | undefined;
+  if (prepared.bridge_routes !== undefined) {
+    const out: Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>> = {};
+    for (const [query, route] of Object.entries(prepared.bridge_routes)) {
+      const captured = SourceIndexAcquisition.capturePreparedQuery({ vector: route.vector, receipt: route.receipt });
+      out[query] = Object.freeze({ vector: captured.vector, receipt: captured.receipt });
+    }
+    routes = Object.freeze(out);
   }
-  return Object.freeze({ ...base, bridge_routes: Object.freeze(routes) });
+  const preflightCost = prepared.bridge_preflight_cost === undefined
+    ? undefined
+    : (copyOwnedData(prepared.bridge_preflight_cost) as NonNullable<ConditionalFieldRecallRequest["prepared_query"]>["bridge_preflight_cost"]);
+  return Object.freeze({
+    ...base,
+    ...(routes === undefined ? {} : { bridge_routes: routes }),
+    ...(preflightCost === undefined ? {} : { bridge_preflight_cost: preflightCost })
+  });
 }
 
 /** A nomination frame is handed to acquisition code that owns its own filtering.

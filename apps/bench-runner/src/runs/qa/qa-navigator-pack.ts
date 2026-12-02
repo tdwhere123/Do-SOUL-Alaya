@@ -1,7 +1,18 @@
+import { mergeVersionedPhysicalIntervals } from "@do-soul/alaya-core";
+import type { PhysicalByteInterval } from "@do-soul/alaya-protocol";
 import { parseUtcCalendarDayMs } from "./qa-answer-context.js";
 import { extractVerbatimTurnSlice, formatPinnedExcerptLine, locateVerbatimQuoteSpan, type ConvergeQaMatchedQuote } from "./qa-chunked-reader.js";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { compactLowerTierDistractors } from "./qa-session-passage-pack.js";
+import {
+  boundWitnessCandidatePreservingProofSpans, candidateCoversProofPin, clampHighSurrogateBoundary,
+  extractProtectedProofCharRanges, projectCandidateSlice, projectSegmentsThroughContentEdit, type QaContentKeptRange
+} from "./qa-visible-calculation.js";
+
+export interface DistilledProofOptions {
+  readonly recoverableProofPins?: readonly PhysicalByteInterval[];
+  readonly workspaceId?: string;
+}
 
 export const TOP_TIER_ANCHOR_PASSAGES = 2;
 export const MAX_DISTILLED_UNION_PASSAGES = 32;
@@ -14,9 +25,11 @@ export const resolveCandidateOrigin = (c: QaDeliveredCandidate): QaDeliveredCand
 
 const normalizeExcerptSnippet = (text: string): string => text.replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
 
-function registerBounded(cand: QaDeliveredCandidate, content: string): QaDeliveredCandidate {
-  if (content === cand.content) return cand;
-  const bounded = { ...cand, content };
+function registerBounded(cand: QaDeliveredCandidate, nextCand: QaDeliveredCandidate | string): QaDeliveredCandidate {
+  const bounded = typeof nextCand === "string"
+    ? (nextCand === cand.content ? cand : { ...cand, content: nextCand })
+    : nextCand;
+  if (bounded === cand) return cand;
   BOUNDED_ORIGIN.set(bounded, cand);
   return bounded;
 }
@@ -24,7 +37,7 @@ function registerBounded(cand: QaDeliveredCandidate, content: string): QaDeliver
 function boundUnionCandidate(cand: QaDeliveredCandidate): QaDeliveredCandidate {
   return cand.content.length <= MAX_SINGLE_UNION_PASSAGE_CHARS
     ? cand
-    : registerBounded(cand, cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS));
+    : registerBounded(cand, projectCandidateSlice(cand, 0, MAX_SINGLE_UNION_PASSAGE_CHARS));
 }
 
 function formatCompactVerifiedTurn(seg: string, slice: string): string {
@@ -137,17 +150,18 @@ function boundQuotedCandidate(
   capForCand: number,
   verified: readonly VerifiedQuotedTurn[]
 ): QaDeliveredCandidate {
-  const visible = cand.content.slice(0, MAX_SINGLE_UNION_PASSAGE_CHARS);
-  if (visible.length <= capForCand) return registerBounded(cand, visible);
-  const head = visible.slice(0, capForCand);
-  const normHead = head.replace(/\s+/gu, " ");
+  const visibleCand = projectCandidateSlice(cand, 0, MAX_SINGLE_UNION_PASSAGE_CHARS);
+  const visible = visibleCand.content;
+  if (visible.length <= capForCand) return registerBounded(cand, visibleCand);
+  const headCand = projectCandidateSlice(visibleCand, 0, capForCand);
+  const normHead = headCand.content.replace(/\s+/gu, " ");
   if (verified.every((item) => normHead.includes(item.coreBody) && normHead.includes(normalizeExcerptSnippet(item.slice)))) {
-    return registerBounded(cand, head);
+    return registerBounded(cand, headCand);
   }
   const sep = "\n[...]\n";
   const prependPrefix = (block: string): string => {
     const prefixBudget = capForCand - block.length - sep.length;
-    return prefixBudget >= 40 ? `${visible.slice(0, prefixBudget).trimEnd()}${sep}${block}` : block;
+    return prefixBudget >= 40 ? `${visible.slice(0, clampHighSurrogateBoundary(visible, prefixBudget, "floor")).trimEnd()}${sep}${block}` : block;
   };
   const turnBlock = verified.map((v) => formatCompactVerifiedTurn(v.seg, v.slice)).join("\n");
   const normTurnBlock = turnBlock.replace(/\s+/gu, " ");
@@ -163,26 +177,45 @@ function boundQuotedCandidate(
 }
 
 /**
- * Keeps top-4 recall anchors first (`[Memory 1..4]`), then guarantees every Map-quoted
- * candidate, followed by remaining Map-converged candidates within the union budget.
+ * Reserves space for receipt proof witness passages first, then keeps top-2 recall anchors,
+ * Map-quoted candidates, and remaining Map-converged candidates within the union budget.
  */
 export function mergeTopAnchorsWithMapHits(
   convergedCandidates: readonly QaDeliveredCandidate[],
   allPacked: readonly QaDeliveredCandidate[],
-  matchedQuotes: readonly ConvergeQaMatchedQuote[] = []
+  matchedQuotes: readonly ConvergeQaMatchedQuote[] = [],
+  proofOptions?: DistilledProofOptions
 ): QaDeliveredCandidate[] {
+  const proofPins = proofOptions?.recoverableProofPins ?? [], ws = proofOptions?.workspaceId ?? "";
+  const mergedProof = proofPins.length > 0 ? mergeVersionedPhysicalIntervals(proofPins, ws) : undefined;
   const matchedCandidates = new Set(matchedQuotes.flatMap((q) => (q.candidate !== undefined ? [q.candidate] : [])));
   const fallbackObjectIds = new Set(matchedQuotes.flatMap((q) => (q.candidate === undefined ? [q.objectId] : [])));
   const isMatched = (c: QaDeliveredCandidate): boolean => matchedCandidates.has(c) || fallbackObjectIds.has(c.objectId);
+  const witnessList = mergedProof === undefined ? [] : allPacked.filter((c) => candidateCoversProofPin(c, mergedProof, ws)).slice(0, MAX_DISTILLED_UNION_PASSAGES);
+  const witnessSet = new Set(witnessList);
   const anchors = allPacked.slice(0, TOP_TIER_ANCHOR_PASSAGES);
   const quotedList: QaDeliveredCandidate[] = [], quotedSet = new Set<QaDeliveredCandidate>();
   const pushQuoted = (cand: QaDeliveredCandidate): void => {
-    if (quotedSet.has(cand) || quotedList.length >= MAX_DISTILLED_UNION_PASSAGES) return;
+    if (witnessSet.has(cand) || quotedSet.has(cand) || quotedList.length >= MAX_DISTILLED_UNION_PASSAGES) return;
     quotedSet.add(cand); quotedList.push(cand);
   };
   for (const cand of anchors) if (isMatched(cand)) pushQuoted(cand);
   for (const cand of convergedCandidates) if (isMatched(cand)) pushQuoted(cand);
 
+  const kept = new Set<QaDeliveredCandidate>(), out: QaDeliveredCandidate[] = [];
+  let chars = 0;
+  const totalWitnessChars = witnessList.reduce((s, c) => s + Math.min(c.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS), 0);
+  const witnessPerCap = witnessList.length === 0 ? MAX_SINGLE_UNION_PASSAGE_CHARS : totalWitnessChars <= MAX_DISTILLED_UNION_CHARS
+    ? MAX_SINGLE_UNION_PASSAGE_CHARS : Math.max(1_200, Math.floor(MAX_DISTILLED_UNION_CHARS / witnessList.length));
+  for (const cand of witnessList) {
+    if (out.length >= MAX_DISTILLED_UNION_PASSAGES) break;
+    const bounded = registerBounded(cand, boundWitnessCandidatePreservingProofSpans(cand, witnessPerCap, proofPins, ws));
+    if (chars + bounded.content.length <= MAX_DISTILLED_UNION_CHARS || out.length === 0) {
+      kept.add(cand); out.push(bounded); chars += bounded.content.length;
+    }
+  }
+
+  const remainingUnionBudget = Math.max(0, MAX_DISTILLED_UNION_CHARS - chars);
   const rawQuotedSum = quotedList.reduce((sum, cand) => sum + Math.min(cand.content.length, MAX_SINGLE_UNION_PASSAGE_CHARS), 0);
   const verifiedByCand = new Map<QaDeliveredCandidate, VerifiedQuotedTurn[]>(), minFloorByCand = new Map<QaDeliveredCandidate, number>();
   let totalMinFloor = 0;
@@ -193,11 +226,11 @@ export function mergeTopAnchorsWithMapHits(
     const floor = minQuotedFloorChars(visible.length, verified);
     verifiedByCand.set(cand, verified); minFloorByCand.set(cand, floor); totalMinFloor += floor;
   }
-  const baseSurplus = quotedList.length === 0 ? 0 : Math.floor(Math.max(0, MAX_DISTILLED_UNION_CHARS - totalMinFloor) / quotedList.length);
+  const baseSurplus = quotedList.length === 0 ? 0 : Math.floor(Math.max(0, remainingUnionBudget - totalMinFloor) / quotedList.length);
   const boundedQuotedByCand = new Map<QaDeliveredCandidate, QaDeliveredCandidate>();
   let remainingQuotedChars = 0;
   for (const cand of quotedList) {
-    const capForCand = rawQuotedSum <= MAX_DISTILLED_UNION_CHARS
+    const capForCand = rawQuotedSum <= remainingUnionBudget
       ? MAX_SINGLE_UNION_PASSAGE_CHARS
       : Math.min(MAX_SINGLE_UNION_PASSAGE_CHARS, (minFloorByCand.get(cand) ?? 0) + baseSurplus);
     const bounded = boundQuotedCandidate(cand, capForCand, verifiedByCand.get(cand) ?? []);
@@ -205,8 +238,6 @@ export function mergeTopAnchorsWithMapHits(
   }
   let remainingQuotedCount = quotedList.length;
 
-  const kept = new Set<QaDeliveredCandidate>(), out: QaDeliveredCandidate[] = [];
-  let chars = 0;
   const addCandidate = (cand: QaDeliveredCandidate, bounded: QaDeliveredCandidate): void => {
     kept.add(cand); out.push(bounded); chars += bounded.content.length;
     if (quotedSet.has(cand)) { remainingQuotedCount -= 1; remainingQuotedChars -= bounded.content.length; }
@@ -237,34 +268,50 @@ export function mergeTopAnchorsWithMapHits(
 }
 
 function compactAssistantTurnsIfUnquoted(
-  cand: QaDeliveredCandidate, candQuotes: readonly ConvergeQaMatchedQuote[]
+  cand: QaDeliveredCandidate, candQuotes: readonly ConvergeQaMatchedQuote[],
+  protectedRanges: readonly { readonly start: number; readonly end: number }[]
 ): QaDeliveredCandidate {
   const parts = cand.content.split(/(?=\n(?:User|Assistant):\s)/u);
   if (parts.length < 2) return cand;
-  let changed = false;
-  const nextParts = parts.map((rawSeg) => {
-    const prefix = rawSeg.startsWith("\n") ? "\n" : "";
-    const turn = prefix.length > 0 ? rawSeg.slice(1) : rawSeg;
-    if (!turn.startsWith("Assistant:") || turn.length <= 560) return rawSeg;
+  const kept: QaContentKeptRange[] = [], nextParts: string[] = [], sep = "\n[...]\n";
+  let origPos = 0, newPos = 0, changed = false;
+  for (const rawSeg of parts) {
+    const prefixLen = rawSeg.startsWith("\n") ? 1 : 0, turn = rawSeg.slice(prefixLen), turnStart = origPos + prefixLen;
     const normTurn = turn.replace(/\s+/gu, " ").trim();
-    if (candQuotes.some((q) => locateVerbatimQuoteSpan(normTurn, q.quote) !== undefined)) return rawSeg;
-    changed = true;
-    return `${prefix}${turn.slice(0, 380)}\n[...]\n${turn.slice(-140)}`;
-  });
+    const headEnd = clampHighSurrogateBoundary(cand.content, turnStart + 380, "floor");
+    const tailStart = clampHighSurrogateBoundary(cand.content, origPos + rawSeg.length - 140, "ceil");
+    const overlapsProof = protectedRanges.some((r) => headEnd < r.end && tailStart > r.start);
+    const shouldCompact = turn.startsWith("Assistant:") && turn.length > 560 && headEnd < tailStart &&
+      !overlapsProof && !candQuotes.some((q) => locateVerbatimQuoteSpan(normTurn, q.quote) !== undefined);
+    if (shouldCompact) {
+      changed = true;
+      const headSlice = cand.content.slice(origPos, headEnd), tailSlice = cand.content.slice(tailStart, origPos + rawSeg.length);
+      kept.push({ origStart: origPos, origEnd: headEnd, newStart: newPos });
+      kept.push({ origStart: tailStart, origEnd: origPos + rawSeg.length, newStart: newPos + headSlice.length + sep.length });
+      nextParts.push(`${headSlice}${sep}${tailSlice}`);
+      newPos += headSlice.length + sep.length + tailSlice.length;
+    } else {
+      kept.push({ origStart: origPos, origEnd: origPos + rawSeg.length, newStart: newPos });
+      nextParts.push(rawSeg);
+      newPos += rawSeg.length;
+    }
+    origPos += rawSeg.length;
+  }
   if (!changed) return cand;
-  const compacted = { ...cand, content: nextParts.join("") };
+  const sourceSegments = projectSegmentsThroughContentEdit(cand.content, cand.sourceSegments, kept);
+  const compacted = { ...cand, content: nextParts.join(""), ...(sourceSegments === undefined ? {} : { sourceSegments }) };
   BOUNDED_ORIGIN.set(compacted, BOUNDED_ORIGIN.get(cand) ?? cand);
   return compacted;
 }
 
-/** Keeps Map-quoted User/Assistant-hit turns verbatim while compacting long unquoted Assistant turns and lower-tier distractors. */
+/** Keeps Map-quoted User/Assistant-hit turns and proof witness turns verbatim while compacting long unquoted Assistant turns and lower-tier distractors. */
 export function compactPostMapDistilledPassages(
   rawDistilledPassages: readonly QaDeliveredCandidate[], baseTierByObjectId: ReadonlyMap<string, 0 | 1 | 2>,
-  matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 22_000
+  matchedQuotes: readonly ConvergeQaMatchedQuote[], charBudget = 22_000, proofOptions?: DistilledProofOptions
 ): QaDeliveredCandidate[] {
+  const proofPins = proofOptions?.recoverableProofPins ?? [], ws = proofOptions?.workspaceId ?? "";
   const compactLongAssistantTurns = rawDistilledPassages.reduce((s, c) => s + c.content.length, 0) > 14_000;
-  const prepared: QaDeliveredCandidate[] = [];
-  const unquoted: QaDeliveredCandidate[] = [];
+  const prepared: QaDeliveredCandidate[] = [], unquoted: QaDeliveredCandidate[] = [];
   let quotedChars = 0;
   const quotedFlags = rawDistilledPassages.map((cand) => {
     const origin = BOUNDED_ORIGIN.get(cand);
@@ -272,13 +319,13 @@ export function compactPostMapDistilledPassages(
       (q) => q.candidate === cand || (origin !== undefined && q.candidate === origin) || (q.candidate === undefined && q.objectId === cand.objectId)
     );
     if (candQuotes.length === 0) { prepared.push(cand); unquoted.push(cand); return false; }
-    const nextCand = compactLongAssistantTurns ? compactAssistantTurnsIfUnquoted(cand, candQuotes) : cand;
+    const nextCand = compactLongAssistantTurns ? compactAssistantTurnsIfUnquoted(cand, candQuotes, extractProtectedProofCharRanges(cand, proofPins, ws)) : cand;
     prepared.push(nextCand);
     quotedChars += nextCand.content.length;
     return true;
   });
   if (unquoted.length === 0) return prepared;
-  const compactedUnquoted = compactLowerTierDistractors(unquoted, baseTierByObjectId, Math.max(0, charBudget - quotedChars));
+  const compactedUnquoted = compactLowerTierDistractors(unquoted, baseTierByObjectId, Math.max(0, charBudget - quotedChars), proofPins, ws);
   const sameSlot = (a: QaDeliveredCandidate, b: QaDeliveredCandidate): boolean =>
     a === b || (a.objectId === b.objectId && a.sourceRank === b.sourceRank && a.eventDate === b.eventDate && a.sessionId === b.sessionId);
   const out: QaDeliveredCandidate[] = [];

@@ -1,8 +1,13 @@
 import type { Worker } from "node:worker_threads";
-import { SOURCE_SEMANTIC_FIELD_LIBRARY_PROTOCOL_VERSION, indexEntryCacheKey,
+import {
+  SOURCE_SEMANTIC_FIELD_LIBRARY_PROTOCOL_VERSION,
+  SourceSemanticResourceLedger,
+  indexEntryCacheKey,
   unavailableSourceQueryPreparation, admitSourceSemanticWorkerResultFamily,
+  type BridgePreflightCost,
   type InformationIndex,
-  type SourceSemanticWorkerResult } from "@do-soul/alaya-protocol";
+  type SourceSemanticWorkerResult
+} from "@do-soul/alaya-protocol";
 import type {
   ConditionalFieldRecallPort,
   ConditionalFieldExecutionReceipt,
@@ -41,7 +46,7 @@ import {
 } from "../recall-read-worker/client-config.js";
 import {
   encodeAuthorizedScopesAdmission,
-  planBridgePreflightQueries
+  planBridgePreflightWithBudget
 } from "@do-soul/alaya-core";
 import { createDeliverySettlement } from "../recall-read-worker/delivery-settlement.js";
 import { RecallReadWorkerLifecycle, type SuccessConsumption } from "./recall-read-worker-lifecycle.js";
@@ -129,8 +134,8 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
             workspace_id: captured.workspace_id, navigation: captured.query_text,
             ...(statements === undefined ? {} : { evidence_statements: statements }),
             signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
-          const bridgeQueries = extractInitialBridgeQueries(captured);
-          if (bridgeQueries.length === 0) return base;
+          const preflight = planInitialBridgePreflight(captured);
+          const bridgeQueries = preflight.queries;
           const bridgeRoutes: Record<string, { vector: PreparedQuery["vector"]; receipt: PreparedQuery["receipt"] }> = {};
           for (const bridgeQuery of bridgeQueries) {
             if (deadline.signal.aborted || deadline.remainingMs() <= 0) break;
@@ -140,7 +145,11 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
               signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
             bridgeRoutes[bridgeQuery] = { vector: preparedBridge.vector, receipt: preparedBridge.receipt };
           }
-          return Object.keys(bridgeRoutes).length === 0 ? base : { ...base, bridge_routes: bridgeRoutes };
+          return {
+            ...base,
+            ...(Object.keys(bridgeRoutes).length === 0 ? {} : { bridge_routes: bridgeRoutes }),
+            ...(preflight.cost === undefined ? {} : { bridge_preflight_cost: preflight.cost })
+          };
         });
         deadline.check();
       }
@@ -353,16 +362,42 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
 
 const MAX_PREPREPARED_BRIDGE_QUERIES = 8;
 
+type PreflightPlanOutput = Readonly<{
+  queries: readonly string[];
+  cost?: BridgePreflightCost;
+}>;
+
+/** Plans metered preflight bridge_recall queries under remaining request allowance before snapshot start. */
+export function planInitialBridgePreflight(
+  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
+): PreflightPlanOutput {
+  const te = captured.task_evidence;
+  if (te === undefined) return { queries: [] };
+  const availableWork = Math.max(0, captured.budget.work_units - captured.budget.finalization_reserve - 65_536);
+  const availableMem = Math.max(0, captured.budget.memory_bytes - 393_216);
+  if (availableWork < 16 || availableMem < 1024) return { queries: [] };
+  try {
+    const meter = new SourceSemanticResourceLedger({ work_units: availableWork, memory_bytes: availableMem });
+    const plan = planBridgePreflightWithBudget(te, { maxQueries: MAX_PREPREPARED_BRIDGE_QUERIES, meter });
+    const hasCost = plan.work_units_spent > 0 || plan.memory_bytes_spent > 0 || plan.exhausted;
+    return {
+      queries: plan.queries,
+      ...(hasCost ? {
+        cost: {
+          work_units_spent: plan.work_units_spent,
+          memory_bytes_spent: plan.memory_bytes_spent,
+          exhausted: plan.exhausted,
+          remaining_subset_count: plan.remaining_subset_count
+        }
+      } : {})
+    };
+  } catch { return { queries: [] }; }
+}
+
 /** Extracts up to 8 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
 export function extractInitialBridgeQueries(
   captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
 ): string[] {
-  const te = captured.task_evidence;
-  if (te === undefined) return [];
-  if (captured.budget.work_units - captured.budget.finalization_reserve < 65_536 + 4_096) return [];
-  if (captured.budget.memory_bytes < 393_216 + 65_536) return [];
-  try {
-    return [...planBridgePreflightQueries(te, MAX_PREPREPARED_BRIDGE_QUERIES)];
-  } catch { return []; }
+  return [...planInitialBridgePreflight(captured).queries];
 }
 

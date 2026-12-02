@@ -6,6 +6,7 @@ import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDirectoryRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
 import type { UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
 import type { BuiltTaskEvidenceProposals } from "./qa-task-evidence-proposals.js";
+import { parseGuardWitnessSpans } from "./qa-visible-calculation.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_ROUND2_QUERIES = 4;
@@ -14,6 +15,7 @@ export interface ParsedTaskDeliveryReceipt {
   readonly deliveryId?: string;
   readonly workspaceId?: string;
   readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
+  readonly recoverableProofPins?: readonly PhysicalByteInterval[];
   readonly semanticStatus?: string;
   readonly rejectedProposals: readonly Record<string, unknown>[];
   readonly recoverableObservationIds: readonly string[];
@@ -62,16 +64,25 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   const status = SemanticStatusSchema.safeParse(receipt?.semantic_status);
   const deliveryId = receipt?.delivery_id ?? top?.delivery_id;
   const recoverable = new Set(toStringArray(receipt?.recoverable_observation_ids));
-  const pins = Array.isArray(receipt?.operand_pins) ? toRecordArray(receipt.operand_pins)
-    .filter((entry) => typeof entry.observation_id === "string" && recoverable.has(entry.observation_id))
-    .flatMap((entry) => toRecordArray(entry.spans).flatMap((span) => {
-      const pin = PhysicalByteIntervalSchema.safeParse(span);
-      return pin.success ? [pin.data] : [];
-    })) : undefined;
+  const recoverableEdges = new Set(toStringArray(receipt?.recoverable_edge_ids));
+  const collectPinnedSpans = (rawEntries: unknown, idField: string, allowedIds: ReadonlySet<string>): PhysicalByteInterval[] | undefined =>
+    Array.isArray(rawEntries) ? toRecordArray(rawEntries)
+      .filter((entry) => typeof entry[idField] === "string" && allowedIds.has(entry[idField] as string))
+      .flatMap((entry) => toRecordArray(entry.spans).flatMap((span) => {
+        const pin = PhysicalByteIntervalSchema.safeParse(span);
+        return pin.success ? [pin.data] : [];
+      })) : undefined;
+  const pins = collectPinnedSpans(receipt?.operand_pins, "observation_id", recoverable);
+  const edgePins = collectPinnedSpans(receipt?.edge_pins, "edge_id", recoverableEdges);
+  const guardPins = parseGuardWitnessSpans(receipt?.guard_conditions);
+  const proofPins = pins === undefined && edgePins === undefined && guardPins.length === 0
+    ? undefined
+    : [...(pins ?? []), ...(edgePins ?? []), ...guardPins];
   return {
     ...(typeof deliveryId === "string" ? { deliveryId } : {}),
     ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
     ...(pins === undefined ? {} : { recoverableOperandPins: pins }),
+    ...(proofPins === undefined ? {} : { recoverableProofPins: proofPins }),
     ...(status.success ? { semanticStatus: status.data } : {}),
     rejectedProposals: toRecordArray(receipt?.rejected_observation_proposals),
     recoverableObservationIds: [...recoverable],
@@ -174,7 +185,7 @@ export function collectReceiptOpenPointerPlans(input: Readonly<{
     if (deliveryId !== undefined) {
       for (const entry of collectDirectoryRows(recall)) {
         const lbl = typeof entry.label === "string" && RECALL_LABEL_RE.test(entry.label) ? entry.label : undefined;
-        if (lbl !== undefined && entry.in_pool !== true) rememberSlot(lbl, deliveryId);
+        if (lbl !== undefined) rememberSlot(lbl, deliveryId);
       }
     }
   }
