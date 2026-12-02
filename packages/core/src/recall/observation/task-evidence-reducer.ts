@@ -48,6 +48,7 @@ type VisibleSubset = Readonly<{
   eqEdges: readonly GroundedEqualityEdge[];
   diffEdges: readonly GroundedDifferenceEdge[];
   constraints: readonly GuardConstraint[];
+  receiptConstraints?: readonly GuardConstraint[];
   hasUncovered: boolean;
 }>;
 
@@ -73,7 +74,7 @@ export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidence
   return reduceTaskEvidenceWithGrounding(input).reduction;
 }
 
-export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput): ReductionWithGrounding {
+export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput, proofTarget?: "receipt"): ReductionWithGrounding {
   const contract = TaskContractSchema.parse(input.contract);
   const scopeCert = ScopeCertificateSchema.parse(input.scope_certificate ?? { status: "open" });
   const eqEdges = input.equality_edges ?? [];
@@ -91,6 +92,7 @@ export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput):
     eqEdges: horizon.inHorizonEqEdges,
     diffEdges: horizon.inHorizonDiffEdges,
     constraints: rawVisible.constraints,
+    ...(proofTarget === "receipt" ? { receiptConstraints: guardConstraints } : {}),
     hasUncovered: rawVisible.hasUncovered
   };
   const unopenedDirs = findUnopenedMatchingDirectoryClues(contract, input.exposures ?? [], input.directory_entries ?? []);

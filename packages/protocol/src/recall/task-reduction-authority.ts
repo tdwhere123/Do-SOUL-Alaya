@@ -106,6 +106,12 @@ const bindingRow = z.object({
   goal_id: BoundedIdSchema, component_id: BoundedIdSchema, status: z.enum(["witnessed", "candidate"]),
   bindings, missing_vars: ids.optional()
 }).strict().readonly();
+const conditionalEndpointProofDependencies = z.object({
+  observation_ids: ids,
+  edge_ids: ids,
+  // Source-witness indices in the exact receipt's guard_conditions array.
+  guard_condition_indices: z.array(NonNegativeIntSchema).readonly()
+}).strict().readonly();
 export const RelationalJoinSummarySchema = z.object({
   goal_satisfaction: z.array(z.object({
     goal_id: BoundedIdSchema, status: z.enum(["witnessed", "candidate", "unwitnessed"]), component_ids: ids
@@ -128,7 +134,9 @@ export const RelationalJoinSummarySchema = z.object({
       observation_id: BoundedIdSchema,
       required_value: z.boolean(),
       guard: PremiseGuardExprSchema.optional()
-    }).strict().readonly()).min(1).readonly()
+    }).strict().readonly()).min(1).readonly(),
+    // Additional observations and receipt edge/guard witnesses used by this tuple.
+    proof_dependencies: conditionalEndpointProofDependencies.optional()
   }).strict().readonly()).readonly().optional()
 }).strict().readonly();
 export type RelationalJoinSummary = z.infer<typeof RelationalJoinSummarySchema>;

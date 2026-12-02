@@ -69,7 +69,7 @@ export type BindingCanonicalizer = (
   obs?: Pick<GroundedObservation, "bindings" | "referent_resolution" | "canonical_key">
 ) => string | undefined;
 
-function canCanonicalizeObservationKey(
+export function canCanonicalizeObservationKey(
   obs: Pick<GroundedObservation, "bindings" | "referent_resolution" | "canonical_key">,
   key: string,
   identitySort?: ObservationIdentitySort

@@ -1,7 +1,8 @@
 import { admitGroundedObservation, fieldContractSha256, issueHostSpanCatalog, issuePublicSpansForSlice, requireHostSpan, verifyDecodedDeliveryEvidence } from "@do-soul/alaya-core";
 import {
   projectPassageRecallResponse, SoulMemorySearchResponseWireSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema,
-  type FragmentSpanIssuer, type GroundedObservation, type SourceExposureDescriptor, type TaskContract
+  type FragmentSpanIssuer, type GroundedObservation, type GroundedObservationInput, type RecallTaskEvidenceContext,
+  type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { mergeMemberIndex } from "../../../cli/manifest-qa/execute.js";
@@ -60,13 +61,19 @@ function ordinaryWire(exposures: readonly SourceExposureDescriptor[]) {
   });
 }
 
-function admitted(exposure: SourceExposureDescriptor, label: string, quote: string, observationId: string, categoryMatch: "true" | "unknown") {
+function admitted(
+  exposure: SourceExposureDescriptor, label: string, quote: string, observationId: string,
+  categoryMatch: GroundedObservationInput["category_match"], fields: Partial<GroundedObservationInput> = {}, day?: string
+) {
   const catalog = issueHostSpanCatalog({ ...exposure, delivery_slot: { delivery_id: DELIVERY, label } }, { pin_span_ids: true });
   const result = admitGroundedObservation(catalog, {
     observation_id: observationId, task_revision: REVISION, root_id: exposure.root_id, source_version: exposure.source_version,
     content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, quote).span_id,
     canonical_key: observationId, subject_match: "true", category_match: categoryMatch, realization_state: "realized_current",
-    temporal_reading: { kind: "undated" }
+    temporal_reading: day === undefined ? { kind: "undated" } : {
+      kind: "interval", start_iso: `${day}T00:00:00Z`, end_iso: `${day}T23:59:59Z`,
+      time_span_id: requireHostSpan(catalog, day).span_id
+    }, ...fields
   });
   if (result.status !== "admitted") throw new Error(result.reason);
   return result.observation;
@@ -74,7 +81,9 @@ function admitted(exposure: SourceExposureDescriptor, label: string, quote: stri
 
 function verifiedPage(
   exposures: readonly SourceExposureDescriptor[], observations: readonly GroundedObservation[],
-  objective: TaskContract["objective"] = { kind: "at_least_k", threshold_k: 1 }
+  objective: TaskContract["objective"] = { kind: "at_least_k", threshold_k: 1 },
+  premises?: TaskContract["premise_goals"],
+  evidence?: Pick<RecallTaskEvidenceContext, "equality_edges" | "difference_edges" | "guard_constraints">
 ) {
   const companion_wire = ordinaryWire(exposures);
   const projection = { issueFragmentSpans };
@@ -84,10 +93,11 @@ function verifiedPage(
     snapshot_id: "reader-snapshot", program_kind: "native_query", selector_mode: "select", candidate_count: exposures.length,
     selected_roots: exposures.map((exposure) => exposure.root_id),
     task_evidence: {
-      mode: "select", observations,
+      mode: "select", observations, ...evidence,
       contract: {
         contract_version: 1, task_revision: REVISION, query_digest: "reader-query", query_tokens: ["Jun", "garden"],
-        objective, subject_requirement: "attributed_match", temporal_requirement: { kind: "any" },
+        objective, ...(premises === undefined ? {} : { premise_goals: premises }),
+        subject_requirement: "attributed_match", temporal_requirement: { kind: "any" },
         allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "reader-domain", scope_kind: "open_corpus" }
       }
     },
@@ -105,6 +115,142 @@ function renderPage(finalRecall: unknown, pointerResponses?: readonly unknown[])
   const calculation = selectReaderCalculationDisclosure(finalRecall);
   return buildQaAnswerContextReceipt(passages, { ...(calculation === undefined ? {} : { calculation }) });
 }
+
+function conditionalJoinPage() {
+  const startDay = "2025-04-01", endDay = "2025-04-05";
+  const branch = { op: "var", var_id: "branch" } as const;
+  const otherBranch = { op: "not", arg: branch } as const;
+  const approved = { op: "var", var_id: "confirmed-arrival" } as const;
+  const loggedArrival = { op: "var", var_id: "arrival-log" } as const;
+  const guard = (expr: typeof branch | typeof otherBranch) => ({ kind: "guarded", guard: expr }) as const;
+  const rows: { exposure: SourceExposureDescriptor; observation: GroundedObservation }[] = [];
+  const add = (
+    id: string, quote: string, goal: string, entity: string, category: GroundedObservationInput["category_match"],
+    day?: string, site?: string
+  ) => {
+    const exposure = source(id, day === undefined ? quote : `${quote} ${day}`);
+    const observation = admitted(exposure, `R${String(rows.length + 1).padStart(2, "0")}`, quote, id, category,
+      { canonical_key: entity, goal_ids: [goal], bindings: { entity, ...(site === undefined ? {} : { site }) } }, day);
+    rows.push({ exposure, observation });
+    return observation;
+  };
+  const span = (exposure: SourceExposureDescriptor) => requireHostSpan(issueHostSpanCatalog(exposure), exposure.text);
+  add("start-alias", "The relay may open.", "start", "relay-z", guard(branch), startDay);
+  const aliasPeer = add("alias-peer", "The earlier designation was retained.", "notes", "relay-z", "unknown");
+  const anchor = add("alias-anchor", "The relay designation was logged.", "notes", "relay-a", "unknown");
+  add("start-plain", "The relay may open under the other procedure.", "start", "relay-a", guard(otherBranch), startDay);
+  add("end", "The relay reached its destination.", "end", "relay-a", guard(approved), endDay);
+  add("premise-north", "The north depot was selected.", "route", "relay-a", guard(branch), undefined, "north");
+  add("premise-south", "The south depot was selected.", "route", "relay-a", guard(otherBranch), undefined, "south");
+  add("control-start", "The backup relay opened.", "start", "backup", "true", startDay);
+  add("control-end", "The backup relay arrived.", "end", "backup", "true", endDay);
+  add("control-route", "The backup relay used the west depot.", "route", "backup", "true", undefined, "west");
+  const extraLeft = add("extra-left", "The seal was packed.", "notes", "seal", "true");
+  const extraRight = add("extra-right", "A tag was packed.", "notes", "tag", "true");
+  const extraEqualityLeft = add("extra-eq-left", "The first bracket was checked.", "notes", "bracket", "true");
+  const extraEqualityRight = add("extra-eq-right", "The bracket was inspected again.", "notes", "bracket", "true");
+  const aliasSource = source("alias-proof", "Relay Z and relay A designate the same relay.");
+  const guardSource = source("guard-proof", "The relay arrival was confirmed.");
+  const extraDifference = source("unrelated-diff", "The seal and the tag are separate items.");
+  const extraEquality = source("unrelated-eq", "The two bracket reports concern the same bracket.");
+  const extraGuard = source("unrelated-guard", "The storage cabinet was unlocked.");
+  return verifiedPage([
+    ...rows.map(({ exposure }) => exposure), aliasSource, guardSource, extraDifference, extraEquality, extraGuard
+  ], rows.map(({ observation }) => observation), { kind: "open_qa" }, [
+    { goal_id: "start", endpoint_order: 0, join_vars: ["entity"] },
+    { goal_id: "end", endpoint_order: 1, join_vars: ["entity"] },
+    { goal_id: "route", join_vars: ["entity"], output_vars: ["site"] }
+  ], {
+    equality_edges: [{
+      edge_id: "relay-alias", left_observation_id: aliasPeer.observation_id, right_observation_id: anchor.observation_id,
+      epistemic_status: "structural_exact", supporting_spans: [span(aliasSource)]
+    }, {
+      edge_id: "bracket-equality", left_observation_id: extraEqualityLeft.observation_id, right_observation_id: extraEqualityRight.observation_id,
+      epistemic_status: "structural_exact", supporting_spans: [span(extraEquality)]
+    }],
+    difference_edges: [{
+      edge_id: "seal-difference", left_observation_id: extraLeft.observation_id, right_observation_id: extraRight.observation_id,
+      epistemic_status: "structural_exact", supporting_spans: [span(extraDifference)]
+    }],
+    guard_constraints: [{
+      expr: { op: "or", args: [{ op: "not", arg: loggedArrival }, approved] },
+      provenance: { kind: "contract_prior", basis_ref: "verified-log-confirms-arrival" }
+    }, {
+      expr: { op: "var", var_id: "cabinet-unlocked" },
+      provenance: { kind: "source_witness", supporting_spans: [span(extraGuard)] }
+    }, {
+      expr: loggedArrival, provenance: { kind: "source_witness", supporting_spans: [span(guardSource)] }
+    }]
+  });
+}
+
+describe("Core-issued conditional joins in the final reader", () => {
+  const altPrefix = "evidence_synthesis.relational_join.conditional_endpoint_alternatives=";
+  const alternativeLine = (context: string) => context.split("\n").find((line) => line.startsWith(altPrefix));
+  function renderClipped(page: ReturnType<typeof conditionalJoinPage>, clippedRoots: readonly string[]) {
+    const { passages } = packDeliveredPassagesForReader({ finalRecall: page });
+    for (const root of clippedRoots) {
+      expect(passages.some((passage) => passage.sourceSegments?.some(({ root_id }) => root_id === root))).toBe(true);
+    }
+    const visible = passages.map((passage) => passage.sourceSegments?.some(({ root_id }) => clippedRoots.includes(root_id))
+      ? projectCandidateSlice(passage, 0, passage.content.length - 1) : passage);
+    const calculation = selectReaderCalculationDisclosure(page);
+    return buildQaAnswerContextReceipt(visible, { calculation }).context;
+  }
+
+  it.each(["unrelated-eq", "unrelated-diff", "unrelated-guard"])("retains complete alternatives when %s is clipped", (root) => {
+    const page = conditionalJoinPage();
+    expect(page.task_delivery_receipt?.evidence_synthesis?.relational_join).toMatchObject({
+      goal_pair_day_delta: 4, joined_bindings: [{ entity: "backup" }],
+      conditional_endpoint_alternatives: [
+        { bindings: { entity: "relay-a", site: "north" }, premises: [{ observation_id: "premise-north" }],
+          proof_dependencies: { observation_ids: ["alias-anchor", "alias-peer"], edge_ids: ["relay-alias"], guard_condition_indices: [2] } },
+        { bindings: { entity: "relay-a", site: "south" }, premises: [{ observation_id: "premise-south" }],
+          proof_dependencies: { observation_ids: [], edge_ids: [], guard_condition_indices: [2] } }
+      ]
+    });
+    const context = renderClipped(page, [root]);
+    expect(alternativeLine(context)).toContain('"site":"north"');
+    expect(alternativeLine(context)).toContain('"site":"south"');
+    expect(context).not.toContain("proof_dependencies");
+    expect(context).not.toContain("relational_join.goal_pair_day_delta=");
+    expect(context).not.toContain("relational_join.goal_pair_day_range=");
+    expect(context).not.toContain("relational_join.joined_bindings=");
+    expect(context).not.toContain("observed_count_bounds.");
+  });
+
+  it("withdraws only the alternative whose own alias witness lost bytes", () => {
+    const context = renderClipped(conditionalJoinPage(), ["alias-proof", "unrelated-guard"]);
+    expect(alternativeLine(context)).toContain('"site":"south"');
+    expect(alternativeLine(context)).not.toContain('"site":"north"');
+  });
+
+  it("requires each alternative's forced guard and its own coherent endpoints and remainder", () => {
+    const page = conditionalJoinPage();
+    expect(alternativeLine(renderClipped(page, ["guard-proof"]))).toBeUndefined();
+    expect(alternativeLine(renderClipped(page, ["start-plain", "premise-north"]))).toBeUndefined();
+    const withoutAliasAnchor = alternativeLine(renderClipped(page, ["alias-anchor"]));
+    expect(withoutAliasAnchor).toContain('"site":"south"');
+    expect(withoutAliasAnchor).not.toContain('"site":"north"');
+  });
+
+  it("uses global edge and guard coverage for legacy alternatives without provenance", () => {
+    const page = conditionalJoinPage();
+    const receipt = page.task_delivery_receipt!;
+    const synthesis = receipt.evidence_synthesis!;
+    const join = synthesis.relational_join!;
+    const legacy = SoulRecallPassageResponseSchema.parse({
+      ...page, task_delivery_receipt: {
+        ...receipt, evidence_synthesis: { ...synthesis, relational_join: {
+          ...join, conditional_endpoint_alternatives: join.conditional_endpoint_alternatives!.map(({ proof_dependencies: _proof, ...alternative }) => alternative)
+        } }
+      }
+    });
+    expect(alternativeLine(renderClipped(legacy, []))).toBeDefined();
+    expect(alternativeLine(renderClipped(legacy, ["unrelated-diff"]))).toBeUndefined();
+    expect(alternativeLine(renderClipped(legacy, ["unrelated-guard"]))).toBeUndefined();
+  });
+});
 
 it("deduplicates repeated directory slots and preserves equal summaries from distinct recall deliveries", () => {
   const line = "Attended a ceramics class.";

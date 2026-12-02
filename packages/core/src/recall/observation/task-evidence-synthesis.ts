@@ -1,7 +1,7 @@
 import {
   compareObservationInstants,
   type AuthoritativeEvidenceSynthesis, type ConsecutiveDateDelta, type DisqualifiedMentionSummary,
-  type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
+  type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation, type GuardConstraint,
   type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger,
   type SynthesizedComponentSummary, type TaskContract, type TaskEvidenceReduction
 } from "@do-soul/alaya-protocol";
@@ -16,6 +16,7 @@ import {
 } from "./observation-identity-quotient.js";
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
+import { attributeRelationalProof } from "./relational-proof-dependencies.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
 import { isEffectiveSupersession, resolveIntensiveStates } from "./task-state-reduction.js";
@@ -32,6 +33,8 @@ type SynthesisEvidence = Readonly<{
   exposures: readonly SourceExposureDescriptor[];
   guardModel: GuardWorldModel;
   feasibleGuardModel: GuardWorldModel;
+  constraints: readonly GuardConstraint[];
+  receiptConstraints?: readonly GuardConstraint[];
   semanticStatus: SemanticStatus;
   scopeStatus: TaskEvidenceReduction["scope_status"];
   observedCountBounds?: Readonly<{ min: number; max: number }>;
@@ -99,7 +102,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     return attribution?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
-  const { components, disqualified, canonicalize, superseded } = summarizeComponents(
+  const { components, disqualified, canonicalize, superseded, aliasGroups } = summarizeComponents(
     contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor
   );
   const summaries = components.map(({ summary }) => summary);
@@ -140,7 +143,12 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter, input.feasibleGuardModel);
+  const proof = input.receiptConstraints === undefined ? undefined : attributeRelationalProof({
+    observations, equality: horizon.inHorizonEqEdges, differences: horizon.inHorizonDiffEdges,
+    identitySort: contract.identity_sort, aliasGroups, canonicalize,
+    constraints: input.constraints, receiptConstraints: input.receiptConstraints
+  });
+  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter, input.feasibleGuardModel, proof);
   const identityEntries = contract.identity_sort === undefined
     ? []
     : observations.map((observation) => ({
@@ -257,10 +265,8 @@ function summarizeComponents(
     const representative = selectRepresentative(pool, superseded, latestCutoffIso);
     surviving.push({ index, evaluation, viable, confirmed, representative });
   });
-  const canonicalize: BindingCanonicalizer = buildComponentAliasCanonicalizer(
-    partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges),
-    contract.identity_sort
-  );
+  const aliasGroups = partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges);
+  const canonicalize: BindingCanonicalizer = buildComponentAliasCanonicalizer(aliasGroups, contract.identity_sort);
   const goals = contract.premise_goals ?? [];
   for (const { index, evaluation, viable, confirmed, representative } of surviving) {
     const mergedBindings = mergeConsistentBindings(viable, canonicalize);
@@ -279,7 +285,7 @@ function summarizeComponents(
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed, canonicalize);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
   }
-  return { components, disqualified, canonicalize, superseded };
+  return { components, disqualified, canonicalize, superseded, aliasGroups };
 }
 
 function confirmedCanonicalKeysForSynthesis(
