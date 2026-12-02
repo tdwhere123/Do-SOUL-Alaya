@@ -3,6 +3,7 @@ import {
   type AuthoritativeEvidenceSynthesis, type ExtensiveSum, type GroundedDifferenceEdge,
   type GroundedEqualityEdge, type SynthesizedComponentSummary
 } from "@do-soul/alaya-protocol";
+import { buildMayCoalesceChecker } from "./observation-identity-quotient.js";
 import { observationDayWindow, type RelationalComponent } from "./verifiable-relational-algebra.js";
 import { readJoinDomainValue } from "./premise-bindings.js";
 
@@ -25,7 +26,9 @@ export function parsePureCardinalState(raw: string | undefined): number | null {
 export function groupExtensiveSums(
   components: readonly RelationalComponent[],
   differences: readonly GroundedDifferenceEdge[], scopeComplete: boolean,
-  mayEqEdges: readonly GroundedEqualityEdge[] = []
+  mayEqEdges: readonly GroundedEqualityEdge[] = [],
+  allObservationIds: readonly string[] = [],
+  eqEdges: readonly GroundedEqualityEdge[] = []
 ): readonly ExtensiveSum[] {
   const different = new Map<string, Set<string>>();
   for (const edge of differences) {
@@ -51,14 +54,20 @@ export function groupExtensiveSums(
   }
   const hasDifference = (left: MeasuredTerm, right: MeasuredTerm): boolean =>
     left.component.observation_ids.some((id) => right.component.observation_ids.some((other) => different.get(id)?.has(other)));
-  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, mayEqEdges));
+  const checker = buildMayCoalesceChecker({
+    observationIds: [...allObservationIds, ...components.flatMap((c) => c.summary.observation_ids)],
+    mustPairs: eqEdges.map((e) => [e.left_observation_id, e.right_observation_id] as const),
+    mayEqEdges,
+    diffEdges: differences
+  });
+  return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, checker));
 }
 
 function reduceExtensiveGroup(
   terms: readonly MeasuredTerm[],
   hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean,
   scopeComplete: boolean,
-  mayEqEdges: readonly GroundedEqualityEdge[]
+  checker: ReturnType<typeof buildMayCoalesceChecker>
 ): ExtensiveSum {
   const groups: TermGroup[] = [];
   for (const term of terms) {
@@ -80,23 +89,22 @@ function reduceExtensiveGroup(
         ? term.measure.value : 0
     );
   }
-  const groupIdxByObs = new Map<string, number>();
-  groups.forEach((group, idx) => {
-    for (const term of group) {
-      for (const obsId of term.component.observation_ids) groupIdxByObs.set(obsId, idx);
-    }
-  });
   const parent = groups.map((_, idx) => idx);
   const find = (idx: number): number => {
     while (parent[idx] !== idx) idx = parent[idx] = parent[parent[idx]!]!;
     return idx;
   };
-  for (const edge of mayEqEdges) {
-    const l = groupIdxByObs.get(edge.left_observation_id);
-    const r = groupIdxByObs.get(edge.right_observation_id);
-    if (l === undefined || r === undefined || l === r || distinct(groups[l]!, groups[r]!)) continue;
-    const ra = find(l), rb = find(r);
-    if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+  const groupRoots = groups.map((group) => [
+    ...new Set(group.flatMap((term) => term.component.observation_ids.map((id) => checker.mustRootOf(id))))
+  ]);
+  for (let i = 0; i < groups.length; i += 1) {
+    for (let j = i + 1; j < groups.length; j += 1) {
+      if (distinct(groups[i]!, groups[j]!)) continue;
+      if (groupRoots[i]!.some((rA) => groupRoots[j]!.some((rB) => checker.mayCoalesceRoots(rA, rB)))) {
+        const ra = find(i), rb = find(j);
+        if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
+      }
+    }
   }
   const clusters = new Map<number, number[]>();
   for (let i = 0; i < groups.length; i += 1) {

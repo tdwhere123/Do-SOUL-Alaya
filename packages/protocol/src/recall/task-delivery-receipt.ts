@@ -27,6 +27,7 @@ import {
   RealizationStateSchema,
   RecallLabelSchema,
   ScopeCertificateSchema,
+  ScopeInventoryPinSchema,
   SourceOpenTargetSchema,
   TaskContractSchema,
   TaskDeclaredScopeSchema,
@@ -311,7 +312,10 @@ export const TaskDeliveryReceiptSchema = z
       observation_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()
     }).strict()).readonly().optional(),
     edge_pins: z.array(z.object({
-      edge_id: BoundedIdSchema, spans: z.array(PhysicalByteIntervalSchema).readonly()
+      edge_id: BoundedIdSchema,
+      left_observation_id: BoundedIdSchema.optional(),
+      right_observation_id: BoundedIdSchema.optional(),
+      spans: z.array(PhysicalByteIntervalSchema).readonly()
     }).strict()).readonly().optional(),
     guard_conditions: z.array(GuardConstraintSchema).readonly().optional(),
     conditional_on_extraction: z.boolean().optional(),
@@ -319,6 +323,7 @@ export const TaskDeliveryReceiptSchema = z
     observed_count_bounds: ObservedCountBoundsSchema,
     task_answer_bounds: TaskAnswerBoundsSchema,
     scope_status: z.enum(["open", "exhausted_under_contract"]),
+    scope_inventory_pins: z.array(ScopeInventoryPinSchema).max(1024).readonly().optional(),
     certificate_assumptions: z.array(NonEmptyStringSchema).readonly(),
     stage_timings_ms: DeliveryStageTimingsMsSchema,
     resource_vector: DeliveryResourceVectorSchema

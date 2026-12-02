@@ -321,4 +321,27 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     expect(receipt.context).toContain('unresolved.dropped_or_stale_observation_ids=["obs-uncovered"]');
     expect(receipt.context).toContain('unresolved.recoverable_observation_ids=["obs-1","obs-2"]');
   });
+
+  it("preserves as_of_date cutoff on exact_count and enumerate objectives when qualifying_time_intervals is empty", () => {
+    const plan = parseNavigationPlan(
+      JSON.stringify({
+        objective_kind: "exact_count",
+        as_of_date: "2023-06-01",
+        qualifying_time_intervals: [],
+        question_time_intervals: [],
+        evidence_conditions: [],
+        bridge_queries: [],
+        directory_labels: [],
+        subject_requirement: "attributed_match",
+        include_hypothetical: false,
+        premise_mode: "none",
+        premise_descriptions: []
+      }),
+      "How many books had I read as of June 1, 2023?",
+      new Set(),
+      "2023-07-20T00:00:00.000Z"
+    );
+    expect(plan.objective).toEqual({ kind: "exact_count", as_of_iso: "2023-06-01T23:59:59.999Z" });
+    expect(plan.temporalRequirement).toEqual({ kind: "any" });
+  });
 });

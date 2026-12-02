@@ -430,8 +430,6 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
         if (round2Run.recovery !== undefined) recovery = round2Run.recovery;
         else if (round2TaskFailures.length > 0) round2PartialRecoveryCode = round2TaskFailures[0];
       }
-    } else if (round2Recalls.length === 0 && round2PtrResponses.length === 0 && round2TaskFailures.length > 0) {
-      recovery = { proposalRecovery: "retained_first_round", proposalRecoveryCode: round2TaskFailures[0]!, retained_first_round: true };
     }
     if (finalRecall === round1Run.response && round2TaskFailures.length > 0 && recovery?.proposalRecovery !== "retained_first_round") {
       round2PartialRecoveryCode = round2TaskFailures[0];

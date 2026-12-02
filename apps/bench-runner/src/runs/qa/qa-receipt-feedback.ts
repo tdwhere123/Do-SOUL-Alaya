@@ -1,5 +1,5 @@
 import {
-  GapLegalActionSchema, PhysicalByteIntervalSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  GapLegalActionSchema, PhysicalByteIntervalSchema, ScopeInventoryPinSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
@@ -75,9 +75,22 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   const pins = collectPinnedSpans(receipt?.operand_pins, "observation_id", recoverable);
   const edgePins = collectPinnedSpans(receipt?.edge_pins, "edge_id", recoverableEdges);
   const guardPins = parseGuardWitnessSpans(receipt?.guard_conditions);
-  const proofPins = pins === undefined && edgePins === undefined && guardPins.length === 0
+  const inventoryPins: PhysicalByteInterval[] =
+    receipt?.scope_status === "exhausted_under_contract" && Array.isArray(receipt?.scope_inventory_pins)
+      ? receipt.scope_inventory_pins.flatMap((rawPin) => {
+          const parsed = ScopeInventoryPinSchema.safeParse(rawPin);
+          return parsed.success && parsed.data.byte_length > 0
+            ? [{
+                workspace_id: parsed.data.workspace_id, root_id: parsed.data.root_id,
+                source_version: parsed.data.source_version, content_digest: parsed.data.content_digest,
+                start_byte: 0, end_byte: parsed.data.byte_length
+              }]
+            : [];
+        })
+      : [];
+  const proofPins = pins === undefined && edgePins === undefined && guardPins.length === 0 && inventoryPins.length === 0
     ? undefined
-    : [...(pins ?? []), ...(edgePins ?? []), ...guardPins];
+    : [...(pins ?? []), ...(edgePins ?? []), ...guardPins, ...inventoryPins];
   return {
     ...(typeof deliveryId === "string" ? { deliveryId } : {}),
     ...(typeof receipt?.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),

@@ -1,5 +1,8 @@
 import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
-import { normalizeObservationInstantToUtc, PhysicalByteIntervalSchema, type PhysicalByteInterval } from "@do-soul/alaya-protocol";
+import {
+  normalizeObservationInstantToUtc, PhysicalByteIntervalSchema, ScopeInventoryPinSchema,
+  type PhysicalByteInterval, type ScopeInventoryPin
+} from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate, QaVerbatimSourceSegment } from "./qa-harness.js";
 
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
@@ -22,10 +25,11 @@ interface EdgePinEntry { readonly spans: readonly PhysicalByteInterval[]; readon
 export interface QaCalculationProofBundle {
   readonly workspaceId?: string; readonly scopeStatus?: string; readonly selectedRoots: readonly string[];
   readonly recoverableObservationIds: readonly string[]; readonly recoverableEdgeIds: readonly string[];
-  readonly hasOperandPins: boolean; readonly hasEdgePins: boolean;
+  readonly hasOperandPins: boolean; readonly hasEdgePins: boolean; readonly hasScopeInventoryPins: boolean;
   readonly operandPins: ReadonlyMap<string, readonly PhysicalByteInterval[]>;
   readonly edgePins: ReadonlyMap<string, readonly EdgePinEntry[]>;
   readonly guardSourceSpans: readonly PhysicalByteInterval[];
+  readonly scopeInventoryPins: readonly ScopeInventoryPin[];
 }
 
 const CALC_PROOF_BUNDLES = new WeakMap<QaPublicCalculationDisclosure, QaCalculationProofBundle>();
@@ -113,18 +117,29 @@ export function buildCandidateSourceSegments(
   return out.length > 0 ? out : undefined;
 }
 
-export function mergeContainedSourceSegments(
-  dropped: QaDeliveredCandidate, kept: QaDeliveredCandidate, droppedPinKey: string | undefined, keptPinKey: string | undefined
-): readonly QaVerbatimSourceSegment[] | undefined {
-  if (droppedPinKey === undefined || droppedPinKey !== keptPinKey || !dropped.sourceSegments?.length) return kept.sourceSegments;
-  const base = [...(kept.sourceSegments ?? [])];
-  for (const seg of dropped.sourceSegments) {
-    if (base.some((b) => b.start_byte <= seg.start_byte && seg.end_byte <= b.end_byte)) continue;
-    const text = dropped.content.slice(seg.char_start, seg.char_end);
-    const pos = text.length > 0 ? kept.content.indexOf(text) : -1;
-    if (pos >= 0 && Buffer.byteLength(text, "utf8") === seg.end_byte - seg.start_byte) base.push({ ...seg, char_start: pos, char_end: pos + text.length });
-  }
-  return base.length > 0 ? base : undefined;
+export function areSourceSegmentsPhysicallySubsumed(
+  shorter: QaDeliveredCandidate,
+  longer: QaDeliveredCandidate,
+  shorterPinKey: string | undefined,
+  longerPinKey: string | undefined,
+  workspaceId = ""
+): boolean {
+  if (!shorter.sourceSegments?.length) return true;
+  if (shorterPinKey === undefined || shorterPinKey !== longerPinKey || !longer.sourceSegments?.length) return false;
+  const mergedLonger = mergeVersionedPhysicalIntervals(
+    longer.sourceSegments.map((seg) => ({
+      ...(seg.workspace_id === undefined ? {} : { workspace_id: seg.workspace_id }),
+      root_id: seg.root_id,
+      source_version: seg.source_version,
+      content_digest: seg.content_digest,
+      start_byte: seg.start_byte,
+      end_byte: seg.end_byte
+    })),
+    workspaceId
+  );
+  return shorter.sourceSegments.every((seg) =>
+    isSpanPhysicallyCovered({ ...seg, abs_start: seg.start_byte, abs_end: seg.end_byte }, mergedLonger, workspaceId)
+  );
 }
 
 function byteSpanToCharRange(content: string, seg: QaVerbatimSourceSegment, reqStart: number, reqEnd: number): { readonly start: number; readonly end: number } | undefined {
@@ -242,6 +257,13 @@ function buildProofBundleFromReceipt(receipt: Record<string, unknown>): QaCalcul
     const p = PhysicalByteIntervalSchema.safeParse(s); return p.success ? [p.data] : [];
   });
   const hasOperandPins = Array.isArray(receipt.operand_pins), hasEdgePins = Array.isArray(receipt.edge_pins);
+  const hasScopeInventoryPins = Array.isArray(receipt.scope_inventory_pins);
+  const scopeInventoryPins: ScopeInventoryPin[] = hasScopeInventoryPins
+    ? (receipt.scope_inventory_pins as unknown[]).flatMap((rawPin) => {
+        const parsed = ScopeInventoryPinSchema.safeParse(rawPin);
+        return parsed.success ? [parsed.data] : [];
+      })
+    : [];
   for (const rawEntry of hasOperandPins ? (receipt.operand_pins as unknown[]) : []) {
     const e = asRecord(rawEntry);
     if (typeof e?.observation_id === "string") operandPins.set(e.observation_id, parseSpans(e.spans));
@@ -257,8 +279,8 @@ function buildProofBundleFromReceipt(receipt: Record<string, unknown>): QaCalcul
     ...(typeof receipt.workspace_id === "string" ? { workspaceId: receipt.workspace_id } : {}),
     ...(typeof receipt.scope_status === "string" ? { scopeStatus: receipt.scope_status } : {}),
     selectedRoots: optStrList(receipt.selected_roots) ?? [], recoverableObservationIds: optStrList(receipt.recoverable_observation_ids) ?? [],
-    recoverableEdgeIds: optStrList(receipt.recoverable_edge_ids) ?? [], hasOperandPins, hasEdgePins, operandPins, edgePins,
-    guardSourceSpans: parseGuardWitnessSpans(receipt.guard_conditions)
+    recoverableEdgeIds: optStrList(receipt.recoverable_edge_ids) ?? [], hasOperandPins, hasEdgePins, hasScopeInventoryPins,
+    operandPins, edgePins, guardSourceSpans: parseGuardWitnessSpans(receipt.guard_conditions), scopeInventoryPins
   };
 }
 
@@ -305,7 +327,7 @@ export function readPublicCalculationDisclosure(value: unknown): QaPublicCalcula
     ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }), ...(unresolved === undefined ? {} : { unresolved })
   };
   if (Object.keys(calculation).length === 0) return undefined;
-  if (Array.isArray(record.operand_pins) || Array.isArray(record.edge_pins) || Array.isArray(record.guard_conditions) || typeof record.schema_version === "number") {
+  if (Array.isArray(record.operand_pins) || Array.isArray(record.edge_pins) || Array.isArray(record.guard_conditions) || Array.isArray(record.scope_inventory_pins) || typeof record.schema_version === "number") {
     CALC_PROOF_BUNDLES.set(calculation, buildProofBundleFromReceipt(record));
   }
   return calculation;
@@ -414,7 +436,17 @@ export function verifyAndFilterCalculationForVisibleBytes(
   const pinnedClipped = nonEmpty.some((cand, idx) =>
     (cand.sourceSegments?.length ?? 0) > 0 && (exposures[idx]?.includedContentChars ?? 0) < cand.content.length &&
     (bundle.selectedRoots.length === 0 || cand.sourceSegments!.some((s) => bundle.selectedRoots.includes(s.root_id))));
-  const closedIntact = allGlobalOk && !pinnedClipped && bundle.selectedRoots.every(isRootIntact);
+  const inventoryIntact = calculation.scope_status !== "exhausted_under_contract" || (
+    bundle.hasScopeInventoryPins &&
+    bundle.scopeInventoryPins.length > 0 &&
+    bundle.scopeInventoryPins.every((pin) =>
+      pin.byte_length === 0 || spanOk({
+        workspace_id: pin.workspace_id, root_id: pin.root_id, source_version: pin.source_version,
+        content_digest: pin.content_digest, start_byte: 0, end_byte: pin.byte_length
+      })
+    )
+  );
+  const closedIntact = allGlobalOk && !pinnedClipped && inventoryIntact && bundle.selectedRoots.every(isRootIntact);
 
   let next: QaPublicCalculationDisclosure = calculation;
   if (!allGlobalOk) {

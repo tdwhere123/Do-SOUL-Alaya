@@ -446,7 +446,7 @@ describe("identity admission, binding limits, hypothesis synthesis, per-occurren
       }
     });
     expect(receipt.edge_pins).toEqual([{
-      edge_id: "diff-a-b",
+      edge_id: "diff-a-b", left_observation_id: "obs-a", right_observation_id: "obs-b",
       spans: [
         { workspace_id: "ws-pin", root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest, start_byte: spanA.abs_start, end_byte: spanA.abs_end },
         { workspace_id: "ws-pin", root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest, start_byte: spanB.abs_start, end_byte: spanB.abs_end }

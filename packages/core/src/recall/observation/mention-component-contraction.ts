@@ -430,7 +430,7 @@ export function evaluateSingleObservationDimensions(
     contract.temporal_requirement.kind === "any" ? "true"
       : tempStatus === "within_window" ? "true"
         : tempStatus === "outside_window" ? "false" : "unknown";
-  if (contract.objective.kind === "latest" && contract.objective.as_of_iso !== undefined) {
+  if (contract.objective.as_of_iso !== undefined) {
     const cutoff = contract.objective.as_of_iso;
     if (startsAfterLatestAsOf(obs, cutoff)) temporal = "false";
     else if (obs.temporal_reading.kind === "interval" && (compareObservationInstants(obs.temporal_reading.end_iso, cutoff) ?? 0) > 0 && temporal === "true") {
@@ -458,7 +458,7 @@ export function partitionEvidenceByLatestAsOf(
   inHorizonEqEdges: readonly GroundedEqualityEdge[];
   inHorizonDiffEdges: readonly GroundedDifferenceEdge[];
 }> {
-  const asOfIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const asOfIso = contract.objective.as_of_iso;
   if (asOfIso === undefined) {
     return {
       inHorizonObservations: observations,
@@ -515,7 +515,7 @@ function aggregateComponentDimension(values: readonly ThreeValuedTruth[]): Three
 
 /** Finds the maximal observation timestamp <= as_of_iso (when set). */
 export function findMaxTimestamp(observations: readonly GroundedObservation[], contract: TaskContract): string | undefined {
-  const asOf = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const asOf = contract.objective.as_of_iso;
   let maxTs: string | undefined;
   for (const obs of observations) {
     const ts = observationTimestamp(obs);

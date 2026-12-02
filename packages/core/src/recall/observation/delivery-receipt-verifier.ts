@@ -146,7 +146,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
   const totalMs = Math.max(total_ms, compile_ms + acquire_ms + observe_ms + select_ms + encode_ms + verifyMs);
   const receipt = buildFinalDeliveryReceipt({
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
-    unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
+    unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
   });
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries };
 }
@@ -156,9 +156,10 @@ function buildFinalDeliveryReceipt(args: Readonly<{
   recoverableObs: readonly GroundedObservation[]; recoverableEq: readonly GroundedEqualityEdge[];
   recoverableDiff: readonly GroundedDifferenceEdge[]; recoverableGuards: readonly GuardConstraint[]; droppedObsIds: readonly string[];
   unopenedLabels: readonly string[]; reduction: TaskEvidenceReduction;
+  effectiveCert: RecallTaskEvidenceContext["scope_certificate"];
   plan: ReturnType<typeof planTaskObservations>; wireBytes: number; intervalUnionBytes: number; verifyMs: number; totalMs: number;
 }>): TaskDeliveryReceipt {
-  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds, unopenedLabels, reduction, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
+  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds, unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
   const receiptBody = {
     schema_version: 1 as const,
     workspace_id: input.workspace_id,
@@ -196,6 +197,8 @@ function buildFinalDeliveryReceipt(args: Readonly<{
       .sort((a, b) => a.edge_id.localeCompare(b.edge_id))
       .map((edge) => ({
         edge_id: edge.edge_id,
+        left_observation_id: edge.left_observation_id,
+        right_observation_id: edge.right_observation_id,
         spans: edge.supporting_spans.map((span) => ({
           workspace_id: span.workspace_id ?? input.workspace_id,
           root_id: span.root_id,
@@ -213,6 +216,9 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     observed_count_bounds: reduction.observed_count_bounds,
     task_answer_bounds: reduction.task_answer_bounds,
     scope_status: reduction.scope_status,
+    ...(reduction.scope_status === "exhausted_under_contract" && effectiveCert?.status === "exhausted_under_contract"
+      ? { scope_inventory_pins: effectiveCert.inventory_pins }
+      : {}),
     certificate_assumptions: reduction.certificate_assumptions,
     stage_timings_ms: { ...input.stage_timings_ms, verify_ms: verifyMs, total_ms: totalMs },
     resource_vector: {

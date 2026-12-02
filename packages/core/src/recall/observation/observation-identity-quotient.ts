@@ -207,7 +207,7 @@ export function projectIdentityQuotient(
   };
 }
 
-function buildEqualityUnionFind(observationIds: readonly string[], edges: readonly GroundedEqualityEdge[]) {
+function buildPairUnionFind(observationIds: readonly string[], pairs: readonly (readonly [string, string])[]) {
   const parent = new Map<string, string>(observationIds.map((id) => [id, id]));
   const find = (id: string): string => {
     if (!parent.has(id)) parent.set(id, id);
@@ -225,8 +225,63 @@ function buildEqualityUnionFind(observationIds: readonly string[], edges: readon
     const a = find(leftId), b = find(rightId);
     if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
   };
-  for (const edge of edges) union(edge.left_observation_id, edge.right_observation_id);
+  for (const [leftId, rightId] of pairs) union(leftId, rightId);
   return { find, union };
+}
+
+function buildEqualityUnionFind(observationIds: readonly string[], edges: readonly GroundedEqualityEdge[]) {
+  return buildPairUnionFind(observationIds, edges.map((e) => [e.left_observation_id, e.right_observation_id] as const));
+}
+
+function addSymmetricPair(graph: Map<string, Set<string>>, a: string, b: string): void {
+  if (a === b) return;
+  const setA = graph.get(a) ?? new Set<string>();
+  setA.add(b);
+  graph.set(a, setA);
+  const setB = graph.get(b) ?? new Set<string>();
+  setB.add(a);
+  graph.set(b, setB);
+}
+
+/** Checks whether two must-equivalence roots can coalesce along may-equality edges without violating any must-difference. */
+export function buildMayCoalesceChecker(params: Readonly<{
+  observationIds: readonly string[];
+  mustPairs: readonly (readonly [string, string])[];
+  mayEqEdges: readonly GroundedEqualityEdge[];
+  diffEdges: readonly GroundedDifferenceEdge[];
+}>): Readonly<{ mustRootOf: (id: string) => string; mayCoalesceRoots: (rA: string, rB: string) => boolean }> {
+  const mustUf = buildPairUnionFind(params.observationIds, params.mustPairs);
+  const mustDistinct = new Map<string, Set<string>>();
+  for (const d of params.diffEdges) {
+    addSymmetricPair(mustDistinct, mustUf.find(d.left_observation_id), mustUf.find(d.right_observation_id));
+  }
+  const isMustDistinct = (a: string, b: string): boolean => mustDistinct.get(a)?.has(b) === true;
+  const mayAdj = new Map<string, Set<string>>();
+  for (const e of params.mayEqEdges) {
+    const ra = mustUf.find(e.left_observation_id);
+    const rb = mustUf.find(e.right_observation_id);
+    if (ra !== rb && !isMustDistinct(ra, rb)) addSymmetricPair(mayAdj, ra, rb);
+  }
+  const mayCoalesceRoots = (rStart: string, rTarget: string): boolean => {
+    if (rStart === rTarget) return true;
+    if (isMustDistinct(rStart, rTarget)) return false;
+    const visited = new Set<string>([rStart]);
+    const queue: string[] = [rStart];
+    for (let head = 0; head < queue.length; head += 1) {
+      const cur = queue[head]!;
+      const neighbors = mayAdj.get(cur);
+      if (neighbors === undefined) continue;
+      for (const next of neighbors) {
+        if (visited.has(next)) continue;
+        if (isMustDistinct(next, rStart) || isMustDistinct(next, rTarget)) continue;
+        if (next === rTarget) return true;
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+    return false;
+  };
+  return { mustRootOf: mustUf.find, mayCoalesceRoots };
 }
 
 /** Sound upper bound on distinct count accounting for both explicit difference_edges and contract.identity_sort. */

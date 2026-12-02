@@ -228,7 +228,7 @@ function computeMaxCoveredOrderKey(
   merged: MergedVersionedIntervalMap,
   defaultWs: string
 ): string | null {
-  const asOf = taskContext.contract.objective.kind === "latest" ? taskContext.contract.objective.as_of_iso : undefined;
+  const asOf = taskContext.contract.objective.as_of_iso;
   const asOfKey = asOf === undefined ? undefined : observationInstantOrderKey(asOf);
   let maxKey: string | null = null;
   for (const obs of taskContext.observations) {
@@ -352,7 +352,7 @@ export function evaluateSubtreeBound(params: Readonly<{
 }
 
 function maxCoverableOrderKey(observations: PackTaskContext["observations"], taskContext: PackTaskContext): string {
-  const asOf = taskContext.contract.objective.kind === "latest" ? taskContext.contract.objective.as_of_iso : undefined;
+  const asOf = taskContext.contract.objective.as_of_iso;
   const asOfKey = asOf === undefined ? undefined : observationInstantOrderKey(asOf);
   let maxKey = "";
   for (const obs of observations) {

@@ -89,30 +89,15 @@ function resolveEffectiveEdgeIdentitySort(
   if (left.referent_resolution === "collective_or_deictic" || right.referent_resolution === "collective_or_deictic") {
     return undefined;
   }
+  const leftEvent = readJoinDomainValue(left.bindings, "event_instance");
+  const rightEvent = readJoinDomainValue(right.bindings, "event_instance");
   const leftEntity = readJoinDomainValue(left.bindings, "entity");
   const rightEntity = readJoinDomainValue(right.bindings, "entity");
+  if (leftEvent !== undefined || rightEvent !== undefined) {
+    return leftEvent !== undefined && rightEvent !== undefined ? { kind: "event_instance" } : undefined;
+  }
   if (leftEntity !== undefined && rightEntity !== undefined) return { kind: "entity" };
-  if (leftEntity === undefined && rightEntity === undefined) {
-    const leftEvent = readJoinDomainValue(left.bindings, "event_instance");
-    const rightEvent = readJoinDomainValue(right.bindings, "event_instance");
-    if (leftEvent !== undefined && rightEvent !== undefined) return { kind: "event_instance" };
-  }
   return undefined;
-}
-
-function sameMentionSpanWithoutBindingConflict(left: GroundedObservation, right: GroundedObservation): boolean {
-  if (versionedPinKey(left) !== versionedPinKey(right)) return false;
-  if (left.mention_span.abs_start !== right.mention_span.abs_start || left.mention_span.abs_end !== right.mention_span.abs_end) {
-    return false;
-  }
-  const leftBindings = left.bindings ?? {};
-  const rightBindings = right.bindings ?? {};
-  for (const key of Object.keys(leftBindings)) {
-    const lVal = readJoinDomainValue(leftBindings, key);
-    const rVal = readJoinDomainValue(rightBindings, key);
-    if (lVal !== undefined && rVal !== undefined && lVal !== rVal) return false;
-  }
-  return true;
 }
 
 function verifyCallerEqualityEdgeCredibility(
@@ -128,9 +113,13 @@ function verifyCallerEqualityEdgeCredibility(
     if (effectiveSort !== undefined) {
       const leftKey = sortedIdentityKey(effectiveSort, left);
       const rightKey = sortedIdentityKey(effectiveSort, right);
-      if (leftKey !== undefined && leftKey === rightKey) return edge;
+      if (leftKey !== undefined && leftKey === rightKey) {
+        if (contract.identity_sort !== undefined) return edge;
+        const leftEntity = readJoinDomainValue(left.bindings, "entity");
+        const rightEntity = readJoinDomainValue(right.bindings, "entity");
+        if (leftEntity === rightEntity) return edge;
+      }
     }
-    if (sameMentionSpanWithoutBindingConflict(left, right)) return edge;
   }
   return { ...edge, epistemic_status: "conditional_hypothesis" };
 }

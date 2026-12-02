@@ -102,7 +102,9 @@ function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntr
 function stateGroups(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, useObjectiveCutoff = false): StateGroup[] {
   const byId = new Map<string, { key: string; normDim: string; holder: string | undefined; explicit: boolean; entries: StateEntry[] }>();
   const byKey = new Map<string, NonNullable<ReturnType<typeof byId.get>>>();
-  const cutoff = useObjectiveCutoff && contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const cutoff = useObjectiveCutoff ? contract.objective.as_of_iso : undefined;
+  const parsed: Array<{ entry: StateEntry; key: string; normDim: string; holder: string | undefined; explicit: string | undefined }> = [];
+  const dimsWithGroundedHolder = new Set<string>();
   for (const original of entries) {
     const entry = stateAtCutoff(original, cutoff);
     if (entry === undefined) continue;
@@ -113,12 +115,20 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
     const normDim = normalizeBindingValue(key);
     const holder = resolveStateHolderKey(obs, contract);
-    const groupKey = canonicalJson([holder ?? null, normDim]);
+    if (holder !== undefined) dimsWithGroundedHolder.add(normDim);
+    parsed.push({ entry, key, normDim, holder, explicit });
+  }
+  for (const { entry, key, normDim, holder, explicit } of parsed) {
+    const groupKey = holder !== undefined
+      ? canonicalJson(["holder", holder, normDim])
+      : dimsWithGroundedHolder.has(normDim)
+        ? canonicalJson(["unbound", entry.obs.observation_id, normDim])
+        : canonicalJson(["scalar", normDim]);
     const group = byKey.get(groupKey) ?? { key, normDim, holder, explicit: false, entries: [] };
     group.explicit ||= explicit !== undefined;
     group.entries.push(entry);
     byKey.set(groupKey, group);
-    byId.set(obs.observation_id, group);
+    byId.set(entry.obs.observation_id, group);
   }
   const connect = (leftId: string, rightId: string, viaEqualityEdge: boolean): void => {
     const left = byId.get(leftId), right = byId.get(rightId);
@@ -138,7 +148,7 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
   for (const { obs } of entries) {
     const prior = obs.supersedes_observation_id === undefined ? undefined : operands.get(obs.supersedes_observation_id);
     if (prior !== undefined && sameStateRevisionDomain(obs, prior, contract, equalities)) {
-      connect(obs.observation_id, prior.observation_id, false);
+      connect(obs.observation_id, prior.observation_id, areConnectedByEqualityEdges(obs.observation_id, prior.observation_id, equalities));
     }
   }
   return [...new Set(byId.values())].map((group) => {
@@ -229,7 +239,7 @@ function stateValue(obs: GroundedObservation): string {
 
 function selectPrimaryGroup(groups: readonly StateGroup[], contract: TaskContract): StateGroup | undefined {
   const goals = contract.premise_goals ?? [], primary = goals[0];
-  const evidenceRank = (group: StateGroup): readonly [number, number, number] => {
+  const evidenceRank = (group: StateGroup): readonly [number, number, number, number] => {
     const primaryRows = primary === undefined ? [] : group.entries.filter(({ obs }) =>
       evaluatePremiseGoalRow(obs, primary, goals).status !== "unwitnessed");
     const confirmed = group.entries.filter((entry) => entry.qualification === "true");
@@ -237,12 +247,14 @@ function selectPrimaryGroup(groups: readonly StateGroup[], contract: TaskContrac
       (entry) => entry.qualification === "true" && matchesPremiseGoal(entry.obs, primary, goals)
     );
     return [
-      witnessesPrimary ? 2 : primaryRows.length > 0 ? 1 : 0, confirmed.length,
+      witnessesPrimary ? 2 : primaryRows.length > 0 ? 1 : 0,
+      Number(group.holder !== undefined),
+      confirmed.length,
       Number(group.entries.some(({ obs }) => obs.measure?.kind === "intensive"))
     ];
   };
   const compareRank = (left: ReturnType<typeof evidenceRank>, right: ReturnType<typeof evidenceRank>): number =>
-    left[0] - right[0] || left[1] - right[1] || left[2] - right[2];
+    left[0] - right[0] || left[1] - right[1] || left[2] - right[2] || left[3] - right[3];
   const ranked = groups.map((group) => ({ group, rank: evidenceRank(group), newest: group.entries.reduce(
     (newest, entry) => compareStateOrder(entry, newest) > 0 ? entry : newest, group.entries[0]!
   ) })).sort((left, right) =>
@@ -309,12 +321,9 @@ export function resolveIntensiveStates(
     }
   }
   const groups = stateGroups(entries, equalities, contract, true);
-  const holdersByDim = new Map<string, Set<string>>();
+  const groupsByDim = new Map<string, number>();
   for (const group of groups) {
-    if (group.holder === undefined) continue;
-    const set = holdersByDim.get(group.normDim) ?? new Set<string>();
-    set.add(group.holder);
-    holdersByDim.set(group.normDim, set);
+    groupsByDim.set(group.normDim, (groupsByDim.get(group.normDim) ?? 0) + 1);
   }
   const primaryGroup = selectPrimaryGroup(groups, contract);
   const revisions: StateRevisionSummary[] = [], resolutions: IntensiveStateResolution[] = [];
@@ -325,8 +334,11 @@ export function resolveIntensiveStates(
     const source = byId.get(winner.obs.observation_id)!.summary;
     const summary = { ...summarize(source, winner.obs), qualification: winner.qualification, superseded: false };
     if (group === primaryGroup && !order.cyclic && ties.length === 0 && !blocked) primary = summary;
-    const stateKey = group.holder !== undefined && (holdersByDim.get(group.normDim)?.size ?? 0) > 1
-      ? `${group.holder}:${group.key}` : group.key;
+    const stateKey = (groupsByDim.get(group.normDim) ?? 0) <= 1
+      ? group.key
+      : group.holder !== undefined
+        ? `${group.holder}:${group.key}`
+        : `unbound:${group.entries[0]!.obs.observation_id}:${group.key}`;
     resolutions.push({
       state_key: stateKey, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,

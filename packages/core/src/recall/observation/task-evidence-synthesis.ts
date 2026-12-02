@@ -10,7 +10,7 @@ import {
   partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import {
-  buildComponentAliasCanonicalizer, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
+  buildComponentAliasCanonicalizer, buildMayCoalesceChecker, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
 } from "./observation-identity-quotient.js";
 import { mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
@@ -113,24 +113,44 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const earliest = activeTimeline[0] ?? null;
   const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
     (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs), quoteFor(obs)) }));
-  const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const latestCutoffIso = contract.objective.as_of_iso;
   const latestFallback = latestCutoffIso !== undefined
     ? activeTimeline.filter((c) => c.effective_iso !== null &&
         (compareObservationInstants(c.effective_iso, latestCutoffIso) ?? 1) <= 0).at(-1) ?? null
     : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
   const latest = state.resolutions.length > 0 ? state.primary : latestFallback;
-  const extensiveSums = groupExtensiveSums(components, diffEdges,
-    scopeStatus === "exhausted_under_contract" && candidates.length === 0, mayEqEdges);
+  const extensiveSums = groupExtensiveSums(
+    components,
+    diffEdges,
+    scopeStatus === "exhausted_under_contract" && candidates.length === 0,
+    mayEqEdges,
+    observations.map((o) => o.observation_id),
+    eqEdges
+  );
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
   const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize);
-  const rawIdentity = contract.identity_sort === undefined ? undefined : projectIdentityQuotient(
-    contract.identity_sort,
-    observations.map((observation) => ({ observation, qualification: evaluateSingleObservationQualification(observation, contract, ctx) })),
-    eqEdges
+  const identityEntries = contract.identity_sort === undefined
+    ? []
+    : observations.map((observation) => ({
+        observation,
+        qualification: evaluateSingleObservationQualification(observation, contract, ctx)
+      }));
+  const viableEntries = identityEntries.filter(({ qualification }) => qualification !== "false");
+  const rawIdentity = contract.identity_sort === undefined
+    ? undefined
+    : projectIdentityQuotient(contract.identity_sort, identityEntries, eqEdges);
+  const identityQuotient = refineIdentityQuotientWithMayEq(
+    rawIdentity,
+    viableEntries,
+    observations,
+    eqEdges,
+    mayEqEdges,
+    diffEdges,
+    input.observedCountBounds,
+    contract.identity_sort
   );
-  const identityQuotient = refineIdentityQuotientWithMayEq(rawIdentity, observations, eqEdges, mayEqEdges, input.observedCountBounds, contract.identity_sort);
   const confirmedCanonicalKeys = confirmedCanonicalKeysForSynthesis(contract, components, confirmed);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
@@ -175,7 +195,7 @@ function summarizeComponents(
 ) {
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
   const byId = new Map(observations.map((obs) => [obs.observation_id, obs]));
-  const latestCutoffIso = contract.objective.kind === "latest" ? contract.objective.as_of_iso : undefined;
+  const latestCutoffIso = contract.objective.as_of_iso;
   const completedByLatestCutoff = (obs: GroundedObservation): boolean => {
     if (latestCutoffIso === undefined) return true;
     const endIso = obs.temporal_reading.kind === "interval"
@@ -274,41 +294,53 @@ function confirmedCanonicalKeysForSynthesis(
 
 function refineIdentityQuotientWithMayEq(
   rawIdentity: AuthoritativeEvidenceSynthesis["identity_quotient"] | undefined,
+  viableEntries: readonly Readonly<{ observation: GroundedObservation; qualification: "true" | "false" | "unknown" }>[],
   observations: readonly GroundedObservation[],
   eqEdges: readonly GroundedEqualityEdge[],
   mayEqEdges: readonly GroundedEqualityEdge[],
+  diffEdges: readonly GroundedDifferenceEdge[],
   observedCountBounds: Readonly<{ min: number; max: number }> | undefined,
   identitySort: TaskContract["identity_sort"]
 ): AuthoritativeEvidenceSynthesis["identity_quotient"] | undefined {
-  if (rawIdentity === undefined || observedCountBounds === undefined || identitySort?.kind === "holder_item_class") {
-    return rawIdentity;
-  }
+  if (rawIdentity === undefined || observedCountBounds === undefined) return rawIdentity;
   const nextRange = [observedCountBounds.min, observedCountBounds.max] as const;
   if (mayEqEdges.length === 0) return { ...rawIdentity, observed_count_range: nextRange };
-  const parent = new Map<string, string>(observations.map((obs) => [obs.observation_id, obs.observation_id]));
-  const find = (id: string): string => {
-    if (!parent.has(id)) parent.set(id, id);
-    let cur = id;
-    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
-    let node = id;
-    while (node !== cur) {
-      const next = parent.get(node)!;
-      parent.set(node, cur);
-      node = next;
+  const mustPairs: Array<readonly [string, string]> = eqEdges.map((e) => [e.left_observation_id, e.right_observation_id]);
+  const viableKeyed: Array<{ id: string; rawKey: string }> = [];
+  if (identitySort !== undefined) {
+    const byKey = new Map<string, string[]>();
+    for (const { observation } of viableEntries) {
+      const rawKey = sortedIdentityKey(identitySort, observation);
+      if (rawKey === undefined) continue;
+      viableKeyed.push({ id: observation.observation_id, rawKey });
+      const list = byKey.get(rawKey) ?? [];
+      list.push(observation.observation_id);
+      if (list.length === 1) byKey.set(rawKey, list);
+      else mustPairs.push([list[0]!, observation.observation_id]);
     }
-    return cur;
-  };
-  for (const edge of [...eqEdges, ...mayEqEdges]) {
-    const a = find(edge.left_observation_id), b = find(edge.right_observation_id);
-    if (a !== b) parent.set(a < b ? b : a, a < b ? a : b);
   }
-  const keyCountByRoot = new Map<string, number>();
-  const rowRoots = rawIdentity.witnessed.map((row) => {
-    const root = find(row.observation_ids[0]!);
-    keyCountByRoot.set(root, (keyCountByRoot.get(root) ?? 0) + 1);
-    return { row, root };
+  const checker = buildMayCoalesceChecker({
+    observationIds: observations.map((o) => o.observation_id),
+    mustPairs,
+    mayEqEdges,
+    diffEdges
   });
-  const filtered = rowRoots.filter(({ root }) => (keyCountByRoot.get(root) ?? 0) <= 1).map(({ row }) => row);
+  const rowRoots = rawIdentity.witnessed.map((row) => [
+    ...new Set(row.observation_ids.map((id) => checker.mustRootOf(id)))
+  ]);
+  const otherViableKeys = identitySort?.kind === "holder_item_class"
+    ? []
+    : viableKeyed.map(({ id, rawKey }) => ({ root: checker.mustRootOf(id), rawKey }));
+  const filtered = rawIdentity.witnessed.filter((row, i) => {
+    const rootsI = rowRoots[i]!;
+    const collidesWithRow = rowRoots.some((rootsJ, j) =>
+      j !== i && rootsI.some((rA) => rootsJ.some((rB) => checker.mayCoalesceRoots(rA, rB)))
+    );
+    if (collidesWithRow) return false;
+    return !otherViableKeys.some(({ root: rOther, rawKey: otherKey }) =>
+      otherKey !== row.key && rootsI.some((rA) => rA !== rOther && checker.mayCoalesceRoots(rA, rOther))
+    );
+  });
   return { ...rawIdentity, witnessed: filtered, observed_count_range: nextRange };
 }
 

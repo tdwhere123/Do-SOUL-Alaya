@@ -118,12 +118,13 @@ export type RealizationState = z.infer<typeof RealizationStateSchema>;
 export const ObservationRealizationStateSchema = z.enum(["realized_current", "realized_historical", "planned_or_hypothetical", "unknown"]);
 export type ObservationRealizationState = z.infer<typeof ObservationRealizationStateSchema>;
 
+const objectiveAsOfField = { as_of_iso: ObservationInstantStringSchema.optional() };
 export const TaskObjectiveSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("exact_count") }).strict(),
-  z.object({ kind: z.literal("at_least_k"), threshold_k: PositiveIntSchema }).strict(),
-  z.object({ kind: z.literal("enumerate") }).strict(),
-  z.object({ kind: z.literal("latest"), as_of_iso: ObservationInstantStringSchema.optional() }).strict(),
-  z.object({ kind: z.literal("open_qa") }).strict()
+  z.object({ kind: z.literal("exact_count"), ...objectiveAsOfField }).strict(),
+  z.object({ kind: z.literal("at_least_k"), threshold_k: PositiveIntSchema, ...objectiveAsOfField }).strict(),
+  z.object({ kind: z.literal("enumerate"), ...objectiveAsOfField }).strict(),
+  z.object({ kind: z.literal("latest"), ...objectiveAsOfField }).strict(),
+  z.object({ kind: z.literal("open_qa"), ...objectiveAsOfField }).strict()
 ]);
 export type TaskObjective = z.infer<typeof TaskObjectiveSchema>;
 

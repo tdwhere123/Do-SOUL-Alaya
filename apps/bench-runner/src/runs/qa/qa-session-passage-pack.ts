@@ -4,8 +4,8 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { resolveDialogueSpeaker } from "./qa-answer-context.js";
 import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
 import {
-  buildCandidateSourceSegments, clampHighSurrogateBoundary, compactTextWithSegments, extractProtectedProofCharRanges,
-  formatIsoWithUtcWeekday, mergeContainedSourceSegments, projectSegmentsThroughContentEdit, type QaContentKeptRange
+  areSourceSegmentsPhysicallySubsumed, buildCandidateSourceSegments, clampHighSurrogateBoundary, compactTextWithSegments,
+  extractProtectedProofCharRanges, formatIsoWithUtcWeekday, projectSegmentsThroughContentEdit, type QaContentKeptRange
 } from "./qa-visible-calculation.js";
 
 export { formatIsoWithUtcWeekday };
@@ -66,7 +66,7 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
   const hasRoundBreakdown = input.initialRecall !== undefined || (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown);
-  const grouped = deduplicateContainedPassages(orderBySessionGroups(staged));
+  const grouped = deduplicateContainedPassages(orderBySessionGroups(staged), input.workspaceId);
   const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, input.maxPackedPassages ?? MAX_PACKED_PASSAGES) : grouped;
   const tierByObjectId = new Map<string, 0 | 1 | 2>(), pinnedObjectIds = new Set<string>();
   for (const entry of ordered) {
@@ -106,7 +106,7 @@ function isPassageTextSubsumed(shorter: string, longer: string): boolean {
   const parts = shorter.split("\n").map((s) => s.trim()).filter((s) => s.length > 0);
   return parts.length >= 2 && parts.every((part) => longer.includes(part));
 }
-function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
+function deduplicateContainedPassages(entries: readonly StagedPassageEntry[], workspaceId?: string): StagedPassageEntry[] {
   const trimmed = entries.map((e) => e.candidate.content.trim()), tiers: Array<0 | 1 | 2> = entries.map((e) => e.tier);
   const candidates = entries.map((e) => e.candidate), dropped = new Array<boolean>(entries.length).fill(false);
   const order = entries.map((_, idx) => idx).sort((a, b) => trimmed[a]!.length - trimmed[b]!.length || entries[b]!.discoveryOrder - entries[a]!.discoveryOrder);
@@ -118,10 +118,12 @@ function deduplicateContainedPassages(entries: readonly StagedPassageEntry[]): S
       const textB = trimmed[j]!;
       if (textB.length < textA.length) continue;
       if (textB.length === textA.length && (entries[j]!.discoveryOrder > entries[i]!.discoveryOrder || (entries[j]!.discoveryOrder === entries[i]!.discoveryOrder && j > i))) continue;
-      if (sameTurnOrDate(entries[i]!, entries[j]!) && isPassageTextSubsumed(textA, textB)) {
+      if (
+        sameTurnOrDate(entries[i]!, entries[j]!) &&
+        isPassageTextSubsumed(textA, textB) &&
+        areSourceSegmentsPhysicallySubsumed(candidates[i]!, candidates[j]!, entries[i]!.pinKey, entries[j]!.pinKey, workspaceId)
+      ) {
         dropped[i] = true; tiers[j] = Math.min(tiers[j]!, tiers[i]!) as 0 | 1 | 2;
-        const mergedSegs = mergeContainedSourceSegments(candidates[i]!, candidates[j]!, entries[i]!.pinKey, entries[j]!.pinKey);
-        if (mergedSegs !== undefined) candidates[j] = { ...candidates[j]!, sourceSegments: mergedSegs };
         break;
       }
     }
