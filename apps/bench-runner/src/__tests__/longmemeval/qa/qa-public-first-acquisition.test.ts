@@ -114,7 +114,7 @@ it.each([true, false])("uses early Core actions before grounding and keeps the f
   });
   const nav = await runPublicQaNavigation({
     question, questionDate: "2023-06-20", isoClock, workspaceId, runRecall,
-    chat: vi.fn(async (system, user) => {
+    chat: vi.fn(async (system: string, user: string) => {
       if (system === COORDINATE_PLANNER_SYSTEM) {
         phases.push("planner");
         return JSON.stringify({ objective_kind: "enumerate", subject_requirement: "attributed_match", directory_labels: ["R03"],
