@@ -6,6 +6,7 @@ import {
   SourceSemanticResourceLedger,
   SoulMemorySearchResponseWireSchema,
   canonicalJson,
+  deepFreeze,
   indexEntryCacheKey,
   projectPassageRecallResponse,
   sourceGoldRootIdentity,
@@ -150,6 +151,7 @@ describe("WP3 Post-Decode Falsification, companion_wire Binding & Cross-Worker P
       active_constraints: [], active_constraints_count: null, active_constraints_completeness: "incomplete" as const, degradation_reason: null };
     const pageDeltaWire = encodeRecallPageResponse(wireInput);
     assertConcurrentProjectionAllowance(wireInput, pageDeltaWire);
+    assertPreparedWireOwnership(wireInput, pageDeltaWire);
     const baseVerifyOpts = {
       workspace_id: WS, request_digest: "req-f", snapshot_id: wireRes.index.snapshot_id, program_kind: "native_query",
       selector_mode: "select" as const, candidate_count: 2, selected_roots: [w1.record_id, w2.record_id], task_evidence: evidence,
@@ -499,4 +501,22 @@ function assertConcurrentProjectionAllowance(input: Parameters<typeof encodeReca
   expect(() => projectCompactRecallWithinAllowance(live, insufficient)).toThrow(SourceSemanticResourceExhausted);
   const funded = new SourceSemanticResourceLedger(jointly);
   expect(projectCompactRecallWithinAllowance(encodeRecallPageResponse(input, funded), funded).results).toHaveLength(wire.results.length);
+}
+
+function assertPreparedWireOwnership(input: Parameters<typeof encodeRecallPageResponse>[0],
+  wire: ReturnType<typeof encodeRecallPageResponse>): void {
+  const owned = deepFreeze(structuredClone(wire.index!));
+  const budget = { work_units: 10_000, memory_bytes: 1_000_000 };
+  const meter = new SourceSemanticResourceLedger(budget);
+  const copied = new SourceSemanticResourceLedger(budget);
+  const reused = encodeRecallPageResponse(input, meter, owned);
+  expect(reused).toEqual(encodeRecallPageResponse(input, copied));
+  expect(reused.index).toBe(owned);
+  expect(reused.results[0]?.target).toBe(owned.entries[0]?.target);
+  expect(meter.bytes).toBeGreaterThan(copied.bytes);
+  for (const other of [Object.freeze(structuredClone(owned)), Object.freeze({ ...owned, snapshot_id: "stale-snapshot" })]) {
+    const page = encodeRecallPageResponse(input, new SourceSemanticResourceLedger(budget), other);
+    expect(page).toEqual(wire);
+    expect(page.index).not.toBe(other);
+  }
 }

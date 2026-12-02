@@ -55,6 +55,17 @@ export class RecallEnvelopeFraming {
     return this.bytes;
   }
 
+  /** A spread over a validated record owns its container and borrows the
+   * children. Apply the same omitted-property accounting as measure(). */
+  shallowRecordCopyBytes(value: object): number {
+    let bytes = 24;
+    for (const key in value) {
+      this.account(8);
+      if (!omitted(dataProperty(value, key))) bytes += 8;
+    }
+    return bytes;
+  }
+
   withMaterialization<T>(bytes: number, phase: string, materialize: () => T, scratchBytes = bytes * 2): T {
     this.meter.charge(RecallEnvelopeFraming.workForBytes(bytes), scratchBytes, phase);
     try { return materialize(); }

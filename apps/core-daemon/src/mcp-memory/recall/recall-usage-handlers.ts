@@ -537,12 +537,14 @@ function encodeRecallHandlerWire(recallResult: RecallServiceResult, policy: Reca
     const framed = frameEncodedIndex(index, results, meter);
     const intermediate = before - meter.bytes;
     const beforeWire = meter.bytes;
+    const ownedIndex = recallResult.execution_receipt?.actual !== undefined &&
+      recallResult.prepared_preview_keys?.entries === index.entries ? index : undefined;
     let wire;
-    try { wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed }, false, meter); }
+    try { wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed }, false, meter, ownedIndex); }
     catch (error) {
       if (!(error instanceof SourceSemanticResourceExhausted) || recallResult.member_index === undefined) throw error;
       meter.bytes = beforeWire;
-      wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed, member_index: undefined }, false, meter);
+      wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed, member_index: undefined }, false, meter, ownedIndex);
     }
     const strings = results.reduce((sum, row, i) => sum + row.selection_reason.length * 2 +
       (row.payload_available && row.content_preview !== recallResult.candidates[i]?.content_preview ? row.content_preview.length * 2 : 0), 0);
