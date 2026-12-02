@@ -76,20 +76,29 @@ export function selectEvidenceWitnesses(order: readonly string[], association: S
     top_positions: tops.map(top => top === null ? null : top + 1), injections, variants };
 }
 
+/** Under a derived relation, variants promote at most two rounds from any single host container so repeated rounds
+ * of one conversation cannot crowd out independent sessions in tail, while preserving opening + follow-up matches. */
+const MAX_VARIANTS_PER_CONTAINER = 2;
+
 function collectStatementVariants(
   order: readonly string[], tops: readonly (number | null)[], association: StatementAssociation,
   index: ReadonlyMap<string, number>, necessary: (root: string, statement: number) => number | null,
   chosen: Set<string>, variants: EvidenceWitnessVariant[]
 ): void {
+  const variantContainers = new Map<number, number>();
   const pushRanked = (statement: number, topPos: number | null, scoreOf: (root: string) => number | null) => {
     if (topPos === null || !chosen.has(order[topPos]!)) return;
     const ranked = order.map((root, position) => ({ root, position, value: scoreOf(root) }))
       .filter((row): row is { root: string; position: number; value: number } => row.value !== null)
       .sort((a, b) => b.value - a.value || a.position - b.position).slice(1, 5);
     for (const { root, position } of ranked) {
-      const span = association.spans![index.get(root)!]![statement];
-      if (chosen.has(root) || span == null) continue;
+      const row = index.get(root)!;
+      const span = association.spans![row]![statement];
+      const container = association.containers?.[row] ?? null;
+      const priorInContainer = container === null ? 0 : (variantContainers.get(container) ?? 0);
+      if (chosen.has(root) || span == null || priorInContainer >= MAX_VARIANTS_PER_CONTAINER) continue;
       chosen.add(root);
+      if (container !== null) variantContainers.set(container, priorInContainer + 1);
       variants.push({ root, statement, root_position: position + 1, support_span: { start_byte: span[0], end_byte: span[1] } });
     }
   };

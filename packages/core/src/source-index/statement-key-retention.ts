@@ -12,6 +12,28 @@ import {
 
 const PENDING_CONDITION_KEYS_PER_ROOT = 64;
 type PendingConditionKey = RetainedKey & Readonly<{ scores: readonly number[] }>;
+type ContainerInternTable = { byScope: Map<string, Map<string, number>>; nextId: number };
+
+function internRootContainer(
+  messages: readonly Pick<HostOccurrence, "container_ref">[],
+  table: ContainerInternTable
+): number | null {
+  let shared: NonNullable<HostOccurrence["container_ref"]> | null = null;
+  for (const message of messages) {
+    const ref = message.container_ref;
+    if (ref === null) continue;
+    if (shared === null) { shared = ref; continue; }
+    if (ref.scope !== shared.scope || ref.id !== shared.id) return null;
+  }
+  if (shared === null) return null;
+  let byId = table.byScope.get(shared.scope);
+  if (byId === undefined) { byId = new Map(); table.byScope.set(shared.scope, byId); }
+  const existing = byId.get(shared.id);
+  if (existing !== undefined) return existing;
+  const allocated = table.nextId++;
+  byId.set(shared.id, allocated);
+  return allocated;
+}
 
 function normalizeScores(conditionScore: number | readonly number[] | undefined, demands: EvidenceDemands): readonly number[] | undefined {
   if (conditionScore === undefined) return undefined;
@@ -264,10 +286,10 @@ export class StatementKeyRetention {
     const coverage: (number | null)[][] = [], derivedCoverage: (number | null)[][] = [];
     const possible: boolean[][] = [], spans: ((readonly [number, number]) | null)[][] = [];
     const firstMessageEnds: (number | undefined)[] = [], relations: (number | null)[][] = [];
+    const containers: (number | null)[] = [], containerTable: ContainerInternTable = { byScope: new Map(), nextId: 0 };
     let finalKeyCount = 0;
     for (const root of roots) {
-      const baseKept = this.byRoot.get(root) ?? [];
-      const overflow = this.pendingOverflowForRoot(root, baseKept);
+      const baseKept = this.byRoot.get(root) ?? [], overflow = this.pendingOverflowForRoot(root, baseKept);
       const combined = overflow.length === 0 ? baseKept : [...baseKept, ...overflow];
       const loaded = this.loadRootWitness(root, combined, anchors, statements, witnesses, window);
       if (loaded === undefined) return undefined;
@@ -286,11 +308,10 @@ export class StatementKeyRetention {
       if (overlays === "unavailable") return undefined;
       const scored = scoreRootStatements(resolved.kept, resolved.facts, resolved.times, demands, anchorIndex,
         loaded.messages, window !== undefined, overlays, inWindowDerived);
-      coverage.push(scored.coverage);
-      derivedCoverage.push(scored.derivedCoverage);
+      coverage.push(scored.coverage); derivedCoverage.push(scored.derivedCoverage);
       possible.push(scored.possible.map((flag, c) => flag || resolved.possible[c]!));
-      spans.push(scored.cells);
-      firstMessageEnds.push(loaded.messages[0]?.utf8_span[1]); relations.push(scored.relations);
+      spans.push(scored.cells); firstMessageEnds.push(loaded.messages[0]?.utf8_span[1]); relations.push(scored.relations);
+      if (demands.derived === true) containers.push(internRootContainer(loaded.messages, containerTable));
     }
     const hasDerivedCoverage = demands.derived === true && window !== undefined
       && derivedCoverage.some(row => row.some(value => value !== null));
@@ -302,8 +323,9 @@ export class StatementKeyRetention {
       ...(hasDerivedCoverage ? { derived_coverage: derivedCoverage } : {}),
       ...(window === undefined ? {} : { possible }),
       ...(hasFiniteRelation ? { relations } : {}),
-      ...(demands.derived === true ? { spans } : {}), openings,
-      decision: { refused: null, applied: false, pareto: "not_run" } };
+      ...(demands.derived === true ? { spans } : {}),
+      ...(demands.derived === true && containers.some(value => value !== null) ? { containers } : {}),
+      openings, decision: { refused: null, applied: false, pareto: "not_run" } };
   }
 
   private pendingOverflowForRoot(root: string, baseKept: readonly RetainedKey[]): readonly PendingConditionKey[] {

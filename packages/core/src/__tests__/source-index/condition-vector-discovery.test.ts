@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   SourceSemanticResourceLedger, hashContentDigest, prepareSourceIndexDocument, sourceIndexNativeRootKey,
-  sourceIndexProfileId, type QuestionTimePreference
+  sourceIndexProfileId, type HostScopedReference, type QuestionTimePreference, type SourceIndexTarget
 } from "@do-soul/alaya-protocol";
 import { SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
 import { applyConditionDiscoveryOutcome } from "../../source-index/condition-vector-discovery.js";
-import { bindEvidenceDemands, selectEvidenceWitnesses } from "../../source-index/statement-association.js";
+import {
+  StatementKeyRetention, bindEvidenceDemands, restrictStatementAssociation, selectEvidenceWitnesses,
+  type EvidenceDemands, type StatementWitnessReader
+} from "../../source-index/statement-association.js";
 import { sourceEmbeddingInputDigest } from "../../embedding-recall/source-embedding-runtime.js";
 import { BUDGET, WORKSPACE, configuration, fieldSha256, fixture, type Fixture } from
   "../../../../storage/src/__tests__/repos/source-index/source-index-fixture.js";
@@ -423,5 +426,65 @@ describe("condition-vector candidate reachability and 16-root native head parity
       root: tailInKey, statement: 0, root_position: order.indexOf(tailInKey) + 1,
       support_span: { start_byte: msg1Span[0], end_byte: msg1Span[1] }
     }]);
+  });
+
+  it("interns unanimous host container_ref tuples and caps derived variants at 2 per container to preserve independent tail sessions", () => {
+    const order = ["head-0", "head-1", "head-2", "head-3", "head-4", "indep-1", "indep-2", "indep-3", "shared-r1", "shared-r2", "shared-r3"];
+    const containerPlan: Record<string, readonly (HostScopedReference | null)[]> = {
+      "head-0": [{ scope: "conv", id: "c-head" }],
+      "head-1": [null],
+      "head-2": [{ scope: "conv", id: "mix-1" }, { scope: "conv", id: "mix-2" }],
+      "head-3": [null, { scope: "conv", id: "c-head" }],
+      "head-4": [{ scope: "conv:a", id: "b:c" }, { scope: "conv", id: "a:b:c" }],
+      "indep-1": [{ scope: "conv", id: "c-indep-1" }],
+      "indep-2": [{ scope: "conv", id: "c-indep-2" }],
+      "indep-3": [{ scope: "conv", id: "c-indep-3" }],
+      "shared-r1": [{ scope: "conv", id: "c-shared" }],
+      "shared-r2": [{ scope: "conv", id: "c-shared" }],
+      "shared-r3": [{ scope: "conv", id: "c-shared" }]
+    };
+    const demands: EvidenceDemands = {
+      status: "ready", derived: true, vectors: [Float32Array.of(1, 0)],
+      conditions: [{ statement: "s0", speaker: "user", anchors: [] }]
+    };
+    const newLedger = () => new SourceSemanticResourceLedger({ work_units: 1_000_000, memory_bytes: 1_000_000 });
+    const retained = new StatementKeyRetention(newLedger(), () => { throw new Error("unexpected refusal"); }, demands);
+    const auxTarget = (id: string) => ({
+      root_key: id, auxiliary: { artifact_id: `art-${id}`, key_digest: `dig-${id}`, source_span: [0, 10] }
+    }) as unknown as SourceIndexTarget;
+    retained.consider("head-0", 0.99, Float32Array.of(1, 0), auxTarget("k-head-0"));
+    retained.consider("shared-r1", 0.9, Float32Array.of(4, 1), auxTarget("k-shared-1"));
+    retained.consider("shared-r2", 0.85, Float32Array.of(3, 1), auxTarget("k-shared-2"));
+    retained.consider("shared-r3", 0.8, Float32Array.of(2, 1), auxTarget("k-shared-3"));
+
+    const zeroRes = { work: 0, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" as const };
+    const witnessReader: StatementWitnessReader = (root, keys) => ({
+      status: "ready", resources: zeroRes, session_time: null,
+      inventory: {
+        status: "captured",
+        inventory: {
+          contract: "host-occurrence-v1",
+          issuer: { namespace: "test", workspace_id: "test", producer: "test", basis: "pinned_dataset" },
+          occurrences: (containerPlan[root] ?? [null]).map((ref, idx) => ({
+            occurrence_id: `${root}-m${idx}`, utf8_span: [idx * 20, idx * 20 + 10] as const,
+            role: "user", channel: null, author_ref: null, container_ref: ref,
+            upstream_message_ref: null, upstream_position: null, completeness: "complete", fidelity: "original_bytes"
+          }))
+        }
+      },
+      witnesses: keys.map(() => ({ role: "user", anchors: [], statement: "matched" }))
+    });
+
+    const assoc = retained.associate(order, witnessReader)!;
+    expect(assoc.containers).toEqual([0, null, null, 0, null, 1, 2, 3, 4, 4, 4]);
+    expect(restrictStatementAssociation(assoc, r => r === "head-1" || r === "head-2")).not.toHaveProperty("containers");
+    expect(restrictStatementAssociation(assoc, r => r === "head-1" || r === "shared-r1").containers).toEqual([null, 4]);
+
+    const selected = selectEvidenceWitnesses(order, assoc, newLedger());
+    expect(selected.variants.map(v => v.root)).toEqual(["shared-r1", "shared-r2"]);
+    expect(selected.order.slice(0, 10)).toEqual([
+      "head-0", "head-1", "head-2", "head-3", "head-4", "shared-r1", "shared-r2", "indep-1", "indep-2", "indep-3"
+    ]);
+    expect(selected.order[10]).toBe("shared-r3");
   });
 });

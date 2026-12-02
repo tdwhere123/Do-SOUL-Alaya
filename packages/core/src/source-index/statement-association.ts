@@ -81,6 +81,8 @@ export type StatementAssociation = Readonly<{
   /** Derived relation only: per cell, the host-message span of the key behind the necessary value
    * (with the prompt an assistant witness answers). */
   spans?: readonly (readonly (readonly [number, number] | null)[])[];
+  /** Derived relation only: dense per-root host container index when every container-bearing message of the root shares one HostOccurrence.container_ref; null when absent or mixed. */
+  containers?: readonly (number | null)[];
   /** Per root, its delivery unit: the byte range of its necessary witness messages (with the prompt an
    * assistant witness answers) and its best condition, or its first admitted message (null: unavailable). */
   openings?: readonly (EvidenceOpening | null)[];
@@ -119,13 +121,13 @@ export function quoteStatementAssociation(roots: number, windows: number, dimens
 // A retained span cell is one array node and two integers; each root keeps one opening.
 export function coverageCost(keyDimensions: number, demandDimensions: number, roots: number, statements: number,
   spans = false, relations = false): SourceSemanticResourceBudget {
-  const cells = statements * ((spans ? 3 : 1) + (relations ? 1 : 0)) + 1;
+  const cells = statements * ((spans ? 3 : 1) + (relations ? 1 : 0)) + 1 + (spans ? 1 : 0);
   const finiteness = keyDimensions + demandDimensions;
   const relationDots = relations ? keyDimensions * statements : 0;
   return { work_units: keyDimensions * statements + demandDimensions + roots * cells + finiteness + relationDots
       + openingRankWork(roots, statements),
-    memory_bytes: demandDimensions * 4 + roots * (64 + 96 + statements * (spans ? 144 + 192 : 72)
-      + (relations ? statements * 72 : 0) + (spans ? 128 : 0) + 16 + statements * 16)
+    memory_bytes: demandDimensions * 4 + (spans ? 64 : 0) + roots * (64 + 96 + statements * (spans ? 144 + 192 : 72)
+      + (relations ? statements * 72 : 0) + (spans ? 128 : 0) + (spans ? 16 : 0) + 16 + statements * 16)
       + (relations ? keyDimensions * 4 : 0) };
 }
 
@@ -244,12 +246,14 @@ export function restrictStatementAssociation(association: StatementAssociation,
   const indices = association.roots.flatMap((root, index) => keep(root) ? [index] : []);
   const slicedRelations = association.relations === undefined ? undefined : indices.map(i => association.relations![i]!);
   const slicedDerived = association.derived_coverage === undefined ? undefined : indices.map(i => association.derived_coverage![i]!);
+  const slicedContainers = association.containers === undefined ? undefined : indices.map(i => association.containers![i]!);
   return { roots: indices.map(i => association.roots[i]!), statements: association.statements,
     coverage: indices.map(i => association.coverage[i]!),
     ...(slicedDerived?.some(row => row.some(value => value !== null)) === true ? { derived_coverage: slicedDerived } : {}),
     ...(slicedRelations?.some(row => row.some(value => value !== null)) === true ? { relations: slicedRelations } : {}),
     ...(association.possible === undefined ? {} : { possible: indices.map(i => association.possible![i]!) }),
     ...(association.spans === undefined ? {} : { spans: indices.map(i => association.spans![i]!) }),
+    ...(slicedContainers?.some(value => value !== null) === true ? { containers: slicedContainers } : {}),
     ...(association.openings === undefined ? {} : { openings: indices.map(i => association.openings![i]!) }),
     decision: association.decision };
 }
