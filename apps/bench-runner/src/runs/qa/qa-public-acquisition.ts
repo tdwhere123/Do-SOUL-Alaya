@@ -5,6 +5,8 @@ import {
   collectDirectoryRows,
   collectOpenPointerRows,
   collectPublicRecallRows,
+  collectResponseRows,
+  extractVerifiableRowFragments,
   publicRecallContentText
 } from "./qa-public-recall.js";
 import { coalesceIntervals } from "./qa-session-passage-pack.js";
@@ -369,6 +371,24 @@ export function planDeterministicOpenPointers(
     ? [...continuations, ...shortTurns.slice(0, 1), ...directoryOpens, ...shortTurns.slice(1)]
     : [...continuations, ...directoryOpens, ...shortTurns]
   ).slice(0, maxCalls);
+}
+
+/** A planner's labels are explicit requests on its seed delivery. */
+export function planPreferredDirectoryOpens(recall: unknown, labels: readonly string[]): readonly PlannedOpenPointerCall[] {
+  const deliveryId = asPublicRecord(recall)?.delivery_id;
+  if (labels.length === 0 || typeof deliveryId !== "string" || deliveryId.length === 0) return [];
+  return collectDirectoryOpens(collectDirectoryRows(recall), collectDeliveredLabelsForRecall(recall), new Set(), labels, deliveryId, new Set());
+}
+
+function readableSourceFragments(response: unknown): string[] {
+  return collectResponseRows(response).flatMap((row) => extractVerifiableRowFragments(row).map((fragment) => fragment.text));
+}
+
+/** Label-only passage pages expose literal source text without a physical pin. */
+export function hasNewPublicSourceText(responses: readonly unknown[], prior: readonly unknown[]): boolean {
+  const priorFragments = prior.flatMap(readableSourceFragments);
+  return responses.some((response) => readableSourceFragments(response).some((text) =>
+    text.trim().length > 0 && !priorFragments.some((seen) => seen.includes(text))));
 }
 
 /** Executes bounded deterministic `soul.open_pointer` follow-ups over a public `soul.recall` page. */

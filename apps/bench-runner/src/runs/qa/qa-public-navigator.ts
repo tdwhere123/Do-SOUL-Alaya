@@ -11,7 +11,8 @@ import {
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
-  acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
+  acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, hasNewPublicSourceText,
+  planAdjacentFrontierContinuations, planPreferredDirectoryOpens,
   recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows } from "./qa-public-recall.js";
@@ -22,13 +23,13 @@ import {
 import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet, type UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
 import {
-  buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, mergeTaskEvidenceRequests
+  buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, MAX_TASK_EVIDENCE_OBSERVATION_STEPS, mergeTaskEvidenceRequests
 } from "./qa-task-evidence-proposals.js";
 
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
 
 const MAX_OPEN_POINTER_TOTAL = 32;
-const PRE_GROUNDING_RESERVED_OPENS = 4;
+const PRE_GROUNDING_POINTER_BUDGET = MAX_OPEN_POINTER_TOTAL - 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
 
 type RecoverableTaskCode = "VALIDATION" | "RESOURCE_EXHAUSTED";
@@ -134,19 +135,16 @@ function mergeAcquisitionState(target: HybridPointerAcquisitionState, acq: Await
 }
 
 async function acquireHybridPointers(input: Readonly<{
-  question: string; initialRecall: unknown; directoryLabels: readonly string[];
+  state: HybridPointerAcquisitionState; question: string; initialRecall: unknown; directoryLabels: readonly string[];
   bridgeQueries: readonly string[]; bridgeResponses: readonly unknown[]; openFullPointer: (args: Record<string, unknown>) => Promise<unknown>;
-}>): Promise<HybridPointerAcquisitionState> {
+}>): Promise<void> {
+  const { state } = input;
   const initialAcq = await acquirePublicQaPassages({
     question: input.question, initialRecall: input.initialRecall,
     preferredDirectoryLabels: input.directoryLabels, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
-    maxOpenPointerCalls: 9, runOpenPointer: input.openFullPointer
+    maxOpenPointerCalls: Math.min(9, PRE_GROUNDING_POINTER_BUDGET - state.stats.openPointerAttempts),
+    runOpenPointer: input.openFullPointer
   });
-  const state: HybridPointerAcquisitionState = {
-    pointerResponses: [], initialShortTurnIndices: [],
-    stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 },
-    openedSlotKeys: new Set<string>(), openedSlotRootIds: new Map<string, string>(), openedSlotCoverage: new Map<string, OpenedSlotCoverage>()
-  };
   mergeAcquisitionState(state, initialAcq);
   for (const [idx, br] of input.bridgeResponses.entries()) {
     const rem = MAX_OPEN_POINTER_TOTAL - 10 - state.stats.openPointerAttempts;
@@ -156,7 +154,6 @@ async function acquireHybridPointers(input: Readonly<{
       maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 1, shortTurnFirst: true, runOpenPointer: input.openFullPointer
     }));
   }
-  return state;
 }
 
 async function tryOpenTrackedPointer(
@@ -286,6 +283,112 @@ function collectAdmittedObjectKeys(request: CallerTaskEvidenceRequest, recoverab
   return keys;
 }
 
+async function readFirstTaskPage(input: RunPublicQaNavigationInput, plan: NavigationPlan, coords: CallerQueryCoordinates | undefined): Promise<unknown> {
+  if (plan.status === "fallback") return undefined;
+  const options = { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) };
+  try {
+    return await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, {
+      ...options, taskEvidence: buildTaskEvidenceContractRequest(plan)
+    }));
+  } catch (error) {
+    if (recoverableTaskCode(error) === undefined) throw error;
+    // The coordinate read predates task contracts and can still supply source bytes.
+    if (coords === undefined) return undefined;
+    return input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, options));
+  }
+}
+
+async function readFirstReceiptActions(input: Readonly<{
+  nav: RunPublicQaNavigationInput; seed: unknown; taskPage: unknown; plan: NavigationPlan;
+  pointers: HybridPointerAcquisitionState; openFullPointer: (args: Record<string, unknown>) => Promise<unknown>;
+  queries: string[]; recalls: unknown[]; directoryRootIds: Set<string>;
+}>): Promise<boolean> {
+  const { nav, seed, taskPage, plan, pointers, openFullPointer, queries, recalls, directoryRootIds } = input;
+  const receipt = inspectTaskDeliveryReceipt(taskPage), workspaceId = nav.workspaceId ?? receipt.workspaceId;
+  const page = asPublicRecord(taskPage);
+  const wireReceipt = asPublicRecord(page?.task_delivery_receipt) ?? asPublicRecord(asPublicRecord(page?.execution_receipt)?.task_delivery_receipt);
+  const exhausted = wireReceipt?.scope_status === "exhausted_under_contract" && wireReceipt.within_wire_budget === true;
+  if (exhausted) return true;
+
+  const priorResponses = [seed, taskPage], actionResponses: unknown[] = [];
+  for (const read of collectReceiptReads({ actions: receipt.nextActions, workspaceId, openedSlotKeys: pointers.openedSlotKeys, priorQueries: [nav.question] })) {
+    if (read.kind === "bridge_recall") {
+      const coords = adaptCoordinatesForQuery(plan.queryCoordinates, read.query);
+      try {
+        const response = await nav.runRecall(buildPublicRecallArgs(read.query, nav.isoClock, 24, {
+          includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords })
+        }));
+        queries.push(read.query);
+        recalls.push(response);
+        actionResponses.push(response);
+      } catch (error) {
+        if (recoverableTaskCode(error) === undefined) throw error;
+      }
+      continue;
+    }
+    if (pointers.stats.openPointerAttempts >= PRE_GROUNDING_POINTER_BUDGET) continue;
+    const args = receiptPointerArgs(read, [...priorResponses, ...actionResponses], workspaceId);
+    if (args === undefined) continue;
+    const response = await tryOpenTrackedPointer(pointers, args, read.kind, openFullPointer, undefined, () => undefined);
+    if (response === undefined) continue;
+    actionResponses.push(response);
+    if (read.kind === "open_directory") {
+      const rootId = extractResponseRootId(pointers, args, response);
+      if (rootId !== undefined) directoryRootIds.add(rootId);
+    }
+  }
+  const nativeSteps = asPublicRecord(wireReceipt?.resource_vector)?.open_actions_taken;
+  return hasNewPublicSourceText(actionResponses, priorResponses) ||
+    (typeof nativeSteps === "number" && nativeSteps > 0 && hasNewPublicSourceText([taskPage], [seed]));
+}
+
+async function acquireFirstRound(
+  input: RunPublicQaNavigationInput, initialRecall: unknown, plan: NavigationPlan, coords: CallerQueryCoordinates | undefined,
+  openFullPointer: RunPublicQaNavigationInput["runOpenPointer"]
+) {
+  const taskPage = await readFirstTaskPage(input, plan, coords);
+  const round1Queries: string[] = taskPage === undefined ? [] : [input.question];
+  const bridgeResponses: unknown[] = taskPage === undefined ? [] : [taskPage];
+  const pointerAcq: HybridPointerAcquisitionState = {
+    pointerResponses: [], initialShortTurnIndices: [],
+    stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 },
+    openedSlotKeys: new Set(), openedSlotRootIds: new Map(), openedSlotCoverage: new Map()
+  };
+  const firstDirectoryRootIds = new Set<string>();
+  const nativeAcquisitionCovered = await readFirstReceiptActions({ nav: input, seed: initialRecall, taskPage, plan, pointers: pointerAcq,
+    openFullPointer, queries: round1Queries, recalls: bridgeResponses, directoryRootIds: firstDirectoryRootIds });
+  const readQueries = new Set(round1Queries.map((query) => query.toLowerCase()));
+  for (const rq of plan.bridgeQueries) {
+    if (readQueries.has(rq.toLowerCase())) continue;
+    const bridgeCoords = adaptCoordinatesForQuery(plan.queryCoordinates, rq);
+    round1Queries.push(rq);
+    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(rq, input.isoClock, 24, { includeIssuedSpans: true, ...(bridgeCoords === undefined ? {} : { queryCoordinates: bridgeCoords }) })));
+  }
+  const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
+  if (nativeAcquisitionCovered) {
+    for (const { kind, args } of planPreferredDirectoryOpens(initialRecall, plan.directoryLabels)) {
+      if (pointerAcq.stats.openPointerAttempts >= PRE_GROUNDING_POINTER_BUDGET) break;
+      if (pointerAcq.openedSlotKeys.has(`${String(args.delivery_id)}:${String(args.label)}`)) continue;
+      await tryOpenTrackedPointer(pointerAcq, args, kind, openFullPointer);
+    }
+  } else {
+    // Keep the original fallback inputs and its pointer budget when Core adds no text.
+    const fallbackQueries = coords === undefined ? plan.bridgeQueries : [input.question, ...plan.bridgeQueries];
+    const recalledByQuery = new Map(round1Queries.map((query, index) => [query.toLowerCase(), bridgeResponses[index]]));
+    const fallbackResponses = fallbackQueries.map((query) => recalledByQuery.get(query.toLowerCase()));
+    await acquireHybridPointers({ state: pointerAcq, question: input.question, initialRecall, directoryLabels: plan.directoryLabels,
+      bridgeQueries: fallbackQueries, bridgeResponses: fallbackResponses, openFullPointer });
+    const initialDeliveryId = typeof asPublicRecord(initialRecall)?.delivery_id === "string" ? String(asPublicRecord(initialRecall)!.delivery_id) : undefined;
+    const preDirMenu = collectUnopenedDirectoryMenu([...fallbackResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
+    const fallbackFocus = surfaceTokenSet([input.question, ...fallbackQueries].join(" "));
+    const preDirRefs = fillDirectoryRefs(plan.directoryLabels, preDirMenu, fallbackFocus, 4, initialDeliveryId);
+    const preOpenedDirs = await openDirectoryRefsList(pointerAcq, preDirRefs, preDirMenu, 4, PRE_GROUNDING_POINTER_BUDGET, openFullPointer);
+    for (const rootId of preOpenedDirs.rootIds) firstDirectoryRootIds.add(rootId);
+    await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, preOpenedDirs.responses.length, openFullPointer);
+  }
+  return { round1Queries, bridgeResponses, pointerAcq, firstDirectoryRootIds, focusTokens };
+}
+
 /** Executes 2-round receipt-driven closed-loop public navigation, TaskContract compilation, and packing. */
 export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): Promise<PublicQaNavigationResult> {
   const initialRecall = await input.runRecall(buildPublicRecallArgs(input.question, input.isoClock, 24, { includeIssuedSpans: true }));
@@ -294,38 +397,18 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     ...(input.isoClock === undefined ? {} : { isoClock: input.isoClock }), initialRecall, chat: input.chat
   });
   const queryCoordinates = plan.queryCoordinates;
-  const round1Queries = queryCoordinates !== undefined ? [input.question, ...plan.bridgeQueries] : [...plan.bridgeQueries];
-  const bridgeResponses: unknown[] = [];
-  for (const rq of round1Queries) {
-    const coords = adaptCoordinatesForQuery(queryCoordinates, rq);
-    bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(rq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) })));
-  }
+  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
   const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
-  const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries: round1Queries, bridgeResponses, openFullPointer });
-  const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
-
-  const preBudget = MAX_OPEN_POINTER_TOTAL - PRE_GROUNDING_RESERVED_OPENS;
-  const initialDeliveryId = typeof asPublicRecord(initialRecall)?.delivery_id === "string" ? String(asPublicRecord(initialRecall)!.delivery_id) : undefined;
-  const preDirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
-  const preDirRefs = fillDirectoryRefs(plan.directoryLabels, preDirMenu, focusTokens, 4, initialDeliveryId);
-  const preOpenedDirs = await openDirectoryRefsList(pointerAcq, preDirRefs, preDirMenu, 4, preBudget, openFullPointer);
-  await expandTwoAndThreeHopFrontier(pointerAcq, preBudget, preOpenedDirs.responses.length, openFullPointer);
-
+  const { round1Queries, bridgeResponses, pointerAcq, firstDirectoryRootIds, focusTokens } =
+    await acquireFirstRound(input, initialRecall, plan, finalCoords, openFullPointer);
   const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
   const dirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
-  const proposalContractOpts = {
-    objective: plan.objective, subjectRequirement: plan.subjectRequirement, allowedRealizationStates: plan.allowedRealizationStates,
-    ...(plan.identitySort === undefined ? {} : { identitySort: plan.identitySort }),
-    ...(plan.temporalRequirement === undefined ? {} : { temporalRequirement: plan.temporalRequirement }),
-    ...(plan.premiseGoals === undefined ? {} : { premiseGoals: plan.premiseGoals }),
-    ...(plan.premiseDescriptions === undefined ? {} : { premiseDescriptions: plan.premiseDescriptions })
-  };
+  const proposalContractOpts = plan;
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
     priorQueries: [input.question, ...round1Queries], menu, dirMenu, chat: input.chat
   });
 
-  const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
   const round1Run = await runTaskEvidenceRecallWithContractFallback(input, proposed.request, finalCoords);
   let effectiveTaskEvidence = round1Run.effective, finalRecall = round1Run.response, offeredSpanCount = menu.length;
   let recovery = round1Run.recovery;
@@ -413,7 +496,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const proofPins = finalReceipt.recoverableProofPins ?? finalReceipt.recoverableOperandPins;
   const legacyKeys = finalReceipt.recoverableOperandPins === undefined
     ? collectAdmittedObjectKeys(effectiveTaskEvidence, finalReceipt.recoverableObservationIds, pointerAcq.openedSlotRootIds) : [];
-  const admittedRootIds = new Set([...legacyKeys, ...preOpenedDirs.rootIds, ...round2RootIds]);
+  const admittedRootIds = new Set([...legacyKeys, ...firstDirectoryRootIds, ...round2RootIds]);
   const workspaceId = input.workspaceId ?? finalReceipt.workspaceId;
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,

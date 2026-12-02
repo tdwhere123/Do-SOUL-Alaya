@@ -236,24 +236,35 @@ function formatPremiseGoalPromptLine(goal: PremiseGoal, description: string | un
   return parts.join(" | ");
 }
 
-/** Builds grounded observation + equality proposals plus directory/followup selections via 1 bounded call. */
-export async function buildTaskEvidenceProposals(input: Readonly<{
-  question: string; questionDate: string; objective: TaskObjective; identitySort?: ObservationIdentitySort;
+type TaskEvidenceContractOptions = Readonly<{
+  objective: TaskObjective; identitySort?: ObservationIdentitySort;
   subjectRequirement?: "any" | "attributed_match"; allowedRealizationStates?: readonly RealizationState[];
-  temporalRequirement?: TaskTemporalRequirement; premiseGoals?: readonly PremiseGoal[]; premiseDescriptions?: readonly string[];
+  temporalRequirement?: TaskTemporalRequirement; premiseGoals?: readonly PremiseGoal[];
+}>;
+
+export function buildTaskEvidenceContractRequest(input: TaskEvidenceContractOptions): CallerTaskEvidenceRequest {
+  return CallerTaskEvidenceRequestSchema.parse({
+    mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS,
+    contract: {
+      objective: input.objective,
+      ...(input.identitySort === undefined ? {} : { identity_sort: input.identitySort }),
+      ...(input.subjectRequirement === undefined ? {} : { subject_requirement: input.subjectRequirement }),
+      temporal_requirement: input.temporalRequirement ?? { kind: "any" },
+      ...(input.allowedRealizationStates === undefined ? {} : { allowed_realization_states: input.allowedRealizationStates }),
+      ...(input.premiseGoals === undefined || input.premiseGoals.length === 0 ? {} : { premise_goals: input.premiseGoals })
+    }
+  });
+}
+
+/** Builds grounded observation + equality proposals plus directory/followup selections via 1 bounded call. */
+export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOptions & Readonly<{
+  question: string; questionDate: string; premiseDescriptions?: readonly string[];
   priorQueries: readonly string[]; priorProposals?: readonly CallerObservationProposal[]; receiptGaps?: string;
   menu: readonly CandidateSpanMenuEntry[]; dirMenu: readonly UnopenedDirectoryMenuEntry[]; chat: QaChatFn;
 }>): Promise<BuiltTaskEvidenceProposals> {
-  const baseContract = {
-    objective: input.objective,
-    ...(input.identitySort === undefined ? {} : { identity_sort: input.identitySort }),
-    ...(input.subjectRequirement === undefined ? {} : { subject_requirement: input.subjectRequirement }),
-    temporal_requirement: input.temporalRequirement ?? { kind: "any" },
-    ...(input.allowedRealizationStates === undefined ? {} : { allowed_realization_states: input.allowedRealizationStates }),
-    ...(input.premiseGoals === undefined || input.premiseGoals.length === 0 ? {} : { premise_goals: input.premiseGoals })
-  };
+  const baseRequest = buildTaskEvidenceContractRequest(input);
   const fallback = (status: "empty" | "fallback"): BuiltTaskEvidenceProposals => ({
-    request: CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract }),
+    request: baseRequest,
     status, count: 0, directoryRefs: [], followupQueries: []
   });
   if (input.menu.length === 0 && input.dirMenu.length === 0) return fallback("empty");
@@ -298,7 +309,7 @@ export async function buildTaskEvidenceProposals(input: Readonly<{
     }
     return {
       request: CallerTaskEvidenceRequestSchema.parse({
-        mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: baseContract,
+        ...baseRequest,
         ...(proposals.length === 0 ? {} : { observation_proposals: proposals }),
         ...(equalityProposals.length === 0 ? {} : { equality_proposals: equalityProposals })
       }),
