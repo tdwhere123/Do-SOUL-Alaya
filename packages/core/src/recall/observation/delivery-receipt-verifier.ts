@@ -1,5 +1,7 @@
 import { performance } from "node:perf_hooks";
 import {
+  SourceSemanticResourceExhausted,
+  SourceSemanticResourceLedger,
   TaskDeliveryReceiptSchema,
   canonicalJson,
   type DeliveryResourceVector,
@@ -32,7 +34,7 @@ import {
   observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { reduceTaskEvidence } from "./task-evidence-reducer.js";
-import { revokeCertifiedReduction } from "./task-answer-resolution.js";
+import { budgetExhaustedReduction, revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
   findUnopenedMatchingDirectoryClues,
   planTaskObservations,
@@ -57,6 +59,7 @@ export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
     Partial<Pick<DeliveryResourceVector, "wire_bytes" | "delivered_slot_count" | "interval_union_bytes">>;
   encoder_id?: TaskDeliveryReceipt["encoder_id"];
   container_manifest_verified?: boolean;
+  meter?: SourceSemanticResourceLedger;
 }>;
 
 export type VerifiedDecodedDelivery = Readonly<{
@@ -111,30 +114,11 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       })()
     : extracted.exposures;
 
-  let reduction = reduceTaskEvidence({
-    contract: input.task_evidence.contract,
-    observations: recoverableObs,
-    equality_edges: recoverableEq,
-    difference_edges: recoverableDiff,
-    guard_constraints: recoverableGuards,
-    ...(effectiveCert === undefined ? {} : { scope_certificate: effectiveCert }),
-    delivered_intervals: deliveredIntervals,
-    exposures: certExposures,
-    directory_entries: extracted.directory_entries,
-    unread_span_count: extracted.unread_spans.length
-  });
-  reduction = applyPostDecodeRevocation(reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
-    droppedEq + droppedDiff + droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic);
-
-  const plan = planTaskObservations({
-    contract: input.task_evidence.contract,
-    reduction,
-    observations: recoverableObs,
-    exposures: extracted.exposures,
-    unread_spans: extracted.unread_spans,
-    directory_entries: extracted.directory_entries,
-    equality_edges: recoverableEq,
-    ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session })
+  const meter = input.meter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
+  const { reduction, plan } = reduceAndPlanWithMeter({
+    input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
+    droppedObsIds, droppedEq, droppedDiff, droppedGuards,
+    deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
   });
 
   const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
@@ -149,6 +133,71 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
   });
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries };
+}
+
+function reduceAndPlanWithMeter(args: Readonly<{
+  input: VerifyDecodedDeliveryEvidenceInput; extracted: ExtractedWireDelivery;
+  recoverableObs: readonly GroundedObservation[]; recoverableEq: readonly GroundedEqualityEdge[];
+  recoverableDiff: readonly GroundedDifferenceEdge[]; recoverableGuards: readonly GuardConstraint[];
+  droppedObsIds: readonly string[]; droppedEq: number; droppedDiff: number; droppedGuards: number;
+  deliveredIntervals: readonly PhysicalByteInterval[];
+  effectiveCert: RecallTaskEvidenceContext["scope_certificate"]; certExposures: readonly SourceExposureDescriptor[];
+  hasInvalidation: boolean; unpinnedPublic: boolean; meter: SourceSemanticResourceLedger;
+}>): Readonly<{ reduction: TaskEvidenceReduction; plan: ReturnType<typeof planTaskObservations> }> {
+  const {
+    input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
+    droppedObsIds, deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
+  } = args;
+  try {
+    let reduction = reduceTaskEvidence({
+      contract: input.task_evidence.contract,
+      observations: recoverableObs,
+      equality_edges: recoverableEq,
+      difference_edges: recoverableDiff,
+      guard_constraints: recoverableGuards,
+      ...(effectiveCert === undefined ? {} : { scope_certificate: effectiveCert }),
+      delivered_intervals: deliveredIntervals,
+      exposures: certExposures,
+      directory_entries: extracted.directory_entries,
+      unread_span_count: extracted.unread_spans.length,
+      meter
+    });
+    reduction = applyPostDecodeRevocation(
+      reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
+      args.droppedEq + args.droppedDiff + args.droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic
+    );
+    const plan = planTaskObservations({
+      contract: input.task_evidence.contract,
+      reduction,
+      observations: recoverableObs,
+      exposures: extracted.exposures,
+      unread_spans: extracted.unread_spans,
+      directory_entries: extracted.directory_entries,
+      equality_edges: recoverableEq,
+      ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session }),
+      meter
+    });
+    return { reduction, plan };
+  } catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    const maxInstances = recoverableObs.filter((o) => o.observation_kind === "instance_mention").length;
+    return {
+      reduction: budgetExhaustedReduction(input.task_evidence.contract, maxInstances),
+      plan: {
+        semantic_status: "partial_with_bounds",
+        execution_status: "budget_exhausted",
+        execution_stop_reason: "budget_exhausted",
+        gaps: [],
+        unaddressable_clues: [],
+        residual_horizon: {
+          remaining_budget: 0,
+          remaining_steps: input.task_evidence.session?.remaining_steps ?? 0,
+          settled_action_keys: input.task_evidence.session?.settled_action_keys ?? [],
+          failed_action_keys: input.task_evidence.session?.failed_action_keys ?? []
+        }
+      }
+    };
+  }
 }
 
 function buildFinalDeliveryReceipt(args: Readonly<{

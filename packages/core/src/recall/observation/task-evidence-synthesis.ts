@@ -138,7 +138,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize);
+  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter);
   const identityEntries = contract.identity_sort === undefined
     ? []
     : observations.map((observation) => ({
@@ -342,13 +342,17 @@ function refineIdentityQuotientWithMayEq(
   const competitors = buildIdentityCompetitors(identitySort, viableKeyed, checker);
   const filtered = rawIdentity.witnessed.filter((row, i) => {
     const rootsI = rowRoots[i]!;
-    const collidesWithRow = rowRoots.some((rootsJ, j) =>
-      j !== i && rootsI.some((rA) => rootsJ.some((rB) => checker.mayCoalesceRoots(rA, rB)))
-    );
+    const collidesWithRow = rowRoots.some((rootsJ, j) => {
+      if (j === i) return false;
+      meter?.charge(1, 0, "identity quotient pair");
+      return rootsI.some((rA) => rootsJ.some((rB) => checker.mayCoalesceRoots(rA, rB)));
+    });
     if (collidesWithRow) return false;
-    return !competitors.some(({ rawKey: otherKey, roots: competitorRoots }) =>
-      otherKey !== row.key && rootsI.some((rA) => competitorRoots.some((rOther) => rA !== rOther && checker.mayCoalesceRoots(rA, rOther)))
-    );
+    return !competitors.some(({ rawKey: otherKey, roots: competitorRoots }) => {
+      if (otherKey === row.key) return false;
+      meter?.charge(1, 0, "identity quotient pair");
+      return rootsI.some((rA) => competitorRoots.some((rOther) => rA !== rOther && checker.mayCoalesceRoots(rA, rOther)));
+    });
   });
   return { ...rawIdentity, witnessed: filtered, observed_count_range: nextRange };
 }

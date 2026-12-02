@@ -65,6 +65,28 @@ export function groupExtensiveSums(
   return [...buckets.values()].map((terms) => reduceExtensiveGroup(terms, hasDifference, scopeComplete, checker, meter));
 }
 
+function dedupMeasureTerms(
+  terms: readonly MeasuredTerm[],
+  hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean,
+  meter?: SourceSemanticResourceLedger
+): TermGroup[] {
+  const groups: TermGroup[] = [];
+  for (const term of terms) {
+    const duplicate = groups.find((group) => group.every((prior) => {
+      meter?.charge(
+        1 + prior.component.observation_ids.length * term.component.observation_ids.length,
+        0,
+        "extensive sum restatement dedup"
+      );
+      return !hasDifference(prior, term) && isRestatement(prior, term);
+    }));
+    if (duplicate === undefined) groups.push([term]);
+    else if (!isSingular(term) && isSingular(duplicate[0]!)) duplicate.unshift(term);
+    else duplicate.push(term);
+  }
+  return groups;
+}
+
 function reduceExtensiveGroup(
   terms: readonly MeasuredTerm[],
   hasDifference: (left: MeasuredTerm, right: MeasuredTerm) => boolean,
@@ -72,15 +94,16 @@ function reduceExtensiveGroup(
   checker: ReturnType<typeof buildMayCoalesceChecker>,
   meter?: SourceSemanticResourceLedger
 ): ExtensiveSum {
-  const groups: TermGroup[] = [];
-  for (const term of terms) {
-    const duplicate = groups.find((group) => group.every((prior) => !hasDifference(prior, term) && isRestatement(prior, term)));
-    if (duplicate === undefined) groups.push([term]);
-    else if (!isSingular(term) && isSingular(duplicate[0]!)) duplicate.unshift(term);
-    else duplicate.push(term);
-  }
+  const groups = dedupMeasureTerms(terms, hasDifference, meter);
   const distinct = (left: TermGroup, right: TermGroup): boolean =>
-    left.some((term) => right.some((other) => hasDifference(term, other)));
+    left.some((term) => right.some((other) => {
+      meter?.charge(
+        1 + term.component.observation_ids.length * other.component.observation_ids.length,
+        0,
+        "extensive sum distinctness"
+      );
+      return hasDifference(term, other);
+    }));
   const batches = groups.filter(([term]) => !isSingular(term!));
   let max = 0;
   const minContribs: number[] = [];
@@ -88,7 +111,10 @@ function reduceExtensiveGroup(
     const term = group[0]!;
     max += term.measure.value;
     minContribs.push(
-      !isSingular(term) || batches.every((batch) => distinct(group, batch) || disjointDays(term.window, batch[0]!.window))
+      !isSingular(term) || batches.every((batch) => {
+        meter?.charge(1, 0, "extensive sum batch overlap");
+        return distinct(group, batch) || disjointDays(term.window, batch[0]!.window);
+      })
         ? term.measure.value : 0
     );
   }
@@ -100,11 +126,17 @@ function reduceExtensiveGroup(
   const groupRoots = groups.map((group) => [
     ...new Set(group.flatMap((term) => term.component.observation_ids.map((id) => checker.mustRootOf(id))))
   ]);
+  let deltaCertified = true;
   for (let i = 0; i < groups.length; i += 1) {
     for (let j = i + 1; j < groups.length; j += 1) {
       meter?.charge(1, 0, "extensive sum pair check");
-      if (distinct(groups[i]!, groups[j]!)) continue;
-      if (groupRoots[i]!.some((rA) => groupRoots[j]!.some((rB) => checker.mayCoalesceRoots(rA, rB)))) {
+      const isPairDistinct = distinct(groups[i]!, groups[j]!);
+      if (!isPairDistinct) deltaCertified = false;
+      if (isPairDistinct) continue;
+      if (groupRoots[i]!.some((rA) => groupRoots[j]!.some((rB) => {
+        meter?.charge(1, 0, "extensive sum root coalesce");
+        return checker.mayCoalesceRoots(rA, rB);
+      }))) {
         const ra = find(i), rb = find(j);
         if (ra !== rb) parent[Math.max(ra, rb)] = Math.min(ra, rb);
       }
@@ -128,7 +160,6 @@ function reduceExtensiveGroup(
     }
   }
   const deduped = groups.length < terms.length;
-  const deltaCertified = groups.every((left, index) => groups.slice(index + 1).every((right) => distinct(left, right)));
   const { unit, state_key } = terms[0]!.measure;
   const total = !Number.isFinite(min) || (hasCrossGroupMayEq && min !== max) ? null : min;
   return {

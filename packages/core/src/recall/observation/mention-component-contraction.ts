@@ -426,7 +426,7 @@ export function evaluateSingleObservationDimensions(
   return { subject, category, realization, temporal };
 }
 
-function evaluateObservationTemporalStatus(obs: GroundedObservation, contract: TaskContract): TemporalWindowStatus {
+export function evaluateObservationTemporalStatus(obs: GroundedObservation, contract: TaskContract): TemporalWindowStatus {
   const status: TemporalWindowStatus = contract.temporal_requirement.kind === "any"
     ? "within_window"
     : evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);

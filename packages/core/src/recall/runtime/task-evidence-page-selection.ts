@@ -350,6 +350,10 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   };
   const fallbackPhaseWork = actual === undefined ? 0 : Object.values(actual.phases).reduce((sum, ph) => sum + (ph?.budget_work ?? 0), 0);
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
+  const receiptMeter = new SourceSemanticResourceLedger({
+    work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units - workUnitsSpent))),
+    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - (actual?.charged_retained_bytes ?? 0))))
+  });
   const baseReceipt = verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
@@ -362,6 +366,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
       && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
       ? { container_manifest_verified: true }
       : {}),
+    meter: receiptMeter,
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
@@ -628,6 +633,7 @@ function checkRealEncoderFit(
     selected_roots: selected.map((c) => c.root_id),
     task_evidence: { ...input.task_evidence, ...(sessionStub === undefined ? {} : { session: sessionStub }) },
     stage_timings_ms: { compile_ms: 99999, acquire_ms: 99999, observe_ms: 99999, select_ms: 99999, encode_ms: 99999, verify_ms: 99999, total_ms: 599994 },
+    meter: packMeter,
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",
@@ -635,6 +641,9 @@ function checkRealEncoderFit(
       provider_calls: 99, garden_enqueue: 0, open_actions_taken: 0
     }
   });
+  if (baseTrialReceipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
+    throw new SourceSemanticResourceExhausted("trial receipt verification");
+  }
   const trialReceipt = baseTrialReceipt === undefined
     ? undefined
     : reconcileAttachedReceiptWireBudget(targetPayload, baseTrialReceipt, budget.max_encoded_bytes);
@@ -663,6 +672,10 @@ export function measureTaskDeliveryReceiptOverhead(
 ): number {
   if (input.task_evidence === undefined) return 0;
   const budget = deliveryBudgetOf(input);
+  const receiptMeter = new SourceSemanticResourceLedger({
+    work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units))),
+    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes)))
+  });
   const rawReceipt = verifyDecodedDeliveryEvidence({
     wire,
     workspace_id: input.workspace_id,
@@ -687,6 +700,7 @@ export function measureTaskDeliveryReceiptOverhead(
       })
     },
     stage_timings_ms: { compile_ms: 10, acquire_ms: 10, observe_ms: 10, select_ms: 10, encode_ms: 10, verify_ms: 10, total_ms: 60 },
+    meter: receiptMeter,
     resource_vector: {
       wire_bytes: 0,
       max_encoded_bytes: budget.max_encoded_bytes, max_total_tokens: budget.max_total_tokens, max_total_tokens_unit: "utf8_bytes",

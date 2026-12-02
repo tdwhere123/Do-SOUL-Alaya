@@ -266,9 +266,12 @@ function formatPlannerInput(question: string, questionDate: string, initialRecal
   ].join("\n\n");
 }
 
-function fallbackNavigationPlan(): NavigationPlan {
+function fallbackNavigationPlan(question: string, clockIso?: string): NavigationPlan {
+  const explicitAsOf = extractExplicitAsOfDate(question, clockIso);
+  const asOfIso = explicitAsOf !== undefined ? `${explicitAsOf}T23:59:59.999Z` : undefined;
   return {
-    status: "fallback", bridgeQueries: [], directoryLabels: [], objective: { kind: "open_qa" },
+    status: "fallback", bridgeQueries: [], directoryLabels: [],
+    objective: { kind: "open_qa", ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) },
     subjectRequirement: "any", allowedRealizationStates: DEFAULT_REALIZATION_STATES
   };
 }
@@ -277,7 +280,7 @@ export function parseNavigationPlan(
   raw: string, question: string, validLabels: ReadonlySet<string>, clockIso?: string
 ): NavigationPlan {
   const rec = parseJsonLenient(raw);
-  if (rec === undefined) return fallbackNavigationPlan();
+  if (rec === undefined) return fallbackNavigationPlan(question, clockIso);
   const intervals = parseDateIntervals(rec.question_time_intervals);
   const qualifyingIntervals = parseDateIntervals(rec.qualifying_time_intervals);
   const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
@@ -348,5 +351,5 @@ export async function planPublicRecallNavigation(
       await input.chat(COORDINATE_PLANNER_SYSTEM, formatPlannerInput(input.question, input.questionDate, input.initialRecall)),
       input.question, validLabels, clockIso
     );
-  } catch { return fallbackNavigationPlan(); }
+  } catch { return fallbackNavigationPlan(input.question, clockIso); }
 }

@@ -1,4 +1,5 @@
 import {
+  SourceSemanticResourceLedger,
   type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type ScopeCertificate,
@@ -32,9 +33,11 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   maxTotalTokens: number;
   pageBudget: number;
   providerCalls: number | null;
+  meter?: SourceSemanticResourceLedger;
 }>): TaskDeliveryReceipt {
   const { payload, companionWire, priorReceipt } = params;
   const isPassage = "response_view" in payload && payload.response_view === "passage";
+  const meter = params.meter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
   // Evaluate base row/span budget first with wire_bytes=0 so initial.within_wire_budget captures extracted.within_budget_rows.
   const baseReceipt = verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,
@@ -56,6 +59,7 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
       && params.verifiedScopeCertificate.closure_basis === "complete_authorized_inventory"
       ? { container_manifest_verified: true }
       : {}),
+    meter,
     stage_timings_ms: priorReceipt?.stage_timings_ms ?? { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
     resource_vector: {
       wire_bytes: 0,

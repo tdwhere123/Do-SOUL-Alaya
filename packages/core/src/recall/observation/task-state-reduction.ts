@@ -304,6 +304,40 @@ export function evaluateScopedLatest(entries: readonly StateEntry[], equalities:
   };
 }
 
+function escapeStateToken(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < raw.length) {
+      const lo = raw.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        out += raw.slice(i, i + 2);
+        i += 1;
+        continue;
+      }
+    }
+    if (code >= 0xd800 && code <= 0xdfff) {
+      out += `%u${code.toString(16).padStart(4, "0")}`;
+    } else if (code === 0x25) {
+      out += "%25";
+    } else if (code === 0x3a) {
+      out += "%3A";
+    } else if (code === 0x23) {
+      out += "%23";
+    } else {
+      out += raw[i]!;
+    }
+  }
+  return out;
+}
+
+function formatGroupStateKey(group: StateGroup, dimGroupCount: number): string {
+  const escapedKey = escapeStateToken(group.key);
+  if (dimGroupCount <= 1) return escapedKey === group.key ? group.key : `dim#${escapedKey}`;
+  if (group.holder !== undefined) return `${escapeStateToken(group.holder)}:${escapedKey}`;
+  return `unbound#${escapeStateToken(group.entries[0]!.obs.observation_id)}:${escapedKey}`;
+}
+
 export function resolveIntensiveStates(
   components: readonly RelationalComponent[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, status: SemanticStatus,
   summarize: (source: SynthesizedComponentSummary, obs: GroundedObservation) => SynthesizedComponentSummary
@@ -334,13 +368,7 @@ export function resolveIntensiveStates(
     const source = byId.get(winner.obs.observation_id)!.summary;
     const summary = { ...summarize(source, winner.obs), qualification: winner.qualification, superseded: false };
     if (group === primaryGroup && !order.cyclic && ties.length === 0 && !blocked) primary = summary;
-    const stateKey = (groupsByDim.get(group.normDim) ?? 0) <= 1
-      ? group.key
-      : group.holder !== undefined
-        ? (group.holder.includes(":") || group.holder.includes("#")
-            ? `holder#${encodeURIComponent(group.holder)}:${group.key}`
-            : `${group.holder}:${group.key}`)
-        : `unbound#${encodeURIComponent(group.entries[0]!.obs.observation_id)}:${group.key}`;
+    const stateKey = formatGroupStateKey(group, groupsByDim.get(group.normDim) ?? 0);
     resolutions.push({
       state_key: stateKey, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,

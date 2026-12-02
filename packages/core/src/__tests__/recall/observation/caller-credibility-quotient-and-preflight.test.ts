@@ -19,6 +19,7 @@ import {
   verifyDecodedDeliveryEvidence
 } from "../../../index.js";
 import { evaluateScopedLatest } from "../../../recall/observation/task-state-reduction.js";
+import { buildMayCoalesceChecker } from "../../../recall/observation/observation-identity-quotient.js";
 import { catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 function mustAdmitObs(
@@ -302,8 +303,8 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
     expect(hiRes.evidence_synthesis.identity_quotient?.witnessed).toEqual([]);
   });
 
-  it("disambiguates grounded holders containing unbound prefix from holderless observations in state_key", () => {
-    const exp = makeExp("state-key-root", "Holder unbound:obs-u matcha; Unbound obs-u sencha", undefined, undefined, "ws-sk");
+  it("disambiguates grounded holders, unbound observations, singleton collisions, and lone surrogates in state_key", () => {
+    const exp = makeExp("state-key-root", "Holder unbound:obs-u matcha; Unbound obs-u sencha; Surrogate; Singleton", undefined, undefined, "ws-sk");
     const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: exp.end_byte }] });
     const spanId = cat.spans[0]!.span_id;
     const obsGrounded = mustAdmitObs(cat, "obs-grounded", spanId, {
@@ -314,12 +315,26 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
       state_value: "sencha", bindings: { state_key: "tea" },
       temporal_reading: { kind: "interval", start_iso: "2024-01-02T00:00:00Z", end_iso: "2024-01-02T00:00:00Z", time_span_id: spanId }
     });
+    const obsSurrogate = mustAdmitObs(cat, "obs-\uD800", spanId, {
+      state_value: "oolong", bindings: { state_key: "tea" },
+      temporal_reading: { kind: "interval", start_iso: "2024-01-03T00:00:00Z", end_iso: "2024-01-03T00:00:00Z", time_span_id: spanId }
+    });
+    const obsSingleton = mustAdmitObs(cat, "obs-singleton", spanId, {
+      state_value: "hojicha", bindings: { state_key: "unbound#obs-u:tea" },
+      temporal_reading: { kind: "interval", start_iso: "2024-01-04T00:00:00Z", end_iso: "2024-01-04T00:00:00Z", time_span_id: spanId }
+    });
     const reduction = reduceTaskEvidence({
       contract: { ...contractFor({ kind: "latest" }), subject_requirement: "any" },
-      observations: [obsGrounded, obsUnbound]
+      observations: [obsGrounded, obsUnbound, obsSurrogate, obsSingleton]
     });
     const keys = reduction.evidence_synthesis.intensive_state_resolutions.map((r) => r.state_key).sort();
-    expect(keys).toEqual(["holder#unbound%3Aobs-u:tea", "unbound#obs-u:tea"]);
+    expect(new Set(keys).size).toBe(4);
+    expect(keys).toEqual([
+      "dim#unbound%23obs-u%3Atea",
+      "unbound#obs-%ud800:tea",
+      "unbound#obs-u:tea",
+      "unbound%3Aobs-u:tea"
+    ]);
   });
 
   it("meters assembleEvidenceSynthesis and extensive-sum pair checks under a tight budget", () => {
@@ -347,5 +362,100 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
       meter: synthMeter
     })).toThrow(SourceSemanticResourceExhausted);
     expect(synthMeter.spentWork).toBeLessThanOrEqual(150);
+  });
+
+  it("excludes cutoff-straddling relational endpoints from goal_pair_day_range and conditional_endpoint_alternatives", () => {
+    const exp = makeExp("rel-cutoff-root", "Start July 1; Straddle July 1 to 10", undefined, undefined, "ws-rel-cutoff");
+    const cat = catWith(exp, ["Start July 1", "Straddle July 1 to 10"]);
+    const spanStart = requireHostSpan(cat, "Start July 1");
+    const spanEnd = requireHostSpan(cat, "Straddle July 1 to 10");
+    const obsStart = mustAdmitObs(cat, "rel-start", spanStart.span_id, {
+      goal_ids: ["start"], bindings: { actor: "alice" },
+      temporal_reading: { kind: "interval", start_iso: "2023-07-01T00:00:00Z", end_iso: "2023-07-01T23:59:59Z", time_span_id: spanStart.span_id }
+    });
+    const obsStraddle = mustAdmitObs(cat, "rel-straddle", spanEnd.span_id, {
+      goal_ids: ["end"], bindings: { actor: "alice" }, category_match: "true",
+      temporal_reading: { kind: "interval", start_iso: "2023-07-01T00:00:00Z", end_iso: "2023-07-10T23:59:59Z", time_span_id: spanEnd.span_id }
+    });
+    const contract = {
+      ...contractFor({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" }),
+      premise_goals: [
+        { goal_id: "start", endpoint_order: 0 as const, join_vars: ["actor"] },
+        { goal_id: "end", endpoint_order: 1 as const, join_vars: ["actor"] }
+      ]
+    };
+    const res = reduceTaskEvidence({ contract, observations: [obsStart, obsStraddle] });
+    expect(res.evidence_synthesis.relational_join?.goal_pair_day_range).toBeNull();
+    expect(res.evidence_synthesis.relational_join?.conditional_endpoint_alternatives).toEqual([]);
+  });
+
+  it("solves 20-diamond may-coalesce chains blocked by must-distinct in under 500 work units", () => {
+    const exp = makeExp("diamond-root", "Diamond chain", undefined, undefined, "ws-diamond");
+    const span = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: exp.end_byte }] }).spans[0]!;
+    const ids = ["d0"];
+    const pairs: Array<readonly [string, string]> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const dCur = `d${i}`, a = `a${i}`, b = `b${i}`, dNext = `d${i + 1}`;
+      ids.push(a, b, dNext);
+      pairs.push([dCur, a], [dCur, b], [a, dNext], [b, dNext]);
+    }
+    ids.push("u", "w", "v", "target");
+    pairs.push(["d20", "u"], ["u", "w"], ["w", "v"], ["v", "target"]);
+    const mayEqEdges: GroundedEqualityEdge[] = pairs.map(([l, r], idx) => ({
+      edge_id: `may-${idx}`, left_observation_id: l, right_observation_id: r,
+      supporting_spans: [span], epistemic_status: "conditional_hypothesis"
+    }));
+    const meter = new SourceSemanticResourceLedger({ work_units: 2_000, memory_bytes: 1_000_000 });
+    const checker = buildMayCoalesceChecker({
+      observationIds: ids,
+      mustPairs: [],
+      mayEqEdges,
+      diffEdges: [{
+        edge_id: "diff-uv", left_observation_id: "u", right_observation_id: "v",
+        supporting_spans: [span], epistemic_status: "structural_exact"
+      }],
+      meter
+    });
+    const before = meter.spentWork;
+    expect(checker.mayCoalesceRoots("d0", "target")).toBe(false);
+    expect(meter.spentWork - before).toBeLessThan(500);
+  });
+
+  it("returns budget_exhausted open receipt when verifyDecodedDeliveryEvidence exceeds tight meter", () => {
+    const exp = makeExp("verify-budget-root", "Items batch", undefined, undefined, "ws-vbudget");
+    const cat = issueHostSpanCatalog(exp, { requested_subspans: [{ rel_start: 0, rel_end: exp.end_byte }] });
+    const spanId = cat.spans[0]!.span_id;
+    const observations = Array.from({ length: 12 }, (_, i) => mustAdmitObs(cat, `obs-vb-${i}`, spanId, {
+      canonical_key: `vb-${i}`,
+      measure: { kind: "extensive", value: 1, unit: "units", state_key: "total" }
+    }));
+    const wire: SoulRecallPassageResponse = {
+      response_view: "passage", passage_version: 1, passage_kind: "page", delivery_id: "del-vbudget", total_count: 1,
+      items: [{
+        kind: "source_passage", label: "R01", payload_available: true,
+        source_target: { root_kind: "source_record", root_id: exp.root_id, source_version: exp.source_version, content_digest: exp.content_digest, evidence_object_id: null },
+        fragments: [{ start_byte: 0, end_byte: exp.end_byte, text: exp.text }],
+        coverage: { covered_intervals: [{ start_byte: 0, end_byte: exp.end_byte }], retained_extent: "body", more_before: false, more_after: false, next_offset: null, original_fidelity: "original_body" }
+      }]
+    };
+    const receipt = verifyDecodedDeliveryEvidence({
+      wire, workspace_id: "ws-vbudget", request_digest: `sha256:${"c".repeat(64)}`, snapshot_id: "snap-vb",
+      program_kind: "native_query", selector_mode: "select", candidate_count: 1, selected_roots: [exp.root_id],
+      task_evidence: { mode: "select", contract: contractFor({ kind: "exact_count" }, "frozen_authorized_subset"), observations, scope_certificate: closedCert("dom-plan", "rev-plan", [exp], observations) },
+      stage_timings_ms: { compile_ms: 1, acquire_ms: 1, observe_ms: 1, select_ms: 1, encode_ms: 1, verify_ms: 1, total_ms: 6 },
+      meter: new SourceSemanticResourceLedger({ work_units: 25, memory_bytes: 1_000_000 }),
+      resource_vector: {
+        max_encoded_bytes: 32_768, max_total_tokens: 4000, max_total_tokens_unit: "utf8_bytes",
+        page_budget: 4, work_units_spent: 10, memory_bytes_spent: 100, native_bytes_read: 50,
+        provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+      }
+    });
+    expect(receipt).toMatchObject({
+      execution_status: "budget_exhausted",
+      execution_stop_reason: "budget_exhausted",
+      scope_status: "open",
+      semantic_status: "partial_with_bounds"
+    });
+    expect(receipt.certificate_assumptions).toContain("verification_budget_exhausted");
   });
 });

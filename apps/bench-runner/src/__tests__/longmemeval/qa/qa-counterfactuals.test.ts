@@ -308,7 +308,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     expect(receipt.context).toContain('unresolved.recoverable_observation_ids=["obs-1","obs-2"]');
   });
 
-  it("preserves as_of_date cutoff on exact_count and enumerate objectives when qualifying_time_intervals is empty", () => {
+  it("preserves as_of_date cutoff on exact_count and enumerate objectives when qualifying_time_intervals is empty", async () => {
     const plan = parseNavigationPlan(
       JSON.stringify({
         objective_kind: "exact_count",
@@ -359,5 +359,24 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       "2023-07-20T00:00:00.000Z"
     );
     expect(latestOverride.objective).toEqual({ kind: "latest", as_of_iso: "2023-07-05T23:59:59.999Z" });
+
+    const malformedFallback = parseNavigationPlan(
+      "not valid json",
+      "How many projects have I led as of July 5, 2023?",
+      new Set(),
+      "2023-08-01T00:00:00.000Z"
+    );
+    expect(malformedFallback.status).toBe("fallback");
+    expect(malformedFallback.objective).toEqual({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" });
+
+    const threwFallback = await planPublicRecallNavigation({
+      question: "How many projects have I led as of July 5, 2023?",
+      questionDate: "2023/08/01 (Tue) 00:00",
+      isoClock: "2023-08-01T00:00:00.000Z",
+      initialRecall: {},
+      chat: async () => { throw new Error("planner timeout"); }
+    });
+    expect(threwFallback.status).toBe("fallback");
+    expect(threwFallback.objective).toEqual({ kind: "open_qa", as_of_iso: "2023-07-05T23:59:59.999Z" });
   });
 });

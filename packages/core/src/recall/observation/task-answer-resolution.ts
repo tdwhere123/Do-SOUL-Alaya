@@ -219,3 +219,34 @@ export function conflictReduction(
   };
   return { reduction, temporal_grounded_count: 0 };
 }
+
+export function budgetExhaustedReduction(contract: TaskContract, maxObservedInstances: number): TaskEvidenceReduction {
+  const discovery = openScopeDiscoveryObligation(contract.objective);
+  return {
+    task_revision: contract.task_revision,
+    semantic_status: "partial_with_bounds",
+    has_informative_bound: false,
+    guard_evaluation_mode: "sound_interval_only",
+    observed_count_bounds: {
+      min: 0,
+      max: maxObservedInstances,
+      bound_status: "clique_lower_bound",
+      bound_precision: "witnessed_clique_lower_bound"
+    },
+    task_answer_bounds: { min: 0, max: "unbounded" },
+    scope_status: "open",
+    certificate_assumptions: ["scope_status:open", "verification_budget_exhausted"],
+    qualification_residual: {
+      unknown_subject_ids: [],
+      unknown_category_ids: [],
+      ambiguous_or_undated_temporal_ids: [],
+      unknown_realization_ids: [],
+      latest_tie_observation_ids: [],
+      unresolved_identity_pairs: [],
+      unread_overwrite_risk: true
+    },
+    conflicts: [],
+    evidence_synthesis: { ...emptyConflictSynthesis(contract.task_revision), semantic_status: "partial_with_bounds" },
+    operand_gaps: discovery === null ? [] : [identifyOperandGap(contract.task_revision, discovery)]
+  };
+}
