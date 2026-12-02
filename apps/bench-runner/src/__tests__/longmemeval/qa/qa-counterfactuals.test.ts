@@ -35,9 +35,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       questionDate: "2023-07-20",
       objective: histPlan.objective,
       temporalRequirement: histPlan.temporalRequirement,
-      priorQueries: [],
       menu: [],
-      dirMenu: [],
       chat: vi.fn(async () => "{}")
     });
     expect(paddedOnlyBuilt.request.contract.temporal_requirement).toEqual({ kind: "any" });
@@ -227,9 +225,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       question: "How many paintings did I see?",
       questionDate: "2023-07-20",
       objective: { kind: "exact_count" },
-      priorQueries: [],
       menu: [{ ref: "C01", deliveryId: "del-1", label: "R01", startByte: 0, endByte: 22, spanId: "sp_1", text: "I saw those paintings." }],
-      dirMenu: [],
       chat: async () => JSON.stringify({
         observations: [
           { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "those_paintings" },

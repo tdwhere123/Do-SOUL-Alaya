@@ -1,4 +1,5 @@
-import { ftsSurfaceTokens, type SourceOpenTarget } from "@do-soul/alaya-protocol";
+import { computeExposureSlicePin, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
+import { PublicIssuedSpanSchema, ftsSurfaceTokens, type PublicIssuedSpan, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows } from "./qa-public-recall.js";
 
@@ -9,6 +10,9 @@ const MAX_SPAN_MENU = 32;
 const MAX_DIRECTORY_MENU = 24;
 const MAX_SIBLINGS_PER_SLICE = 2;
 const MIN_SPAN_MENU_CHARS = 6;
+const MAX_SPAN_MENU_CHARS = 420;
+const MAX_ADJACENT_SPAN_SLOTS = 2;
+const MAX_SHORT_ADJACENT_TURN_CHARS = 160;
 
 export interface CandidateSpanMenuEntry {
   readonly ref: string;
@@ -21,6 +25,7 @@ export interface CandidateSpanMenuEntry {
   readonly spanId: string;
   readonly recordedAt?: string;
   readonly speaker?: string;
+  readonly adjacentContext?: Readonly<{ relation: "prev_round_in_session" | "next_round_in_session"; anchorText: string }>;
 }
 
 export interface UnopenedDirectoryMenuEntry {
@@ -92,12 +97,98 @@ function resolveSliceSpeaker(primary: Record<string, unknown>, fallback?: Record
   return dialoguePrefixSpeaker(sliceText) ?? direct ?? hostRole;
 }
 
+type OpenedSourceSlice = Readonly<{
+  target: SourceOpenTarget;
+  workspaceId: string;
+  startByte: number;
+  endByte: number;
+  content: string;
+  issuedSpans: readonly unknown[];
+}>;
+
+function openedSourceSlice(rawTarget: unknown, holder: Record<string, unknown> | undefined): OpenedSourceSlice | undefined {
+  const source = asPublicRecord(rawTarget), target = parseCleanSourceTarget(source), span = asPublicRecord(holder?.span);
+  if (source?.kind !== "source_evidence" || typeof source.workspace_id !== "string" || target === undefined ||
+      typeof span?.content_start !== "number" || typeof span.content_end !== "number" ||
+      typeof holder?.content !== "string" || !Array.isArray(holder.issued_spans)) return undefined;
+  if (span.content_end <= span.content_start || Buffer.byteLength(holder.content) !== span.content_end - span.content_start) return undefined;
+  return { target, workspaceId: source.workspace_id, startByte: span.content_start, endByte: span.content_end, content: holder.content, issuedSpans: holder.issued_spans };
+}
+
+function findIssuedSpan(slice: OpenedSourceSlice, matches: (span: PublicIssuedSpan) => boolean): PublicIssuedSpan | undefined {
+  const pin = computeExposureSlicePin({ ...slice.target, workspace_id: slice.workspaceId, start_byte: slice.startByte, end_byte: slice.endByte });
+  for (const raw of slice.issuedSpans) {
+    const parsed = PublicIssuedSpanSchema.safeParse(raw);
+    if (parsed.success && parsePinnedPublicSpanPin(parsed.data.span_id) === pin && matches(parsed.data)) return parsed.data;
+  }
+  return undefined;
+}
+
+function recallMatchRanges(recalls: readonly unknown[], action: Record<string, unknown>): readonly Record<string, unknown>[] {
+  if (typeof action.delivery_id !== "string" || typeof action.label !== "string") return [];
+  for (const recall of recalls) {
+    const page = asPublicRecord(recall);
+    if (page?.delivery_id !== action.delivery_id || !Array.isArray(page.items)) continue;
+    const item = page.items.map(asPublicRecord).find((row) => row?.label === action.label);
+    if (item !== undefined) return [item.support, item.match].map(asPublicRecord).filter((range) => range !== undefined);
+  }
+  return [];
+}
+
+function overlapsFocus(text: string, focus: ReadonlySet<string>, extra?: ReadonlySet<string>): boolean {
+  for (const token of surfaceTokenSet(text)) {
+    if (focus.has(token) || extra?.has(token) === true) return true;
+  }
+  return false;
+}
+
+function supportedPointerAnchor(
+  slice: OpenedSourceSlice, action: Record<string, unknown>, recalls: readonly unknown[],
+  focus: ReadonlySet<string>, extraFocus?: ReadonlySet<string>
+): PublicIssuedSpan | undefined {
+  if (typeof action.adjacent_turns !== "number" || action.adjacent_turns < 1) return undefined;
+  const requested = parseCleanSourceTarget(action.source_target);
+  if (requested !== undefined && versionedPinKey(requested) !== versionedPinKey(slice.target)) return undefined;
+  if (requested === undefined && (typeof action.delivery_id !== "string" || typeof action.label !== "string")) return undefined;
+  const ranges = recallMatchRanges(recalls, action);
+  return findIssuedSpan(slice, (span) => {
+    if (span.text.trim().length > MAX_SPAN_MENU_CHARS) return false;
+    return ranges.some((range) => typeof range.start_byte === "number" && typeof range.end_byte === "number" &&
+      range.start_byte < range.end_byte && span.abs_start < range.end_byte && range.start_byte < span.abs_end) ||
+      overlapsFocus(span.text, focus, extraFocus);
+  });
+}
+
+function shortAdjacentCandidate(
+  adj: Record<string, unknown> | undefined, workspaceId: string, anchor: PublicIssuedSpan
+): Omit<CandidateSpanMenuEntry, "ref"> | undefined {
+  const relation = adj?.relation;
+  if (adj?.step !== 1 || (relation !== "prev_round_in_session" && relation !== "next_round_in_session")) return undefined;
+  const slice = openedSourceSlice(adj.target, adj);
+  if (slice === undefined || slice.workspaceId !== workspaceId ||
+      asPublicRecord(adj.span)?.content_complete !== true || slice.startByte !== 0) return undefined;
+  if (slice.content.trim().length > MAX_SHORT_ADJACENT_TURN_CHARS) return undefined;
+  const span = findIssuedSpan(slice, (issued) => issued.kind === "exposure" &&
+    issued.abs_start === slice.startByte && issued.abs_end === slice.endByte && issued.text === slice.content &&
+    /[\p{L}\p{N}]/u.test(issued.text));
+  if (span === undefined) return undefined;
+  const recordedAt = extractRecordedAt(adj);
+  const speaker = resolveSliceSpeaker(adj, undefined, undefined, span.text);
+  return {
+    spanId: span.span_id, text: span.text, sourceTarget: slice.target, startByte: slice.startByte, endByte: slice.endByte,
+    ...(recordedAt === undefined ? {} : { recordedAt }), ...(speaker === undefined ? {} : { speaker }),
+    adjacentContext: { relation, anchorText: anchor.text.trim().slice(0, MAX_SHORT_ADJACENT_TURN_CHARS) }
+  };
+}
+
 export function collectCandidateSpanMenu(
   passageRecalls: readonly unknown[], pointerResponses: readonly unknown[], focusTokens: ReadonlySet<string>,
-  excludeSpanKeys?: ReadonlySet<string>, extraFocusBySource?: ReadonlyMap<unknown, ReadonlySet<string>>
+  excludeSpanKeys?: ReadonlySet<string>, extraFocusBySource?: ReadonlyMap<unknown, ReadonlySet<string>>,
+  adjacentPointerActions?: ReadonlyMap<unknown, Record<string, unknown>>
 ): CandidateSpanMenuEntry[] {
   const scored: Array<CandidateSpanMenuEntry & { readonly score: number }> = [];
   const seenSpanIds = new Set<string>();
+  const adjacentCandidates = new Map<string, Omit<CandidateSpanMenuEntry, "ref">>();
   const processSlice = (
     rawSpans: unknown,
     base: Omit<CandidateSpanMenuEntry, "ref" | "spanId" | "text" | "speaker">,
@@ -111,7 +202,7 @@ export function collectCandidateSpanMenu(
       const sp = asPublicRecord(rawSpan);
       if (typeof sp?.span_id !== "string" || typeof sp.text !== "string" || seenSpanIds.has(sp.span_id) || excludeSpanKeys?.has(sp.span_id)) continue;
       const trimmed = sp.text.trim();
-      if (trimmed.length < MIN_SPAN_MENU_CHARS || trimmed.length > 420) continue;
+      if (trimmed.length < MIN_SPAN_MENU_CHARS || trimmed.length > MAX_SPAN_MENU_CHARS) continue;
       let primaryHits = 0, bridgeOnlyHits = 0;
       for (const tok of surfaceTokenSet(trimmed)) {
         if (focusTokens.has(tok)) primaryHits += 1;
@@ -198,13 +289,24 @@ export function collectCandidateSpanMenu(
       const speaker = resolveSliceSpeaker(holder!, fallback, undefined, typeof holder!.content === "string" ? holder!.content : "");
       processSlice(holder!.issued_spans, { sourceTarget: target, startByte: span.content_start, endByte: span.content_end, ...(recordedAt === undefined ? {} : { recordedAt }) }, speaker, bridgeFocus);
     };
-    collectPtrSlice(rec.target, asPublicRecord(rec.content), rec);
+    const mainContent = asPublicRecord(rec.content);
+    collectPtrSlice(rec.target, mainContent, rec);
+    const action = adjacentPointerActions?.get(ptr);
+    const primary = action === undefined || adjacentCandidates.size >= MAX_ADJACENT_SPAN_SLOTS ? undefined : openedSourceSlice(rec.target, mainContent);
+    const anchor = primary !== undefined && action !== undefined
+      ? supportedPointerAnchor(primary, action, passageRecalls, focusTokens, bridgeFocus) : undefined;
     for (const rawAdj of Array.isArray(rec.adjacent_context) ? rec.adjacent_context : []) {
       const adj = asPublicRecord(rawAdj);
       collectPtrSlice(adj?.target, adj, rec);
+      if (primary === undefined || anchor === undefined || adjacentCandidates.size >= MAX_ADJACENT_SPAN_SLOTS) continue;
+      const candidate = shortAdjacentCandidate(adj, primary.workspaceId, anchor);
+      if (candidate !== undefined && !excludeSpanKeys?.has(candidate.spanId)) adjacentCandidates.set(candidate.spanId, candidate);
     }
   }
-  return scored.sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU).map(({ score: _s, ...entry }, idx) => ({
+  // Leave room within the same menu for issued short turns that lexical overlap cannot nominate.
+  const topScored = scored.filter((entry) => !adjacentCandidates.has(entry.spanId))
+    .sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU - adjacentCandidates.size);
+  return [...topScored.map(({ score: _score, ...entry }) => entry), ...adjacentCandidates.values()].map((entry, idx) => ({
     ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
   }));
 }

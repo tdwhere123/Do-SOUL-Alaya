@@ -1,5 +1,6 @@
 import {
-  CallerQueryCoordinatesSchema, PremiseGoalSchema, TaskTemporalRequirementSchema, normalizeObservationInstantToUtc,
+  CallerQueryCoordinatesSchema, ObservationIdentitySortSchema, PremiseGoalSchema, TaskObjectiveSchema,
+  TaskTemporalRequirementSchema, normalizeObservationInstantToUtc,
   type CallerQueryCoordinates, type ObservationIdentitySort, type PremiseGoal, type RealizationState,
   type TaskObjective, type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
@@ -20,7 +21,7 @@ const HYPOTHETICAL_REALIZATION_STATES: readonly RealizationState[] = ["realized_
 export const COORDINATE_PLANNER_SYSTEM = [
   "Plan bounded public memory navigation for Question given Current date, Initial snippets, and Directory lines.",
   "Return ONE JSON object only with this exact schema:",
-  '{"question_time_intervals":[],"qualifying_time_intervals":[],"as_of_date":"YYYY-MM-DD"|null,"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest","identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot","subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
+  '{"question_time_intervals":[],"qualifying_time_intervals":[],"as_of_date":"YYYY-MM-DD"|null,"evidence_conditions":[{"statement":string,"speaker":"user"|"assistant","anchors":[string]}],"bridge_queries":[string],"directory_labels":[string],"objective_kind":"open_qa"|"exact_count"|"enumerate"|"latest"|"at_least_k","threshold_k":integer|null,"identity_sort":"entity"|"event_instance"|"weekday_slot"|"activity_slot"|"holder_item_class","holders":[string],"subject_requirement":"attributed_match"|"any","include_hypothetical":boolean,"premise_mode":"none"|"endpoint_delta"|"same_referent_join"|"actor_endpoint_delta","premise_descriptions":[string],"premise_goals":[{"goal_id":string,"predicate":string,"endpoint_order":0|1,"join_vars":[string],"output_vars":[string],"focus_tokens":[string],"required_bindings":{string:string}}]}',
   '1. question_time_intervals, qualifying_time_intervals, & as_of_date: question_time_intervals is a relaxable retrieval preference ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}], widened +-3 days when helpful for retrieval; [] otherwise). qualifying_time_intervals is the exact unpadded hard qualifying window ([{"start":"YYYY-MM-DD","end":"YYYY-MM-DD"}]) emitted ONLY when Question explicitly requires qualifying events/counts to fall inside a stated date range/month/period (NEVER widen +-3 days; [] when Question has no hard window). as_of_date is "YYYY-MM-DD" or null, emitted ONLY when Question asks for state/residence/role/count as of or prior to a specific historical cutoff date earlier than Current date (omit/null for current state as of Current date).',
   "2. bridge_queries (2..6 diverse <=8-word queries): Do NOT echo distractors or channels already covered in Initial snippets; probe complementary hypotheses, the queried person's own status/family/life when snippets show another speaker, and concrete venues/items/substitutes.",
   "3. directory_labels (0..4 labels like R17): Select unread Directory labels (e.g. R17), or Initial snippet labels needing adjacent turns.",
@@ -28,7 +29,8 @@ export const COORDINATE_PLANNER_SYSTEM = [
   "5. subject_requirement: 'attributed_match' whenever Question asks about a specific person/speaker/user/possessor; 'any' only when ranging over all people.",
   "6. include_hypothetical: true ONLY when Question asks about preferences, ideals, plans, goals, wishes, recommendations, or future intentions.",
   "7. premise_mode & premise_descriptions: 'endpoint_delta' for time elapsed between two events [earlier, later]; 'same_referent_join' for one entity satisfying joint predicates [pred1, pred2, ...]; 'actor_endpoint_delta' for elapsed time across actor-joined events [earlier, later]; else 'none' with [].",
-  "8. premise_goals: When the answer needs two distinct facts, name each fact and its role. For a date difference give the two events separately with endpoint_order 0 and 1. For a join name the variable both facts must share. Alternative search phrasings belong in evidence_conditions. Omit goals for a single fact. Use referent, actor, entity, event_instance, state_key, or a specific snake_case role matching [a-z][a-z0-9_]{0,31}."
+  "8. premise_goals: When the answer needs two distinct facts, name each fact and its role. For a date difference give the two events separately with endpoint_order 0 and 1. For a join name the variable both facts must share. Alternative search phrasings belong in evidence_conditions. Omit goals for a single fact. Use referent, actor, entity, event_instance, state_key, or a specific snake_case role matching [a-z][a-z0-9_]{0,31}.",
+  "9. Use at_least_k only for an explicit minimum count of qualifying members. Set threshold_k to the positive integer count (null for other objectives). Use holder_item_class for classes shared by explicitly named holders and list every required holder in holders (otherwise [])."
 ].join("\n");
 
 export interface NavigationPlan {
@@ -276,6 +278,38 @@ function fallbackNavigationPlan(question: string, clockIso?: string): Navigation
   };
 }
 
+function compileIdentitySort(rec: Record<string, unknown>): ObservationIdentitySort | undefined {
+  switch (rec.identity_sort) {
+    case "entity": return { kind: "entity" };
+    case "event_instance": return { kind: "event_instance" };
+    case "weekday_slot": return { kind: "recurrence_slot", projection: "weekday" };
+    case "activity_slot": return { kind: "recurrence_slot", projection: "activity_slot" };
+    case "holder_item_class": {
+      if (!Array.isArray(rec.holders) || rec.holders.length > 16) return undefined;
+      const holders = rec.holders.map((holder) => normalizeBindingValueForKey("holder", holder));
+      if (holders.some((holder) => holder === undefined)) return undefined;
+      const parsed = ObservationIdentitySortSchema.safeParse({ kind: "holder_item_class", holders: [...new Set(holders)] });
+      return parsed.success ? parsed.data : undefined;
+    }
+    default: return undefined;
+  }
+}
+
+function compileObjective(rec: Record<string, unknown>, asOfIso?: string, clockIso?: string): TaskObjective {
+  const asOf = asOfIso === undefined ? {} : { as_of_iso: asOfIso };
+  switch (rec.objective_kind) {
+    case "latest": return { kind: "latest", ...(asOfIso === undefined && clockIso !== undefined ? { as_of_iso: clockIso } : asOf) };
+    case "exact_count":
+    case "enumerate": return { kind: rec.objective_kind, ...asOf };
+    case "at_least_k": {
+      const parsed = TaskObjectiveSchema.safeParse({ kind: "at_least_k", threshold_k: rec.threshold_k, ...asOf });
+      if (parsed.success) return parsed.data;
+      break;
+    }
+  }
+  return { kind: "open_qa", ...asOf };
+}
+
 export function parseNavigationPlan(
   raw: string, question: string, validLabels: ReadonlySet<string>, clockIso?: string
 ): NavigationPlan {
@@ -311,17 +345,10 @@ export function parseNavigationPlan(
   const explicitAsOf = extractExplicitAsOfDate(question, clockIso);
   const asOfDate = explicitAsOf ?? parseValidIsoDate(rec.as_of_date);
   const asOfIso = asOfDate !== undefined ? `${asOfDate}T23:59:59.999Z` : undefined;
-  const objRaw = rec.objective_kind;
-  const objective: TaskObjective = objRaw === "latest"
-    ? { kind: "latest", ...(asOfIso !== undefined ? { as_of_iso: asOfIso } : clockIso !== undefined ? { as_of_iso: clockIso } : {}) }
-    : objRaw === "exact_count" || objRaw === "enumerate"
-      ? { kind: objRaw, ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) }
-      : { kind: "open_qa", ...(asOfIso === undefined ? {} : { as_of_iso: asOfIso }) };
-  const sortRaw = rec.identity_sort;
-  const identitySort: ObservationIdentitySort | undefined = sortRaw === "event_instance" ? { kind: "event_instance" }
-    : sortRaw === "weekday_slot" ? { kind: "recurrence_slot", projection: "weekday" }
-      : sortRaw === "activity_slot" ? { kind: "recurrence_slot", projection: "activity_slot" }
-        : sortRaw === "entity" ? { kind: "entity" } : undefined;
+  const identitySort = compileIdentitySort(rec);
+  const objective = rec.identity_sort === "holder_item_class" && identitySort === undefined
+    ? compileObjective({ objective_kind: "open_qa" }, asOfIso)
+    : compileObjective(rec, asOfIso, clockIso);
   const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
   const temporalRequirement: TaskTemporalRequirement = (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" };

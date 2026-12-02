@@ -300,7 +300,12 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     const coords = adaptCoordinatesForQuery(queryCoordinates, rq);
     bridgeResponses.push(await input.runRecall(buildPublicRecallArgs(rq, input.isoClock, 24, { includeIssuedSpans: true, ...(coords === undefined ? {} : { queryCoordinates: coords }) })));
   }
-  const openFullPointer = async (args: Record<string, unknown>) => input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
+  const adjacentPointerActions = new Map<unknown, Record<string, unknown>>();
+  const openFullPointer = async (args: Record<string, unknown>) => {
+    const response = await input.runOpenPointer({ ...args, response_view: "full", include_issued_spans: true });
+    if (typeof args.adjacent_turns === "number" && args.adjacent_turns > 0) adjacentPointerActions.set(response, args);
+    return response;
+  };
   const pointerAcq = await acquireHybridPointers({ question: input.question, initialRecall, directoryLabels: plan.directoryLabels, bridgeQueries: round1Queries, bridgeResponses, openFullPointer });
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
 
@@ -311,8 +316,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const preOpenedDirs = await openDirectoryRefsList(pointerAcq, preDirRefs, preDirMenu, 4, preBudget, openFullPointer);
   await expandTwoAndThreeHopFrontier(pointerAcq, preBudget, preOpenedDirs.responses.length, openFullPointer);
 
-  const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens);
-  const dirMenu = collectUnopenedDirectoryMenu([...bridgeResponses, initialRecall], new Set([...pointerAcq.openedSlotKeys, ...pointerAcq.openedSlotRootIds.keys()]));
+  const menu = collectCandidateSpanMenu([initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens, undefined, undefined, adjacentPointerActions);
   const proposalContractOpts = {
     objective: plan.objective, subjectRequirement: plan.subjectRequirement, allowedRealizationStates: plan.allowedRealizationStates,
     ...(plan.identitySort === undefined ? {} : { identitySort: plan.identitySort }),
@@ -322,7 +326,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   };
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
-    priorQueries: [input.question, ...round1Queries], menu, dirMenu, chat: input.chat
+    menu, chat: input.chat
   });
 
   const finalCoords = adaptCoordinatesForQuery(queryCoordinates, input.question);
@@ -385,16 +389,15 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     }
     const excludeSpanKeys = new Set(menu.map((m) => m.spanId));
     const round2PtrResponses = [...round2DirPrepended, ...round2OtherPtrs];
-    const newMenu = collectCandidateSpanMenu([round1Run.response, ...round2Recalls.map((f) => f.response)], round2PtrResponses, focusTokens, excludeSpanKeys, extraFocusBySource);
+    const newMenu = collectCandidateSpanMenu([round1Run.response, ...round2Recalls.map((f) => f.response)], round2PtrResponses, focusTokens, excludeSpanKeys, extraFocusBySource, adjacentPointerActions);
     if (newMenu.length > 0) {
       offeredSpanCount += newMenu.length;
       const receiptGaps = formatReceiptGapsBlock(receipt1, plan.premiseGoals);
       const incremental = await buildTaskEvidenceProposals({
         question: input.question, questionDate: input.questionDate, ...proposalContractOpts,
-        priorQueries: [input.question, ...round1Queries, ...round2Queries],
         ...(effectiveTaskEvidence.observation_proposals === undefined ? {} : { priorProposals: effectiveTaskEvidence.observation_proposals }),
         ...(receiptGaps.length === 0 ? {} : { receiptGaps }),
-        menu: newMenu, dirMenu: [], chat: input.chat
+        menu: newMenu, chat: input.chat
       });
       if (incremental.count > 0 || incremental.request.equality_proposals?.length || incremental.request.difference_proposals?.length) {
         const merged = mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request);

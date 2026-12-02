@@ -5,9 +5,10 @@ const isolation = await vi.hoisted(async () => {
   return installProviderFreeBoundary();
 });
 
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { renderPassageRecallText, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
+import { renderPassageRecallText, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
+import { startBenchDaemon } from "../../../harness/daemon.js";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
@@ -38,6 +39,46 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
     expect(isolation.violations).toEqual([]);
   });
 
+  it("offers the short answer from an actual issued adjacent-turn pointer response", async () => {
+    const root = join(snap.root, "adjacent-answer");
+    const configDirectoryRoot = join(root, "config");
+    mkdirSync(configDirectoryRoot, { recursive: true });
+    const clock = "2023-06-15T12:00:00Z";
+    const daemon = await startBenchDaemon({
+      dataDirRoot: join(root, "runtime"), configDirectoryRoot, workspaceId: "adjacent-answer-fixture",
+      embeddingMode: "disabled", gardenCompute: "disabled", embeddingStartupProbe: "omit", fieldProjectionAdmissionMode: "explicit_checkpoint",
+      hostSessionReceiptTime: clock
+    });
+    try {
+      const capture = await daemon.captureHostSession({
+        container: { scope: "session", id: "adjacent-dialogue" }, closes_tail: true,
+        messages: ["How old was the child when he got the remote control car?", "七岁。"].map((content, position) => ({
+          message_id: `message-${position}`, position, role: "user" as const, content,
+          completeness: "complete" as const, fidelity: "original_bytes" as const, host_reported_at: clock
+        }))
+      }, {
+        producer: "provider-free-fixture",
+        binding: (request) => ({ namespace: "provider-free-fixture", workspace_id: request.workspace_id, producer: "provider-free-fixture", basis: "host_session" })
+      });
+      expect(capture.admitted_round_count).toBe(2);
+      await daemon.checkpointFieldProjection();
+      const { root_id, source_version, content_digest } = capture.message_sources![0]!.source;
+      const action = { source_target: { root_kind: "source_record", root_id, source_version, content_digest },
+        adjacent_turns: 1, response_view: "full", include_issued_spans: true };
+      const pointer = SoulOpenPointerResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.open_pointer", action));
+      const neighbor = pointer.adjacent_context?.find((turn) => turn.relation === "next_round_in_session");
+      expect(neighbor?.content).toContain("七岁。");
+      const menu = collectCandidateSpanMenu([], [pointer], surfaceTokenSet("remote control car"), undefined, undefined, new Map([[pointer, action]]));
+      expect(menu.find((entry) => entry.text.includes("七岁。"))).toMatchObject({
+        sourceTarget: { root_id: capture.message_sources![1]!.source.root_id },
+        spanId: neighbor?.issued_spans?.find((span) => span.kind === "exposure")?.span_id,
+        adjacentContext: { relation: "next_round_in_session" }
+      });
+    } finally {
+      await daemon.shutdown();
+    }
+  }, 60_000);
+
   it("admits 5km and 1e3 end-to-end while stripping contradicted singular_instance and preserving multi-day last week", async () => {
     await withSemanticChainDaemon(snap.config, join(snap.root, "daemon-admission"), async (daemon) => {
       const baseArgs = {
@@ -65,9 +106,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         objective: { kind: "open_qa" },
         identitySort: { kind: "entity" },
         subjectRequirement: "attributed_match",
-        priorQueries: ["5km 1e3 laptops"],
         menu,
-        dirMenu: [],
         chat: async () => JSON.stringify({
           directory_refs: [],
           followup_queries: [],
@@ -184,11 +223,11 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
     });
   }, 60_000);
 
-  it("admits normalized multi-word slugs, same-slice sibling time_span_id, and cross-slice same_as_ref equality_proposals through Daemon", async () => {
+  it("admits normalized slugs, time spans, and explicitly witnessed relation proposals through Daemon", async () => {
     const museumSnap = await ordinaryIndexedSnapshot(
       [
         "On June 5, I sketched at The Art Cube gallery.",
-        "On June 9, I also visited the Natural History Museum and loved the Art Cube studio."
+        "On June 9, I also visited the Natural History Museum and loved the Art Cube studio. The museum and the Art Cube were separate venues."
       ],
       { dates: ["2023/06/05 (Mon) 10:00", "2023/06/09 (Fri) 14:00"] }
     );
@@ -225,9 +264,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
             intervals: [{ start_iso: "2023-06-01T00:00:00.000Z", end_iso: "2023-06-15T23:59:59.999Z" }],
             interpretation_clock: "2023-06-15T12:00:00Z"
           },
-          priorQueries: ["Art Cube Natural History Museum"],
           menu,
-          dirMenu: [],
           chat: async () => JSON.stringify({
             observations: [
               {
@@ -323,6 +360,26 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           })
         );
         expect(structuralRecall.task_delivery_receipt?.observed_count_bounds).toMatchObject({ min: 2, max: 2, bound_status: "exact_chromatic" });
+
+        const distinction = "The museum and the Art Cube were separate venues.";
+        const witness = menu.find((m) => m.text.includes(distinction));
+        expect(witness).toBeDefined();
+        const threshold = await buildTaskEvidenceProposals({
+          question: "Did I visit at least two distinct venues?", questionDate: "2023-06-15T12:00:00Z",
+          objective: { kind: "at_least_k", threshold_k: 2 }, identitySort: { kind: "entity" }, menu,
+          chat: async () => JSON.stringify({
+            observations: [
+              { ref: cubeMenu!.ref, entity_slug: "The Art Cube" },
+              { ref: museumMenu!.ref, entity_slug: "Natural History Museum" }
+            ].map((obs) => ({ ...obs, subject_match: "true", category_match: "true", realization_state: "realized_historical" })),
+            differences: [{ left_ref: cubeMenu!.ref, right_ref: museumMenu!.ref, support: [{ ref: witness!.ref, quote: distinction }] }]
+          })
+        });
+        const thresholdReceipt = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", {
+          ...baseArgs, task_evidence: threshold.request
+        })).task_delivery_receipt!;
+        expect(thresholdReceipt.recoverable_edge_ids).toContain("diff-1");
+        expect(thresholdReceipt.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
       });
     } finally {
       rmSync(museumSnap.root, { recursive: true, force: true });
@@ -391,9 +448,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
           objective: plan.objective,
           premiseGoals: plan.premiseGoals,
           premiseDescriptions: plan.premiseDescriptions,
-          priorQueries: ["Elena sketched pottery fired ceramics Art Cube"],
           menu,
-          dirMenu: [],
           chat: async (_sys, user) => {
             call2User = user;
             return JSON.stringify({
