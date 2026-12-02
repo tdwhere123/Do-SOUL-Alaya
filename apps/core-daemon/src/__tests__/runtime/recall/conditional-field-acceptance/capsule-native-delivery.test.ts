@@ -8,7 +8,7 @@ const isolation = await vi.hoisted(async () => {
   return installProviderFreeBoundary();
 });
 afterAll(() => isolation.restore());
-import { type SoulMemorySearchResponse, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+import { projectPassageRecallResponse, type SoulMemorySearchResponse, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { EventPublisher, RecallService, fieldContractSha256, snapshotIdFromPin } from "@do-soul/alaya-core";
 import { SqliteEvidenceCapsuleRepo, SqliteFieldSourceRecordRepo, SqliteSourceRootRecallReader, SqliteTrustStateRepo,
   SqliteEventLogRepo, SqliteIndexedRecallProjection, initDatabase, type StorageDatabase } from "@do-soul/alaya-storage";
@@ -19,6 +19,8 @@ import { TrustStateRecorder } from "../../../../trust/state.js";
 import { createDeps } from "../../../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
 import { createDependencies } from "../../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { openSourceSlice, WS, RUN } from "../../../../../../../packages/core/src/__tests__/recall/conditional-field/vertical/source-slice.js";
+import { buildUnreadTarget } from "../../../../../../../packages/core/src/recall/observation/task-gap-routing.js";
+import { receiptPointerArgs } from "../../../../../../bench-runner/src/runs/qa/qa-receipt-feedback.js";
 import { prepareSourceIndex, recallReadWorkerUrl } from "./planted-handler.js";
 
 const NOW = "2026-09-07T00:00:00.000Z";
@@ -99,8 +101,12 @@ describe("standalone capsule delivery through built worker and MCP usage", () =>
     expect(delivered.results[0]?.content_preview).toBe(text);
     expect(delivered.results[0]?.object_id).toBeUndefined();
     const start = Buffer.byteLength("needle 😀 ");
+    const unread = buildUnreadTarget({ ...target, delivery_id: delivered.delivery_id, label: "R01", next_offset: start });
+    if (unread === undefined) throw new Error("missing continuation target for the issued capsule");
+    const args = receiptPointerArgs({ kind: "continue_incomplete", target: unread, window: { start_offset: start } },
+      [projectPassageRecallResponse(delivered)], WS);
     const opened = await live.handler.call({ toolName: "soul.open_pointer", arguments: {
-      delivery_id: delivered.delivery_id, label: "R01", start_offset: start, byte_budget: 64, response_view: "passage"
+      ...args, response_view: "passage"
     }, context });
     expect(opened).toMatchObject({ ok: true, output: { item: { kind: "source_passage",
       fragments: [{ start_byte: start, text: "original" }] } } });
