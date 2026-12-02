@@ -1263,9 +1263,9 @@ describe("chunked map-reduce reader", () => {
     expect(splitJoinCtx.context).toContain("evidence_synthesis.relational_join.goal_satisfaction=");
 
     expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(4_000);
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"qualifying_operands":[{"item":string,"ref":string,"speaker":string}],"reasoning":string,"premise_check":{"queried_person":string|null,"attested_holders":[string],"status":"supported"|"grounded_inference"|"only_other_person"|"contradicted_polarity_or_missing"},"must_abstain":boolean,"final_answer":string}');
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"queried_subject":string|null,"reasoning":string,"holder_status":"supported"|"grounded_inference"|"only_other_person"|"contradicted_or_missing","must_abstain":boolean,"final_answer":string}');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("qualifying_operands");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("holder_status");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "4 distinct weekdays",
@@ -1462,7 +1462,7 @@ describe("chunked map-reduce reader", () => {
     expect(mapSystemPrompt).toContain("negative preference/restriction/exclusion");
     expect(mapSystemPrompt).toContain("date, speaker, quantity, completed work");
 
-    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("state specifically what is missing or contradicted");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("do not provide enough information");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("open recommendation/idea/preference questions");
     expect(extractReaderFinalAnswer(JSON.stringify({
       reasoning: "Memories only cover Caroline's pet, not Melanie's hobby.",
@@ -1470,16 +1470,18 @@ describe("chunked map-reduce reader", () => {
       final_answer: "Memories lack enough information about Melanie's weekend hobby."
     }))).toBe("Memories lack enough information about Melanie's weekend hobby.");
     expect(extractReaderFinalAnswer(JSON.stringify({
-      qualifying_operands: [],
+      queried_subject: "Melanie",
       reasoning: "Only Caroline holds the adoption.",
-      premise_check: { queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" },
+      holder_status: "only_other_person",
       must_abstain: false,
       final_answer: ""
     }))).toBe("The provided memories do not contain enough information to answer this question.");
     expect(extractReaderFinalAnswer(JSON.stringify({
-      premise_check: { queried_person: "Melanie", attested_holders: ["Caroline"], status: "only_other_person" },
-      must_abstain: false,
-      final_answer: "Caroline adopted a dog."
-    }))).toBe("Caroline adopted a dog.");
+      queried_subject: "Melanie",
+      reasoning: "Caroline's necklace symbolizes love, faith, and strength.",
+      holder_status: "only_other_person",
+      must_abstain: true,
+      final_answer: "Melanie's necklace symbolizes love, faith, and strength."
+    }))).toBe("The provided memories do not contain enough information to answer this question.");
   });
 });

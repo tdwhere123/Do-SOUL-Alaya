@@ -25,15 +25,9 @@ import {
 
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
 
-const MAX_OPEN_POINTER_TOTAL = 32;
-const PRE_GROUNDING_POINTER_BUDGET = MAX_OPEN_POINTER_TOTAL - 4;
-const PREFER_ZERO_START_UNDER_BYTES = 18_432;
+const MAX_OPEN_POINTER_TOTAL = 32, PRE_GROUNDING_POINTER_BUDGET = MAX_OPEN_POINTER_TOTAL - 4, PREFER_ZERO_START_UNDER_BYTES = 18_432;
 
-type ProposalRecovery = Readonly<{
-  proposalRecovery: "contract_only" | "retained_first_round";
-  proposalRecoveryCode: RecoverableTaskCode;
-  retained_first_round?: boolean;
-}>;
+type ProposalRecovery = Readonly<{ proposalRecovery: "contract_only" | "retained_first_round"; proposalRecoveryCode: RecoverableTaskCode; retained_first_round?: boolean }>;
 
 export interface PublicQaNavigationStats extends PublicQaAcquisitionStats, Partial<ProposalRecovery> {
   readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number;
@@ -100,6 +94,11 @@ async function runTaskEvidenceRecallWithContractFallback(
       return { ...previous, recovery: { proposalRecovery: "retained_first_round", proposalRecoveryCode: code, retained_first_round: true } };
     }
     if ((code !== "VALIDATION" && code !== "RESOURCE_EXHAUSTED") || !taskEvidence.observation_proposals?.length) throw error;
+    if (code === "RESOURCE_EXHAUSTED" && taskEvidence.observation_proposals.length > 6) {
+      const kept = taskEvidence.observation_proposals.slice(0, 6), ids = new Set(kept.map((p) => p.observation_id));
+      const trimmed = CallerTaskEvidenceRequestSchema.parse({ ...taskEvidence, observation_proposals: kept, ...(taskEvidence.equality_proposals ? { equality_proposals: taskEvidence.equality_proposals.filter((e) => ids.has(e.left_observation_id) && ids.has(e.right_observation_id)) } : {}), ...(taskEvidence.difference_proposals ? { difference_proposals: taskEvidence.difference_proposals.filter((e) => ids.has(e.left_observation_id) && ids.has(e.right_observation_id)) } : {}) });
+      try { return { response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 16, { ...opts, taskEvidence: trimmed }), effective: trimmed }; } catch { /* fall through to contractOnly */ }
+    }
     const contractOnly = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS, contract: taskEvidence.contract });
     return {
       response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 20, { ...opts, taskEvidence: contractOnly }),

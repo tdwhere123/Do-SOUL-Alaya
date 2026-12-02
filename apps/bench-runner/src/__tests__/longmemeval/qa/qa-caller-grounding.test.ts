@@ -101,6 +101,23 @@ describe("thin caller task evidence", () => {
       }), "When did Melanie move?", new Set(), CLOCK);
       expect(openQa.objective).toEqual({ kind: "open_qa" });
       expect(openQa.identitySort).toBeUndefined();
+
+      const tupleIntervalsAndPlural = parseNavigationPlan(JSON.stringify({
+        question_time_intervals: [["2023-06-08", "2023-06-15"]],
+        qualifying_time_intervals: [["2023-06-08", "2023-06-15"]],
+        objective_kind: "open_qa", bridge_queries: [], directory_labels: []
+      }), "What recipes has Nate made?", new Set(), CLOCK);
+      expect(tupleIntervalsAndPlural.queryCoordinates?.question_time).toEqual({
+        intervals: [{ start: "2023-06-08", end: "2023-06-15" }]
+      });
+      expect(tupleIntervalsAndPlural.objective).toEqual({ kind: "enumerate" });
+      expect(tupleIntervalsAndPlural.identitySort).toEqual({ kind: "entity" });
+
+      const weeklyDays = parseNavigationPlan(JSON.stringify({
+        objective_kind: "exact_count", identity_sort: "activity_slot", bridge_queries: [], directory_labels: []
+      }), "How many days a week do I attend fitness classes?", new Set(), CLOCK);
+      expect(weeklyDays.objective).toEqual({ kind: "exact_count" });
+      expect(weeklyDays.identitySort).toEqual({ kind: "recurrence_slot", projection: "weekday" });
     });
 
   it("classifies singular deictic mentions as collective_or_deictic unless the slug is a concrete name",

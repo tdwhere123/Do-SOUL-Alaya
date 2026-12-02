@@ -127,8 +127,9 @@ export function extractExplicitAsOfDate(question: string, clockIso?: string): st
 }
 
 function parseDateIntervals(raw: unknown): Array<{ readonly start: string; readonly end: string }> {
-  return (Array.isArray(raw) ? raw : []).map(asPublicRecord).flatMap((iv) => {
-    const s = parseValidIsoDate(iv?.start), e = parseValidIsoDate(iv?.end);
+  return (Array.isArray(raw) ? raw : []).flatMap((item) => {
+    const pair = Array.isArray(item) && item.length >= 2 ? { start: item[0], end: item[1] } : asPublicRecord(item);
+    const s = parseValidIsoDate(pair?.start), e = parseValidIsoDate(pair?.end);
     return s !== undefined && e !== undefined && s <= e ? [{ start: s, end: e }] : [];
   }).slice(0, 4);
 }
@@ -322,13 +323,14 @@ export function parseNavigationPlan(
   const maxIsoDate = clockIso !== undefined && /^\d{4}-\d{2}-\d{2}/u.test(clockIso) ? clockIso.slice(0, 10) : undefined;
   const minObservedDayMs = observedContext?.minIsoDate !== undefined ? parseUtcCalendarDayMs(observedContext.minIsoDate) : undefined;
   const minAllowedDayMs = minObservedDayMs !== undefined ? minObservedDayMs - 120 * 86_400_000 : undefined;
-  const intervals = rawIntervals.flatMap((iv) => {
+  const clampInterval = (iv: Readonly<{ start: string; end: string }>) => {
     if (maxIsoDate !== undefined && iv.start > maxIsoDate) return [];
     const end = maxIsoDate !== undefined && iv.end > maxIsoDate ? maxIsoDate : iv.end;
     if (minAllowedDayMs !== undefined && (parseUtcCalendarDayMs(end) ?? Infinity) < minAllowedDayMs) return [];
     return iv.start <= end ? [{ start: iv.start, end }] : [];
-  });
-  const qualifyingIntervals = parseDateIntervals(rec.qualifying_time_intervals);
+  };
+  const intervals = rawIntervals.flatMap(clampInterval);
+  const qualifyingIntervals = parseDateIntervals(rec.qualifying_time_intervals).flatMap(clampInterval);
   const validConditions = (Array.isArray(rec.evidence_conditions) ? rec.evidence_conditions : [])
     .flatMap((rawCond) => {
       const cond = asPublicRecord(rawCond);
@@ -360,11 +362,25 @@ export function parseNavigationPlan(
   const asOfDate = explicitAsOf ?? parseValidIsoDate(rec.as_of_date);
   const asOfIso = asOfDate !== undefined ? `${asOfDate}T23:59:59.999Z` : undefined;
   const rawIdentitySort = compileIdentitySort(rec);
-  const objective = rec.identity_sort === "holder_item_class" && rawIdentitySort === undefined
-    ? compileObjective({ objective_kind: "open_qa" }, asOfIso)
-    : compileObjective(rec, asOfIso, clockIso);
-  const effectiveIdentitySort = objective.kind === "open_qa" || objective.kind === "latest" ? undefined
-    : rawIdentitySort ?? ((objective.kind === "enumerate" || objective.kind === "exact_count") ? { kind: "entity" } : undefined);
+  const isWeeklyDayCount = /\bhow\s+many\s+(?:days\s+(?:a|per|each|every)\s+week|weekdays)\b/iu.test(question);
+  const baseObjective = isWeeklyDayCount
+    ? compileObjective({ objective_kind: "exact_count" }, asOfIso, clockIso)
+    : rec.identity_sort === "holder_item_class" && rawIdentitySort === undefined
+      ? compileObjective({ objective_kind: "open_qa" }, asOfIso)
+      : compileObjective(rec, asOfIso, clockIso);
+  const noPremiseGoals = !Array.isArray(rec.premise_goals) || rec.premise_goals.length === 0;
+  const trimmedQ = question.trim();
+  const isPluralEventSet = baseObjective.kind === "open_qa" && asOfIso === undefined && (rec.premise_mode === undefined || rec.premise_mode === "none") && noPremiseGoals &&
+    (/^(?:which|what)\s+(?:events|trips|competitions|ceremonies|workshops|conferences|gatherings)\b/iu.test(trimmedQ) || /\border\s+of\s+the\s+(?:\w+\s+)?(?:trips|events|visits)\b/iu.test(trimmedQ));
+  const isPluralEntitySet = !isPluralEventSet && baseObjective.kind === "open_qa" && asOfIso === undefined && (rec.premise_mode === undefined || rec.premise_mode === "none") && noPremiseGoals &&
+    /^(?:which|what)\s+(?:exercises|workouts|classes|recipes|dishes|things|items|books|novels|emotions|feelings|hobbies|pets|projects|models|recommendations|activities|places|museums|galleries)\b/iu.test(trimmedQ);
+  const objective: TaskObjective = isPluralEventSet || isPluralEntitySet ? { kind: "enumerate" } : baseObjective;
+  const effectiveIdentitySort: ObservationIdentitySort | undefined = isWeeklyDayCount
+    ? { kind: "recurrence_slot", projection: "weekday" }
+    : isPluralEventSet ? (rawIdentitySort ?? { kind: "event_instance" })
+      : isPluralEntitySet ? (rawIdentitySort ?? { kind: "entity" })
+        : objective.kind === "open_qa" || objective.kind === "latest" ? undefined
+          : rawIdentitySort ?? ((objective.kind === "enumerate" || objective.kind === "exact_count") ? { kind: "entity" } : undefined);
   const subjectRequirement = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
   const targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
   const allowedRealizationStates = rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES;
