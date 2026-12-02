@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
+import * as protocol from "@do-soul/alaya-protocol";
 import { SoulRecallPassageResponseSchema, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { callToolJson, withMcpClient } from "./public-issued-spans-mcp.test-support.js";
 import { withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
@@ -15,6 +16,76 @@ afterEach(() => {
 afterAll(() => isolation.restore());
 
 describe("MCP task receipt verification work", () => {
+  it.each(["work", "memory"] as const)("returns a recoverable refusal when only service verification runs out of %s", async (resource) => {
+    await withIndexedSources([{ id: "src-service", text: "Annual inventory totals.", vector: [1, 0, 0] }], async (fixture) => {
+      const args = {
+        ...capableRecallConsumerDeclaration(), query: "Annual inventory totals", scope_class: "project",
+        response_view: "full", max_results: 1,
+        task_evidence: { mode: "select", contract: { objective: { kind: "exact_count" } } }
+      };
+      let discarded = 0;
+      let acknowledged = 0;
+      let preparations = 0;
+      await withMcpClient(fixture, async (client) => {
+        const result = await client.callTool({ name: "soul.recall", arguments: args });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
+      }, undefined, (port) => ({
+        ...port,
+        recall: async (input) => {
+          const result = await port.recall(input);
+          const execution = result.execution_receipt!;
+          const actual = execution.actual!;
+          preparations++;
+          expect(execution.task_delivery_receipt?.within_wire_budget).toBe(true);
+          const spent = Object.values(actual.phases).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0);
+          return { ...result, execution_receipt: { ...execution, actual: resource === "memory"
+            ? { ...actual, retained_bytes_current: input.budget.memory_bytes }
+            : { ...actual, phases: { ...actual.phases, payload: { ...actual.phases.payload,
+              budget_work: (actual.phases.payload.budget_work ?? 0) + input.budget.work_units - spent } } }
+          } };
+        },
+        acknowledge: async (...args) => { acknowledged++; return port.acknowledge!(...args); },
+        discard: async (id) => { discarded++; await port.discard!(id); }
+      }));
+      expect([preparations, acknowledged, discarded]).toEqual([1, 0, 1]);
+    });
+  });
+
+  it("preserves deterministic overflow when fallback options produce the same envelope", async () => {
+    await withIndexedSources([{ id: "src-overflow", text: "Annual inventory totals.", vector: [1, 0, 0] }], async (fixture) => {
+      const args = {
+        ...capableRecallConsumerDeclaration(), query: "Annual inventory totals", scope_class: "project",
+        response_view: "passage", max_results: 1,
+        task_evidence: { mode: "select", contract: { objective: { kind: "exact_count" } } }
+      };
+      let coreWork = 0;
+      let measuredHostWork: number | undefined;
+      let acknowledged = 0;
+      await withMcpClient(fixture, async (client, setSession) => {
+        const page = SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", args));
+        measuredHostWork = page.task_delivery_receipt!.resource_vector.work_units_spent - coreWork;
+        expect(measuredHostWork).toBeGreaterThan(0);
+        setSession("public-measured-overflow");
+        const refused = await client.callTool({ name: "soul.recall", arguments: args });
+        expect(refused.structuredContent).toMatchObject({ ok: false, error: { code: "CONFLICT" } });
+        expect(acknowledged).toBe(1);
+      }, (result) => {
+        const execution = result.execution_receipt!;
+        const view = execution.compile_input.view!;
+        coreWork = execution.task_delivery_receipt!.resource_vector.work_units_spent;
+        return { ...result, member_index: undefined, continuity_by_label: undefined, directory_attribution_by_label: undefined,
+          passage_enrichment: undefined, execution_receipt: measuredHostWork === undefined ? execution : {
+          ...execution, requested_budget: { ...execution.requested_budget, work_units: coreWork + measuredHostWork },
+          compile_input: { ...execution.compile_input, view: { ...view, delivery_budget: { ...view.delivery_budget!, max_encoded_bytes: 1 } } }
+        }, acknowledge_delivery: async (...args) => {
+          acknowledged++;
+          await result.acknowledge_delivery?.(...args);
+        } };
+      });
+    });
+  });
+
   it("charges the base and issued-span final verification to the same request", async () => {
     await withIndexedSources([{ id: "src-pooled", text: "Annual inventory totals. Quarterly inventory costs.", vector: [1, 0, 0] }], async (fixture) => {
       const args = {
@@ -40,11 +111,13 @@ describe("MCP task receipt verification work", () => {
       });
 
       let acknowledged = false;
+      const project = vi.spyOn(protocol, "projectPassageRecallResponse");
       await withMcpClient(fixture, async (client) => {
         const refused = await client.callTool({ name: "soul.recall", arguments: args });
         expect(refused.isError).toBe(true);
         expect(refused.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
       }, (result) => {
+        project.mockClear();
         const receipt = result.execution_receipt!;
         return { ...result, execution_receipt: { ...receipt, requested_budget: {
           ...receipt.requested_budget, memory_bytes: receipt.actual!.retained_bytes_current
@@ -54,6 +127,40 @@ describe("MCP task receipt verification work", () => {
         } };
       });
       expect(acknowledged).toBe(false);
+      expect(project).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each(["passage", "full"] as const)("admits catalog memory before issuing spans on a %s page", async (response_view) => {
+    const text = Array.from({ length: 40 }, (_, index) => `Inventory totals line ${index}.`).join("\n");
+    await withIndexedSources([{ id: "src-catalog", text, vector: [1, 0, 0] }], async (fixture) => {
+      const args = {
+        ...capableRecallConsumerDeclaration(), query: "Inventory totals", scope_class: "project",
+        response_view, max_results: 1,
+        task_evidence: { mode: "select", contract: { objective: { kind: "exact_count" } } }
+      };
+      const catalog = vi.spyOn(protocol.HostSpanCatalogSchema, "parse");
+      let acknowledged = 0;
+      await withMcpClient(fixture, async (client, setSession) => {
+        const plain = await client.callTool({ name: "soul.recall", arguments: args });
+        expect(plain.isError).toBeFalsy();
+        expect(plain.structuredContent).toMatchObject({ ok: true, output: { task_delivery_receipt: { within_wire_budget: true } } });
+        expect(acknowledged).toBe(1);
+        setSession("public-spans-memory-refusal");
+        const requested = await client.callTool({ name: "soul.recall", arguments: { ...args, include_issued_spans: true } });
+        expect(requested.structuredContent).toMatchObject({ ok: false, error: { code: "RESOURCE_EXHAUSTED" } });
+        expect(acknowledged).toBe(1);
+      }, (result) => {
+        const execution = result.execution_receipt!;
+        catalog.mockClear();
+        return { ...result, execution_receipt: { ...execution, requested_budget: {
+          ...execution.requested_budget, memory_bytes: execution.actual!.retained_bytes_current + 12_000
+        } }, acknowledge_delivery: async (...args) => {
+          acknowledged++;
+          await result.acknowledge_delivery?.(...args);
+        } };
+      });
+      expect(catalog).not.toHaveBeenCalled();
     });
   });
 });

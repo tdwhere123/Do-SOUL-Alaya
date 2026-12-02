@@ -1,9 +1,7 @@
 import {
   AlayaError,
   PayloadContinuationRequestSchema,
-  projectCompactRecallResponse,
-  projectPassageRecallResponse,
-  renderPassageRecallText,
+  SourceSemanticResourceExhausted,
   sameRecallTarget,
   type PayloadContinuationRequest,
   type ProjectPassageRecallOptions,
@@ -15,15 +13,22 @@ import {
   type SoulMemorySearchResponse,
   type SoulMemorySearchResponseWire,
   type SoulRecallPassageResponse,
+  type SourceSemanticResourceLedger,
   type SourceDeliveredSpan,
   type SourceOpenTarget,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import {
   buildMemorySearchRecallPolicy,
+  createRecallVerificationMeter,
   encodeRecallPageResponse,
+  measureRecallSurfaceEnvelope,
   passageEnrichmentRowCharge,
-  resolveRecallPolicyFiltersFromSearchRequest
+  projectCompactRecallWithinAllowance,
+  projectRecallPassageWithinAllowance,
+  recallFramingInterruption,
+  resolveRecallPolicyFiltersFromSearchRequest,
+  type FinalRecallDeliveryVerification
 } from "@do-soul/alaya-core";
 import { resolveMcpDegradationReason, selectRecallMcpHonestyDiagnostics } from "./recall-result.js";
 import { attachWireIssuedSpans, buildPassageSpanIssuer } from "./recall-task-evidence-binding.js";
@@ -181,11 +186,8 @@ function filterPassageEnrichment(
   return Object.keys(filtered).length === 0 ? undefined : filtered;
 }
 
-function issuedSpansFit(view: "page" | "passage", fits: boolean, receipt?: TaskDeliveryReceipt): void {
+function issuedSpansFit(view: "page" | "passage", fits: boolean): void {
   if (fits) return;
-  if (receipt?.certificate_assumptions.includes("verification_budget_exhausted")) {
-    throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying requested issued_spans");
-  }
   throw new AlayaError("VALIDATION", `Requested issued_spans exceed max_encoded_bytes for the selected recall ${view}; omit include_issued_spans or reduce max_results`);
 }
 
@@ -198,11 +200,12 @@ export function prepareFinalPassageResponse(input: Readonly<{
   readonly policyOverride: RecallPolicy;
   readonly workspaceId: string;
   readonly includeIssuedSpans: boolean;
+  readonly verificationMeter?: SourceSemanticResourceLedger;
   readonly buildReceipt?: (
     payload: SoulRecallPassageResponse,
     companionWire: SoulMemorySearchResponseWire,
     companionProjectionOptions?: ProjectPassageRecallOptions
-  ) => TaskDeliveryReceipt;
+  ) => FinalRecallDeliveryVerification;
 }>): Readonly<{
   readonly wire: SoulMemorySearchResponseWire;
   readonly passage: SoulRecallPassageResponse;
@@ -214,15 +217,26 @@ export function prepareFinalPassageResponse(input: Readonly<{
   readonly enrichment: RecallServiceResult["passage_enrichment"];
 }> {
   const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, policyOverride, workspaceId, includeIssuedSpans, buildReceipt } = input;
+  const meter = input.verificationMeter ?? createRecallVerificationMeter(undefined);
   const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
   const maxTotalTokens = compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens;
   const maxEncodedBytes = compileBudget?.max_encoded_bytes ?? 1_000_000;
   const baseUsedRowBytes = encodedResults.reduce((sum, row) => sum + row.budget_state.token_estimate, 0);
   const remainingRowBytes = Math.max(0, maxTotalTokens - baseUsedRowBytes);
 
-  const wireWithoutDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial);
-  const wireWithDir = buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial);
-  let verificationInterrupted = false;
+  let wireWithoutDir: SoulMemorySearchResponseWire | undefined;
+  let wireWithDir: SoulMemorySearchResponseWire | undefined;
+  let interrupted: "work" | "memory" | undefined;
+  const attemptedVariants = new Set<string>();
+  const hasContinuity = Object.keys(recallResult.continuity_by_label ?? {}).length > 0;
+  const hasAttribution = Object.keys(recallResult.directory_attribution_by_label ?? {}).length > 0;
+  let hasOpenAt = false;
+  let hasFragments = false;
+  for (const key in recallResult.passage_enrichment) {
+    const item = recallResult.passage_enrichment[key]!;
+    hasOpenAt ||= item.open_at !== undefined;
+    hasFragments ||= (item.extra_fragments?.length ?? 0) > 0;
+  }
 
   const measureBase = (opts: Readonly<{
     readonly includeDirectory: boolean;
@@ -237,8 +251,16 @@ export function prepareFinalPassageResponse(input: Readonly<{
     readonly receipt?: TaskDeliveryReceipt;
     readonly enrichment: RecallServiceResult["passage_enrichment"];
   }> | undefined => {
+    const withDirectory = opts.includeDirectory && recallResult.member_index !== undefined;
+    const variant = [withDirectory, hasContinuity && opts.includeContinuity, withDirectory && hasAttribution && opts.includeAttribution,
+      hasOpenAt && opts.includeOpenAt, hasFragments && opts.includeFragments].join(",");
+    if (attemptedVariants.has(variant)) return undefined;
+    attemptedVariants.add(variant);
     try {
-      const wire = opts.includeDirectory ? wireWithDir : wireWithoutDir;
+      meter.reserve(1, 256, "recall passage preparation");
+      const wire = withDirectory
+        ? (wireWithDir ??= buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex }, explainabilityPartial))
+        : (wireWithoutDir ??= buildRecallResponse(deliveryId, encodedResults, { ...recallResult, index: encodedIndex, member_index: undefined }, explainabilityPartial));
       const enrichment = filterPassageEnrichment(recallResult.passage_enrichment, opts.includeFragments, opts.includeOpenAt);
       const baseProjectionOptions: ProjectPassageRecallOptions = {
         ...(opts.includeContinuity && recallResult.continuity_by_label !== undefined
@@ -247,30 +269,33 @@ export function prepareFinalPassageResponse(input: Readonly<{
           ? { directoryAttributionByLabel: recallResult.directory_attribution_by_label } : {}),
         ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
       };
-      const passage = projectPassageRecallResponse(wire, baseProjectionOptions);
-      const receipt = buildReceipt?.(passage, wire, baseProjectionOptions);
-      if (receipt !== undefined && !receipt.within_wire_budget) {
-        verificationInterrupted ||= receipt.certificate_assumptions.includes("verification_budget_exhausted");
+      const passage = projectRecallPassageWithinAllowance(wire, baseProjectionOptions, meter);
+      const verification = buildReceipt?.(passage, wire, baseProjectionOptions);
+      if (verification !== undefined && verification.status !== "fit") {
+        if (verification.status === "interrupted") interrupted = verification.resource;
         return undefined;
       }
-      if (receipt === undefined && (Buffer.byteLength(JSON.stringify(passage), "utf8") > maxEncodedBytes
-        || Buffer.byteLength(renderPassageRecallText(passage), "utf8") > maxEncodedBytes)) return undefined;
+      const receipt = verification?.receipt;
+      const measured = receipt === undefined ? measureRecallSurfaceEnvelope(passage, meter, { passage, maxEncodedBytes }) : undefined;
+      if (measured !== undefined && (measured.jsonBytes > maxEncodedBytes || measured.textBytes > maxEncodedBytes)) return undefined;
       if (receipt === undefined && enrichment !== undefined) {
         const enrichRowCharge = passageEnrichmentRowCharge({
           enrichment,
-          jsonBytes: Buffer.byteLength(JSON.stringify(passage), "utf8"),
+          jsonBytes: measured!.jsonBytes,
           projectBaselineJsonBytes: (addressOnlyEnrichment) => {
-            const baselinePassage = projectPassageRecallResponse(wire, {
+            const baselinePassage = projectRecallPassageWithinAllowance(wire, {
               ...baseProjectionOptions,
-              ...(addressOnlyEnrichment === undefined ? {} : { enrichmentByEntryKey: addressOnlyEnrichment })
-            });
-            return Buffer.byteLength(JSON.stringify(baselinePassage), "utf8");
+              enrichmentByEntryKey: addressOnlyEnrichment
+            }, meter);
+            return measureRecallSurfaceEnvelope(baselinePassage, meter).jsonBytes;
           }
         });
         if (enrichRowCharge > remainingRowBytes) return undefined;
       }
       return { wire, passage, baseProjectionOptions, ...(receipt === undefined ? {} : { receipt }), enrichment };
-    } catch {
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      interrupted = error.constraints?.memory === undefined ? "work" : "memory";
       return undefined;
     }
   };
@@ -301,12 +326,16 @@ export function prepareFinalPassageResponse(input: Readonly<{
         ...measured.baseProjectionOptions,
         issueFragmentSpans: buildPassageSpanIssuer(workspaceId)
       };
-      const passageWithSpans = projectPassageRecallResponse(measured.wire, projectionOptions);
-      const receiptWithSpans = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
-      const spansFit = receiptWithSpans?.within_wire_budget ?? (
-        Buffer.byteLength(JSON.stringify(passageWithSpans), "utf8") <= maxEncodedBytes
-        && Buffer.byteLength(renderPassageRecallText(passageWithSpans), "utf8") <= maxEncodedBytes);
-      issuedSpansFit("passage", spansFit, receiptWithSpans);
+      const { passageWithSpans, receiptWithSpans } = materializeIssuedSpans(() => {
+        const passageWithSpans = projectRecallPassageWithinAllowance(measured.wire, projectionOptions, meter, measured.passage);
+        const verification = buildReceipt?.(passageWithSpans, measured.wire, projectionOptions);
+        if (verification?.status === "interrupted") throw recallFramingInterruption(verification.resource);
+        const measuredWithSpans = verification === undefined ? measureRecallSurfaceEnvelope(passageWithSpans, meter,
+          { passage: passageWithSpans, maxEncodedBytes }) : undefined;
+        issuedSpansFit("passage", measuredWithSpans === undefined ? verification?.status === "fit"
+          : measuredWithSpans.jsonBytes <= maxEncodedBytes && measuredWithSpans.textBytes <= maxEncodedBytes);
+        return { passageWithSpans, receiptWithSpans: verification?.receipt };
+      });
       return {
         wire: measured.wire,
         passage: passageWithSpans,
@@ -319,7 +348,7 @@ export function prepareFinalPassageResponse(input: Readonly<{
       };
     }
   }
-  if (verificationInterrupted) throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying the passage");
+  if (interrupted !== undefined) throw recallFramingInterruption(interrupted);
   // Never acknowledge, record, or return an oversized or unprojectable base passage.
   throw new AlayaError("CONFLICT", "Recall passage output budget cannot carry its required public envelope");
 }
@@ -328,34 +357,50 @@ export function prepareFinalStandardResponse(input: Readonly<{
   deliveryId: string; encodedResults: readonly RecallSearchResult[];
   encodedIndex: NonNullable<RecallServiceResult["index"]>; recallResult: RecallServiceResult;
   explainabilityPartial: boolean; isCompact: boolean; workspaceId: string; includeIssuedSpans: boolean; maxEncodedBytes: number;
-  buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => TaskDeliveryReceipt;
+  verificationMeter?: SourceSemanticResourceLedger;
+  buildReceipt?: (payload: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse, companionWire: SoulMemorySearchResponseWire) => FinalRecallDeliveryVerification;
 }>): Readonly<{ wire: SoulMemorySearchResponseWire; envelope: SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse }> {
   const { deliveryId, encodedResults, encodedIndex, recallResult, explainabilityPartial, isCompact, workspaceId, includeIssuedSpans, maxEncodedBytes, buildReceipt } = input;
-  let verificationInterrupted = false;
+  const meter = input.verificationMeter ?? createRecallVerificationMeter(undefined);
+  let interrupted: "work" | "memory" | undefined;
   for (const includeDirectory of recallResult.member_index !== undefined ? [true, false] : [true]) {
     const candidate = includeDirectory ? recallResult : { ...recallResult, member_index: undefined };
-    const baseWire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
-    const basePayload = isCompact ? projectCompactRecallResponse(baseWire) : baseWire;
-    if (buildReceipt !== undefined) {
-      const baseReceipt = buildReceipt(basePayload, baseWire);
-      const baseEnvelope = { ...basePayload, task_delivery_receipt: baseReceipt };
-      if (!baseReceipt.within_wire_budget) {
-        verificationInterrupted ||= baseReceipt.certificate_assumptions.includes("verification_budget_exhausted");
-        continue;
-      }
-      if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
-      const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
-      const receiptWithSpans = buildReceipt(wireWithSpans, wireWithSpans);
-      const envelopeWithSpans = { ...wireWithSpans, task_delivery_receipt: receiptWithSpans };
-      issuedSpansFit("page", receiptWithSpans.within_wire_budget, receiptWithSpans);
-      return { wire: wireWithSpans, envelope: envelopeWithSpans };
+    let baseWire: SoulMemorySearchResponseWire;
+    let baseEnvelope;
+    try {
+      meter.reserve(1, 256, "recall page preparation");
+      baseWire = buildRecallResponse(deliveryId, encodedResults, { ...candidate, index: encodedIndex }, explainabilityPartial);
+      const basePayload = isCompact ? projectCompactRecallWithinAllowance(baseWire, meter) : baseWire;
+      const verification = buildReceipt?.(basePayload, baseWire);
+      if (verification?.status === "interrupted") { interrupted = verification.resource; continue; }
+      if (verification?.status === "overflow") continue;
+      if (verification === undefined && measureRecallSurfaceEnvelope(basePayload, meter).jsonBytes > maxEncodedBytes) continue;
+      baseEnvelope = verification === undefined ? basePayload : { ...basePayload, task_delivery_receipt: verification.receipt };
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+      interrupted = error.constraints?.memory === undefined ? "work" : "memory";
+      continue;
     }
-    if (Buffer.byteLength(JSON.stringify(basePayload), "utf8") > maxEncodedBytes) continue;
-    if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: basePayload };
-    const wireWithSpans = attachWireIssuedSpans(baseWire, workspaceId);
-    issuedSpansFit("page", Buffer.byteLength(JSON.stringify(wireWithSpans), "utf8") <= maxEncodedBytes);
-    return { wire: wireWithSpans, envelope: wireWithSpans };
+    if (!includeIssuedSpans || isCompact) return { wire: baseWire, envelope: baseEnvelope };
+    return materializeIssuedSpans(() => {
+      const wire = attachWireIssuedSpans(baseWire, workspaceId, meter);
+      const verification = buildReceipt?.(wire, wire);
+      if (verification?.status === "interrupted") throw recallFramingInterruption(verification.resource);
+      issuedSpansFit("page", verification === undefined ? measureRecallSurfaceEnvelope(wire, meter).jsonBytes <= maxEncodedBytes
+        : verification.status === "fit");
+      return { wire, envelope: verification === undefined ? wire : { ...wire, task_delivery_receipt: verification.receipt } };
+    });
   }
-  if (verificationInterrupted) throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its resource allowance while verifying the page");
+  if (interrupted !== undefined) throw recallFramingInterruption(interrupted);
   throw new AlayaError("CONFLICT", "Recall output budget cannot carry its required public envelope");
+}
+
+function materializeIssuedSpans<T>(issue: () => T): T {
+  try { return issue(); }
+  catch (error) {
+    if (error instanceof SourceSemanticResourceExhausted) {
+      throw recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory");
+    }
+    throw error;
+  }
 }
