@@ -9,8 +9,8 @@ import { ObservationSupportRoleSchema, VariableBindingsSchema } from "./observat
 
 export * from "./task-reduction-authority.js";
 export {
-  ObservationMeasureSchema, ProposalVariableBindingsSchema, VariableBindingsSchema,
-  type ObservationMeasure, type ProposalVariableBindings, type VariableBindings
+  ObservationMeasureSchema, PremiseGuardExprSchema, ProposalVariableBindingsSchema, VariableBindingsSchema,
+  type ObservationMeasure, type PremiseGuardExpr, type ProposalVariableBindings, type VariableBindings
 } from "./observation-operand.js";
 
 export const RecallLabelSchema = z.string().regex(/^R\d{2,4}$/u);

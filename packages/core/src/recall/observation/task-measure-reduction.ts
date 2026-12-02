@@ -31,15 +31,6 @@ export function groupExtensiveSums(
   eqEdges: readonly GroundedEqualityEdge[] = [],
   meter?: SourceSemanticResourceLedger
 ): readonly ExtensiveSum[] {
-  const different = new Map<string, Set<string>>();
-  for (const edge of differences) {
-    const left = different.get(edge.left_observation_id) ?? new Set<string>();
-    left.add(edge.right_observation_id);
-    different.set(edge.left_observation_id, left);
-    const right = different.get(edge.right_observation_id) ?? new Set<string>();
-    right.add(edge.left_observation_id);
-    different.set(edge.right_observation_id, right);
-  }
   const buckets = new Map<string, MeasuredTerm[]>();
   for (const { summary: component, representative, confirmed_bindings } of components) {
     if (component.qualification !== "true" || component.superseded || component.measure?.kind !== "extensive") continue;
@@ -52,6 +43,16 @@ export function groupExtensiveSums(
       operandKey: readJoinDomainValue(confirmed_bindings, "measure_id")
     });
     buckets.set(key, bucket);
+  }
+  if (buckets.size === 0) return [];
+  const different = new Map<string, Set<string>>();
+  for (const edge of differences) {
+    const left = different.get(edge.left_observation_id) ?? new Set<string>();
+    left.add(edge.right_observation_id);
+    different.set(edge.left_observation_id, left);
+    const right = different.get(edge.right_observation_id) ?? new Set<string>();
+    right.add(edge.left_observation_id);
+    different.set(edge.right_observation_id, right);
   }
   const hasDifference = (left: MeasuredTerm, right: MeasuredTerm): boolean =>
     left.component.observation_ids.some((id) => right.component.observation_ids.some((other) => different.get(id)?.has(other)));

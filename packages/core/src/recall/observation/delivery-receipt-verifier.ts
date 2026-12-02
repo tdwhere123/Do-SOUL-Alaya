@@ -77,62 +77,120 @@ export function verifyDecodedDeliveryEvidence(input: VerifyDecodedDeliveryEviden
 /** Verifies decoded delivery bytes and returns the resulting TaskDeliveryReceipt together with the observation plan. */
 export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEvidenceInput): VerifiedDecodedDelivery {
   const startedAt = performance.now();
-  const extracted = isPassageWire(input.wire)
-    ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options, input.task_evidence.observations)
-    : extractOrdinaryWire(input.wire, input.workspace_id);
-
-  const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id);
-  const { recoverableObs, droppedObsIds } = partitionObservations(input.task_evidence.observations, byPin, input.workspace_id);
-  const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
-  const { recoverable: recoverableEq, droppedCount: droppedEq } = partitionEdges(
-    input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id
-  );
-  const { recoverable: recoverableDiff, droppedCount: droppedDiff } = partitionEdges(
-    input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id
-  );
-  const { recoverable: recoverableGuards, droppedCount: droppedGuards } = partitionGuards(
-    input.task_evidence.guard_constraints ?? [], byPin, input.workspace_id
-  );
-
-  const deliveredIntervals: PhysicalByteInterval[] = extracted.fragments.map((f) => ({
-    workspace_id: f.workspace_id, root_id: f.root_id, source_version: f.source_version, content_digest: f.content_digest,
-    start_byte: f.start_byte, end_byte: f.end_byte
-  }));
-  const unpinnedPublic = extracted.unpinned_public_passage === true;
-  const forcedOpen = extracted.disclosure_invalid
-    ? { status: "open" as const, reason: extracted.disclosure_error ?? "disclosure_decode_failed" }
-    : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" } : undefined;
-  const hasInvalidation = extracted.disclosure_invalid || droppedObsIds.length > 0 ||
-    droppedEq > 0 || droppedDiff > 0 || droppedGuards > 0 ||
-    (unpinnedPublic && input.task_evidence.scope_certificate?.status === "exhausted_under_contract");
-
-  const effectiveCert = forcedOpen !== undefined ? forcedOpen : input.task_evidence.scope_certificate;
-  const certExposures = input.container_manifest_verified === true && effectiveCert?.status === "exhausted_under_contract"
-    ? (() => {
-        const inventory = new Set(effectiveCert.inventory_pins.map((pin) => versionedPinKey(pin)));
-        return extracted.exposures.filter((exposure) => inventory.has(versionedPinKey(exposure)));
-      })()
-    : extracted.exposures;
-
   const meter = input.meter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
-  const { reduction, plan } = reduceAndPlanWithMeter({
-    input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
-    droppedObsIds, droppedEq, droppedDiff, droppedGuards,
-    deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
-  });
+  const initialSpentWork = meter.spentWork;
+  const initialSpentBytes = meter.spentBytes;
+  const rawSlotCount = isPassageWire(input.wire) ? input.wire.items.length : input.wire.results.length;
+  let extracted = emptyExtractedFallback(input.wire, rawSlotCount);
+  const recoverableObs: GroundedObservation[] = [];
+  const droppedObsIds: string[] = [];
+  let recoverableEq: readonly GroundedEqualityEdge[] = [];
+  let recoverableDiff: readonly GroundedDifferenceEdge[] = [];
+  let recoverableGuards: readonly GuardConstraint[] = [];
+  let effectiveCert = input.task_evidence.scope_certificate;
+  let unopenedLabels: string[] = [];
+  let intervalUnionBytes = input.resource_vector.interval_union_bytes ?? 0;
+  let reduction!: TaskEvidenceReduction;
+  let plan!: ReturnType<typeof planTaskObservations>;
 
-  const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
-  const unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
+  try {
+    meter.charge(1 + rawSlotCount, 64 + rawSlotCount * 32, "receipt wire decode");
+    extracted = isPassageWire(input.wire)
+      ? extractPassageWire(input.wire, input.companion_wire, input.workspace_id, input.companion_projection_options, input.task_evidence.observations)
+      : extractOrdinaryWire(input.wire, input.workspace_id);
+    const byPin = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
+    partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds);
+    const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
+    const eqPart = partitionEdges(input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
+    const diffPart = partitionEdges(input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
+    const guardPart = partitionGuards(input.task_evidence.guard_constraints ?? [], byPin, input.workspace_id, meter);
+    recoverableEq = eqPart.recoverable;
+    recoverableDiff = diffPart.recoverable;
+    recoverableGuards = guardPart.recoverable;
+    const deliveredIntervals: PhysicalByteInterval[] = extracted.fragments.map((f) => ({
+      workspace_id: f.workspace_id, root_id: f.root_id, source_version: f.source_version, content_digest: f.content_digest,
+      start_byte: f.start_byte, end_byte: f.end_byte
+    }));
+    const unpinnedPublic = extracted.unpinned_public_passage === true;
+    const forcedOpen = extracted.disclosure_invalid
+      ? { status: "open" as const, reason: extracted.disclosure_error ?? "disclosure_decode_failed" }
+      : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" } : undefined;
+    const hasInvalidation = extracted.disclosure_invalid || droppedObsIds.length > 0 ||
+      eqPart.droppedCount > 0 || diffPart.droppedCount > 0 || guardPart.droppedCount > 0 ||
+      (unpinnedPublic && input.task_evidence.scope_certificate?.status === "exhausted_under_contract");
+    effectiveCert = forcedOpen !== undefined ? forcedOpen : input.task_evidence.scope_certificate;
+    const certExposures = input.container_manifest_verified === true && effectiveCert?.status === "exhausted_under_contract"
+      ? (() => {
+          const inventory = new Set(effectiveCert.inventory_pins.map((pin) => versionedPinKey(pin)));
+          return extracted.exposures.filter((exposure) => inventory.has(versionedPinKey(exposure)));
+        })()
+      : extracted.exposures;
+    ({ reduction, plan } = reduceAndPlanWithMeter({
+      input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
+      droppedObsIds, droppedEq: eqPart.droppedCount, droppedDiff: diffPart.droppedCount, droppedGuards: guardPart.droppedCount,
+      deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
+    }));
+    meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
+    const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
+    unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
+    if (input.resource_vector.interval_union_bytes === undefined) {
+      intervalUnionBytes = computeMergedByteLength(deliveredIntervals, input.workspace_id, meter);
+    }
+  } catch (err) {
+    if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
+    for (const obs of input.task_evidence.observations.slice(recoverableObs.length + droppedObsIds.length)) {
+      droppedObsIds.push(obs.observation_id);
+    }
+    reduction = budgetExhaustedReduction(input.task_evidence.contract, recoverableObs.filter((o) => o.observation_kind === "instance_mention").length);
+    plan = budgetExhaustedPlan(input.task_evidence.session);
+    unopenedLabels = [];
+    intervalUnionBytes = input.resource_vector.interval_union_bytes ?? 0;
+  }
+
   const wireBytes = input.resource_vector.wire_bytes ?? Buffer.byteLength(JSON.stringify(input.wire), "utf8");
-  const intervalUnionBytes = input.resource_vector.interval_union_bytes ?? computeMergedByteLength(deliveredIntervals, input.workspace_id);
   const verifyMs = Math.max(0, performance.now() - startedAt);
   const { compile_ms, acquire_ms, observe_ms, select_ms, encode_ms, total_ms } = input.stage_timings_ms;
   const totalMs = Math.max(total_ms, compile_ms + acquire_ms + observe_ms + select_ms + encode_ms + verifyMs);
   const receipt = buildFinalDeliveryReceipt({
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, droppedObsIds,
-    unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards
+    unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs, recoverableGuards,
+    verificationWorkUnits: Math.max(0, meter.spentWork - initialSpentWork),
+    verificationMemoryBytes: Math.max(0, meter.spentBytes - initialSpentBytes)
   });
   return { receipt, plan, exposures: extracted.exposures, directory_entries: extracted.directory_entries };
+}
+
+function emptyExtractedFallback(
+  wire: VerifyDecodedDeliveryEvidenceInput["wire"],
+  rawSlotCount: number
+): ExtractedWireDelivery {
+  return {
+    delivery_id: "delivery_id" in wire && typeof wire.delivery_id === "string" ? wire.delivery_id : "delivery_exhausted",
+    encoder_id: isPassageWire(wire) ? "passage_v1" : "ordinary_wire_v1",
+    within_budget_rows: true,
+    delivered_slot_count: rawSlotCount,
+    fragments: [],
+    exposures: [],
+    directory_entries: [],
+    unread_spans: [],
+    disclosure_invalid: false
+  };
+}
+
+function budgetExhaustedPlan(session: RecallTaskEvidenceContext["session"]): ReturnType<typeof planTaskObservations> {
+  return {
+    semantic_status: "partial_with_bounds",
+    execution_status: "budget_exhausted",
+    execution_stop_reason: "budget_exhausted",
+    gaps: [],
+    unaddressable_clues: [],
+    residual_horizon: {
+      remaining_budget: 0,
+      remaining_steps: session?.remaining_steps ?? 0,
+      settled_action_keys: session?.settled_action_keys ?? [],
+      failed_action_keys: session?.failed_action_keys ?? []
+    }
+  };
 }
 
 function reduceAndPlanWithMeter(args: Readonly<{
@@ -148,56 +206,35 @@ function reduceAndPlanWithMeter(args: Readonly<{
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
     droppedObsIds, deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter
   } = args;
-  try {
-    let reduction = reduceTaskEvidence({
-      contract: input.task_evidence.contract,
-      observations: recoverableObs,
-      equality_edges: recoverableEq,
-      difference_edges: recoverableDiff,
-      guard_constraints: recoverableGuards,
-      ...(effectiveCert === undefined ? {} : { scope_certificate: effectiveCert }),
-      delivered_intervals: deliveredIntervals,
-      exposures: certExposures,
-      directory_entries: extracted.directory_entries,
-      unread_span_count: extracted.unread_spans.length,
-      meter
-    });
-    reduction = applyPostDecodeRevocation(
-      reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
-      args.droppedEq + args.droppedDiff + args.droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic
-    );
-    const plan = planTaskObservations({
-      contract: input.task_evidence.contract,
-      reduction,
-      observations: recoverableObs,
-      exposures: extracted.exposures,
-      unread_spans: extracted.unread_spans,
-      directory_entries: extracted.directory_entries,
-      equality_edges: recoverableEq,
-      ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session }),
-      meter
-    });
-    return { reduction, plan };
-  } catch (error) {
-    if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-    const maxInstances = recoverableObs.filter((o) => o.observation_kind === "instance_mention").length;
-    return {
-      reduction: budgetExhaustedReduction(input.task_evidence.contract, maxInstances),
-      plan: {
-        semantic_status: "partial_with_bounds",
-        execution_status: "budget_exhausted",
-        execution_stop_reason: "budget_exhausted",
-        gaps: [],
-        unaddressable_clues: [],
-        residual_horizon: {
-          remaining_budget: 0,
-          remaining_steps: input.task_evidence.session?.remaining_steps ?? 0,
-          settled_action_keys: input.task_evidence.session?.settled_action_keys ?? [],
-          failed_action_keys: input.task_evidence.session?.failed_action_keys ?? []
-        }
-      }
-    };
-  }
+  let reduction = reduceTaskEvidence({
+    contract: input.task_evidence.contract,
+    observations: recoverableObs,
+    equality_edges: recoverableEq,
+    difference_edges: recoverableDiff,
+    guard_constraints: recoverableGuards,
+    ...(effectiveCert === undefined ? {} : { scope_certificate: effectiveCert }),
+    delivered_intervals: deliveredIntervals,
+    exposures: certExposures,
+    directory_entries: extracted.directory_entries,
+    unread_span_count: extracted.unread_spans.length,
+    meter
+  });
+  reduction = applyPostDecodeRevocation(
+    reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
+    args.droppedEq + args.droppedDiff + args.droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic
+  );
+  const plan = planTaskObservations({
+    contract: input.task_evidence.contract,
+    reduction,
+    observations: recoverableObs,
+    exposures: extracted.exposures,
+    unread_spans: extracted.unread_spans,
+    directory_entries: extracted.directory_entries,
+    equality_edges: recoverableEq,
+    ...(input.task_evidence.session === undefined ? {} : { session: input.task_evidence.session }),
+    meter
+  });
+  return { reduction, plan };
 }
 
 function buildFinalDeliveryReceipt(args: Readonly<{
@@ -207,8 +244,13 @@ function buildFinalDeliveryReceipt(args: Readonly<{
   unopenedLabels: readonly string[]; reduction: TaskEvidenceReduction;
   effectiveCert: RecallTaskEvidenceContext["scope_certificate"];
   plan: ReturnType<typeof planTaskObservations>; wireBytes: number; intervalUnionBytes: number; verifyMs: number; totalMs: number;
+  verificationWorkUnits: number; verificationMemoryBytes: number;
 }>): TaskDeliveryReceipt {
-  const { input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds, unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs } = args;
+  const {
+    input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards, droppedObsIds,
+    unopenedLabels, reduction, effectiveCert, plan, wireBytes, intervalUnionBytes, verifyMs, totalMs,
+    verificationWorkUnits, verificationMemoryBytes
+  } = args;
   const receiptBody = {
     schema_version: 1 as const,
     workspace_id: input.workspace_id,
@@ -273,13 +315,20 @@ function buildFinalDeliveryReceipt(args: Readonly<{
     resource_vector: {
       ...input.resource_vector, wire_bytes: wireBytes,
       delivered_slot_count: input.resource_vector.delivered_slot_count ?? extracted.delivered_slot_count,
-      interval_union_bytes: intervalUnionBytes
+      interval_union_bytes: intervalUnionBytes,
+      work_units_spent: input.resource_vector.work_units_spent + verificationWorkUnits,
+      memory_bytes_spent: input.resource_vector.memory_bytes_spent + verificationMemoryBytes
     }
   };
   return TaskDeliveryReceiptSchema.parse({ ...receiptBody, receipt_digest: fieldContractSha256(canonicalJson(receiptBody)) });
 }
 
-function indexFragmentsByPin(fragments: readonly DeliveredByteFragment[], defaultWorkspaceId: string): Map<string, readonly DeliveredByteFragment[]> {
+function indexFragmentsByPin(
+  fragments: readonly DeliveredByteFragment[],
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
+): Map<string, readonly DeliveredByteFragment[]> {
+  meter.charge(1 + fragments.length, fragments.length * 48, "receipt fragment index");
   const map = new Map<string, DeliveredByteFragment[]>();
   for (const frag of fragments) {
     const key = versionedPinKey(frag, defaultWorkspaceId);
@@ -292,10 +341,12 @@ function indexFragmentsByPin(fragments: readonly DeliveredByteFragment[], defaul
 function recoverDeliveredSpanBytes(
   span: IssuedSpanEntry,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
 ): Buffer | undefined {
   const frags = byPin.get(versionedPinKey(span, defaultWorkspaceId));
   if (frags === undefined || span.abs_end <= span.abs_start) return undefined;
+  meter.charge(1 + frags.length, Math.max(0, span.abs_end - span.abs_start), "receipt span byte recovery");
   const expected = Buffer.from(span.text, "utf8");
   if (expected.length !== span.abs_end - span.abs_start) return undefined;
   const overlaps = frags.flatMap((frag) => {
@@ -315,43 +366,64 @@ function recoverDeliveredSpanBytes(
 function spanMatchesDeliveredBytes(
   span: IssuedSpanEntry,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
 ): boolean {
-  return recoverDeliveredSpanBytes(span, byPin, defaultWorkspaceId) !== undefined;
+  return recoverDeliveredSpanBytes(span, byPin, defaultWorkspaceId, meter) !== undefined;
 }
 
 function partitionObservations(
   observations: readonly GroundedObservation[],
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string
-): Readonly<{ recoverableObs: readonly GroundedObservation[]; droppedObsIds: readonly string[] }> {
-  const recoverableObs: GroundedObservation[] = [];
-  const droppedObsIds: string[] = [];
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger,
+  recoverableObs: GroundedObservation[],
+  droppedObsIds: string[]
+): void {
   for (const obs of observations) {
+    meter.charge(1, 32, "receipt observation partition");
     const ok = readTargetMatchesObsPin(obs.read_target, obs) && observationOperandSpans(obs).every((span) => {
       if (!observationSpanMatchesPin(span, obs)) return false;
-      const bytes = recoverDeliveredSpanBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId);
+      const bytes = recoverDeliveredSpanBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter);
       return bytes !== undefined && (span !== obs.mention_span || obs.verbatim_text === undefined || Buffer.from(obs.verbatim_text, "utf8").equals(bytes));
     });
     if (ok) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);
   }
-  return { recoverableObs, droppedObsIds };
 }
 
 function partitionEdges<T extends GroundedEqualityEdge | GroundedDifferenceEdge>(
-  edges: readonly T[], obsIdSet: ReadonlySet<string>, byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
+  edges: readonly T[],
+  obsIdSet: ReadonlySet<string>,
+  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
 ): Readonly<{ recoverable: readonly T[]; droppedCount: number }> {
-  const recoverable = edges.filter((edge) => obsIdSet.has(edge.left_observation_id) && obsIdSet.has(edge.right_observation_id) &&
-    edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId)));
+  const recoverable: T[] = [];
+  for (const edge of edges) {
+    meter.charge(1 + edge.supporting_spans.length, 16, "receipt edge partition");
+    if (obsIdSet.has(edge.left_observation_id) && obsIdSet.has(edge.right_observation_id) &&
+      edge.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId, meter))) {
+      recoverable.push(edge);
+    }
+  }
   return { recoverable, droppedCount: edges.length - recoverable.length };
 }
 
 function partitionGuards(
-  constraints: readonly GuardConstraint[], byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>, defaultWorkspaceId: string
+  constraints: readonly GuardConstraint[],
+  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
 ): Readonly<{ recoverable: readonly GuardConstraint[]; droppedCount: number }> {
-  const recoverable = constraints.filter((gc) =>
-    gc.provenance.kind === "contract_prior" || gc.provenance.supporting_spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId)));
+  const recoverable: GuardConstraint[] = [];
+  for (const gc of constraints) {
+    const spans = gc.provenance.kind === "contract_prior" ? [] : gc.provenance.supporting_spans;
+    meter.charge(1 + spans.length, 16, "receipt guard partition");
+    if (gc.provenance.kind === "contract_prior" || spans.every((s) => spanMatchesDeliveredBytes(s, byPin, defaultWorkspaceId, meter))) {
+      recoverable.push(gc);
+    }
+  }
   return { recoverable, droppedCount: constraints.length - recoverable.length };
 }
 
@@ -370,7 +442,12 @@ function applyPostDecodeRevocation(
   return extra.length === 0 ? reduction : revokeCertifiedReduction(reduction, taskEvidence.contract.objective, extra);
 }
 
-function computeMergedByteLength(intervals: readonly PhysicalByteInterval[], defaultWorkspaceId: string): number {
+function computeMergedByteLength(
+  intervals: readonly PhysicalByteInterval[],
+  defaultWorkspaceId: string,
+  meter: SourceSemanticResourceLedger
+): number {
+  meter.charge(1 + intervals.length, 32, "receipt interval union");
   let total = 0;
   for (const ranges of mergeVersionedPhysicalIntervals(intervals, defaultWorkspaceId).values()) {
     for (const r of ranges) total += r.end_byte - r.start_byte;

@@ -213,7 +213,7 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
         previews: candidate.payload.previews, metadata: candidate.payload.sourceMetadata,
         request: current.input, request_digest: context.requestDigest, meter,
         ...(current.input.task_evidence === undefined ? {} : {
-          receipt_headroom_bytes: (wire) => measureTaskDeliveryReceiptOverhead(current.input, wire, context.requestDigest)
+          receipt_headroom_bytes: (wire) => measureTaskDeliveryReceiptOverhead(current.input, wire, context.requestDigest, meter)
         }),
         ...(firstMessageOnly ? { first_recorded_message_only: true } : {}) }));
     } finally {

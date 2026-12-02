@@ -1,4 +1,5 @@
 import {
+  SourceSemanticResourceLedger,
   projectCompactRecallResponse,
   projectPassageRecallResponse,
   type InformationIndex,
@@ -164,7 +165,17 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       work_units_spent: baseVector.work_units_spent + worstCaseOverhead.extraWorkUnits,
       memory_bytes_spent: baseVector.memory_bytes_spent + worstCaseOverhead.extraMemoryBytes
     };
-    const buildVerifyInput = (cert: ScopeCertificate | undefined, manifestVerified?: boolean) => ({
+    const liveRetainedBytes = cost.snapshot().retained_bytes_current;
+    const verifyMeter = new SourceSemanticResourceLedger({
+      work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units - baseVector.work_units_spent))),
+      memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - liveRetainedBytes)))
+    });
+    const buildVerifyInput = (
+      cert: ScopeCertificate | undefined,
+      manifestVerified: boolean | undefined,
+      meter: SourceSemanticResourceLedger,
+      rv: typeof resourceVector
+    ) => ({
       wire: passage ?? wire,
       ...(passage === undefined ? {} : { companion_wire: wire, companion_projection_options: projectionOpts }),
       workspace_id: input.workspace_id, request_digest: requestDigest, snapshot_id: idx.snapshot_id,
@@ -175,16 +186,30 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       task_evidence: { ...baseTask, session: activeSession, ...(cert === undefined ? {} : { scope_certificate: cert }) },
       ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
       stage_timings_ms: stageTimings,
-      resource_vector: resourceVector
+      meter,
+      resource_vector: rv
     });
-    let rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert));
+    let rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert, undefined, verifyMeter, resourceVector));
     if (baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined) {
       const nextCert = buildVerifiedContainerScopeCertificate({
         contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
         pendingRoundCount: manifest.pendingRoundCount, exposures: rawEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
       });
       if (updateCert) verifiedCert = nextCert;
-      rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(nextCert, manifest.status === "verified_complete"));
+      const verifyMeter2 = new SourceSemanticResourceLedger({
+        work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units - baseVector.work_units_spent - verifyMeter.spentWork))),
+        memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - liveRetainedBytes)))
+      });
+      rawEval = verifyDecodedDeliveryWithPlan(buildVerifyInput(
+        nextCert,
+        manifest.status === "verified_complete",
+        verifyMeter2,
+        {
+          ...resourceVector,
+          work_units_spent: resourceVector.work_units_spent + verifyMeter.spentWork,
+          memory_bytes_spent: resourceVector.memory_bytes_spent + verifyMeter.spentBytes
+        }
+      ));
     }
     let receipt = reconcileAttachedReceiptWireBudget(deliveredPayload, rawEval.receipt, budget.max_encoded_bytes);
     if (idx !== initialIndex && !wirePreservesPlannedEntries(idx, wire)) {
@@ -390,6 +415,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       } else {
         if (retentionDelta > 0) {
           cost.add("index", { charged_retained_bytes: retentionDelta });
+          cost.recordRetainedLevels({
+            retained_states_current: snap.retained_states_current,
+            retained_bytes_current: snap.retained_bytes_current + retentionDelta
+          });
         }
         currentIndex = transferred.index;
         latestEval = runEval();

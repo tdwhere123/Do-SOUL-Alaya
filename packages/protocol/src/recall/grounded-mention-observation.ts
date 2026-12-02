@@ -12,7 +12,7 @@ import { utf8ByteLength } from "../shared/utf8-byte-length.js";
 import { TypedEvidenceLocatorSchema, type TypedEvidenceLocator } from "./multimodal-evidence-locator.js";
 import { DeliverySlotSchema, ObservationMeasureSchema, ObservationReadTargetSchema, PremiseGoalSchema, ProposalVariableBindingsSchema, VariableBindingsSchema } from "./task-observation-planning.js";
 
-import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
+import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema, PremiseGuardExprSchema } from "./observation-operand.js";
 
 export * from "./task-observation-planning.js";
 
@@ -198,23 +198,6 @@ export const TaskContractSchema = z.object({
   declared_scope: TaskDeclaredScopeSchema
 }).strict();
 export type TaskContract = z.infer<typeof TaskContractSchema>;
-
-export type PremiseGuardExpr =
-  | Readonly<{ op: "const"; value: boolean }>
-  | Readonly<{ op: "var"; var_id: string }>
-  | Readonly<{ op: "not"; arg: PremiseGuardExpr }>
-  | Readonly<{ op: "and"; args: readonly PremiseGuardExpr[] }>
-  | Readonly<{ op: "or"; args: readonly PremiseGuardExpr[] }>;
-
-export const PremiseGuardExprSchema: z.ZodType<PremiseGuardExpr> = z.lazy(() =>
-  z.discriminatedUnion("op", [
-    z.object({ op: z.literal("const"), value: z.boolean() }).strict(),
-    z.object({ op: z.literal("var"), var_id: BoundedIdSchema }).strict(),
-    z.object({ op: z.literal("not"), arg: PremiseGuardExprSchema }).strict(),
-    z.object({ op: z.literal("and"), args: z.array(PremiseGuardExprSchema).max(64).readonly() }).strict(),
-    z.object({ op: z.literal("or"), args: z.array(PremiseGuardExprSchema).max(64).readonly() }).strict()
-  ])
-);
 
 export const GuardConstraintProvenanceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("contract_prior"), basis_ref: BoundedIdSchema }).strict(),

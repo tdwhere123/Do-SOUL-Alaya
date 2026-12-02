@@ -1,16 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { CallerTaskEvidenceRequestSchema } from "@do-soul/alaya-protocol";
 import { collectReceiptReads, inspectTaskDeliveryReceipt, isRound1ReceiptSettled } from "../../../runs/qa/qa-receipt-feedback.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { packDeliveredPassagesForReader } from "../../../runs/qa/qa-session-passage-pack.js";
 
 describe("receipt-directed evidence routing", () => {
-  const proposals = {
-    request: CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "open_qa" } } }),
-    status: "ok" as const, count: 0, directoryRefs: ["D01"], followupQueries: ["studio", "membership"]
-  };
-
-  it("preserves interleaved receipt actions ahead of caller proposals within the query budget", () => {
+  it("preserves ordered receipt next_actions within the query budget and workspace filter", () => {
     const longClue = "ceramics".repeat(24);
     const receipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: {
       delivery_id: "round-one", semantic_status: "partial_with_bounds", unopened_directory_labels: ["R02"],
@@ -22,12 +16,11 @@ describe("receipt-directed evidence routing", () => {
       ]
     } });
     const reads = collectReceiptReads({
-      actions: receipt.nextActions, proposals, priorQueries: [], workspaceId: "work",
-      dirMenu: [{ ref: "D01", deliveryId: "menu-delivery", label: "R02", line: "studio" }], openedSlotKeys: new Set()
+      actions: receipt.nextActions, priorQueries: [], workspaceId: "work", openedSlotKeys: new Set()
     });
     expect(reads.map((r) => r.kind === "bridge_recall" ? r.query : `${r.target.delivery_id}:${r.target.label}`))
-      .toEqual(["窑", "action-delivery:R03", "wheel", longClue, "staff", "menu-delivery:R02"]);
-    expect(isRound1ReceiptSettled(inspectTaskDeliveryReceipt({}), { ...proposals, followupQueries: [], directoryRefs: [] })).toBe(false);
+      .toEqual(["窑", "action-delivery:R03", "wheel", longClue, "staff"]);
+    expect(isRound1ReceiptSettled(inspectTaskDeliveryReceipt({}))).toBe(false);
   });
 
   it.each(["absent", "empty", "issued"])("only dispatches issued reads for a receipt with unresolved gaps and %s actions", async (actionList) => {
@@ -59,7 +52,7 @@ describe("receipt-directed evidence routing", () => {
         ? JSON.stringify({ objective_kind: "open_qa", premise_goals: [
           { goal_id: "start", predicate: "event", join_vars: ["referent"] }, { goal_id: "end", predicate: "venue", join_vars: ["referent"] }
         ] })
-        : JSON.stringify({ observations: [] }),
+        : JSON.stringify({ directory_refs: ["D01"], followup_queries: ["extra caller query"], observations: [] }),
       runRecall: async (args) => {
         if (args.task_evidence !== undefined) {
           sawReceipt = true;
@@ -67,11 +60,14 @@ describe("receipt-directed evidence routing", () => {
         }
         if (sawReceipt) {
           reads.push(args.query);
-          return { results: [{ object_kind: "source_evidence", target: { kind: "source_evidence",
-            root_kind: "evidence_capsule", workspace_id: "work", root_id: "root", source_version: "v2", content_digest: newDigest, evidence_object_id: "capsule" } }] };
+          return { delivery_id: "bridge-resp", results: [{ object_kind: "source_evidence", label: "R01", payload_available: false,
+            coverage: { more_after: true, next_offset: 10 },
+            target: { kind: "source_evidence",
+              root_kind: "evidence_capsule", workspace_id: "work", root_id: "root", source_version: "v2", content_digest: newDigest, evidence_object_id: "capsule" } }] };
         }
         return { delivery_id: "initial", results: [{ object_kind: "source_evidence", coverage: { next_offset: 91 },
-          target: { kind: "source_evidence", root_kind: "source_record", workspace_id: "work", root_id: "root", source_version: "v1", content_digest: oldDigest } }] };
+          target: { kind: "source_evidence", root_kind: "source_record", workspace_id: "work", root_id: "root", source_version: "v1", content_digest: oldDigest } }],
+        directory: [{ label: "R77", date: "2023-07-10", line: "Studio schedule notes.", in_pool: false }] };
       },
       runOpenPointer: async (args) => {
         if (sawReceipt) reads.push(args);

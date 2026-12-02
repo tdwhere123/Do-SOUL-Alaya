@@ -1083,6 +1083,22 @@ describe("qa-public-navigator", () => {
       questionDate: "2023-06-01T00:00:00.000Z",
       chat,
       runRecall: vi.fn(async (args: Record<string, unknown>) => {
+        if (args.task_evidence !== undefined) {
+          return {
+            ...initialRecall,
+            task_delivery_receipt: {
+              semantic_status: "partial_with_bounds",
+              next_actions: [
+                {
+                  kind: "open_directory_entry",
+                  label: "R32",
+                  matched_tokens: ["Marine"],
+                  target: { kind: "delivery_slot", workspace_id: "ws-1", delivery_id: "del-bridge-dir", label: "R32" }
+                }
+              ]
+            }
+          };
+        }
         if (args.query === "coastal habitat trip") return bridgeRecall;
         return initialRecall;
       }),
@@ -1163,7 +1179,7 @@ describe("qa-public-navigator", () => {
     expect(postMap[0]!.content).toContain(lateQuote);
   });
 
-  it("executes deduplicated followup_queries with question_time-only coords and opens up to 2 followup pointers", async () => {
+  it("executes deduplicated receipt bridge_recall actions with question_time-only coords and zero unrequested pointer opens", async () => {
     const chat = vi.fn(async (_system: string, user: string) => {
       if (user.includes("Directory lines:")) {
         return JSON.stringify({
@@ -1185,18 +1201,35 @@ describe("qa-public-navigator", () => {
     });
     const digestA = `sha256:${"a".repeat(64)}`;
     const recallCalls: Array<Record<string, unknown>> = [];
+    let sawRound1Receipt = false;
     const runRecall = vi.fn(async (args: Record<string, unknown>) => {
       recallCalls.push(args);
+      if (args.task_evidence !== undefined) {
+        sawRound1Receipt = true;
+        return {
+          response_view: "passage",
+          delivery_id: `del-${recallCalls.length}`,
+          items: [],
+          task_delivery_receipt: {
+            semantic_status: "partial_with_bounds",
+            next_actions: [
+              { kind: "bridge_recall", bridge_tokens: ["Project", "Milestone", "Notebook"], query_hint: "Project Milestone Notebook" },
+              { kind: "bridge_recall", bridge_tokens: ["Atlas", "conference", "deadline"], query_hint: "Atlas conference deadline" },
+              { kind: "bridge_recall", bridge_tokens: ["Atlas", "venue", "city"], query_hint: "Atlas venue city" }
+            ]
+          }
+        };
+      }
       if (args.query === "Atlas conference deadline") {
         return {
           response_view: "passage",
           delivery_id: "del-f1",
           items: [{
             kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" },
-            payload_available: false,
+            payload_available: true,
             target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:followup-r1", source_version: "v1", content_digest: digestA },
-            fragments: [{ start_byte: 0, end_byte: 38, text: "User: Atlas submission deadline snippet", issued_spans: [] }],
-            coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
+            fragments: [{ start_byte: 0, end_byte: 39, text: "User: Atlas submission deadline snippet", issued_spans: [] }],
+            coverage: { covered_intervals: [{ start_byte: 0, end_byte: 39 }], more_after: false, next_offset: null }
           }],
           directory: []
         };
@@ -1217,15 +1250,19 @@ describe("qa-public-navigator", () => {
         directory: []
       };
     });
-    const runOpenPointer = vi.fn(async () => ({
-      object_kind: "source_evidence",
-      target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:followup-r1", source_version: "v1", content_digest: digestA },
-      content: {
-        content: "User: Atlas conference submission closes June 20.",
-        span: { content_start: 0, content_end: 49, content_complete: true },
-        source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" }
-      }
-    }));
+    const round2OpenCalls: Record<string, unknown>[] = [];
+    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+      if (sawRound1Receipt) round2OpenCalls.push(args);
+      return {
+        object_kind: "source_evidence",
+        target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-atlas", source_version: "v1", content_digest: digestA },
+        content: {
+          content: "User: Working on project Atlas notes.",
+          span: { content_start: 0, content_end: 37, content_complete: true },
+          source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" }
+        }
+      };
+    });
     const nav = await runPublicQaNavigation({
       question: "When is my Atlas deadline?",
       questionDate: "2023-06-12T00:00:00.000Z",
@@ -1247,12 +1284,9 @@ describe("qa-public-navigator", () => {
         evidence_relation: "derived"
       });
     }
-    expect(runOpenPointer).toHaveBeenCalledWith(expect.objectContaining({
-      delivery_id: "del-f1",
-      label: "R01"
-    }));
+    expect(round2OpenCalls).toEqual([]);
     expect(nav.stats.bridgeRecallCalls).toBe(4);
-    expect(nav.distilledPassages.some((p) => p.content.includes("closes June 20"))).toBe(true);
+    expect(nav.distilledPassages.some((p) => p.content.includes("Atlas submission deadline snippet"))).toBe(true);
   });
 
   it("compacts >560-char unquoted Assistant essays in User-quoted passages while preserving User/Assistant-quoted turns and BOUNDED_ORIGIN", () => {
@@ -1303,85 +1337,6 @@ describe("qa-public-navigator", () => {
     expect(noSegCompacted[1]!.content).toBe(asstQuotedEssay);
   });
 
-  it("allocates follow-up pointers round-robin across eligible pages before spending a second open on one page", async () => {
-    const digestA = `sha256:${"a".repeat(64)}`;
-    const makePage = (deliveryId: string, slots: string[]) => ({
-      response_view: "passage",
-      delivery_id: deliveryId,
-      items: slots.map((rootId, idx) => ({
-        kind: "source_passage",
-        rank: idx + 1,
-        label: `R${String(idx + 1).padStart(2, "0")}`,
-        source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" },
-        payload_available: false,
-        target: { kind: "source_evidence", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: digestA },
-        fragments: [{ start_byte: 0, end_byte: 24, text: `User: Snippet ${rootId}`, issued_spans: [] }],
-        coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
-      })),
-      directory: []
-    });
-    const runScenario = async (fq2Slots: string[]) => {
-      const opened: Array<{ deliveryId: string; label: string }> = [];
-      const chat = vi.fn(async (_sys: string, user: string) => {
-        if (user.includes("Directory lines:")) {
-          return JSON.stringify({ question_time_intervals: [], bridge_queries: [], directory_labels: [], objective_kind: "open_qa" });
-        }
-        if (user.includes("Candidate spans:")) {
-          return JSON.stringify({
-            observations: [{ ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current" }],
-            directory_refs: [],
-            followup_queries: ["followup alpha", "followup beta"]
-          });
-        }
-        return JSON.stringify({ hits: [] });
-      });
-      const runRecall = vi.fn(async (args: Record<string, unknown>) => {
-        if (args.query === "followup alpha") return makePage("del-fq0", ["sha256:fq0-a", "sha256:fq0-b"]);
-        if (args.query === "followup beta") return makePage("del-fq1", fq2Slots);
-        return {
-          response_view: args.response_view ?? "passage",
-          delivery_id: args.task_evidence ? "del-final" : "del-init",
-          items: [{
-            kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" },
-            payload_available: true,
-            target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-root", source_version: "v1", content_digest: digestA },
-            fragments: [{
-              start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.",
-              issued_spans: [{ span_id: "sp_2222333344445555_S1", start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.", root_id: "sha256:init-root" }]
-            }],
-            coverage: { covered_intervals: [{ start_byte: 0, end_byte: 38 }], more_after: false, next_offset: null }
-          }],
-          directory: []
-        };
-      });
-      const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
-        const deliveryId = String(args.delivery_id);
-        const label = String(args.label);
-        opened.push({ deliveryId, label });
-        return {
-          object_kind: "source_evidence",
-          target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:${deliveryId}-${label}`, source_version: "v1", content_digest: digestA },
-          content: { content: `User: Opened ${deliveryId} ${label}.`, span: { content_start: 0, content_end: 30, content_complete: true } }
-        };
-      });
-      await runPublicQaNavigation({
-        question: "Find both followup details",
-        questionDate: "2023-06-12T00:00:00.000Z",
-        chat, runRecall, runOpenPointer
-      });
-      return opened.filter((o) => o.deliveryId === "del-fq0" || o.deliveryId === "del-fq1");
-    };
-
-    expect(await runScenario(["sha256:fq1-a", "sha256:fq1-b"])).toEqual([
-      { deliveryId: "del-fq0", label: "R01" },
-      { deliveryId: "del-fq1", label: "R01" }
-    ]);
-    expect(await runScenario([])).toEqual([
-      { deliveryId: "del-fq0", label: "R01" },
-      { deliveryId: "del-fq0", label: "R02" }
-    ]);
-  });
-
   it("preserves Assistant turns >560 chars per-turn across shared objectIds even without q.seg or q.candidate", () => {
     const sharedP1 = {
       objectId: "shared-obj",
@@ -1413,71 +1368,6 @@ describe("qa-public-navigator", () => {
     expect(compacted[0]!.content).toContain("\n[...]\n");
     expect(compacted[1]).toBe(sharedP2);
     expect(compacted[1]!.content).toBe(sharedP2.content);
-  });
-
-  it("advances past pre-opened R01/R02 slots on fq[0] so fq[0]'s R03 reaches round-robin dispatch alongside fq[1]", async () => {
-    const digestA = `sha256:${"a".repeat(64)}`;
-    const makeItem = (idx: number, rootId: string) => ({
-      kind: "source_passage", rank: idx + 1, label: `R${String(idx + 1).padStart(2, "0")}`,
-      source_time: { kind: "known", at: "2023-06-08T10:00:00.000Z" }, payload_available: false,
-      target: { kind: "source_evidence", root_kind: "source_record", root_id: rootId, source_version: "v1", content_digest: digestA },
-      fragments: [{ start_byte: 0, end_byte: 24, text: `User: Snippet ${rootId}`, issued_spans: [] }],
-      coverage: { covered_intervals: [], more_after: true, next_offset: 0 }
-    });
-    const chat = vi.fn(async (_sys: string, user: string) => {
-      if (user.includes("Directory lines:")) {
-        return JSON.stringify({ question_time_intervals: [], bridge_queries: ["preopen bridge"], directory_labels: [], objective_kind: "open_qa" });
-      }
-      if (user.includes("Candidate spans:")) {
-        return JSON.stringify({
-          observations: [{ ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_current" }],
-          directory_refs: [], followup_queries: ["followup alpha", "followup beta"]
-        });
-      }
-      return JSON.stringify({ hits: [] });
-    });
-    const runRecall = vi.fn(async (args: Record<string, unknown>) => {
-      if (args.query === "preopen bridge") {
-        return { response_view: "passage", delivery_id: "del-fq0", items: [makeItem(0, "sha256:fq0-a"), makeItem(1, "sha256:fq0-b")], directory: [] };
-      }
-      if (args.query === "followup alpha") {
-        return { response_view: "passage", delivery_id: "del-fq0", items: [makeItem(0, "sha256:fq0-a"), makeItem(1, "sha256:fq0-b"), makeItem(2, "sha256:fq0-c")], directory: [] };
-      }
-      if (args.query === "followup beta") {
-        return { response_view: "passage", delivery_id: "del-fq1", items: [makeItem(0, "sha256:fq1-a")], directory: [] };
-      }
-      return {
-        response_view: args.response_view ?? "passage", delivery_id: args.task_evidence ? "del-final" : "del-init",
-        items: [{
-          kind: "source_passage", rank: 1, label: "R01", source_time: { kind: "known", at: "2023-06-05T10:00:00.000Z" }, payload_available: true,
-          target: { kind: "source_evidence", root_kind: "source_record", root_id: "sha256:init-root", source_version: "v1", content_digest: digestA },
-          fragments: [{
-            start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.",
-            issued_spans: [{ span_id: "sp_2222333344445555_S1", start_byte: 0, end_byte: 38, text: "User: Initial followup details anchor.", root_id: "sha256:init-root" }]
-          }],
-          coverage: { covered_intervals: [{ start_byte: 0, end_byte: 38 }], more_after: false, next_offset: null }
-        }], directory: []
-      };
-    });
-    const opened: Array<{ deliveryId: string; label: string }> = [];
-    const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
-      const deliveryId = String(args.delivery_id), label = String(args.label);
-      opened.push({ deliveryId, label });
-      return {
-        object_kind: "source_evidence",
-        target: { kind: "source_evidence", root_kind: "source_record", root_id: `sha256:${deliveryId}-${label}`, source_version: "v1", content_digest: digestA },
-        content: { content: `User: Opened ${deliveryId} ${label}.`, span: { content_start: 0, content_end: 30, content_complete: true } }
-      };
-    });
-    await runPublicQaNavigation({
-      question: "Find both followup details", questionDate: "2023-06-12T00:00:00.000Z", chat, runRecall, runOpenPointer
-    });
-    expect(opened.filter((o) => o.deliveryId === "del-fq0" || o.deliveryId === "del-fq1")).toEqual([
-      { deliveryId: "del-fq0", label: "R01" },
-      { deliveryId: "del-fq0", label: "R02" },
-      { deliveryId: "del-fq0", label: "R03" },
-      { deliveryId: "del-fq1", label: "R01" }
-    ]);
   });
 
   it("uses directory-first Call-2 schema, deterministically fills >=2-overlap D<m> refs, and skips Map when <=24 passages and <=12_000 chars", async () => {
@@ -2686,8 +2576,8 @@ describe("qa-public-navigator", () => {
     const parsedReceipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: schemaValidReceipt });
     expect(parsedReceipt.nextActions.map((a) => a.kind)).toEqual(["open_at", "adjacent_turns", "open_directory_entry", "bridge_recall"]);
     const directPlans = collectReceiptReads({
-      actions: parsedReceipt.nextActions, proposals: { directoryRefs: [], followupQueries: [] },
-      priorQueries: ["When is kiln firing?"], dirMenu: [], openedSlotKeys: new Set()
+      actions: parsedReceipt.nextActions,
+      priorQueries: ["When is kiln firing?"], openedSlotKeys: new Set()
     });
     expect(directPlans).toEqual([
       { kind: "continue_incomplete", target: { kind: "pinned_source", workspace_id: "ws-qa", root_id: "sha256:root-cont", source_version: "v1", content_digest: digest }, window: { start_offset: 1024 } },
@@ -3102,8 +2992,8 @@ describe("qa-public-navigator", () => {
 
     const parsedReceipt = inspectTaskDeliveryReceipt({ task_delivery_receipt: schemaValidReceipt });
     const slotPlans = collectReceiptReads({
-      actions: parsedReceipt.nextActions, proposals: { directoryRefs: [], followupQueries: [] },
-      priorQueries: [], dirMenu: [], openedSlotKeys: new Set()
+      actions: parsedReceipt.nextActions,
+      priorQueries: [], openedSlotKeys: new Set()
     });
     expect(slotPlans).toEqual([
       {

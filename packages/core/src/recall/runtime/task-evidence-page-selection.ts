@@ -352,7 +352,7 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   const workUnitsSpent = params.authoritativeBudgetWork ?? params.priorReceipt?.resource_vector.work_units_spent ?? fallbackPhaseWork;
   const receiptMeter = new SourceSemanticResourceLedger({
     work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units - workUnitsSpent))),
-    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - (actual?.charged_retained_bytes ?? 0))))
+    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes - (actual?.retained_bytes_current ?? 0))))
   });
   const baseReceipt = verifyDecodedDeliveryEvidence({
     wire: passage ?? wire,
@@ -668,14 +668,25 @@ function checkRealEncoderFit(
 export function measureTaskDeliveryReceiptOverhead(
   input: Pick<ConditionalFieldRecallRequest, "workspace_id" | "enumeration_policy" | "task_evidence" | "budget" | "response_view">,
   wire: SoulMemorySearchResponseWire,
-  requestDigest: string
+  requestDigest: string,
+  meter?: SourceSemanticResourceLedger
 ): number {
   if (input.task_evidence === undefined) return 0;
   const budget = deliveryBudgetOf(input);
   const receiptMeter = new SourceSemanticResourceLedger({
-    work_units: Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units))),
-    memory_bytes: Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes)))
+    work_units: meter !== undefined ? Math.max(0, Math.min(65_536, Math.trunc(meter.work))) : Math.max(0, Math.min(65_536, Math.trunc(input.budget.work_units))),
+    memory_bytes: meter !== undefined ? Math.max(0, Math.min(16_777_216, Math.trunc(meter.bytes))) : Math.max(0, Math.min(16_777_216, Math.trunc(input.budget.memory_bytes)))
   });
+  let exhaustedError: SourceSemanticResourceExhausted | undefined;
+  const origReserve = receiptMeter.reserve.bind(receiptMeter);
+  receiptMeter.reserve = (work: number, bytes: number, phase?: string) => {
+    try {
+      origReserve(work, bytes, phase);
+    } catch (error) {
+      if (error instanceof SourceSemanticResourceExhausted) exhaustedError ??= error;
+      throw error;
+    }
+  };
   const rawReceipt = verifyDecodedDeliveryEvidence({
     wire,
     workspace_id: input.workspace_id,
@@ -708,6 +719,12 @@ export function measureTaskDeliveryReceiptOverhead(
       provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
     }
   });
+  if (meter !== undefined && receiptMeter.spentWork > 0) {
+    meter.charge(receiptMeter.spentWork, 0, "receipt headroom measurement");
+  }
+  if (exhaustedError !== undefined || rawReceipt.certificate_assumptions.includes("verification_budget_exhausted")) {
+    throw exhaustedError ?? new SourceSemanticResourceExhausted("receipt headroom measurement");
+  }
   const receipt = reconcileAttachedReceiptWireBudget(wire, rawReceipt, budget.max_encoded_bytes);
   const baseBytes = Buffer.byteLength(JSON.stringify(wire), "utf8");
   const withReceiptBytes = Buffer.byteLength(JSON.stringify({ ...wire, task_delivery_receipt: receipt }), "utf8");

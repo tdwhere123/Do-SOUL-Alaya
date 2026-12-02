@@ -33,11 +33,22 @@ export function verifyFinalRecallDeliveryReceipt(params: Readonly<{
   maxTotalTokens: number;
   pageBudget: number;
   providerCalls: number | null;
+  requestedBudget?: Readonly<{ work_units: number; memory_bytes: number }>;
+  retainedMemoryBytes?: number;
   meter?: SourceSemanticResourceLedger;
 }>): TaskDeliveryReceipt {
   const { payload, companionWire, priorReceipt } = params;
   const isPassage = "response_view" in payload && payload.response_view === "passage";
-  const meter = params.meter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
+  const alreadySpentWork = priorReceipt?.resource_vector?.work_units_spent ?? 0;
+  const retainedBytes = params.retainedMemoryBytes ?? 0;
+  const meter = params.meter ?? new SourceSemanticResourceLedger({
+    work_units: params.requestedBudget !== undefined
+      ? Math.max(0, Math.min(65_536, Math.trunc(params.requestedBudget.work_units - alreadySpentWork)))
+      : 65_536,
+    memory_bytes: params.requestedBudget !== undefined
+      ? Math.max(0, Math.min(16_777_216, Math.trunc(params.requestedBudget.memory_bytes - retainedBytes)))
+      : 16_777_216
+  });
   // Evaluate base row/span budget first with wire_bytes=0 so initial.within_wire_budget captures extracted.within_budget_rows.
   const baseReceipt = verifyDecodedDeliveryWithPlan({
     wire: isPassage ? payload : companionWire,

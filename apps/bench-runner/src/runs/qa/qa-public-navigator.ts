@@ -12,7 +12,7 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { buildPostMergePinnedExcerpts, compactPostMapDistilledPassages, mergeTopAnchorsWithMapHits, resolveCandidateOrigin } from "./qa-navigator-pack.js";
 import {
   acquirePublicQaPassages, collectZeroPrefixCoveredRootIds, planAdjacentFrontierContinuations,
-  planDeterministicOpenPointers, recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
+  recordOpenedPointerSlot, type OpenedSlotCoverage, type PublicQaAcquisitionStats
 } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows } from "./qa-public-recall.js";
 import {
@@ -27,7 +27,6 @@ import {
 
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
 
-const MAX_FOLLOWUP_QUERIES = 2;
 const MAX_OPEN_POINTER_TOTAL = 32;
 const PRE_GROUNDING_RESERVED_OPENS = 4;
 const PREFER_ZERO_START_UNDER_BYTES = 18_432;
@@ -230,37 +229,6 @@ async function expandTwoAndThreeHopFrontier(
   }
 }
 
-async function openFollowupPointers(
-  pointerAcq: HybridPointerAcquisitionState, followupRecalls: readonly Readonly<{ query: string; response: unknown }>[],
-  openFullPointer: (args: Record<string, unknown>) => Promise<unknown>,
-  onRecoverableError?: (code: RecoverablePointerCode) => void
-): Promise<Array<{ readonly query: string; readonly response: unknown }>> {
-  const seenFollowupKeys = new Set<string>(), openedResponses: Array<{ readonly query: string; readonly response: unknown }> = [];
-  const followupQueues = followupRecalls.map((fq) => planDeterministicOpenPointers(fq.response, fq.query, MAX_OPEN_POINTER_TOTAL, [], PREFER_ZERO_START_UNDER_BYTES));
-  const cursors = followupQueues.map(() => 0);
-  for (let used = 0, progressed = true; used < MAX_FOLLOWUP_QUERIES && progressed;) {
-    progressed = false;
-    for (let qi = 0; qi < followupQueues.length && used < MAX_FOLLOWUP_QUERIES && pointerAcq.stats.openPointerAttempts < MAX_OPEN_POINTER_TOTAL; qi += 1) {
-      const queue = followupQueues[qi]!;
-      while (cursors[qi]! < queue.length) {
-        const step = queue[cursors[qi]!]!; cursors[qi] = cursors[qi]! + 1;
-        const d = typeof step.args.delivery_id === "string" ? step.args.delivery_id : "";
-        const l = typeof step.args.label === "string" ? step.args.label : "";
-        const slotKey = d.length > 0 && l.length > 0 ? `${d}:${l}` : "";
-        if (slotKey.length > 0 && (typeof step.args.start_offset === "number" ? step.args.start_offset : 0) === 0 &&
-          (pointerAcq.openedSlotKeys.has(slotKey) || pointerAcq.openedSlotCoverage.get(slotKey)?.completeFromZero === true)) continue;
-        const callKey = `${d}\0${l}\0${String(step.args.start_offset ?? "")}`;
-        if (seenFollowupKeys.has(callKey)) continue;
-        seenFollowupKeys.add(callKey);
-        const resp = await tryOpenTrackedPointer(pointerAcq, step.args, step.kind, openFullPointer, pointerAcq.pointerResponses, onRecoverableError);
-        if (resp !== undefined) openedResponses.push({ query: followupRecalls[qi]!.query, response: resp });
-        used += 1; progressed = true; break;
-      }
-    }
-  }
-  return openedResponses;
-}
-
 function collectRound2GapFocusTokens(
   receipt: ParsedTaskDeliveryReceipt, round2Queries: readonly string[], premiseGoals: readonly PremiseGoal[] | undefined
 ): ReadonlySet<string> {
@@ -365,14 +333,14 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   const round2RootIds = new Set<string>();
   const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
 
-  if (!isRound1ReceiptSettled(receipt1, proposed)) {
+  if (!isRound1ReceiptSettled(receipt1)) {
     const round2TaskFailures: RecoverableTaskCode[] = [];
     const onRound2PointerFailure = (code: RecoverablePointerCode): void => {
       if (code === "VALIDATION" || code === "RESOURCE_EXHAUSTED") round2TaskFailures.push(code);
     };
     const workspaceId = input.workspaceId ?? receipt1.workspaceId;
     const reads = collectReceiptReads({
-      actions: receipt1.nextActions, proposals: proposed, dirMenu, workspaceId,
+      actions: receipt1.nextActions, workspaceId,
       openedSlotKeys: pointerAcq.openedSlotKeys, priorQueries: [input.question, ...round1Queries]
     });
     const seenResponses = [round1Run.response, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses];
@@ -409,17 +377,14 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     }
     if (round2DirPrepended.length > 0) pointerAcq.pointerResponses.unshift(...round2DirPrepended);
     if (round2OtherPtrs.length > 0) pointerAcq.pointerResponses.push(...round2OtherPtrs);
-    const followupOpened = await openFollowupPointers(pointerAcq, round2Recalls, openFullPointer, onRound2PointerFailure);
-    const followupPtrs = followupOpened.map((f) => f.response);
     const extraFocusBySource = new Map<unknown, ReadonlySet<string>>();
     for (const r2 of round2Recalls) extraFocusBySource.set(r2.response, surfaceTokenSet(r2.query));
-    for (const f of followupOpened) extraFocusBySource.set(f.response, surfaceTokenSet(f.query));
     const round2GapFocus = collectRound2GapFocusTokens(receipt1, round2Queries, plan.premiseGoals);
     if (round2GapFocus.size > 0) {
       for (const resp of [...round2DirPrepended, ...round2OtherPtrs]) extraFocusBySource.set(resp, round2GapFocus);
     }
     const excludeSpanKeys = new Set(menu.map((m) => m.spanId));
-    const round2PtrResponses = [...round2DirPrepended, ...round2OtherPtrs, ...followupPtrs];
+    const round2PtrResponses = [...round2DirPrepended, ...round2OtherPtrs];
     const newMenu = collectCandidateSpanMenu([round1Run.response, ...round2Recalls.map((f) => f.response)], round2PtrResponses, focusTokens, excludeSpanKeys, extraFocusBySource);
     if (newMenu.length > 0) {
       offeredSpanCount += newMenu.length;

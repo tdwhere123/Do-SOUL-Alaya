@@ -5,8 +5,6 @@ import {
 } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
 import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
-import type { UnopenedDirectoryMenuEntry } from "./qa-span-menu.js";
-import type { BuiltTaskEvidenceProposals } from "./qa-task-evidence-proposals.js";
 import { parseGuardWitnessSpans } from "./qa-visible-calculation.js";
 
 const MAX_ROUND2_QUERIES = 4;
@@ -107,13 +105,11 @@ export function inspectTaskDeliveryReceipt(recallResponse: unknown): ParsedTaskD
   };
 }
 
-/** True when Round 1 is already certified_complete or both receipt and Call-2a report zero pending gaps. */
-export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt, proposals1: BuiltTaskEvidenceProposals): boolean {
+/** True when Round 1 is already certified_complete or the receipt reports zero pending gaps. */
+export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt): boolean {
   if (receipt.semanticStatus === undefined || receipt.semanticStatus === "model_conflict" || receipt.rejectedProposals.length > 0) return false;
   if (receipt.semanticStatus === "certified_complete") return true;
-  return proposals1.followupQueries.length === 0 &&
-    proposals1.directoryRefs.length === 0 &&
-    receipt.unopenedDirectoryLabels.length === 0 &&
+  return receipt.unopenedDirectoryLabels.length === 0 &&
     receipt.partialBindings.length === 0 &&
     receipt.unresolvedResiduals.length === 0 &&
     receipt.droppedOrStaleObservationIds.length === 0 &&
@@ -141,16 +137,13 @@ export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly
     ? { delivery_id: target.delivery_id, label: target.label, ...window } : undefined;
 }
 
-/** Dispatch Core's ordered actions first. A residual describes missing evidence and may have no routable target. */
+/** Dispatches Core's ordered actions only. A residual describes missing evidence and may have no routable target. */
 export function collectReceiptReads(input: Readonly<{
   actions: readonly GapLegalAction[];
-  proposals: Pick<BuiltTaskEvidenceProposals, "followupQueries" | "directoryRefs">;
   priorQueries: readonly string[];
   workspaceId?: string | undefined;
-  dirMenu: readonly UnopenedDirectoryMenuEntry[];
   openedSlotKeys: ReadonlySet<string>;
 }>): readonly ReceiptRead[] {
-  const dirByRef = new Map(input.dirMenu.map((d) => [d.ref, d]));
   const plans: ReceiptRead[] = [], seenCallKeys = new Set<string>();
   const seenQueries = new Set(input.priorQueries.map((q) => q.trim().toLowerCase()));
   let queryCount = 0;
@@ -183,11 +176,6 @@ export function collectReceiptReads(input: Readonly<{
     } else if (action.kind === "open_at") {
       pushPlan("continue_incomplete", action.target, { start_offset: action.byte_offset });
     }
-  }
-  for (const query of input.proposals.followupQueries) pushQuery(query);
-  for (const ref of input.proposals.directoryRefs) {
-    const entry = dirByRef.get(ref);
-    if (entry !== undefined) pushPlan("open_directory", { kind: "delivery_slot", delivery_id: entry.deliveryId, label: entry.label }, { adjacent_turns: 2 });
   }
   return plans;
 }

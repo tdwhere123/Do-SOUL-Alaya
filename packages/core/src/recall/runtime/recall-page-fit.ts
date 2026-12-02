@@ -161,6 +161,7 @@ export function fitProjectedRecallPage(input: Readonly<{
   }
   const framing = new RecallEnvelopeFraming(input.meter);
   let codecRefusal: SourceSemanticResourceExhausted | undefined;
+  let headroomExhausted: RecallPageInterruption | undefined;
   // Attribute only a refusal from this fit's owner. A foreign codec ledger or
   // invalid codec data must remain a codec failure, not field exhaustion.
   const codecMeter = input.request.encode_page === undefined ? input.meter : new Proxy(input.meter, {
@@ -200,13 +201,21 @@ export function fitProjectedRecallPage(input: Readonly<{
     }) : input.request.encode_page(captureRecallData(index), codecPreviews(previews),
       captureRecallData(sourceMetadata), codecMeter);
     };
-    const measureEncoded = (envelope: ReturnType<typeof encode>): number => {
-      const base = framing.measure(envelope);
-      const headroom = input.request.encode_page === undefined && input.receipt_headroom_bytes !== undefined
-        ? input.receipt_headroom_bytes(envelope as ReturnType<typeof encodeRecallPageResponse>)
-        : 0;
-      return base + headroom;
+    const measureHeadroom = (envelope: ReturnType<typeof encode>): number => {
+      if (input.request.encode_page !== undefined || input.receipt_headroom_bytes === undefined) return 0;
+      try {
+        return input.receipt_headroom_bytes(envelope as ReturnType<typeof encodeRecallPageResponse>);
+      } catch (error) {
+        if (error instanceof SourceSemanticResourceExhausted) {
+          headroomExhausted = error.constraints?.memory !== undefined && error.constraints?.work === undefined
+            ? "memory"
+            : "work";
+        }
+        throw error;
+      }
     };
+    const measureEncoded = (envelope: ReturnType<typeof encode>): number =>
+      framing.measure(envelope) + measureHeadroom(envelope);
     let bytes = input.ordinary_fit?.bytes ?? measureEncoded(encode(results, metadata));
     let resultCount = input.ordinary_fit?.result_count ?? results.length;
     const surplus = Math.max(0, budget.max_encoded_bytes - bytes);
@@ -219,8 +228,7 @@ export function fitProjectedRecallPage(input: Readonly<{
           const optionalFraming = new RecallEnvelopeFraming(input.meter);
           optionalFraming.begin();
           const optEnv = encode(optional, fittedMetadata);
-          const measured = optionalFraming.measure(optEnv) + (input.request.encode_page === undefined && input.receipt_headroom_bytes !== undefined
-            ? input.receipt_headroom_bytes(optEnv as ReturnType<typeof encodeRecallPageResponse>) : 0);
+          const measured = optionalFraming.measure(optEnv) + measureHeadroom(optEnv);
           // A codec can contribute extra framing. Keep the already fitted ordinary
           // envelope if optional prerequisites exceed its actual residual.
           if (measured <= budget.max_encoded_bytes) {
@@ -228,6 +236,7 @@ export function fitProjectedRecallPage(input: Readonly<{
           }
         }
       } catch (error) {
+        headroomExhausted = undefined;
         if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
         // The ordinary envelope already fitted and was measured; optional work
         // remains charged even when it cannot finish, and exposes no prepared bytes.
@@ -236,9 +245,9 @@ export function fitProjectedRecallPage(input: Readonly<{
     const fits = resultCount === index.entries.length && bytes <= budget.max_encoded_bytes;
     return finish({ index, previews, metadata, bytes, result_count: resultCount, fits });
   } catch (error) {
-    if (framing.interrupted) {
+    if (framing.interrupted || headroomExhausted !== undefined) {
       return finish({ index: input.index, previews: new Map(), bytes: framing.measuredBytes, result_count: 0, fits: false,
-        interruption: "work" });
+        interruption: headroomExhausted ?? "work" });
     }
     if (codecRefusal !== undefined && error === codecRefusal) {
       return finish({ index: input.index, previews: new Map(), bytes: framing.measuredBytes, result_count: 0, fits: false,

@@ -107,7 +107,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     const receiptPlans = collectReceiptReads({
       actions: [{ kind: "open_directory_entry", label: "R17", matched_tokens: ["Berlin"],
         target: { kind: "delivery_slot", workspace_id: "work", delivery_id: "del-pool", label: "R17" } }],
-      proposals: { directoryRefs: [], followupQueries: [] }, priorQueries: [], dirMenu, openedSlotKeys: new Set()
+      priorQueries: [], openedSlotKeys: new Set()
     });
     expect(receiptPlans.some((p) => p.kind === "open_directory" && p.target.delivery_id === "del-pool" && p.target.label === "R17")).toBe(true);
   });

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema } from "../shared/schema-primitives.js";
 import {
   ObservationMeasureBasisSchema, ObservationMeasureSchema, ObservationReferentResolutionSchema,
-  ObservationSupportRoleSchema
+  ObservationSupportRoleSchema, PremiseGuardExprSchema
 } from "./observation-operand.js";
 
 const ids = z.array(BoundedIdSchema).readonly();
@@ -121,7 +121,10 @@ export const RelationalJoinSummarySchema = z.object({
       day_interval: z.tuple([z.string(), z.string()]).readonly()
     }).strict().readonly()).length(2).readonly(),
     guards: z.array(z.object({
-      kind: z.literal("category_match"), observation_id: BoundedIdSchema, required_value: z.literal(true)
+      kind: z.enum(["category_match", "subject_match", "realization_guard"]),
+      observation_id: BoundedIdSchema,
+      required_value: z.boolean(),
+      guard: PremiseGuardExprSchema.optional()
     }).strict().readonly()).min(1).readonly()
   }).strict().readonly()).readonly().optional()
 }).strict().readonly();

@@ -290,6 +290,7 @@ export function buildMayCoalesceChecker(params: Readonly<{
   const compHasInternalDiff = new Set<number>();
   const conflictBearing = new Set<string>();
   for (const [u, neighbors] of mustDistinct) {
+    meter.charge(1 + neighbors.size, 16, "may-coalesce internal diff scan");
     const cu = compIdByRoot.get(u);
     if (cu === undefined) continue;
     for (const v of neighbors) {
@@ -301,7 +302,7 @@ export function buildMayCoalesceChecker(params: Readonly<{
     }
   }
   const mayCoalesceRoots = (rStart: string, rTarget: string): boolean => checkRootsMayCoalesce({
-    rStart, rTarget, mayAdj, isMustDistinct, compIdByRoot, compHasInternalDiff, conflictBearing, meter
+    rStart, rTarget, mayAdj, mustDistinct, isMustDistinct, compIdByRoot, compHasInternalDiff, conflictBearing, meter
   });
   return { mustRootOf: mustUf.find, mayCoalesceRoots };
 }
@@ -309,9 +310,8 @@ export function buildMayCoalesceChecker(params: Readonly<{
 function canReachTargetAvoiding(
   from: string,
   rTarget: string,
-  conflictArr: readonly string[],
+  forbiddenSet: ReadonlySet<string>,
   mayAdj: ReadonlyMap<string, ReadonlySet<string>>,
-  isMustDistinct: (a: string, b: string) => boolean,
   meter: SourceSemanticResourceLedger
 ): boolean {
   if (from === rTarget) return true;
@@ -319,9 +319,9 @@ function canReachTargetAvoiding(
   const queue = [from];
   for (let head = 0; head < queue.length; head += 1) {
     const neighbors = mayAdj.get(queue[head]!);
-    meter.charge(1 + (neighbors?.size ?? 0), 0, "may-coalesce reachability");
+    meter.charge(1 + (neighbors?.size ?? 0), 24, "may-coalesce reachability");
     for (const next of neighbors ?? []) {
-      if (visited.has(next) || conflictArr.some((p) => isMustDistinct(next, p))) continue;
+      if (visited.has(next) || forbiddenSet.has(next)) continue;
       if (next === rTarget) return true;
       visited.add(next);
       queue.push(next);
@@ -334,13 +334,14 @@ function checkRootsMayCoalesce(params: Readonly<{
   rStart: string;
   rTarget: string;
   mayAdj: ReadonlyMap<string, ReadonlySet<string>>;
+  mustDistinct: ReadonlyMap<string, ReadonlySet<string>>;
   isMustDistinct: (a: string, b: string) => boolean;
   compIdByRoot: ReadonlyMap<string, number>;
   compHasInternalDiff: ReadonlySet<number>;
   conflictBearing: ReadonlySet<string>;
   meter: SourceSemanticResourceLedger;
 }>): boolean {
-  const { rStart, rTarget, mayAdj, isMustDistinct, compIdByRoot, compHasInternalDiff, conflictBearing, meter } = params;
+  const { rStart, rTarget, mayAdj, mustDistinct, isMustDistinct, compIdByRoot, compHasInternalDiff, conflictBearing, meter } = params;
   if (rStart === rTarget) return true;
   if (isMustDistinct(rStart, rTarget)) return false;
   const cStart = compIdByRoot.get(rStart);
@@ -355,6 +356,7 @@ function checkRootsMayCoalesce(params: Readonly<{
     cur: string,
     conflictSet: ReadonlySet<string>,
     conflictArr: readonly string[],
+    forbiddenSet: ReadonlySet<string>,
     conflictKey: string
   ): boolean => {
     const stateKey = stateKeyOf(cur, conflictKey);
@@ -363,29 +365,44 @@ function checkRootsMayCoalesce(params: Readonly<{
     const neighbors = mayAdj.get(cur);
     meter.charge(1 + (neighbors?.size ?? 0), 32, "may-coalesce search state");
     for (const next of neighbors ?? []) {
-      if (conflictArr.some((prev) => isMustDistinct(next, prev))) continue;
+      if (forbiddenSet.has(next)) continue;
       if (next === rTarget) return true;
       const addsConflict = conflictBearing.has(next) && !conflictSet.has(next);
       let nextSet = conflictSet;
       let nextArr = conflictArr;
+      let nextForbidden = forbiddenSet;
       let nextKey = conflictKey;
       if (addsConflict) {
+        const distinctOfNext = mustDistinct.get(next);
+        meter.charge(
+          1 + conflictArr.length + (distinctOfNext?.size ?? 0),
+          64 + (conflictArr.length + 1) * 24 + (forbiddenSet.size + (distinctOfNext?.size ?? 0)) * 16,
+          "may-coalesce conflict expansion"
+        );
         const extendedSet = new Set(conflictSet);
         extendedSet.add(next);
         const extendedArr = [...conflictArr, next].sort();
+        const extendedForbidden = new Set(forbiddenSet);
+        if (distinctOfNext !== undefined) {
+          for (const d of distinctOfNext) extendedForbidden.add(d);
+        }
         nextSet = extendedSet;
         nextArr = extendedArr;
+        nextForbidden = extendedForbidden;
         nextKey = canonicalJson(extendedArr);
       }
       if (visitedStates.has(stateKeyOf(next, nextKey))) continue;
-      if (addsConflict && !canReachTargetAvoiding(next, rTarget, nextArr, mayAdj, isMustDistinct, meter)) continue;
-      if (search(next, nextSet, nextArr, nextKey)) return true;
+      if (addsConflict && !canReachTargetAvoiding(next, rTarget, nextForbidden, mayAdj, meter)) continue;
+      if (search(next, nextSet, nextArr, nextForbidden, nextKey)) return true;
     }
     return false;
   };
   const initArr = conflictBearing.has(rStart) ? [rStart] : [];
-  if (initArr.length > 0 && !canReachTargetAvoiding(rStart, rTarget, initArr, mayAdj, isMustDistinct, meter)) return false;
-  return search(rStart, new Set(initArr), initArr, initArr.length === 0 ? "" : canonicalJson(initArr));
+  const initDistinctCount = initArr.length > 0 ? (mustDistinct.get(rStart)?.size ?? 0) : 0;
+  meter.charge(1 + initDistinctCount, 32 + initDistinctCount * 16, "may-coalesce init");
+  const initForbidden = new Set<string>(initArr.length > 0 ? (mustDistinct.get(rStart) ?? []) : []);
+  if (initArr.length > 0 && !canReachTargetAvoiding(rStart, rTarget, initForbidden, mayAdj, meter)) return false;
+  return search(rStart, new Set(initArr), initArr, initForbidden, initArr.length === 0 ? "" : canonicalJson(initArr));
 }
 
 /** Sound upper bound on distinct count accounting for both explicit difference_edges and contract.identity_sort. */

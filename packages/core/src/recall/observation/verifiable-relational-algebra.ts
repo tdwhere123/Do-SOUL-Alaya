@@ -4,7 +4,9 @@ import {
   type GroundedObservation, type PremiseGoal, type RelationalJoinSummary, type SynthesizedComponentSummary, type VariableBindings
 } from "@do-soul/alaya-protocol";
 import { areGuardsJointlySatisfiable, type GuardWorldModel } from "./guard-model.js";
-import { evaluateObservationTemporalStatus } from "./mention-component-contraction.js";
+import {
+  evaluateSingleObservationDimensions, resolveExplicitObservationInterval, type WorldEvalContext
+} from "./mention-component-contraction.js";
 import { buildComponentAliasCanonicalizer, type BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
@@ -115,9 +117,25 @@ export function selectEndpointGoals(goals: readonly PremiseGoal[]): readonly [Pr
 }
 
 type EndpointAlternative = NonNullable<RelationalJoinSummary["conditional_endpoint_alternatives"]>[number];
+type EndpointCondition = EndpointAlternative["guards"][number];
 type EndpointRow = Readonly<{
   obs: GroundedObservation; bindings: Bindings; interval: DayWindow; witnessed: boolean;
+  conditions: readonly EndpointCondition[];
 }>;
+
+function worldEvalContextFromGuardModel(guardModel?: GuardWorldModel): WorldEvalContext {
+  if (guardModel === undefined) return { kind: "conservative", forcedLiterals: new Map() };
+  if (guardModel.mode === "sound_interval_only") {
+    return { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
+  }
+  if (guardModel.worlds.length === 0) return { kind: "conservative", forcedLiterals: new Map() };
+  const first = guardModel.worlds[0]!;
+  if (guardModel.worlds.length === 1) return { kind: "exact", assignment: first };
+  return {
+    kind: "conservative",
+    forcedLiterals: new Map([...first].filter(([key, value]) => guardModel.worlds.every((world) => world.get(key) === value)))
+  };
+}
 
 function resolveGoalDayRange(
   contract: TaskContract, relations: readonly GoalRelation[], matched: readonly Bindings[],
@@ -129,8 +147,9 @@ function resolveGoalDayRange(
   const [startGoal, endGoal] = endpoints;
   const startVars = relations.find((relation) => relation.goal_id === startGoal.goal_id)!.join_vars;
   const endVars = relations.find((relation) => relation.goal_id === endGoal.goal_id)!.join_vars;
-  const starts = endpointRows(startGoal, startVars, contract, components, canonicalize, meter);
-  const ends = endpointRows(endGoal, endVars, contract, components, canonicalize, meter);
+  const ctx = worldEvalContextFromGuardModel(guardModel);
+  const starts = endpointRows(startGoal, startVars, contract, components, canonicalize, ctx, meter);
+  const ends = endpointRows(endGoal, endVars, contract, components, canonicalize, ctx, meter);
   const shared = startVars.filter((key) => endVars.includes(key));
   const remainderRelations = relations.filter(({ goal_id }) =>
     goal_id !== startGoal.goal_id && goal_id !== endGoal.goal_id);
@@ -156,16 +175,14 @@ function resolveGoalDayRange(
           confirmedRange = confirmedRange === null ? range
             : [Math.min(confirmedRange[0], range[0]), Math.max(confirmedRange[1], range[1])];
         }
-      } else if (endpointsJointlySatisfiableInWorld(start.obs, end.obs, remainderRelations, bindings, obsById, guardModel, meter)) {
+      } else if (endpointsJointlySatisfiableInWorld(start, end, contract, remainderRelations, bindings, obsById, guardModel, meter)) {
         alternatives.push({
           bindings, day_range: range,
           endpoints: [
             { goal_id: startGoal.goal_id, observation_id: start.obs.observation_id, day_interval: start.interval },
             { goal_id: endGoal.goal_id, observation_id: end.obs.observation_id, day_interval: end.interval }
           ],
-          guards: [start, end].filter((row) => !row.witnessed).map(({ obs }) => ({
-            kind: "category_match" as const, observation_id: obs.observation_id, required_value: true as const
-          }))
+          guards: [...start.conditions, ...end.conditions]
         });
       }
     }
@@ -173,20 +190,27 @@ function resolveGoalDayRange(
   return { range: confirmedRange, alternatives };
 }
 
-function collectObsGuards(obs: GroundedObservation): PremiseGuardExpr[] {
+function collectObsGuards(obs: GroundedObservation, contract: TaskContract): PremiseGuardExpr[] {
   const guards: PremiseGuardExpr[] = [];
   if (typeof obs.subject_match !== "string") guards.push(obs.subject_match.guard);
   if (typeof obs.category_match !== "string") guards.push(obs.category_match.guard);
-  if (obs.realization_guard !== undefined) guards.push(obs.realization_guard);
+  if (obs.realization_guard !== undefined) {
+    const effTrue = obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current";
+    const allowsTrue = contract.allowed_realization_states.includes(effTrue);
+    const allowsFalse = contract.allowed_realization_states.includes("planned_or_hypothetical");
+    guards.push(!allowsTrue && allowsFalse ? { op: "not", arg: obs.realization_guard } : obs.realization_guard);
+  }
   return guards;
 }
 
 function endpointsJointlySatisfiableInWorld(
-  startObs: GroundedObservation, endObs: GroundedObservation, remainderRelations: readonly GoalRelation[],
+  start: EndpointRow, end: EndpointRow, contract: TaskContract, remainderRelations: readonly GoalRelation[],
   initialBindings: Bindings, obsById: ReadonlyMap<string, GroundedObservation>,
   guardModel?: GuardWorldModel, meter?: SourceSemanticResourceLedger
 ): boolean {
-  const baseGuards = [...collectObsGuards(startObs), ...collectObsGuards(endObs)];
+  const baseGuards: PremiseGuardExpr[] = [...start.conditions, ...end.conditions].flatMap((cond) =>
+    cond.guard === undefined ? [] : [cond.required_value ? cond.guard : { op: "not" as const, arg: cond.guard }]
+  );
   if (!areGuardsJointlySatisfiable(baseGuards, guardModel)) return false;
   const searchRemainder = (
     relIndex: number,
@@ -209,7 +233,7 @@ function endpointsJointlySatisfiableInWorld(
         meter?.charge(1, 0, "relational remainder search");
         const obs = obsById.get(obsId);
         if (obs === undefined) continue;
-        const obsGuards = collectObsGuards(obs);
+        const obsGuards = collectObsGuards(obs, contract);
         if (row.status !== "witnessed" && obsGuards.length === 0) continue;
         const nextGuards = obsGuards.length === 0 ? accumulatedGuards : [...accumulatedGuards, ...obsGuards];
         if (!areGuardsJointlySatisfiable(nextGuards, guardModel)) continue;
@@ -221,32 +245,62 @@ function endpointsJointlySatisfiableInWorld(
   return searchRemainder(0, initialBindings, baseGuards);
 }
 
+function collectUnresolvedEndpointConditions(
+  obs: GroundedObservation,
+  contract: TaskContract,
+  dims: ReturnType<typeof evaluateSingleObservationDimensions>,
+  effectiveBindings: Bindings,
+  joinVars: readonly string[]
+): readonly EndpointCondition[] | null {
+  if (dims.temporal !== "true" || dims.subject === "false" || dims.category === "false" || dims.realization === "false" ||
+    obs.task_revision !== contract.task_revision || obs.temporal_reading.kind !== "interval" ||
+    obs.referent_resolution === "collective_or_deictic" ||
+    !(joinVars.length > 0 || readJoinDomainValue(effectiveBindings, "actor") !== undefined ||
+      readJoinDomainValue(effectiveBindings, "referent") !== undefined)) {
+    return null;
+  }
+  const conditions: EndpointCondition[] = [];
+  if (dims.category === "unknown") {
+    if (obs.category_match === "unknown") {
+      conditions.push({ kind: "category_match", observation_id: obs.observation_id, required_value: true });
+    } else if (typeof obs.category_match !== "string") {
+      conditions.push({ kind: "category_match", observation_id: obs.observation_id, required_value: true, guard: obs.category_match.guard });
+    }
+  }
+  if (dims.subject === "unknown") {
+    if (typeof obs.subject_match === "string") return null;
+    conditions.push({ kind: "subject_match", observation_id: obs.observation_id, required_value: true, guard: obs.subject_match.guard });
+  }
+  if (dims.realization === "unknown") {
+    if (obs.realization_guard === undefined || obs.realization_state === "unknown") return null;
+    const effTrue = obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current";
+    const effFalse = "planned_or_hypothetical";
+    const allowsTrue = contract.allowed_realization_states.includes(effTrue);
+    const allowsFalse = contract.allowed_realization_states.includes(effFalse);
+    if (allowsTrue === allowsFalse) return null;
+    conditions.push({
+      kind: "realization_guard", observation_id: obs.observation_id, required_value: allowsTrue, guard: obs.realization_guard
+    });
+  }
+  return conditions.length > 0 ? conditions : null;
+}
+
 function endpointRows(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
-  canonicalize: BindingCanonicalizer, meter?: SourceSemanticResourceLedger
+  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext, meter?: SourceSemanticResourceLedger
 ): EndpointRow[] {
   return components.flatMap(({ summary, viable, confirmed }) => viable.flatMap((obs) => {
     meter?.charge(1, 0, "relational endpoint row");
     const interval = observationDayWindow(obs);
-    const withinTemporal = evaluateObservationTemporalStatus(obs, contract) === "within_window";
-    const witnessed = summary.qualification === "true" && confirmed.includes(obs) && withinTemporal;
+    const dims = evaluateSingleObservationDimensions(obs, contract, ctx);
+    const witnessed = summary.qualification === "true" && confirmed.includes(obs) && dims.temporal === "true";
     const effectiveBindings = canonicalizeObsBindings(obs, canonicalize);
     const row = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
     if (interval === null || row.status !== "witnessed" ||
       joinVars.some((key) => readJoinDomainValue(effectiveBindings, key) === undefined)) return [];
-    const hasObsUncertainty = obs.category_match !== "true" || typeof obs.subject_match !== "string" || obs.realization_guard !== undefined;
-    const anchoredCandidate = !witnessed && withinTemporal && hasObsUncertainty &&
-      obs.category_match !== "false" &&
-      obs.subject_match !== "false" &&
-      obs.subject_match !== "unknown" &&
-      obs.task_revision === contract.task_revision &&
-      obs.temporal_reading.kind === "interval" &&
-      obs.realization_state !== "unknown" &&
-      contract.allowed_realization_states.includes(obs.realization_state) &&
-      obs.referent_resolution !== "collective_or_deictic" &&
-      (joinVars.length > 0 || readJoinDomainValue(effectiveBindings, "actor") !== undefined ||
-        readJoinDomainValue(effectiveBindings, "referent") !== undefined);
-    return witnessed || anchoredCandidate ? [{ obs, bindings: projectBindings(effectiveBindings, joinVars), interval, witnessed }] : [];
+    const conditions = witnessed ? [] : collectUnresolvedEndpointConditions(obs, contract, dims, effectiveBindings, joinVars);
+    if (conditions === null) return [];
+    return [{ obs, bindings: projectBindings(effectiveBindings, joinVars), interval, witnessed, conditions }];
   }));
 }
 
@@ -273,11 +327,9 @@ function orderedDayRange(start: DayWindow, end: DayWindow): readonly [number, nu
 }
 
 export function observationDayWindow(obs: GroundedObservation): DayWindow | null {
-  const reading = obs.temporal_reading;
-  const interval = reading.kind === "interval" ? reading : undefined;
-  const effective = obs.effective_at_iso && normalizeObservationInstantToUtc(obs.effective_at_iso);
-  const start = effective || (interval && normalizeObservationInstantToUtc(interval.start_iso));
-  const end = effective || (interval && normalizeObservationInstantToUtc(interval.end_iso));
+  const bounds = resolveExplicitObservationInterval(obs);
+  const start = bounds && normalizeObservationInstantToUtc(bounds.start_iso);
+  const end = bounds && normalizeObservationInstantToUtc(bounds.end_iso);
   if (!start || !end) return null;
   return [`${start.slice(0, 10)}T00:00:00Z`, `${end.slice(0, 10)}T00:00:00Z`];
 }

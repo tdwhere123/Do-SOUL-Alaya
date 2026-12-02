@@ -128,6 +128,23 @@ export function sameSpanInstantKey(obs: GroundedObservation): string {
   return `${obs.workspace_id}\0${s.root_id}\0${s.source_version}\0${s.content_digest}\0${s.abs_start}:${s.abs_end}\0${timeKey}`;
 }
 
+/** Resolves the hull of an observation's explicit temporal interval and effective_at_iso without falling back to recorded_at. */
+export function resolveExplicitObservationInterval(
+  obs: Pick<GroundedObservation, "temporal_reading" | "effective_at_iso">
+): Readonly<{ start_iso: string; end_iso: string }> | undefined {
+  const iv = obs.temporal_reading.kind === "interval" ? obs.temporal_reading : undefined;
+  const eff = obs.effective_at_iso !== undefined && observationInstantOrderKey(obs.effective_at_iso) !== undefined
+    ? obs.effective_at_iso
+    : undefined;
+  if (iv === undefined && eff === undefined) return undefined;
+  if (iv === undefined) return { start_iso: eff!, end_iso: eff! };
+  if (eff === undefined) return { start_iso: iv.start_iso, end_iso: iv.end_iso };
+  return {
+    start_iso: (compareObservationInstants(eff, iv.start_iso) ?? 0) < 0 ? eff : iv.start_iso,
+    end_iso: (compareObservationInstants(eff, iv.end_iso) ?? 0) > 0 ? eff : iv.end_iso
+  };
+}
+
 /** Grounds event coordinates before falling back to the carrier's recording time. */
 export function resolveEffectiveObservationInstant(
   obs: Pick<GroundedObservation, "effective_at_iso" | "temporal_reading" | "recorded_at">
@@ -426,24 +443,28 @@ export function evaluateSingleObservationDimensions(
   return { subject, category, realization, temporal };
 }
 
-export function evaluateObservationTemporalStatus(obs: GroundedObservation, contract: TaskContract): TemporalWindowStatus {
+function evaluateObservationTemporalStatus(obs: GroundedObservation, contract: TaskContract): TemporalWindowStatus {
+  const bounds = resolveExplicitObservationInterval(obs);
+  const readingForWindow: TemporalReading = obs.temporal_reading.kind === "interval" && bounds !== undefined
+    ? { ...obs.temporal_reading, start_iso: bounds.start_iso, end_iso: bounds.end_iso }
+    : obs.temporal_reading;
   const status: TemporalWindowStatus = contract.temporal_requirement.kind === "any"
     ? "within_window"
-    : evaluateTemporalReading(obs.temporal_reading, contract.temporal_requirement);
+    : evaluateTemporalReading(readingForWindow, contract.temporal_requirement);
   const cutoff = contract.objective.as_of_iso;
   if (cutoff === undefined) return status;
   if (startsAfterLatestAsOf(obs, cutoff)) return "outside_window";
   if (resolveEffectiveObservationInstant(obs) === undefined) return status === "outside_window" ? "outside_window" : "undated";
-  if (obs.temporal_reading.kind === "interval" && (compareObservationInstants(obs.temporal_reading.end_iso, cutoff) ?? 0) > 0) {
+  const latestCoord = bounds?.end_iso ?? resolveEffectiveObservationInstant(obs);
+  if (latestCoord !== undefined && (compareObservationInstants(latestCoord, cutoff) ?? 0) > 0) {
     return status === "outside_window" ? "outside_window" : "ambiguous_overlap";
   }
   return status;
 }
 
 function startsAfterLatestAsOf(obs: GroundedObservation, asOfIso: string): boolean {
-  const startIso = obs.temporal_reading.kind === "interval"
-    ? obs.temporal_reading.start_iso
-    : resolveEffectiveObservationInstant(obs);
+  const bounds = resolveExplicitObservationInterval(obs);
+  const startIso = bounds?.start_iso ?? resolveEffectiveObservationInstant(obs);
   return startIso !== undefined && (compareObservationInstants(startIso, asOfIso) ?? 0) > 0;
 }
 

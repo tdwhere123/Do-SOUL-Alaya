@@ -157,6 +157,8 @@ export function buildBenchRecallResponse(
       priorReceipt: taskReceipt,
       ...(receipt.verified_scope_certificate === undefined ? {} : { verifiedScopeCertificate: receipt.verified_scope_certificate }),
       ...(receipt.verified_session === undefined ? {} : { verifiedSession: receipt.verified_session }),
+      requestedBudget: receipt.requested_budget,
+      ...(receipt.actual === undefined ? {} : { retainedMemoryBytes: receipt.actual.retained_bytes_current }),
       maxEncodedBytes,
       maxTotalTokens,
       pageBudget: budget.page_budget,

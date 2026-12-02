@@ -8,7 +8,8 @@ import {
 import { evalGuard, evalGuard3, type GuardWorldModel } from "./guard-model.js";
 import {
   evaluateComponentQualifications, evaluateSingleObservationDimensions, evaluateSingleObservationQualification,
-  partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant, type WorldEvalContext
+  partitionEvidenceByLatestAsOf, partitionObservationsByEquality, resolveEffectiveObservationInstant,
+  resolveExplicitObservationInterval, type WorldEvalContext
 } from "./mention-component-contraction.js";
 import {
   buildComponentAliasCanonicalizer, buildMayCoalesceChecker, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
@@ -50,11 +51,7 @@ export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvide
 }
 
 export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEvidenceReduction, "evidence_synthesis" | "operand_gaps"> {
-  input.meter?.charge(
-    1 + input.observations.length + input.eqEdges.length + input.diffEdges.length,
-    128 + input.observations.length * 32,
-    "evidence synthesis"
-  );
+  input.meter?.charge(1, 128 + input.observations.length * 16, "evidence synthesis");
   const { contract, semanticStatus, scopeStatus, guardModel } = input;
   const horizon = partitionEvidenceByLatestAsOf(input.observations, input.eqEdges, input.diffEdges, contract);
   const observations = horizon.inHorizonObservations;
@@ -207,9 +204,8 @@ function summarizeComponents(
   const latestCutoffIso = contract.objective.as_of_iso;
   const completedByLatestCutoff = (obs: GroundedObservation): boolean => {
     if (latestCutoffIso === undefined) return true;
-    const endIso = obs.temporal_reading.kind === "interval"
-      ? obs.temporal_reading.end_iso
-      : resolveEffectiveObservationInstant(obs);
+    const bounds = resolveExplicitObservationInterval(obs);
+    const endIso = bounds?.end_iso ?? resolveEffectiveObservationInstant(obs);
     return endIso !== undefined && (compareObservationInstants(endIso, latestCutoffIso) ?? 1) <= 0;
   };
   const superseded = new Set(observations.flatMap((obs) => obs.supersedes_observation_id !== undefined &&
@@ -411,9 +407,8 @@ function selectRepresentative(
   const preCutoff = latestCutoffIso === undefined
     ? group
     : group.filter((obs) => {
-        const start = obs.temporal_reading.kind === "interval"
-          ? obs.temporal_reading.start_iso
-          : resolveEffectiveObservationInstant(obs);
+        const bounds = resolveExplicitObservationInterval(obs);
+        const start = bounds?.start_iso ?? resolveEffectiveObservationInstant(obs);
         return start !== undefined && (compareObservationInstants(start, latestCutoffIso) ?? 1) <= 0;
       });
   const effectiveGroup = preCutoff.length > 0 ? preCutoff : group;

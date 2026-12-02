@@ -310,7 +310,9 @@ async function executeRecall(
       maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
       maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
       pageBudget: request.max_results,
-      providerCalls: recallResult.provider_calls ?? null
+      providerCalls: recallResult.provider_calls ?? null,
+      ...(recallResult.execution_receipt?.requested_budget === undefined ? {} : { requestedBudget: recallResult.execution_receipt.requested_budget }),
+      ...(recallResult.execution_receipt?.actual === undefined ? {} : { retainedMemoryBytes: recallResult.execution_receipt.actual.retained_bytes_current })
     });
     const includeIssuedSpans = request.include_issued_spans === true;
     const preparedPassage = request.response_view === "passage"

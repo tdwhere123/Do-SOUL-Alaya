@@ -4,7 +4,7 @@ import {
   type GroundedEqualityEdge, type GroundedObservation, type IntensiveStateResolution,
   type SemanticStatus, type StateRevisionSummary, type SynthesizedComponentSummary, type TaskContract
 } from "@do-soul/alaya-protocol";
-import { resolveEffectiveObservationInstant } from "./mention-component-contraction.js";
+import { resolveEffectiveObservationInstant, resolveExplicitObservationInterval } from "./mention-component-contraction.js";
 import { evaluatePremiseGoalRow, matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import type { RelationalComponent } from "./verifiable-relational-algebra.js";
 
@@ -164,11 +164,7 @@ function hasDistinctStateValue(obs: GroundedObservation, groupKey: string): bool
 }
 
 function explicitOccurrenceInterval(obs: GroundedObservation): OccurrenceInterval | undefined {
-  if (obs.temporal_reading.kind === "interval") {
-    return { start_iso: obs.temporal_reading.start_iso, end_iso: obs.temporal_reading.end_iso };
-  }
-  const instant = obs.effective_at_iso;
-  return instant === undefined ? undefined : { start_iso: instant, end_iso: instant };
+  return resolveExplicitObservationInterval(obs);
 }
 
 function compareStateOrder(left: StateEntry, right: StateEntry): number {
