@@ -21,7 +21,7 @@ import {
   UNSUPPORTED_POLICY_QUERY_ID,
   type QueryMemoryPort
 } from "../../../../recall/conditional-field/query/compile-query.js";
-import { snapshotIdFromPin } from "../../../../recall/runtime/recall-service-runner.js";
+import { snapshotIdFromPin } from "../../../../recall/runtime/snapshot-pin-budget.js";
 import { UNSUPPORTED_PREDICATE_HOLE_ID } from "../../../../recall/conditional-field/query/source-predicates.js";
 import { decodeSourceFilters, sourceFactsSatisfyFilters } from "../../../../recall/conditional-field/query/ordinary-language.js";
 import {

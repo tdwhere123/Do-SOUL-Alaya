@@ -3,7 +3,6 @@ import {
   SNAPSHOT_PIN_NATIVE_WORK,
   QueryViewSchema,
   RecallTaskEvidenceContextSchema,
-  structuralStamp,
   type Continuation,
   type BoundedActiveConstraintsResult,
   type InformationIndex,
@@ -78,7 +77,7 @@ import {
 } from "./conditional-field-observe.js";
 import { assessUnknownCause } from "./semantic-attribution.js";
 import { readRequestGovernance } from "./request-governance.js";
-import { reserveSnapshotPinWork } from "./snapshot-pin-budget.js";
+import { captureRequestSnapshot, reserveSnapshotPinWork, snapshotIdFromPin } from "./snapshot-pin-budget.js";
 import { encodeRecallResult } from "./recall-result-encoding.js";
 import {
   assertRecallConsumerCompatibility,
@@ -768,28 +767,6 @@ function nullableStringList(
 ): Partial<Pick<ConditionalFieldRecallRequest, "dimension_filter" | "domain_tag_filter">> {
   if (values === undefined || values === null || values.length === 0) return {};
   return { [key]: values };
-}
-
-export function snapshotIdFromPin(
-  workspaceId: string,
-  pin: Readonly<{ readonly source_revision: string; readonly applied_at?: string }> | undefined
-): string {
-  const tuple = pin === undefined
-    ? ["unpinned", workspaceId]
-    : ["pinned", workspaceId, pin.source_revision, pin.applied_at ?? null];
-  return structuralStamp("snap:v1", JSON.stringify(tuple));
-}
-
-function captureRequestSnapshot(
-  request: ConditionalFieldRecallRequest,
-  capture: boolean
-): ConditionalFieldRecallRequest {
-  if (!capture || request.cancelled || request.readers.snapshotPin === undefined) return request;
-  const reserved = reserveSnapshotPinWork(request.budget);
-  return { ...request, budget: reserved.budget,
-    snapshot_id: reserved.permitted
-      ? snapshotIdFromPin(request.workspace_id, request.readers.snapshotPin(request.workspace_id))
-      : request.snapshot_id };
 }
 
 function fieldDeps(context: RecallExecutionContext): Readonly<{

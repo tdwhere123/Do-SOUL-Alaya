@@ -70,12 +70,12 @@ export {
   encodeRecallResult,
   runConditionalFieldRecall,
   runConditionalFieldRecallWithReceipt,
-  snapshotIdFromPin,
   type ConditionalFieldRecallPort,
   type ConditionalFieldRecallPortResult,
   type ConditionalFieldRecallRequest,
   type ConditionalFieldRecallResult
 } from "./runtime/recall-service-runner.js";
+export { snapshotIdFromPin } from "./runtime/snapshot-pin-budget.js";
 export {
   RECALL_CONSUMER_PROTOCOL_VERSION,
   RECALL_PRODUCT_UPDATES_INCOMPATIBLE_MESSAGE,

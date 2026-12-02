@@ -1133,8 +1133,8 @@
     {
       "specifier": "@do-soul/alaya-core",
       "path": "packages/core/src/index.ts",
-      "expected_count": 1087,
-      "expected_sha256": "9250a0cc065f71986a35c750f3ac7649b0ffca1673ca7c0c17234fe917e89abd"
+      "expected_count": 1088,
+      "expected_sha256": "27294d92eeea41bd411c4d9996aaeeb4aa7b1d25e5b386e42958322f9c914409"
     },
     {
       "specifier": "@do-soul/alaya-engine-gateway",
