@@ -102,7 +102,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     return attribution?.host_role ?? null;
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin);
-  const { components, disqualified, canonicalize, superseded, aliasGroups } = summarizeComponents(
+  const { components, disqualified, canonicalize, superseded, aliasEvidence } = summarizeComponents(
     contract, observations, postCutoffObservations, eqEdges, diffEdges, ctx, speakerFor, quoteFor
   );
   const summaries = components.map(({ summary }) => summary);
@@ -143,12 +143,9 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const numericTerms = selectNumericTerms(extensiveSums);
   const numericTotal = numericTerms.reduce((acc, item) => acc + item.value, 0);
 
-  const proof = input.receiptConstraints === undefined ? undefined : attributeRelationalProof({
-    observations, equality: horizon.inHorizonEqEdges, differences: horizon.inHorizonDiffEdges,
-    identitySort: contract.identity_sort, aliasGroups, canonicalize,
-    constraints: input.constraints, receiptConstraints: input.receiptConstraints
-  });
-  const relation = summarizePremiseJoin(contract, components, guardModel, canonicalize, input.meter, input.feasibleGuardModel, proof);
+  const proof = input.receiptConstraints === undefined ? undefined
+    : attributeRelationalProof(aliasEvidence, input.constraints, input.receiptConstraints);
+  const relation = summarizePremiseJoin(contract, components, ctx, canonicalize, input.feasibleGuardModel, input.meter, proof);
   const identityEntries = contract.identity_sort === undefined
     ? []
     : observations.map((observation) => ({
@@ -265,7 +262,8 @@ function summarizeComponents(
     const representative = selectRepresentative(pool, superseded, latestCutoffIso);
     surviving.push({ index, evaluation, viable, confirmed, representative });
   });
-  const aliasGroups = partitionObservationsByEquality(observations.filter((obs) => qualifications.get(obs) !== "false"), aliasEqEdges);
+  const aliasObservations = observations.filter((obs) => qualifications.get(obs) !== "false");
+  const aliasGroups = partitionObservationsByEquality(aliasObservations, aliasEqEdges);
   const canonicalize: BindingCanonicalizer = buildComponentAliasCanonicalizer(aliasGroups, contract.identity_sort);
   const goals = contract.premise_goals ?? [];
   for (const { index, evaluation, viable, confirmed, representative } of surviving) {
@@ -285,7 +283,8 @@ function summarizeComponents(
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed, canonicalize);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
   }
-  return { components, disqualified, canonicalize, superseded, aliasGroups };
+  const aliasEvidence = { observations: aliasObservations, equality: eqEdges, sortEquality: aliasSortEdges, identitySort: contract.identity_sort };
+  return { components, disqualified, canonicalize, superseded, aliasEvidence };
 }
 
 function confirmedCanonicalKeysForSynthesis(

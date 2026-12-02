@@ -414,7 +414,8 @@ function evaluateComponentDimensions(
 export function evaluateSingleObservationDimensions(
   obs: GroundedObservation,
   contract: TaskContract,
-  worldContext: WorldEvalContext
+  worldContext: WorldEvalContext,
+  establishedGuards?: PremiseGuardExpr[]
 ): Readonly<{ subject: ThreeValuedTruth; category: ThreeValuedTruth; realization: ThreeValuedTruth; temporal: ThreeValuedTruth }> {
   const evalTruth = (t: GroundedObservation["subject_match"]) =>
     worldContext.kind === "exact" ? resolveTruthInWorld(t, worldContext.assignment) : resolveTruthConservative(t, worldContext.forcedLiterals);
@@ -423,6 +424,9 @@ export function evaluateSingleObservationDimensions(
   const revisionMatches = obs.task_revision !== undefined && obs.task_revision === contract.task_revision;
   let subject: ThreeValuedTruth =
     contract.subject_requirement === "any" ? "true" : revisionMatches ? evalTruth(obs.subject_match) : "unknown";
+  if (subject === "true" && contract.subject_requirement !== "any" && typeof obs.subject_match !== "string") {
+    establishedGuards?.push(obs.subject_match.guard);
+  }
   const goals = contract.premise_goals ?? [];
   const distinctGoalActors = new Set(goals.map((goal) => goal.required_bindings?.actor)
     .filter((actor): actor is string => actor !== undefined && normalizeBindingValue(actor) !== "caller"));
@@ -436,7 +440,8 @@ export function evaluateSingleObservationDimensions(
     subject = "true";
   }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
-  const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr);
+  if (category === "true" && typeof obs.category_match !== "string") establishedGuards?.push(obs.category_match.guard);
+  const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr, establishedGuards);
   const tempStatus = evaluateObservationTemporalStatus(obs, contract);
   const temporal: ThreeValuedTruth =
     tempStatus === "within_window" ? "true" : tempStatus === "outside_window" ? "false" : "unknown";
@@ -506,15 +511,19 @@ export function partitionEvidenceByLatestAsOf(
 function resolveRealizationTruth(
   obs: GroundedObservation,
   allowedRealizations: ReadonlySet<string>,
-  evalGuardExpr: (g: PremiseGuardExpr) => ThreeValuedTruth
+  evalGuardExpr: (g: PremiseGuardExpr) => ThreeValuedTruth,
+  establishedGuards?: PremiseGuardExpr[]
 ): ThreeValuedTruth {
   if (obs.realization_guard !== undefined) {
     const guardVal = evalGuardExpr(obs.realization_guard);
     if (guardVal === "unknown") return "unknown";
-    const eff = guardVal === "true"
-      ? (obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current")
-      : "planned_or_hypothetical";
-    return allowedRealizations.has(eff) ? "true" : "false";
+    const allowsTrue = allowedRealizations.has(obs.realization_state === "realized_historical" ? "realized_historical" : "realized_current");
+    const allowsFalse = allowedRealizations.has("planned_or_hypothetical");
+    if (!(guardVal === "true" ? allowsTrue : allowsFalse)) return "false";
+    if (allowsTrue !== allowsFalse) {
+      establishedGuards?.push(guardVal === "true" ? obs.realization_guard : { op: "not", arg: obs.realization_guard });
+    }
+    return "true";
   }
   const state = obs.support_role === "scheduled" && obs.realization_state === "unknown"
     ? "planned_or_hypothetical" : obs.realization_state;

@@ -46,7 +46,7 @@ type WitnessCoverage = Readonly<{
   observation: (id: string) => boolean;
   edge: (id: string) => boolean;
   sourceGuard: (index: number) => boolean;
-  legacyEdgeAndGuardCoverage: boolean;
+  legacyCompleteCoverage: boolean;
 }>;
 
 export function conditionalAlternativeCovered(raw: unknown, covered: WitnessCoverage): boolean {
@@ -60,7 +60,7 @@ export function conditionalAlternativeCovered(raw: unknown, covered: WitnessCove
   if (!observationsCovered(endpoints) || !observationsCovered(guards) ||
       (alternative.premises !== undefined && !observationsCovered(alternative.premises))) return false;
   const proof = ALTERNATIVE_PROOFS.get(alternative);
-  if (proof === undefined) return covered.legacyEdgeAndGuardCoverage;
+  if (proof === undefined) return covered.legacyCompleteCoverage;
   return proof.success && proof.data.observation_ids.every(covered.observation) &&
     proof.data.edge_ids.every(covered.edge) && proof.data.guard_condition_indices.every(covered.sourceGuard);
 }

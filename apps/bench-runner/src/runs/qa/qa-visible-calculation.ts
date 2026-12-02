@@ -373,11 +373,11 @@ function hasSurvivingSynthesisOrBounds(calc: QaPublicCalculationDisclosure): boo
 }
 
 function filterRelationalJoin(
-  rj: Record<string, unknown>, syn: Record<string, unknown>, allGuardsAndEdgesOk: boolean, obsCovered: (id: string) => boolean,
+  rj: Record<string, unknown>, syn: Record<string, unknown>, allRecoverableOk: boolean, obsCovered: (id: string) => boolean,
   coveredAlts: readonly unknown[]
 ): unknown {
   const alternativesOnly = coveredAlts.length > 0 ? { conditional_endpoint_alternatives: coveredAlts } : undefined;
-  if (!allGuardsAndEdgesOk) return alternativesOnly;
+  if (!allRecoverableOk) return alternativesOnly;
   const obsByComp = new Map<string, readonly string[]>();
   for (const arr of [syn.confirmed_components, syn.candidate_components]) {
     for (const item of Array.isArray(arr) ? arr : []) {
@@ -418,17 +418,17 @@ export function verifyAndFilterCalculationForVisibleBytes(
       (rightObservationId === undefined ? allObsOk : obsCovered(rightObservationId)));
   };
   const allGuardsOk = bundle.guardWitnessPins.every((pins) => pins !== undefined && pins.every(spanOk));
-  const allGuardsAndEdgesOk = allGuardsOk && bundle.recoverableEdgeIds.every(edgeCovered);
+  const allRecoverableOk = allObsOk && allGuardsOk && bundle.recoverableEdgeIds.every(edgeCovered);
   const syn = asRecord(calculation.evidence_synthesis), join = asRecord(syn?.relational_join);
   const alternatives = Array.isArray(join?.conditional_endpoint_alternatives) ? join.conditional_endpoint_alternatives : [];
   const coveredAlts = alternatives.filter((alternative) => conditionalAlternativeCovered(alternative, {
-    observation: obsCovered, edge: edgeCovered, legacyEdgeAndGuardCoverage: allGuardsAndEdgesOk,
+    observation: obsCovered, edge: edgeCovered, legacyCompleteCoverage: allRecoverableOk,
     sourceGuard: (index) => {
       const pins = bundle.guardWitnessPins[index];
       return pins !== undefined && pins.length > 0 && pins.every(spanOk);
     }
   }));
-  const allGlobalOk = allGuardsAndEdgesOk && allObsOk && coveredAlts.length === alternatives.length;
+  const allGlobalOk = allRecoverableOk && coveredAlts.length === alternatives.length;
   const visibleRoots = new Set(visibleIntervals.map((span) => span.root_id));
   for (const pin of bundle.scopeInventoryPins) if (pin.byte_length === 0) visibleRoots.add(pin.root_id);
   const inventoryIntact = calculation.scope_status !== "exhausted_under_contract" || (
@@ -458,7 +458,7 @@ export function verifyAndFilterCalculationForVisibleBytes(
       const candidates = Array.isArray(syn.candidate_components) ? syn.candidate_components.filter(compOk) : [];
       const timeline = Array.isArray(syn.chronological_timeline) ? syn.chronological_timeline.filter(compOk) : [];
       const disqualified = Array.isArray(syn.disqualified_mentions) ? syn.disqualified_mentions.filter((d) => allGuardsOk && typeof asRecord(d)?.observation_id === "string" && obsCovered(asRecord(d)!.observation_id as string)) : [];
-      const keepJoin = join === undefined ? undefined : filterRelationalJoin(join, syn, allGuardsAndEdgesOk, obsCovered, coveredAlts);
+      const keepJoin = join === undefined ? undefined : filterRelationalJoin(join, syn, allRecoverableOk, obsCovered, coveredAlts);
       nextSyn = { ...(confirmed.length ? { confirmed_components: confirmed } : {}), ...(candidates.length ? { candidate_components: candidates } : {}), ...(timeline.length ? { chronological_timeline: timeline } : {}), ...(disqualified.length ? { disqualified_mentions: disqualified } : {}), ...(keepJoin !== undefined ? { relational_join: keepJoin } : {}) };
     }
     const unres = asRecord(calculation.unresolved);

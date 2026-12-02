@@ -116,12 +116,14 @@ function renderPage(finalRecall: unknown, pointerResponses?: readonly unknown[])
   return buildQaAnswerContextReceipt(passages, { ...(calculation === undefined ? {} : { calculation }) });
 }
 
-function conditionalJoinPage() {
+function conditionalJoinPage(options: { aliasShape?: "chain"; branchSpecificArrival?: boolean; relayName?: string } = {}) {
   const startDay = "2025-04-01", endDay = "2025-04-05";
   const branch = { op: "var", var_id: "branch" } as const;
   const otherBranch = { op: "not", arg: branch } as const;
   const approved = { op: "var", var_id: "confirmed-arrival" } as const;
   const loggedArrival = { op: "var", var_id: "arrival-log" } as const;
+  const verifiedAlias = { op: "var", var_id: "verified-alias" } as const;
+  const cabinet = { op: "var", var_id: "cabinet-unlocked" } as const;
   const guard = (expr: PremiseGuardExpr) => ({ kind: "guarded", guard: expr }) as const;
   const rows: { exposure: SourceExposureDescriptor; observation: GroundedObservation }[] = [];
   const add = (
@@ -137,11 +139,12 @@ function conditionalJoinPage() {
   const span = (exposure: SourceExposureDescriptor) => requireHostSpan(issueHostSpanCatalog(exposure), exposure.text);
   add("start-alias", "The relay may open.", "start", "relay-z", guard(branch), startDay);
   const aliasPeer = add("alias-peer", "The earlier designation was retained.", "notes", "relay-z", "unknown");
-  const anchor = add("alias-anchor", "The relay designation was logged.", "notes", "relay-a", "unknown");
-  add("start-plain", "The relay may open under the other procedure.", "start", "relay-a", guard(otherBranch), startDay);
-  add("end", "The relay reached its destination.", "end", "relay-a", guard(approved), endDay);
-  add("premise-north", "The north depot was selected.", "route", "relay-a", guard(branch), undefined, "north");
-  add("premise-south", "The south depot was selected.", "route", "relay-a", guard(otherBranch), undefined, "south");
+  const relayName = options.relayName ?? "relay-a";
+  const anchor = add("alias-anchor", "The relay designation was logged.", "notes", relayName, "unknown");
+  const plain = add("start-plain", "The relay may open under the other procedure.", "start", relayName, guard(otherBranch), startDay);
+  add("end", "The relay reached its destination.", "end", relayName, guard(approved), endDay);
+  add("premise-north", "The north depot was selected.", "route", relayName, guard(branch), undefined, "north");
+  add("premise-south", "The south depot was selected.", "route", relayName, guard(otherBranch), undefined, "south");
   add("control-start", "The backup relay opened.", "start", "backup", "true", startDay);
   add("control-end", "The backup relay arrived.", "end", "backup", "true", endDay);
   add("control-route", "The backup relay used the west depot.", "route", "backup", "true", undefined, "west");
@@ -149,21 +152,52 @@ function conditionalJoinPage() {
   const extraRight = add("extra-right", "A tag was packed.", "notes", "tag", "true");
   const extraEqualityLeft = add("extra-eq-left", "The first bracket was checked.", "notes", "bracket", "true");
   const extraEqualityRight = add("extra-eq-right", "The bracket was inspected again.", "notes", "bracket", "true");
+  const impossiblePeer = add("impossible-peer", "An unrelated relay was mentioned.", "notes", "relay-other", "unknown");
+  const chain = options.aliasShape === "chain";
+  const sparePeer = add("spare-peer", "Another account used an interim relay name.", "notes",
+    chain ? "relay-middle" : "relay-z", "unknown");
   const aliasSource = source("alias-proof", "Relay Z and relay A designate the same relay.");
-  const guardSource = source("guard-proof", "The relay arrival was confirmed.");
+  const guardSource = source("guard-proof", options.branchSpecificArrival
+    ? "The relay arrival under the north procedure was confirmed." : "The relay arrival was confirmed.");
+  const aliasGuardSource = source("alias-guard-proof", "The designation cross-check was approved.");
   const extraDifference = source("unrelated-diff", "The seal and the tag are separate items.");
   const extraEquality = source("unrelated-eq", "The two bracket reports concern the same bracket.");
   const extraGuard = source("unrelated-guard", "The storage cabinet was unlocked.");
+  const impossible = source("impossible-edge", "Two relay designations were equated under contradictory terms.");
+  const otherBranchEdge = source("other-branch-edge", "The other relay designation applies only to the north procedure.");
+  const hypothesis = source("hypothetical-alias", "The designations might name the same relay.");
+  const otherBranchGuard = source("other-branch-guard", options.branchSpecificArrival
+    ? "The relay arrival under the south procedure was confirmed." : "Only the north procedure requires an unlocked cabinet.");
+  const duplicate = source("duplicate-alias", "A second note confirmed the same relay names.");
+  const spare = source("spare-alias-path", "The other account used the same relay designation.");
+  const aliasEquation = {
+    edge_id: "relay-alias", left_observation_id: aliasPeer.observation_id,
+    right_observation_id: chain ? sparePeer.observation_id : anchor.observation_id,
+    epistemic_status: "structural_exact", guard: verifiedAlias, supporting_spans: [span(aliasSource)]
+  } as const;
   return verifiedPage([
-    ...rows.map(({ exposure }) => exposure), aliasSource, guardSource, extraDifference, extraEquality, extraGuard
+    ...rows.map(({ exposure }) => exposure), aliasSource, guardSource, aliasGuardSource, extraDifference, extraEquality,
+    extraGuard, impossible, otherBranchEdge, hypothesis, otherBranchGuard, duplicate, spare
   ], rows.map(({ observation }) => observation), { kind: "open_qa" }, [
     { goal_id: "start", endpoint_order: 0, join_vars: ["entity"] },
     { goal_id: "end", endpoint_order: 1, join_vars: ["entity"] },
     { goal_id: "route", join_vars: ["entity"], output_vars: ["site"] }
   ], {
-    equality_edges: [{
-      edge_id: "relay-alias", left_observation_id: aliasPeer.observation_id, right_observation_id: anchor.observation_id,
-      epistemic_status: "structural_exact", supporting_spans: [span(aliasSource)]
+    equality_edges: [aliasEquation, ...(!chain ? [{
+      ...aliasEquation, edge_id: "relay-alias-copy", supporting_spans: [span(duplicate)]
+    }] : []), {
+      edge_id: "relay-alias-interim", left_observation_id: sparePeer.observation_id,
+      right_observation_id: chain ? anchor.observation_id : aliasPeer.observation_id,
+      epistemic_status: "structural_exact", supporting_spans: [span(spare)]
+    }, {
+      edge_id: "impossible-relay-alias", left_observation_id: plain.observation_id, right_observation_id: impossiblePeer.observation_id,
+      epistemic_status: "structural_exact", guard: { op: "and", args: [branch, otherBranch] }, supporting_spans: [span(impossible)]
+    }, {
+      edge_id: "other-branch-relay-alias", left_observation_id: plain.observation_id, right_observation_id: impossiblePeer.observation_id,
+      epistemic_status: "structural_exact", guard: branch, supporting_spans: [span(otherBranchEdge)]
+    }, {
+      edge_id: "hypothetical-relay-alias", left_observation_id: plain.observation_id, right_observation_id: impossiblePeer.observation_id,
+      epistemic_status: "conditional_hypothesis", supporting_spans: [span(hypothesis)]
     }, {
       edge_id: "bracket-equality", left_observation_id: extraEqualityLeft.observation_id, right_observation_id: extraEqualityRight.observation_id,
       epistemic_status: "structural_exact", supporting_spans: [span(extraEquality)]
@@ -176,10 +210,16 @@ function conditionalJoinPage() {
       expr: { op: "or", args: [{ op: "not", arg: loggedArrival }, approved] },
       provenance: { kind: "contract_prior", basis_ref: "verified-log-confirms-arrival" }
     }, {
-      expr: { op: "var", var_id: "cabinet-unlocked" },
+      expr: cabinet,
       provenance: { kind: "source_witness", supporting_spans: [span(extraGuard)] }
     }, {
-      expr: loggedArrival, provenance: { kind: "source_witness", supporting_spans: [span(guardSource)] }
+      expr: options.branchSpecificArrival ? { op: "or", args: [otherBranch, approved] } : loggedArrival,
+      provenance: { kind: "source_witness", supporting_spans: [span(guardSource)] }
+    }, {
+      expr: verifiedAlias, provenance: { kind: "source_witness", supporting_spans: [span(aliasGuardSource)] }
+    }, {
+      expr: options.branchSpecificArrival ? { op: "or", args: [branch, approved] } : { op: "or", args: [otherBranch, cabinet] },
+      provenance: { kind: "source_witness", supporting_spans: [span(otherBranchGuard)] }
     }]
   });
 }
@@ -204,7 +244,7 @@ describe("Core-issued conditional joins in the final reader", () => {
       goal_pair_day_delta: 4, joined_bindings: [{ entity: "backup" }],
       conditional_endpoint_alternatives: [
         { bindings: { entity: "relay-a", site: "north" }, premises: [{ observation_id: "premise-north" }],
-          proof_dependencies: { observation_ids: ["alias-anchor", "alias-peer"], edge_ids: ["relay-alias"], guard_condition_indices: [2] } },
+          proof_dependencies: { observation_ids: ["alias-anchor", "alias-peer"], edge_ids: ["relay-alias"], guard_condition_indices: [2, 3] } },
         { bindings: { entity: "relay-a", site: "south" }, premises: [{ observation_id: "premise-south" }],
           proof_dependencies: { observation_ids: [], edge_ids: [], guard_condition_indices: [2] } }
       ]
@@ -219,8 +259,19 @@ describe("Core-issued conditional joins in the final reader", () => {
     expect(context).not.toContain("observed_count_bounds.");
   });
 
-  it("withdraws only the alternative whose own alias witness lost bytes", () => {
-    const context = renderClipped(conditionalJoinPage(), ["alias-proof", "unrelated-guard"]);
+  it.each([
+    "impossible-edge", "impossible-peer", "other-branch-edge", "hypothetical-alias",
+    "other-branch-guard", "duplicate-alias", "spare-alias-path", "spare-peer"
+  ])(
+    "retains independently supported branches when %s loses bytes", (root) => {
+      const line = alternativeLine(renderClipped(conditionalJoinPage(), [root]));
+      expect(line).toContain('"site":"north"');
+      expect(line).toContain('"site":"south"');
+    }
+  );
+
+  it.each(["alias-proof", "alias-guard-proof"])("withdraws only the alternative that needs %s", (root) => {
+    const context = renderClipped(conditionalJoinPage(), [root, "unrelated-guard"]);
     expect(alternativeLine(context)).toContain('"site":"south"');
     expect(alternativeLine(context)).not.toContain('"site":"north"');
   });
@@ -232,9 +283,50 @@ describe("Core-issued conditional joins in the final reader", () => {
     const withoutAliasAnchor = alternativeLine(renderClipped(page, ["alias-anchor"]));
     expect(withoutAliasAnchor).toContain('"site":"south"');
     expect(withoutAliasAnchor).not.toContain('"site":"north"');
+    const withoutNorthPremise = alternativeLine(renderClipped(page, ["premise-north"]));
+    expect(withoutNorthPremise).toContain('"site":"south"');
+    expect(withoutNorthPremise).not.toContain('"site":"north"');
   });
 
-  it("uses global edge and guard coverage for legacy alternatives without provenance", () => {
+  it("requires both equations and the intermediate observation in a transitive alias", () => {
+    const page = conditionalJoinPage({ aliasShape: "chain" });
+    expect(page.task_delivery_receipt?.evidence_synthesis?.relational_join?.conditional_endpoint_alternatives?.[0]?.proof_dependencies)
+      .toEqual({
+        observation_ids: ["alias-anchor", "alias-peer", "spare-peer"],
+        edge_ids: ["relay-alias", "relay-alias-interim"],
+        guard_condition_indices: [2, 3]
+      });
+    for (const root of ["alias-proof", "spare-alias-path", "spare-peer"]) {
+      const clipped = alternativeLine(renderClipped(page, [root]));
+      expect(clipped).toContain('"site":"south"');
+      expect(clipped).not.toContain('"site":"north"');
+    }
+  });
+
+  it("uses the source that establishes arrival in each branch", () => {
+    const page = conditionalJoinPage({ branchSpecificArrival: true });
+    expect(page.task_delivery_receipt?.evidence_synthesis?.relational_join?.conditional_endpoint_alternatives?.map(
+      ({ proof_dependencies }) => proof_dependencies?.guard_condition_indices
+    )).toEqual([[2, 3], [4]]);
+    const withoutNorthLog = alternativeLine(renderClipped(page, ["guard-proof"]));
+    expect(withoutNorthLog).toContain('"site":"south"');
+    expect(withoutNorthLog).not.toContain('"site":"north"');
+    const withoutSouthLog = alternativeLine(renderClipped(page, ["other-branch-guard"]));
+    expect(withoutSouthLog).toContain('"site":"north"');
+    expect(withoutSouthLog).not.toContain('"site":"south"');
+  });
+
+  it("attributes alias decisions before normalizing projected Unicode bindings", () => {
+    const page = conditionalJoinPage({ relayName: "J\u030c Relay" });
+    const alternatives = page.task_delivery_receipt?.evidence_synthesis?.relational_join?.conditional_endpoint_alternatives;
+    expect(alternatives?.map(({ bindings, proof_dependencies }) => [bindings.entity, proof_dependencies?.edge_ids]))
+      .toEqual([["ǰ-relay", ["relay-alias"]], ["ǰ-relay", []]]);
+    const clipped = alternativeLine(renderClipped(page, ["alias-proof"]));
+    expect(clipped).toContain('"site":"south"');
+    expect(clipped).not.toContain('"site":"north"');
+  });
+
+  it("requires all recoverable observations, edges and guards for legacy alternatives without provenance", () => {
     const page = conditionalJoinPage();
     const receipt = page.task_delivery_receipt!;
     const synthesis = receipt.evidence_synthesis!;
@@ -249,6 +341,7 @@ describe("Core-issued conditional joins in the final reader", () => {
     expect(alternativeLine(renderClipped(legacy, []))).toBeDefined();
     expect(alternativeLine(renderClipped(legacy, ["unrelated-diff"]))).toBeUndefined();
     expect(alternativeLine(renderClipped(legacy, ["unrelated-guard"]))).toBeUndefined();
+    expect(alternativeLine(renderClipped(legacy, ["control-start"]))).toBeUndefined();
   });
 });
 
