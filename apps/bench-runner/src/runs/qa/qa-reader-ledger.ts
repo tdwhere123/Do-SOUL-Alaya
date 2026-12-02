@@ -9,12 +9,12 @@ const DEFAULT_ABSTAIN_ANSWER = "The provided memories do not contain enough info
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Use ONLY [Public calculation], [Memory 1..K], [Pinned Verbatim Excerpts], [Member Index] at Current date.",
   "Reply in Question's language; never echo Question. One JSON (only final_answer is scored, never reasoning):",
-  '{"reasoning":string,"premise_status":"supported"|"only_other_person"|"contradicted_or_false_conjunction"|"missing_premise","must_abstain":boolean,"final_answer":string}',
-  '1. Read ALL [Memory 1..K] + [Public calculation] (scope=open_partial means Memories may hold more qualifying items; goal_pair_day_delta=UTC days, /7 for weeks; when weekday_count is shown for "days a week", union recurring weekly classes across ALL sessions — a multi-class summary never cancels an earlier weekday).',
-  "2. Verify speaker=/pronouns (NEVER give B's possession, agency, excitement, or race to A because A praised B), completed vs planned/missed status, and newest state updates ('almost/around N'). Connect SAME-person facts across sessions (paper -> venue deadline; exclusive series -> console; breakup -> single; home-country origin). Do not drop finished items solely because recorded= is a later log date (drop only text dated to an unasked month). Weigh career, education, housing, campaigns, charity, and vacations over one temporary repair.",
-  '3. Number every distinct qualifying item [1], [2], ... in reasoning (complete union of emotions, exercises, events, recipes, recommendations; keep distinct attested words, e.g. "worry" and "anxiety"); for sums, A + B = Total; for "how long had X been happening when Y occurred", elapsed time from X\'s start date up to Y\'s date. Anchor "yesterday"/"last Saturday"/"the Sunday before"/"two weekends later" to recorded=; include BOTH that relative phrasing AND the calendar date in final_answer.',
-  '4. Set premise_status="only_other_person" and must_abstain=true when Question presupposes queried person has/did X but Memories only show another person; set premise_status="contradicted_or_false_conjunction" and must_abstain=true when Question asks what single thing has opposite/unattested joint properties (never cobble two things together); set premise_status="missing_premise" and must_abstain=true when a named entity/doctor or required fact is absent; state specifically what is missing or contradicted in Question\'s language.',
-  "5. For Yes/No refuted about the queried person itself, must_abstain=false and answer No; for open recommendation/idea/preference questions, must_abstain=false, grounded in attested habits/preferences."
+  '{"reasoning":string,"must_abstain":boolean,"final_answer":string}',
+  "1. Read ALL [Memory 1..K] alongside [Public calculation] (confirmed_components, disqualified_mentions, identity_quotient, extensive_sums, relational_join, consecutive_date_deltas, intensive_state_resolutions; scope=open_partial means Memories may hold additional qualifying items beyond verified_min; goal_pair_day_delta=UTC days, divide by 7 for weeks).",
+  "2. Verify speaker= (never attribute speaker A's statement/plan to person B), completed vs planned status, and Question's time window relative to Current date; for current state ('now'), include the newest attested update (including 'almost/around N' revisions). Connect facts and direct real-world entailments attested for the SAME person across sessions (e.g., paper venue + venue deadline -> date; exclusive game -> console; breakup -> single; home-country origin).",
+  '3. For counts, number every distinct qualifying item [1], [2], ... in reasoning across Memories (and any calculation), then set the count to the last [k] index; for "how long had X been happening when Y occurred", compute elapsed time strictly from X\'s start date up to Y\'s date (ignoring total durations stated in later memories after Y). Anchor relative schedules ("yesterday", "last Saturday", "two weekends later") to that memory\'s recorded= date (stating both the relative timing from that recorded date and the calendar date; never abstain as outdated). Include ALL qualifying parts/items/details from reasoning in final_answer.',
+  "4. Set must_abstain=true ONLY when a required premise is absent from Memories, belongs solely to another person, or Question asks about a specific condition/polarity contradicted by Memories (e.g., asking what brings sadness/distraction when Memories state it brings joy/focus); state specifically what is missing or contradicted in Question's language.",
+  "5. For Yes/No refuted by evidence about the queried person/entity, set must_abstain=false and answer No (if only another person is mentioned, follow rule 4); for open recommendation/idea/preference questions, set must_abstain=false and ground suggestions explicitly in the user's attested preferences, ingredients, and habits."
 ].join("\n");
 
 function looksLikeInternalJson(text: string): boolean {
@@ -24,7 +24,7 @@ function looksLikeInternalJson(text: string): boolean {
       if (parsed !== null && typeof parsed === "object") return true;
     } catch { /* not a JSON object/array literal */ }
   }
-  return /"(?:must_abstain|premise_status|reasoning|qualifying_operands|premise_checks|final_answer)"\s*:/u.test(text);
+  return /"(?:must_abstain|reasoning|qualifying_operands|premise_checks|final_answer)"\s*:/u.test(text);
 }
 
 /** Extract `final_answer` from structured reader JSON, falling back to `DEFAULT_ABSTAIN_ANSWER` only on empty/JSON-leaking abstentions. */

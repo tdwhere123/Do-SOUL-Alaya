@@ -270,7 +270,7 @@ describe("qa-public-navigator", () => {
 
     expect(chatCalls).toHaveLength(2);
     expect(nav.stats.plannerStatus).toBe("ok");
-    expect(nav.stats.bridgeRecallCalls).toBe(3);
+    expect(nav.stats.bridgeRecallCalls).toBe(2);
     expect(nav.stats.issuedSpansOffered).toBe(4);
     expect(nav.stats.admittedProposalsSent).toBe(2);
     expect(nav.taskEvidence.observation_proposals?.some((p) => p.mention_span_id === "sp_1111222233334444_S1" && p.source_target !== undefined)).toBe(true);
@@ -362,7 +362,7 @@ describe("qa-public-navigator", () => {
     });
 
     const coordRecalls = recallCalls.filter((c) => c.query_coordinates !== undefined);
-    expect(coordRecalls).toHaveLength(3);
+    expect(coordRecalls).toHaveLength(2);
     expect(coordRecalls[0]?.query_coordinates).toEqual({ question_time: { intervals: [{ start: "2023-02-01", end: "2023-03-31" }] } });
     expect(nav.taskEvidence.contract.temporal_requirement).toEqual({ kind: "any" });
     expect(recallCalls.filter((c) => c.task_evidence === undefined).every((c) => c.response_view === "passage")).toBe(true);
@@ -1281,7 +1281,6 @@ describe("qa-public-navigator", () => {
     expect(queries).toEqual([
       "When is my Atlas deadline?",
       "project milestone notebook",
-      "When is my Atlas deadline?",
       "Atlas conference deadline",
       "Atlas venue city"
     ]);
@@ -1296,7 +1295,7 @@ describe("qa-public-navigator", () => {
       expect(c.query_coordinates).toBeUndefined();
     }
     expect(round2OpenCalls).toEqual([]);
-    expect(nav.stats.bridgeRecallCalls).toBe(5);
+    expect(nav.stats.bridgeRecallCalls).toBe(4);
     expect(nav.distilledPassages.some((p) => p.content.includes("Atlas submission deadline snippet"))).toBe(true);
   });
 
@@ -1791,7 +1790,7 @@ describe("qa-public-navigator", () => {
     const recallFinal = {
       response_view: "full", delivery_id: "del-span-final",
       task_delivery_receipt: dualPins,
-      results: makeFiller("c", 58),
+      results: makeFiller("c", 46),
       directory: []
     };
     let recallCount = 0;

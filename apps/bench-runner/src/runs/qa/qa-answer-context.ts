@@ -141,17 +141,10 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     const keys = Array.isArray(iq.witnessed) ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }) : [];
     const weekdayRecurrence = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k) || k.includes("weekday:"));
     const distinctPart = weekdayRecurrence && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
-    const uniqueWeekdays = iq.sort === "recurrence_slot" && Array.isArray(rec.confirmed_components)
-      ? [...new Set(rec.confirmed_components.flatMap((c) => {
-        const w = asRecord(asRecord(c)?.bindings)?.weekday;
-        return typeof w === "string" && /^[1-7]$/u.test(w) ? [w] : [];
-      }))].sort()
-      : [];
-    const weekdaysPart = uniqueWeekdays.length >= 2 ? ` distinct_weekdays=[${uniqueWeekdays.join(",")}] (weekday_count=${uniqueWeekdays.length})` : "";
     const rangePart = isOpenPartial
       ? `verified_min=${String(range[0] ?? "")} (open_subset)`
       : `range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]`;
-    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart}${weekdaysPart} witnessed=[${keys.join(", ")}]`);
+    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]`);
   }
   for (const [label, arr, forceChat] of [["confirmed_components", rec.confirmed_components, false], ["candidate_components", rec.candidate_components, true]] as const) {
     if (!Array.isArray(arr) || arr.length === 0) continue;
@@ -230,14 +223,9 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
   if (calculation === undefined) return "";
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
   const isOpenPartial = calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete";
-  const synth = asRecord(calculation.evidence_synthesis);
-  const onlyDisqualified = isOpenPartial && synth?.confirmed_component_count === 0 && synth?.candidate_unknown_component_count === 0
-    && Array.isArray(synth?.disqualified_mentions) && (synth!.disqualified_mentions as unknown[]).length > 0;
   const lines = [
     ...(isOpenPartial
-      ? [onlyDisqualified
-        ? "scope=open_partial: ZERO confirmed components for queried subject in extracted subset — disqualified_mentions below belong to a DIFFERENT speaker/subject (never attribute another speaker's fact to the queried person; answer ONLY if a Memory below directly attests the fact for the queried person itself)"
-        : "scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
+      ? ["scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
