@@ -31,11 +31,12 @@ import { sourceFactKey } from "../conditional-field/engine/binding-environment.j
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import { verifyDecodedDeliveryEvidence } from "../observation/delivery-receipt-verifier.js";
-import { observationOperandSpans, observationSpanMatchesPin, versionedPinKey } from "../observation/physical-interval-coverage.js";
+import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds, initializeTaskObservationSession, reconcileAttachedReceiptWireBudget } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { preparedDeliveryId } from "./index-continuation.js";
+import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import { sourceMetadataFrom } from "./index-payload.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
@@ -45,6 +46,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
+import { slotWindowKey, taskWitnessRanges, witnessSlotVariants, type SelectedTaskWitnessWindow } from "./task-witness-windows.js";
 
 type TaskSelectionDiagnostics = Readonly<{
   anytime_bounds?: PackAnytimeBounds;
@@ -64,6 +66,7 @@ type CandidatePayloadInfo = Readonly<{
   content_complete: boolean;
   original_complete: boolean;
   usable_coverage: boolean;
+  witness_window?: boolean;
   metadata?: RecallSourceMetadata;
 }>;
 
@@ -80,7 +83,9 @@ type CachedTaskSelection = Readonly<{
   diagnostics: TaskSelectionDiagnostics;
   selected_candidate_ids: readonly string[];
   committed_spans: ReadonlyMap<string, CommittedSpan>;
+  witness_windows?: ReadonlyMap<string, SelectedTaskWitnessWindow>;
   task_evidence: RecallTaskEvidenceContext;
+  is_passage?: boolean;
 }>;
 
 const SELECTION_BY_ORIGIN = new WeakMap<FieldEngineState, CachedTaskSelection>();
@@ -102,6 +107,10 @@ export function readSelectionDiagnostics(index: InformationIndex): TaskSelection
   return SELECTION_BY_INDEX.get(index);
 }
 
+export function selectedTaskWitnessWindows(originState: FieldEngineState): ReadonlyMap<string, SelectedTaskWitnessWindow> | undefined {
+  return SELECTION_BY_ORIGIN.get(originState)?.witness_windows;
+}
+
 function reconcileCommittedSelection(index: InformationIndex, cached: CachedTaskSelection): TaskSelectionDiagnostics {
   const { diagnostics, committed_spans, selected_candidate_ids, task_evidence } = cached;
   const committedRoots = [...new Set(index.entries.flatMap((e) => (e.target.kind === "source_evidence" ? [e.target.root_id] : [])))];
@@ -116,17 +125,29 @@ function reconcileCommittedSelection(index: InformationIndex, cached: CachedTask
         t.span!.content_start <= span.start_byte && t.span!.content_end >= span.end_byte;
     });
   });
-  if (allIntact && committedRoots.length === diagnostics.selected_roots.length) {
-    return { ...diagnostics, selected_roots: committedRoots };
-  }
+  const enrichment = cached.is_passage ? captureIndexPassageEnrichment(index) : undefined;
   const committedIntervals: PhysicalByteInterval[] = committedSourceEntries.flatMap((e) => {
     if (e.target.kind !== "source_evidence" || e.target.span === undefined || e.target.span.content_end <= e.target.span.content_start) return [];
     const t = e.target;
-    return [{
+    const pin = {
       workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version,
-      content_digest: t.content_digest, start_byte: t.span!.content_start, end_byte: t.span!.content_end
-    }];
+      content_digest: t.content_digest
+    };
+    const extra = enrichment?.[indexEntryCacheKey(e)]?.extra_fragments ?? [];
+    return [{ ...pin, start_byte: t.span!.content_start, end_byte: t.span!.content_end },
+      ...extra.map((f) => ({ ...pin, start_byte: f.start_byte, end_byte: f.end_byte }))];
   });
+  const actualRanges = mergeVersionedPhysicalIntervals(committedIntervals);
+  const requiredRanges = taskWitnessRanges(task_evidence, committedIntervals[0]?.workspace_id ?? "").ranges;
+  const evaluatedPins = diagnostics.evaluated_pins?.filter((pin) => {
+    const actual = actualRanges.get(pin);
+    return actual !== undefined && (requiredRanges.get(pin) ?? []).every((r) =>
+      actual.some((a) => a.start_byte <= r.start_byte && a.end_byte >= r.end_byte));
+  });
+  const reconciledDiagnostics = {
+    ...diagnostics, selected_roots: committedRoots, ...(evaluatedPins === undefined ? {} : { evaluated_pins: evaluatedPins })
+  };
+  if (allIntact && committedRoots.length === diagnostics.selected_roots.length) return reconciledDiagnostics;
   const reduction = reduceTaskEvidence({
     contract: task_evidence.contract,
     observations: task_evidence.observations,
@@ -142,8 +163,7 @@ function reconcileCommittedSelection(index: InformationIndex, cached: CachedTask
     : rawMin;
   const orig = diagnostics.anytime_bounds;
   return {
-    ...diagnostics,
-    selected_roots: committedRoots,
+    ...reconciledDiagnostics,
     ...(orig === undefined ? {} : {
       anytime_bounds: {
         ...orig,
@@ -237,6 +257,8 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const selectedFirst = selection.selected_candidate_ids.map((id) => infoById.get(id)!.value);
     const reordered = [...selectedFirst, ...allValues.filter((v) => !selectedSet.has(v))];
     const committedSpans = new Map<string, CommittedSpan>();
+    const witnessWindows = new Map<string, SelectedTaskWitnessWindow>();
+    let witnessWindowBytes = 0;
     for (const id of selection.selected_candidate_ids) {
       const info = infoById.get(id);
       if (info === undefined) continue;
@@ -247,29 +269,42 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
         start_byte: info.start_byte,
         end_byte: info.end_byte
       });
+      if (info.witness_window === true) {
+        const key = versionedPinKey(info.candidate, input.workspace_id);
+        const window = {
+          preview: info.preview,
+          span: {
+            content_start: info.start_byte, content_end: info.end_byte, retained_extent: info.retained_extent,
+            content_complete: info.content_complete, original_complete: info.original_complete
+          },
+          ...(info.metadata === undefined ? {} : { metadata: info.metadata })
+        };
+        witnessWindows.set(key, window);
+        witnessWindowBytes += Buffer.byteLength(key, "utf8") + candidatePayloadBytes(info) + 64;
+      }
     }
-    const maxRequiredEndByPin = buildMaxRequiredEndByPin(input.task_evidence);
     const evaluatedPins = [...new Set(
       infos
-        .filter((i) => i.usable_coverage && (i.content_complete || (i.start_byte <= 0 && i.end_byte >= (maxRequiredEndByPin.get(versionedPinKey(i.candidate, input.workspace_id)) ?? 0))))
+        .filter((i) => i.usable_coverage)
         .map((i) => versionedPinKey(i.candidate, input.workspace_id))
     )];
     const evaluatedPinsUtf8Bytes = evaluatedPins.reduce((sum, pin) => sum + Buffer.byteLength(pin, "utf8"), 0);
-    const outcomeBytes = reordered.length * 8 + committedSpans.size * 96 + evaluatedPinsUtf8Bytes + 128;
+    const outcomeBytes = reordered.length * 8 + committedSpans.size * 96 + witnessWindowBytes + evaluatedPinsUtf8Bytes + 128;
     if (childMeter.bytes < outcomeBytes || meter.bytes < outcomeBytes) {
       return baseOrderedValues;
     }
     cachedOutcomeBytes = outcomeBytes;
     const diagnostics: TaskSelectionDiagnostics = {
       ...(selection.anytime_bounds === undefined ? {} : { anytime_bounds: selection.anytime_bounds }),
-      candidate_count: infos.length,
+      candidate_count: infos.filter((info) => info.witness_window !== true).length,
       selected_roots: selection.selected_roots,
       evaluated_pins: evaluatedPins,
       select_ms: Math.max(0, performance.now() - startedAt)
     };
     const outcome: CachedTaskSelection = {
       ordered_values: arrayAccessor(reordered), diagnostics,
-      selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: input.task_evidence
+      selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: input.task_evidence,
+      ...(witnessWindows.size === 0 ? {} : { witness_windows: witnessWindows }), is_passage: input.response_view === "passage"
     };
     SELECTION_BY_ORIGIN.set(originState, outcome);
     return outcome.ordered_values;
@@ -385,39 +420,9 @@ export function buildTaskDeliveryReceiptForExecution(params: Readonly<{
   return reconciled;
 }
 
-function collectReferencedRootIds(taskEvidence: RecallTaskEvidenceContext | undefined): Set<string> {
-  const roots = new Set<string>();
-  if (taskEvidence === undefined) return roots;
-  for (const obs of taskEvidence.observations) roots.add(obs.root_id);
-  for (const edge of taskEvidence.equality_edges ?? []) {
-    for (const span of edge.supporting_spans) roots.add(span.root_id);
-  }
-  for (const edge of taskEvidence.difference_edges ?? []) {
-    for (const span of edge.supporting_spans) roots.add(span.root_id);
-  }
-  for (const guard of taskEvidence.guard_constraints ?? []) {
-    if (guard.provenance.kind === "source_witness") {
-      for (const span of guard.provenance.supporting_spans) roots.add(span.root_id);
-    }
-  }
-  for (const pin of taskEvidence.contract.declared_scope.authorized_inventory_pins ?? []) {
-    roots.add(pin.root_id);
-  }
-  return roots;
-}
-
-function buildMaxRequiredEndByPin(taskEvidence: RecallTaskEvidenceContext | undefined): Map<string, number> {
-  const maxRequiredEndByPin = new Map<string, number>();
-  if (taskEvidence === undefined) return maxRequiredEndByPin;
-  for (const obs of taskEvidence.observations) {
-    const pKey = versionedPinKey(obs);
-    let maxEnd = maxRequiredEndByPin.get(pKey) ?? 0;
-    for (const span of observationOperandSpans(obs)) {
-      if (observationSpanMatchesPin(span, obs)) maxEnd = Math.max(maxEnd, span.abs_end);
-    }
-    maxRequiredEndByPin.set(pKey, maxEnd);
-  }
-  return maxRequiredEndByPin;
+function candidatePayloadBytes(info: Pick<CandidatePayloadInfo, "preview" | "metadata">): number {
+  return Buffer.byteLength(info.preview, "utf8")
+    + (info.metadata === undefined ? 0 : Buffer.byteLength(JSON.stringify(info.metadata), "utf8")) + 128;
 }
 
 function buildCandidateInfos(
@@ -428,7 +433,9 @@ function buildCandidateInfos(
   cost: RequestCostLedger
 ): Readonly<{ infos: CandidatePayloadInfo[]; remainingCandidateBytes: number }> {
   const budget = deliveryBudgetOf(input);
-  const referencedRootIds = collectReferencedRootIds(input.task_evidence);
+  const task = input.task_evidence!;
+  const { pins, operands } = taskWitnessRanges(task, input.workspace_id);
+  const referencedRootIds = new Set([...pins.values(), ...(task.contract.declared_scope.authorized_inventory_pins ?? [])].map((pin) => pin.root_id));
   const maxRankedCandidates = Math.min(64, Math.max(48, input.budget.page_budget * 2));
   const infos: CandidatePayloadInfo[] = [];
   let remainingCandidateBytes = Math.max(0, meter.bytes - allValues.length * 8);
@@ -469,7 +476,8 @@ function buildCandidateInfos(
         const work = Math.max(1, page.nativeWork ?? page.rowsRead);
         cost.add("payload", { native_visits: work, native_rows: page.rowsRead, native_bytes: page.bytesRead });
         meter.charge(work, 0, "task-evidence candidate read");
-        if (!page.unavailable && page.row?.content !== undefined) {
+        if (!page.unavailable && page.row?.content !== undefined && page.row.workspace_id === t.workspace_id
+          && page.row.root_id === t.root_id && page.row.revision === t.source_version && page.row.digest === t.content_digest) {
           preview = page.row.content;
           startByte = page.row.content_start ?? startByte;
           contentComplete = page.resourceLimited !== true && page.row.content_complete !== false;
@@ -483,9 +491,7 @@ function buildCandidateInfos(
         break;
       }
     }
-    const infoBytes = Buffer.byteLength(preview, "utf8")
-      + (candMeta === undefined ? 0 : Buffer.byteLength(JSON.stringify(candMeta), "utf8"))
-      + 128;
+    const infoBytes = candidatePayloadBytes({ preview, ...(candMeta === undefined ? {} : { metadata: candMeta }) });
     if (infoBytes > remainingCandidateBytes) {
       if (remainingCandidateBytes <= 128) break;
       continue;
@@ -496,18 +502,39 @@ function buildCandidateInfos(
       ? endByte > startByte
       : (calledSourceRoot ? (sourceRootUsablePage && endByte > startByte) : false);
     const intervals = [{ workspace_id: t.workspace_id, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest, start_byte: startByte, end_byte: endByte }];
-    const obligationIds = input.task_evidence === undefined ? [] : collectCandidateObligationIds({
-      intervals, workspaceId: input.workspace_id, taskEvidence: input.task_evidence
+    const obligationIds = collectCandidateObligationIds({
+      intervals, workspaceId: input.workspace_id, taskEvidence: task
     });
-    infos.push({
+    const info: CandidatePayloadInfo = {
       candidate: {
         candidate_id: candidateId, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-        intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: rank
+        intervals, unlocked_component_ids: [], obligation_ids: obligationIds, access_position: rank * 2
       },
       value, preview, start_byte: startByte, end_byte: endByte, retained_extent: retainedExtent,
       content_complete: contentComplete, original_complete: originalComplete, usable_coverage: usableCoverage,
       ...(candMeta === undefined ? {} : { metadata: candMeta })
-    });
+    };
+    infos.push(info);
+    const required = operands.get(versionedPinKey(t));
+    if (usableCoverage && required !== undefined) {
+      const witnessBase = { ...info, entry: sourceIndexEntry({ ...t, association_milligrades: value.milligrades ?? 1000 }) };
+      const seen = new Set([slotWindowKey(witnessBase, false)]);
+      for (const window of witnessSlotVariants(witnessBase, required, false)) {
+        const key = slotWindowKey(window, false);
+        if (seen.has(key)) continue;
+        const windowBytes = candidatePayloadBytes(window);
+        if (windowBytes > remainingCandidateBytes) break;
+        seen.add(key);
+        remainingCandidateBytes -= windowBytes;
+        const windowIntervals = [{ ...intervals[0]!, start_byte: window.start_byte, end_byte: window.end_byte }];
+        infos.push({
+          ...info, preview: window.preview, start_byte: window.start_byte, end_byte: window.end_byte,
+          content_complete: window.content_complete, witness_window: true,
+          candidate: { ...info.candidate, candidate_id: `${candidateId}-witness-${seen.size}`, intervals: windowIntervals, access_position: rank * 2 + 1,
+            obligation_ids: collectCandidateObligationIds({ intervals: windowIntervals, workspaceId: input.workspace_id, taskEvidence: task }) }
+        });
+      }
+    }
     accessPos += 1;
   }
   return { infos, remainingCandidateBytes };

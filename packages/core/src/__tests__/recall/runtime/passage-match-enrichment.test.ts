@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   SoulRecallPassageResponseSchema,
   SourceSemanticResourceLedger,
+  TaskContractSchema,
   indexEntryCacheKey,
   projectPassageRecallResponse,
   renderPassageRecallText,
@@ -14,12 +15,15 @@ import {
   type SourceDeliveryBoundaries
 } from "@do-soul/alaya-protocol";
 import {
+  admitGroundedObservation,
   capableRecallConsumerDeclaration,
   captureIndexPassageEnrichment,
   captureIndexPreviews,
   captureIndexSourceMetadata,
   encodeIndexResults,
   encodeRecallPageResponse,
+  issueHostSpanCatalog,
+  requireHostSpan,
   runConditionalFieldRecallWithReceipt,
   type ConditionalFieldRecallRequest,
   type ObserverReaders
@@ -236,6 +240,68 @@ function makeRequest(
 }
 
 describe("passage match enrichment (open_at + 3B inline ladder)", () => {
+  it("retains an uncovered verified occurrence across task repack and expires it once the wire covers it", () => {
+    const firstMessage = `First recorded context ${"x".repeat(148)}`;
+    const detachedWitness = "guard in the intervening bytes";
+    const occurrenceWitness = "matched occurrence starts here";
+    const gap = `${"y".repeat(600)}${detachedWitness}${"z".repeat(600)}`;
+    const body = `${firstMessage}${gap}${occurrenceWitness}${"v".repeat(5200)}`;
+    const occurrenceStart = Buffer.byteLength(firstMessage + gap);
+    const bodyBytes = Buffer.byteLength(body);
+    const doc: MockDoc = {
+      id: "repacked-occurrence", body, messageEnds: [Buffer.byteLength(firstMessage), bodyBytes],
+      occurrences: [
+        { start: 0, end: Buffer.byteLength(firstMessage), role: "user" },
+        { start: occurrenceStart, end: bodyBytes, role: "assistant" }
+      ],
+      match: { start_byte: occurrenceStart, end_byte: occurrenceStart + Buffer.byteLength(occurrenceWitness) }
+    };
+    const probe = makeRequest(doc);
+    const base = runConditionalFieldRecallWithReceipt(probe);
+    const baseTokens = encodeIndexResults(base.index, captureIndexPreviews(base.index, probe.readers, WS),
+      probe.delivery_budget!.max_total_tokens, captureIndexSourceMetadata(base.index))[0]!.budget_state.token_estimate;
+    const request = { ...probe, delivery_budget: { max_total_tokens: baseTokens + 31, max_encoded_bytes: 65_536 } };
+    const control = runConditionalFieldRecallWithReceipt(request);
+    expect(Object.values(captureIndexPassageEnrichment(control.index) ?? {})).toEqual([{ open_at: occurrenceStart }]);
+    const rootId = sha(doc.id);
+    const digest = sha(body);
+    const contract = TaskContractSchema.parse({
+      contract_version: 1, task_revision: "repacked-occurrence", query_digest: "repacked-occurrence",
+      query_tokens: ["q"], objective: { kind: "enumerate" }, subject_requirement: "any",
+      temporal_requirement: { kind: "any" }, allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "repacked-occurrence", scope_kind: "open_corpus" }
+    });
+    for (const [witness, expectedOpenAt] of [[detachedWitness, occurrenceStart], [occurrenceWitness, undefined]] as const) {
+      const start = Buffer.from(body).indexOf(witness);
+      const catalog = issueHostSpanCatalog({
+        workspace_id: WS, root_id: rootId, source_version: "1", content_digest: digest,
+        start_byte: 0, end_byte: bodyBytes, text: body
+      }, { requested_subspans: [{ rel_start: start, rel_end: start + Buffer.byteLength(witness) }] });
+      const observation = admitGroundedObservation(catalog, {
+        observation_id: "repacked-witness", task_revision: contract.task_revision, root_id: rootId, source_version: "1",
+        content_digest: digest, mention_span_id: requireHostSpan(catalog, witness).span_id, canonical_key: "match",
+        compatibility_keys: ["match"], subject_match: "true", category_match: "true",
+        realization_state: "realized_current", temporal_reading: { kind: "undated" }
+      });
+      if (observation.status !== "admitted") throw new Error(observation.reason);
+      const result = runConditionalFieldRecallWithReceipt({
+        ...request, task_evidence: { mode: "select", contract, observations: [observation.observation], max_observation_steps: 0 }
+      });
+      expect(result.execution_receipt.task_delivery_receipt?.recoverable_observation_ids).toEqual(["repacked-witness"]);
+      const wire = encodeRecallPageResponse({
+        delivery_id: "delivery_repacked_occurrence", index: result.index,
+        results: encodeIndexResults(result.index, captureIndexPreviews(result.index, request.readers, WS),
+          request.delivery_budget.max_total_tokens, captureIndexSourceMetadata(result.index)),
+        active_constraints: [], active_constraints_count: 0, degradation_reason: null
+      });
+      const passage = projectPassageRecallResponse(wire, { enrichmentByEntryKey: captureIndexPassageEnrichment(result.index) });
+      const item = passage.items[0];
+      expect(item?.kind).toBe("source_passage");
+      if (item?.kind !== "source_passage") throw new Error("Expected repacked source passage");
+      expect(item.open_at).toBe(expectedOpenAt);
+    }
+  });
+
   it("emits open_at: 183 with zero base displacement when page slack is 31 B, adds occurrence-bounded 3B fragment with recorded_role, and refits on issued-page replay", () => {
     const m1 = "User: Intro message ending neatly at byte one seventy-one. " + "a".repeat(171 - 59);
     expect(Buffer.byteLength(m1, "utf8")).toBe(171);

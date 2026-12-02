@@ -1556,7 +1556,7 @@ describe("observation action safety invariants", () => {
     expect(loopRes.execution_receipt.task_delivery_receipt?.evidence_synthesis?.confirmed_component_count).toBe(2);
   });
 
-  it("charges each incremental fallback fitCandidate call individually without exceeding 1 remaining work unit (Sol 6b53 P2 #3)", () => {
+  it("charges incremental fallback fits before attempting them and retains the incumbent when a fit fails", () => {
     const textA = `wit-a1 ${"x".repeat(500)}`;
     const textB = `wit-b2 ${"y".repeat(500)}`;
     const expA = { workspace_id: "ws-safety", root_id: "root-inc-a", source_version: "v1", content_digest: DIG_U, start_byte: 0, end_byte: textA.length, text: textA };
@@ -1629,12 +1629,15 @@ describe("observation action safety invariants", () => {
     });
     expect(exhaustFitCalls).toBe(0);
     expect(exhaustedOneUnit.spentWork).toBeLessThanOrEqual(1);
+    expect(exhaustCost.totalBudgetWork()).toBe(exhaustedOneUnit.spentWork);
     expect(exhaustedOneUnit.retainIncumbentBackup).toBe(true);
     expect(exhaustedOneUnit.selectedRootIds).toEqual(["root-inc-a"]);
 
-    const meteredReq = { ...reqInput, budget: { ...reqInput.budget, work_units: 32 } } as unknown as ConditionalFieldRecallRequest;
+    const finalizationReserve = 10;
+    const fundedFallbackWork = 32;
+    const meteredReq = { ...reqInput, budget: { ...reqInput.budget, work_units: finalizationReserve + fundedFallbackWork } };
     const cost = new RequestCostLedger();
-    let fitCalls = 0;
+    const fitWorkDebits: number[] = [];
     const repacked = repackWithAcquiredCandidates({
       input: meteredReq,
       baseTask: meteredReq.task_evidence!,
@@ -1645,38 +1648,43 @@ describe("observation action safety invariants", () => {
       budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
       nonSourceEntries: pool.nonSourceEntries,
       cost,
-      finalizationReserve: 10,
+      finalizationReserve,
       addedRootIds: ["root-inc-b"],
       newlyCoveredBytes: textB.length,
       trialAcquiredRootIds: new Set(["root-inc-b"]),
       fitCandidate: () => {
-        fitCalls += 1;
+        fitWorkDebits.push(cost.snapshot().phases.index?.budget_work ?? 0);
         return false;
       }
     });
-    expect(fitCalls).toBe(1);
-    expect(repacked.spentWork).toBeGreaterThan(1);
-    expect(repacked.spentWork).toBeLessThanOrEqual(22);
+    expect(fitWorkDebits).toHaveLength(1);
+    expect(fitWorkDebits[0]).toBeGreaterThan(1);
+    expect(cost.totalBudgetWork()).toBe(repacked.spentWork);
+    expect(repacked.spentWork).toBeLessThanOrEqual(fundedFallbackWork);
+    expect(repacked.retainIncumbentBackup).toBe(true);
+    expect(repacked.selectedRootIds).toEqual(["root-inc-a"]);
 
-    // Remaining work covers evaluatePack + 1 unit (past the legacy charge(1) gate) but falls short of assemblyWork + verifyWork:
-    // fallback refuses to run fitCandidate and preserves the incumbent cleanly.
-    const partialFitBudget = 10 + (repacked.spentWork - 4);
-    const partialFitReq = { ...reqInput, budget: { ...reqInput.budget, work_units: partialFitBudget } } as unknown as ConditionalFieldRecallRequest;
+    // Offer one unit less than the observed debit at fit entry, including the new reduction charges.
+    const partialFitWork = fitWorkDebits[0]! - 1;
+    const partialFitReq = { ...reqInput, budget: { ...reqInput.budget, work_units: finalizationReserve + partialFitWork } };
+    const partialFitCost = new RequestCostLedger();
     let partialFitCalls = 0;
     const refusedInsufficientFit = repackWithAcquiredCandidates({
       input: partialFitReq, baseTask: partialFitReq.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
       pool, incumbentRoots: ["root-inc-a"], budget: { max_total_tokens: 4096, max_encoded_bytes: 32_768 },
-      nonSourceEntries: pool.nonSourceEntries, cost: new RequestCostLedger(), finalizationReserve: 10,
+      nonSourceEntries: pool.nonSourceEntries, cost: partialFitCost, finalizationReserve,
       addedRootIds: ["root-inc-b"], newlyCoveredBytes: textB.length, trialAcquiredRootIds: new Set(["root-inc-b"]),
       fitCandidate: () => { partialFitCalls += 1; return true; }
     });
     expect(partialFitCalls).toBe(0);
+    expect(partialFitCost.totalBudgetWork()).toBe(refusedInsufficientFit.spentWork);
+    expect(refusedInsufficientFit.spentWork).toBeLessThanOrEqual(partialFitWork);
     expect(refusedInsufficientFit.retainIncumbentBackup).toBe(true);
     expect(refusedInsufficientFit.selectedRootIds).toEqual(["root-inc-a"]);
 
     const costTightWire = new RequestCostLedger();
     const fitLengths: number[] = [];
-    const tightReq = { ...meteredReq, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } } as unknown as ConditionalFieldRecallRequest;
+    const tightReq = { ...meteredReq, delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 } };
     const repackedTightWire = repackWithAcquiredCandidates({
       input: tightReq,
       baseTask: tightReq.task_evidence!,
@@ -1687,7 +1695,7 @@ describe("observation action safety invariants", () => {
       budget: { max_total_tokens: 4096, max_encoded_bytes: 12_000 },
       nonSourceEntries: pool.nonSourceEntries,
       cost: costTightWire,
-      finalizationReserve: 10,
+      finalizationReserve,
       addedRootIds: ["root-inc-b"],
       newlyCoveredBytes: textB.length,
       trialAcquiredRootIds: new Set(["root-inc-b"]),
@@ -1699,7 +1707,8 @@ describe("observation action safety invariants", () => {
     });
     expect(fitLengths).toEqual([12]);
     expect(repackedTightWire.selectedRootIds).toEqual(["root-inc-a", "root-inc-b"]);
-    expect(repackedTightWire.spentWork).toBeLessThanOrEqual(22);
+    expect(costTightWire.totalBudgetWork()).toBe(repackedTightWire.spentWork);
+    expect(repackedTightWire.spentWork).toBeLessThanOrEqual(fundedFallbackWork);
   });
 
   it("hydrates far (>6000B) witness intervals with UTF-8 boundary safety across passage extra_fragments and full re-windowing", () => {
