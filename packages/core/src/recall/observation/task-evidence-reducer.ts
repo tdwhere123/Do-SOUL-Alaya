@@ -63,6 +63,7 @@ type WorldOutcome = Readonly<{
   latest_tie_ids: readonly string[];
   residual: QualificationResidual;
   temporally_grounded_ids: readonly string[];
+  assignment?: ReadonlyMap<string, boolean>;
 }>;
 
 type ReductionWithGrounding = Readonly<{ reduction: TaskEvidenceReduction; temporal_grounded_count: number }>;
@@ -264,7 +265,8 @@ function evaluateExactWorld(
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
     latest_tie_ids: latest.tieIds,
     residual: buildWorldResidual(compEval, posIndices, deltaPairs, latest.tieIds),
-    temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx)
+    temporally_grounded_ids: temporallyGroundedIds(observations, contract, ctx),
+    ...(ctx.kind === "exact" ? { assignment: ctx.assignment } : {})
   };
 }
 
@@ -421,6 +423,9 @@ function assembleFinalReduction(
     qualification_residual: residual,
     ...assembleEvidenceSynthesis({
       contract, ...visible, exposures, guardModel, semanticStatus, scopeStatus: finalScopeStatus,
+      feasibleGuardModel: guardModel.mode === "exact_under_guard_model"
+        ? { ...guardModel, worlds: outcomes.flatMap(({ assignment }) => assignment === undefined ? [] : [assignment]) }
+        : guardModel,
       observedCountBounds: { min: minCount, max: maxCount },
       ...(meter === undefined ? {} : { meter })
     }),

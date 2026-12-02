@@ -207,14 +207,20 @@ export function projectIdentityQuotient(
   };
 }
 
-function buildPairUnionFind(observationIds: readonly string[], pairs: readonly (readonly [string, string])[]) {
+export function buildPairUnionFind(
+  observationIds: readonly string[], pairs: readonly (readonly [string, string])[], meter?: SourceSemanticResourceLedger
+) {
   const parent = new Map<string, string>(observationIds.map((id) => [id, id]));
   const find = (id: string): string => {
     if (!parent.has(id)) parent.set(id, id);
     let cur = id;
-    while (parent.get(cur) !== cur) cur = parent.get(cur)!;
+    while (parent.get(cur) !== cur) {
+      meter?.charge(1, 0, "observation equality traversal");
+      cur = parent.get(cur)!;
+    }
     let node = id;
     while (node !== cur) {
+      meter?.charge(1, 0, "observation equality compression");
       const next = parent.get(node)!;
       parent.set(node, cur);
       node = next;
