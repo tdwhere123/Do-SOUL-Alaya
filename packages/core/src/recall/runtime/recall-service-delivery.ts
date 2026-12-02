@@ -1,13 +1,9 @@
 import {
   SourceSemanticResourceExhausted,
-  indexEntryCacheKey,
-  indexMemoryObjectId,
-  type BoundedActiveConstraintsResult,
-  type InformationIndex,
-  type SourceSemanticResourceLedger
+  type BoundedActiveConstraintsResult
 } from "@do-soul/alaya-protocol";
 import type {
-  ConditionalFieldRecallPort, ConditionalFieldRecallPortResult, ConditionalFieldRecallResult,
+  ConditionalFieldRecallPort, ConditionalFieldRecallResult,
   runConditionalFieldRecallWithReceipt
 } from "./recall-service-runner.js";
 import type {
@@ -24,6 +20,7 @@ import {
 import { framingInterruption, pageResourceRefusal } from "./recall-page-fit.js";
 import { withRecallReadSnapshot } from "./recall-read-snapshot.js";
 import { encodeRecallResult } from "./recall-result-encoding.js";
+import { captureWorkerRecallPreviews } from "./recall-preview-bindings.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { readRequestGovernance } from "./request-governance.js";
 import { captureRequestSnapshot } from "./snapshot-pin-budget.js";
@@ -36,6 +33,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
   sent: ConditionalFieldRecallRequest, port: ConditionalFieldRecallPort | undefined,
   runLocal: typeof runConditionalFieldRecallWithReceipt): Promise<ConditionalFieldRecallResult> {
   let previews = new Map<string, string>();
+  let workerPreviewBytes = 0;
   let sourceMetadata: Readonly<Record<string, RecallSourceMetadata>> = {};
   let governance: BoundedActiveConstraintsResult | undefined;
   let executionReceipt: ConditionalFieldExecutionReceipt | undefined;
@@ -97,14 +95,17 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
         }
         preparedActual = response.execution_receipt?.actual;
         executionReceipt = banked(response.execution_receipt);
-        const recalled = portIndexAndPreviews(response, takeFinalization(governed.budget).meter);
-        previews = recalled.previews;
-        sourceMetadata = recalled.source_metadata;
+        const { meter } = takeFinalization(governed.budget);
+        if (response.issued_delivery_id !== undefined) bindIssuedDeliveryId(response.index, response.issued_delivery_id);
+        const beforePreviews = meter.bytes;
+        previews = captureWorkerRecallPreviews(response.index, response.previews, meter);
+        workerPreviewBytes = beforePreviews - meter.bytes;
+        sourceMetadata = response.source_metadata ?? {};
         memberIndex = response.member_index;
         passageEnrichment = response.passage_enrichment;
         continuityByLabel = response.continuity_by_label;
         directoryAttributionByLabel = response.directory_attribution_by_label;
-        return recalled.index;
+        return response.index;
       }
       const executed = runLocal(governedRequest, { issue: "defer" });
       executedReceiptAfterIssue = executed.execution_receipt;
@@ -191,7 +192,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
       verificationMeter.charge(1, 48, "prepared recall preview binding");
       preparedPreviewKeys = Object.freeze({ entries: encoded.index.entries, candidates: encoded.candidates, previews });
     }
-    const resultBytes = beforeResult - verificationMeter.bytes;
+    const resultBytes = beforeResult - verificationMeter.bytes + (preparedPreviewKeys === undefined ? 0 : workerPreviewBytes);
     if (serviceDelivery !== undefined) {
       Object.assign(executionReceipt!, serviceDelivery, { task_delivery_retained_bytes: serviceDeliveryBytes });
     }
@@ -229,26 +230,4 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
     }
     throw executionReceipt === undefined ? error : attachIncurredExecutionReceipt(error, executionReceipt);
   }
-}
-
-function portIndexAndPreviews(
-  recalled: ConditionalFieldRecallPortResult, meter: SourceSemanticResourceLedger
-): Readonly<{ readonly index: InformationIndex; readonly previews: Map<string, string>;
-  readonly source_metadata: Readonly<Record<string, RecallSourceMetadata>> }> {
-  meter.charge(1 + recalled.index.entries.length, 64 + recalled.index.entries.length * 64, "recall worker preview lookup");
-  if (recalled.issued_delivery_id !== undefined) {
-    bindIssuedDeliveryId(recalled.index, recalled.issued_delivery_id);
-  }
-  const previews = new Map<string, string>();
-  for (const entry of recalled.index.entries) {
-    const key = indexEntryCacheKey(entry);
-    const id = indexMemoryObjectId(entry);
-    const preview = recalled.previews[key] ?? (id === undefined ? undefined : recalled.previews[id]);
-    if (typeof preview === "string") previews.set(key, preview);
-  }
-  return {
-    index: recalled.index,
-    previews,
-    source_metadata: recalled.source_metadata ?? {}
-  };
 }

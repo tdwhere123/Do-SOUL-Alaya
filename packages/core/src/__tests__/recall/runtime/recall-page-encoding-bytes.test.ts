@@ -8,6 +8,7 @@ import {
   type InformationIndex
 } from "@do-soul/alaya-protocol";
 import { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex } from "../../../recall/runtime/recall-page-encoding.js";
+import { captureWorkerRecallPreviews } from "../../../recall/runtime/recall-preview-bindings.js";
 import { preparedDeliveryId } from "../../../recall/runtime/index-continuation.js";
 import { fitProjectedRecallPage } from "../../../recall/runtime/recall-page-fit.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY } from "../conditional-field/reference/deployment.fixture.js";
@@ -48,6 +49,24 @@ function sourcePage(text: string) {
 }
 
 describe("recall page encoding UTF-8 byte charges", () => {
+  it("borrows transferred canonical keys and funds keys rebuilt from legacy preview IDs", () => {
+    const { index, previews } = memoryPage(["七岁。", "Friday"]);
+    const keys = [...previews.keys()];
+    const capture = (record: Record<string, string>, bytes = 16_384) => {
+      const meter = new SourceSemanticResourceLedger({ work_units: 2000, memory_bytes: bytes });
+      const restored = captureWorkerRecallPreviews(index, record, meter);
+      return { rows: [...restored], retained: bytes - meter.bytes };
+    };
+    const ordered = capture(Object.fromEntries(previews));
+    const legacy = capture({ "memory-1": "Friday", "memory-0": "七岁。" });
+    const reversed = capture(Object.fromEntries([...previews].reverse()));
+    expect([ordered.rows, legacy.rows, reversed.rows]).toEqual([[...previews], [...previews], [...previews]]);
+    expect(ordered.retained).toBe(64 + 2 * 64);
+    expect(legacy.retained - ordered.retained).toBe(keys.reduce((bytes, key) => bytes + key.length * 2, 0));
+    expect(reversed.retained - ordered.retained).toBe(keys[0]!.length * 2);
+    expect(() => capture(Object.fromEntries(previews), 96)).toThrow("recall worker preview lookup budget exhausted");
+  });
+
   it.each([
     ["ascii", "hello"],
     ["cjk", "你好"],

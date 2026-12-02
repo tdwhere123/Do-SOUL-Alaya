@@ -70,8 +70,8 @@ it("holds the verified task delivery alongside the service result and carries it
     const withoutReceipt = await run();
     expect(withoutReceipt.index?.entries).toHaveLength(1);
     const resultRetention = withoutReceipt.execution_receipt!.actual!.retained_bytes_current - preparedBytes;
-    // The result and its references to the existing worker preview map survive until ACK.
-    expect(resultRetention).toBe(544 + 48);
+    // The result, its binding, and its one-entry map all remain live through ACK.
+    expect(resultRetention).toBe(544 + 48 + 64 + 64);
     await withoutReceipt.discard_delivery?.();
     const refusal = run(task);
     await expect(refusal).rejects.toMatchObject({ details: {
