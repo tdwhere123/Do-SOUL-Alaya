@@ -1,7 +1,7 @@
 import { admitGroundedObservation, fieldContractSha256, issueHostSpanCatalog, issuePublicSpansForSlice, requireHostSpan, verifyDecodedDeliveryEvidence } from "@do-soul/alaya-core";
 import {
   projectPassageRecallResponse, SoulMemorySearchResponseWireSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema,
-  type FragmentSpanIssuer, type GroundedObservation, type GroundedObservationInput, type RecallTaskEvidenceContext,
+  type FragmentSpanIssuer, type GroundedObservation, type GroundedObservationInput, type PremiseGuardExpr, type RecallTaskEvidenceContext,
   type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it, vi } from "vitest";
@@ -122,7 +122,7 @@ function conditionalJoinPage() {
   const otherBranch = { op: "not", arg: branch } as const;
   const approved = { op: "var", var_id: "confirmed-arrival" } as const;
   const loggedArrival = { op: "var", var_id: "arrival-log" } as const;
-  const guard = (expr: typeof branch | typeof otherBranch) => ({ kind: "guarded", guard: expr }) as const;
+  const guard = (expr: PremiseGuardExpr) => ({ kind: "guarded", guard: expr }) as const;
   const rows: { exposure: SourceExposureDescriptor; observation: GroundedObservation }[] = [];
   const add = (
     id: string, quote: string, goal: string, entity: string, category: GroundedObservationInput["category_match"],
