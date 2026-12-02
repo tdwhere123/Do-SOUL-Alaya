@@ -49,6 +49,8 @@ Ordinary `soul.recall` ignores `recent_turn`; `soul.report_context_usage` captur
 
 The execution receipt records total acquisition work in `actual.phases.acquire`. Its `actual.request_work_units_spent` tracks work paid from the request, including bridge reads and verification attempts. Initial source search can draw on a separate acquisition allowance. Historical receipts without the funding split use gross phase work when checking the remaining allowance.
 
+Core carries the work and memory left after governance and proposal admission into final page construction. The Worker and the issuing host draw from that allowance through verification. A refusal carries the incurred execution cost back to the caller through the private execution path.
+
 ## Bounded `task_evidence` Observation & Delivery Receipts
 
 - A caller can submit named `bindings` and an independent set of `binding_assertions` on an observation proposal. Core compares values before admitting the observation. A conflicting proposal appears in `rejected_observation_proposals` with its ID and reason. Other valid observations from the request can still contribute. A missing role stays unbound and can produce a partial premise and a follow-up action. Across retrieval rounds, a receipt's `operand_pins` identify the source versions and byte ranges recoverable from that delivery.
