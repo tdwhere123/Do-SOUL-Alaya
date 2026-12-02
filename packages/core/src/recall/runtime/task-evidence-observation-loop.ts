@@ -24,6 +24,7 @@ import { deliveryBudgetOf, framingReserve, pageResourceRefusal } from "./recall-
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
+import type { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 import {
   buildInitialPool,
   buildProjectionOpts,
@@ -55,6 +56,7 @@ export type TaskObservationLoopResult = Readonly<{
 /** Executes Core's bounded snapshot-consistent observation continuation loop over legal actions. */
 export function runTaskEvidenceObservationLoop(params: Readonly<{
   input: ConditionalFieldRecallRequest;
+  sourceNominationCoordinates?: ReturnType<typeof sourceNominationCoordinates>;
   initialIndex: InformationIndex;
   cost: RequestCostLedger;
   executionReceipt: ConditionalFieldExecutionReceipt;
@@ -298,6 +300,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, cost, finalizationReserve: session.finalization_reserve,
       effectiveAsOf: input.as_of ?? initialIndex.as_of,
+      sourceNominationCoordinates: params.sourceNominationCoordinates,
       releasedPreLoopNativeBytes
     });
     if (stepOutcome.outcome === "resource_limited") {

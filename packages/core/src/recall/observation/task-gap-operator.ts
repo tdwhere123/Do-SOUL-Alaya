@@ -42,7 +42,6 @@ export type PlanTaskObservationsInput = Readonly<{
   action_cost_estimate?: number; meter?: SourceSemanticResourceLedger;
   equality_edges?: readonly GroundedEqualityEdge[];
   bridge_hints?: readonly BridgeRecallHint[];
-  allow_open_scope_bridge?: boolean;
 }>;
 export type TaskObservationPlan = Readonly<{
   semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
@@ -132,7 +131,7 @@ function planUnsettledActions(
   const residual = collectResidualObservationGaps(input, stats, queryTokens);
   const operands = scoreOperandActions({ contract, reduction: input.reduction, route, observations: input.observations,
     consecutiveLocalSteps: session.consecutive_local_steps ?? 0,
-    hints: input.bridge_hints, allowOpenScopeBridge: input.allow_open_scope_bridge });
+    hints: input.bridge_hints });
   const residualOps = scoreResidualActions(route, residual, operands.hasTargetedProbe);
   const specific = [...residualOps, ...operands.opportunities];
   const navigation = collectScoredUnreadAndDirectoryGaps(input, contract, route, operands.hasTargetedProbe)

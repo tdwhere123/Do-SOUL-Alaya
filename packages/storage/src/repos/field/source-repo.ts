@@ -54,6 +54,11 @@ const SOURCE_RECORD_PAGE_MAX = 512;
 const SOURCE_BODY_BYTE_MAX = 65_536;
 const BOUNDED_METADATA_QUOTE_BYTES = 24;
 const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const IS_CURRENT_RECORD_SQL = `(
+  SELECT current.record_id FROM source_records current INDEXED BY idx_source_records_current
+  WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
+  ORDER BY ${CURRENT_RECORD_ORDER.replaceAll("source_records.", "current.")} LIMIT 1
+) = source_records.record_id`;
 
 function boundedTextBlobExpr(expr: string): string {
   return expr === "NULL"
@@ -111,9 +116,11 @@ function sourceRecordReadSql(representationColumn: boolean, hostStructureColumn:
          CASE WHEN (${typeValidExpr}) AND (${bytes}) <= ${maxExpr} THEN ${evidenceExpr} ELSE NULL END AS effective_evidence_object_id,
          CASE WHEN retained_content_bytes = octet_length(source_body) THEN retained_content_bytes ELSE NULL END AS source_body_bytes,
          octet_length(source_body) IS NOT NULL AS body_retained`;
+  const bounded = boundedProjection(metadataBytes, String(SOURCE_METADATA_BYTE_MAX), metadataTypeValid);
   return {
     full: `SELECT ${SOURCE_METADATA_COLUMNS.map(column => `${value(column)} AS ${column}`).join(", ")}, source_body FROM source_records`,
-    bounded: `${boundedProjection(metadataBytes, String(SOURCE_METADATA_BYTE_MAX), metadataTypeValid)} FROM source_records`,
+    bounded: `${bounded} FROM source_records`,
+    boundedCurrentPage: `${bounded}, ${IS_CURRENT_RECORD_SQL} AS is_current FROM source_records`,
     // Materialize just the row locator, size, and type validity so all column guards reuse one measurement.
     boundedById: `WITH measured AS MATERIALIZED (
       SELECT rowid AS source_rowid, ? AS max_bytes, ${metadataBytes} AS metadata_bytes, (${metadataTypeValid}) AS metadata_type_valid FROM source_records
@@ -125,6 +132,7 @@ function sourceRecordReadSql(representationColumn: boolean, hostStructureColumn:
 }
 
 export const BOUNDED_SOURCE_RECORD_READ_WORK = 5;
+export const BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK = BOUNDED_SOURCE_RECORD_READ_WORK + 1;
 
 export type BoundedSourceRecordRead = Readonly<{
   readonly record: FieldSourceRecordRow | null;
@@ -383,7 +391,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
 
   public listPageBounded(
     workspaceId: string,
-    options: FieldSourceRecordPageOptions,
+    options: FieldSourceRecordPageOptions & Readonly<{ currentOnly?: true }>,
     byteLimit: number,
     allowance?: SourceRecordReadAllowance
   ): BoundedSourceRecordPage {
@@ -398,17 +406,19 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     const afterRecordedAt = options.afterRecordedAt ?? "";
     const afterRecordId = options.afterRecordId ?? "";
     const raw = cachedReadStatement(this.database, `
-      ${this.recordReadSql.bounded}
+      ${options.currentOnly ? this.recordReadSql.boundedCurrentPage : this.recordReadSql.bounded}
       WHERE workspace_id = ? AND (recorded_at, record_id) > (?, ?)
       ORDER BY recorded_at ASC, record_id ASC LIMIT ?
     `).all(workspaceId, afterRecordedAt, afterRecordId, limit);
     const rows: BoundedSourceRecordRead[] = [];
+    const recordWork = options.currentOnly ? BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK : BOUNDED_SOURCE_RECORD_READ_WORK;
+    const currentLookupWork = recordWork - BOUNDED_SOURCE_RECORD_READ_WORK;
     let work = 0, bytes = 0;
     for (const row of raw) {
-      const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work,
+      const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work - currentLookupWork,
         nativeByteLimit: (allowance?.nativeByteLimit ?? Infinity) - bytes });
       rows.push(read);
-      work += (read.rowsRead === 0 ? 0 : BOUNDED_SOURCE_RECORD_READ_WORK) + read.dependencyWork;
+      work += (read.rowsRead === 0 ? 0 : recordWork) + read.dependencyWork;
       bytes += read.nativeBytes + read.metadataBytes;
       if (read.resourceLimited) break;
     }
@@ -529,6 +539,9 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
         unavailable: true
       };
     }
+    // Keep the chronological cursor and visit for superseded rows without opening their bodies.
+    if (row.is_current === 0) return { record: source, bodyBytes: 0, prefixBytes: 0, invalidOffset: false,
+      evidenceVerified: false, nativeBytes: 0, metadataBytes: nativeMetadataBytes, dependencyWork: 0 };
     const verified = effectiveEvidenceObjectId !== null && cachedReadStatement(this.database, `
       SELECT 1 FROM source_record_evidence_refs ref JOIN evidence_capsules e
         ON e.object_id = ref.evidence_object_id AND e.workspace_id = ref.workspace_id
@@ -598,11 +611,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       SELECT
         source_body IS NOT NULL AS has_body,
         ${sourceRecordEraseAndQuarantineColumnsSql("source_records")},
-        (
-          SELECT current.record_id FROM source_records current INDEXED BY idx_source_records_current
-          WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
-          ORDER BY ${CURRENT_RECORD_ORDER} LIMIT 1
-        ) = source_records.record_id AS is_current
+        ${IS_CURRENT_RECORD_SQL} AS is_current
       FROM source_records
       WHERE workspace_id = ? AND record_id = ?
       LIMIT 1

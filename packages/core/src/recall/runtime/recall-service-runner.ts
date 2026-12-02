@@ -86,6 +86,7 @@ import {
 } from "./recall-consumer-compatibility.js";
 import { buildTaskDeliveryReceiptForExecution } from "./task-evidence-page-selection.js";
 import { runTaskEvidenceObservationLoop } from "./task-evidence-observation-loop.js";
+import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 
 export type {
   ConditionalFieldRecallRequest,
@@ -450,7 +451,7 @@ export function runConditionalFieldRecallWithReceipt(
     }
     const preLoopDeliveryId = pending === undefined ? issuedDeliveryIdOf(index) : preparedDeliveryId(pending.request_digest, index);
     const loopResult = runTaskEvidenceObservationLoop({
-      input,
+      input, sourceNominationCoordinates: sourceNominationCoordinates(interpretation),
       initialIndex: index,
       cost,
       executionReceipt: execution_receipt,

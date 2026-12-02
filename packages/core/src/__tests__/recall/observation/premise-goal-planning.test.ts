@@ -294,7 +294,7 @@ describe("premise-goal observation planning", () => {
     const reduction = reduceTaskEvidence(input);
     const request = {
       ...input, reduction, unread_spans: [{ root_id: exposure.root_id, next_offset: exposure.end_byte }],
-      bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }], allow_open_scope_bridge: true
+      bridge_hints: [{ query_hint: "target_probe", bridge_tokens: ["target_probe"] }]
     };
     const first = planTaskObservations(request).gaps[0]!;
     expect(first.legal_action).toMatchObject({ kind: "bridge_recall", query_hint: "target_probe" });
@@ -302,8 +302,7 @@ describe("premise-goal observation planning", () => {
       total_budget: 5, max_steps: 5, settled_action_keys: [first.action_key]
     });
     expect(planTaskObservations({ ...request, session }).gaps.map(({ legal_action }) => legal_action)).toMatchObject([
-      { kind: "open_at", root_id: "carrier_a", byte_offset: exposure.end_byte },
-      { kind: "bridge_recall", query_hint: "service" }
+      { kind: "open_at", root_id: "carrier_a", byte_offset: exposure.end_byte }
     ]);
   });
 

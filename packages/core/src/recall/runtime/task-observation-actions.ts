@@ -13,6 +13,7 @@ import { tokenizeNeutral } from "../observation/task-gap-routing.js";
 import { MEMORY_PAYLOAD_READ_RESERVE } from "./index-payload.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
+import type { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 import {
   availableLoopWork,
   chargedPageBytes,
@@ -46,6 +47,7 @@ export function executeGapAction(params: Readonly<{
   finalizationReserve?: number;
   effectiveAsOf?: string;
   releasedPreLoopNativeBytes?: number;
+  sourceNominationCoordinates?: ReturnType<typeof sourceNominationCoordinates>;
 }>): ActionExecutionOutcome {
   const {
     input, gap, pool, budgetMaxTokens, memberIndex, cost,
@@ -54,7 +56,8 @@ export function executeGapAction(params: Readonly<{
   if (gap.kind === "open_at") return executeOpenAt(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
   if (gap.kind === "adjacent_turns") return executeAdjacentTurns(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
   if (gap.kind === "open_directory_entry") return executeOpenDirectoryEntry(input, gap, pool, budgetMaxTokens, memberIndex, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
-  return executeBridgeRecall(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
+  return executeBridgeRecall(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf,
+    releasedPreLoopNativeBytes, params.sourceNominationCoordinates);
 }
 
 function executeOpenAt(
@@ -222,13 +225,14 @@ function executeBridgeRecall(
   cost: RequestCostLedger,
   finalizationReserve: number,
   effectiveAsOf: string | undefined,
-  releasedPreLoopNativeBytes: number
+  releasedPreLoopNativeBytes: number,
+  coordinates: ReturnType<typeof sourceNominationCoordinates> | undefined
 ): ActionExecutionOutcome {
   const available = availableLoopWork(input, cost, finalizationReserve);
   if (available < MEMORY_PAYLOAD_READ_RESERVE + 1 || remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes) < 1) {
     return { outcome: "resource_limited", workCost: 0, newlyCoveredBytes: 0, addedRootIds: [] };
   }
-  const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
+  const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes, coordinates);
   if (collected.resourceLimited) {
     return { outcome: "resource_limited", workCost: collected.workCost, newlyCoveredBytes: 0, addedRootIds: [] };
   }
@@ -312,14 +316,13 @@ function collectBridgeCandidateTargets(
   cost: RequestCostLedger,
   finalizationReserve: number,
   effectiveAsOf: string | undefined,
-  releasedPreLoopNativeBytes: number
+  releasedPreLoopNativeBytes: number,
+  coordinates: ReturnType<typeof sourceNominationCoordinates> | undefined
 ) {
   if (sourceEvidenceDisallowed(input)) {
     return { targets: [], workCost: 0, resourceLimited: false };
   }
   const query = bridgeRecallQuery(gap);
-  const proposal = input.interpretation_proposal;
-  const evidenceConditions = proposal?.evidence_conditions;
   const targets: Array<{
     root_kind: SourceEvidenceRootKind; root_id: string; source_version: string;
     content_digest: string; evidence_object_id: string | null; opening_span?: readonly [number, number];
@@ -343,9 +346,7 @@ function collectBridgeCandidateTargets(
   if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
     const nom = input.readers.nominateSources({
       workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes, funding: "request",
-      ...(proposal?.question_time === undefined ? {} : { questionTime: proposal.question_time }),
-      ...(evidenceConditions === undefined ? {} : { evidenceConditions }),
-      ...(proposal?.evidence_relation === undefined ? {} : { evidenceRelation: proposal.evidence_relation }),
+      ...coordinates,
       ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
       budget: { work_units: Math.min(131_072, availableForNom), memory_bytes: Math.min(4_194_304, remBytesForNom) }
     });
