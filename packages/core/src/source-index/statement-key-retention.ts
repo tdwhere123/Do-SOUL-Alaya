@@ -5,7 +5,7 @@ import {
 import { evidenceOpening, openingStatements } from "./statement-opening-rank.js";
 import {
   civilDay, coverageCost, keyTime, matchesCondition, quoteStatementAssociation, retentionBytes, scoreRootStatements,
-  STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statementKeyCosine, type EvidenceDemands, type EvidenceWindow,
+  sessionInEvidenceWindow, STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statementKeyCosine, type EvidenceDemands, type EvidenceWindow,
   type RetainedKey, type StatementAssociation, type StatementAssociationAvailability,
   type StatementRelationReader, type StatementWitnessFact, type StatementWitnessReader
 } from "./statement-association.js";
@@ -95,32 +95,40 @@ function selectVerifiedKeys(
   times: readonly ("satisfied" | "violated" | "unknown")[] | undefined,
   demands: Extract<EvidenceDemands, { status: "ready" }>,
   anchorIndex: ReadonlyMap<string, number>,
-  windowActive: boolean
+  windowActive: boolean,
+  inWindowDerived = false
 ): { kept: readonly RetainedKey[]; facts: readonly StatementWitnessFact[]; times?: readonly ("satisfied" | "violated" | "unknown")[]; possible: readonly boolean[] } {
   const possible = demands.conditions.map((condition) =>
     windowActive && (combined.length === 0 || combined.some((_, i) => matchesCondition(facts[i]!, condition, anchorIndex) && times?.[i] === "unknown"))
   );
   const protectedIndices = new Set<number>();
   for (let c = 0; c < demands.vectors.length; c++) {
-    const condition = demands.conditions[c]!;
-    const vector = demands.vectors[c]!;
-    let covWinner = -1, bestCov = -Infinity, covWinnerCond = -Infinity, covWinnerCos = -Infinity;
-    let condWinner = -1, bestCond = -Infinity, condWinnerCos = -Infinity;
-    for (let i = 0; i < combined.length; i++) {
-      if (!matchesCondition(facts[i]!, condition, anchorIndex) || (times?.[i] ?? "satisfied") !== "satisfied") continue;
-      const cand = combined[i]!;
-      const condScore = cand.scores?.[c] ?? -Infinity;
-      const cov = statementKeyCosine(cand.embedding, vector);
-      if (Number.isFinite(cov) && (cov > bestCov
-        || (cov === bestCov && (condScore > covWinnerCond || (condScore === covWinnerCond && cand.cosine > covWinnerCos))))) {
-        covWinner = i; bestCov = cov; covWinnerCond = condScore; covWinnerCos = cand.cosine;
+    const condition = demands.conditions[c]!, vector = demands.vectors[c]!;
+    const pickWinners = (allowUnknown: boolean) => {
+      let covWinner = -1, bestCov = -Infinity, covWinnerCond = -Infinity, covWinnerCos = -Infinity;
+      let condWinner = -1, bestCond = -Infinity, condWinnerCos = -Infinity;
+      for (let i = 0; i < combined.length; i++) {
+        const t = times?.[i] ?? "satisfied";
+        if (!matchesCondition(facts[i]!, condition, anchorIndex) || (allowUnknown ? t === "violated" : t !== "satisfied")) continue;
+        const cand = combined[i]!, condScore = cand.scores?.[c] ?? -Infinity, cov = statementKeyCosine(cand.embedding, vector);
+        if (Number.isFinite(cov) && (cov > bestCov
+          || (cov === bestCov && (condScore > covWinnerCond || (condScore === covWinnerCond && cand.cosine > covWinnerCos))))) {
+          covWinner = i; bestCov = cov; covWinnerCond = condScore; covWinnerCos = cand.cosine;
+        }
+        if (condScore > bestCond || (condScore === bestCond && cand.cosine > condWinnerCos)) {
+          condWinner = i; bestCond = condScore; condWinnerCos = cand.cosine;
+        }
       }
-      if (condScore > bestCond || (condScore === bestCond && cand.cosine > condWinnerCos)) {
-        condWinner = i; bestCond = condScore; condWinnerCos = cand.cosine;
-      }
+      return { covWinner, condWinner };
+    };
+    const sat = pickWinners(false);
+    if (sat.covWinner !== -1) protectedIndices.add(sat.covWinner);
+    if (sat.condWinner !== -1) protectedIndices.add(sat.condWinner);
+    if (inWindowDerived && sat.covWinner === -1) {
+      const der = pickWinners(true);
+      if (der.covWinner !== -1) protectedIndices.add(der.covWinner);
+      if (der.condWinner !== -1) protectedIndices.add(der.condWinner);
     }
-    if (covWinner !== -1) protectedIndices.add(covWinner);
-    if (condWinner !== -1) protectedIndices.add(condWinner);
   }
   const remaining = combined.map((_, index) => index)
     .filter(index => !protectedIndices.has(index))
@@ -253,7 +261,8 @@ export class StatementKeyRetention {
     }
     const anchors = [...new Set(demands.conditions.flatMap(condition => condition.anchors))];
     const anchorIndex = new Map(anchors.map((anchor, index) => [anchor, index]));
-    const coverage: (number | null)[][] = [], possible: boolean[][] = [], spans: ((readonly [number, number]) | null)[][] = [];
+    const coverage: (number | null)[][] = [], derivedCoverage: (number | null)[][] = [];
+    const possible: boolean[][] = [], spans: ((readonly [number, number]) | null)[][] = [];
     const firstMessageEnds: (number | undefined)[] = [], relations: (number | null)[][] = [];
     let finalKeyCount = 0;
     for (const root of roots) {
@@ -262,28 +271,36 @@ export class StatementKeyRetention {
       const combined = overflow.length === 0 ? baseKept : [...baseKept, ...overflow];
       const loaded = this.loadRootWitness(root, combined, anchors, statements, witnesses, window);
       if (loaded === undefined) return undefined;
+      const inWindowDerived = demands.derived === true && window !== undefined && loaded.sessionInWindow;
       const resolved = overflow.length === 0
         ? { kept: baseKept, facts: loaded.facts, times: loaded.times, possible: Array<boolean>(statements).fill(false) }
-        : selectVerifiedKeys(combined, loaded.facts, loaded.times, demands, anchorIndex, window !== undefined);
+        : selectVerifiedKeys(combined, loaded.facts, loaded.times, demands, anchorIndex, window !== undefined, inWindowDerived);
       finalKeyCount += resolved.kept.length;
-      const eligible = relationReader === undefined ? [] : resolved.kept.flatMap((row, index) =>
-        (resolved.times?.[index] ?? "satisfied") === "satisfied"
+      const eligible = relationReader === undefined ? [] : resolved.kept.flatMap((row, index) => {
+        const t = resolved.times?.[index] ?? "satisfied";
+        return (t === "satisfied" || (inWindowDerived && t !== "violated"))
           && demands.conditions.some(condition => matchesCondition(resolved.facts[index]!, condition, anchorIndex))
-          ? [row.key.root_key] : []);
+          ? [row.key.root_key] : [];
+      });
       const overlays = this.readRootRelations(eligible, relationReader);
       if (overlays === "unavailable") return undefined;
       const scored = scoreRootStatements(resolved.kept, resolved.facts, resolved.times, demands, anchorIndex,
-        loaded.messages, window !== undefined, overlays);
+        loaded.messages, window !== undefined, overlays, inWindowDerived);
       coverage.push(scored.coverage);
+      derivedCoverage.push(scored.derivedCoverage);
       possible.push(scored.possible.map((flag, c) => flag || resolved.possible[c]!));
       spans.push(scored.cells);
       firstMessageEnds.push(loaded.messages[0]?.utf8_span[1]); relations.push(scored.relations);
     }
-    const openings = openingStatementsProxy(coverage, spans, statements, firstMessageEnds);
+    const hasDerivedCoverage = demands.derived === true && window !== undefined
+      && derivedCoverage.some(row => row.some(value => value !== null));
+    const openings = openingStatementsProxy(hasDerivedCoverage ? derivedCoverage : coverage, spans, statements, firstMessageEnds);
     this.observed = { status: "ready", reason: null, roots: roots.length, keys: finalKeyCount, statements };
     this.clearRetained();
     const hasFiniteRelation = relations.some(row => row.some(value => value !== null));
-    return { roots: [...roots], statements, coverage, ...(window === undefined ? {} : { possible }),
+    return { roots: [...roots], statements, coverage,
+      ...(hasDerivedCoverage ? { derived_coverage: derivedCoverage } : {}),
+      ...(window === undefined ? {} : { possible }),
       ...(hasFiniteRelation ? { relations } : {}),
       ...(demands.derived === true ? { spans } : {}), openings,
       decision: { refused: null, applied: false, pareto: "not_run" } };
@@ -391,7 +408,7 @@ export class StatementKeyRetention {
     root: string, kept: readonly RetainedKey[], anchors: readonly string[], statements: number,
     witnesses: StatementWitnessReader | undefined, window: EvidenceWindow | undefined
   ): { facts: readonly StatementWitnessFact[]; messages: readonly HostOccurrence[];
-    times?: readonly ("satisfied" | "violated" | "unknown")[] } | undefined {
+    times?: readonly ("satisfied" | "violated" | "unknown")[]; sessionInWindow: boolean } | undefined {
     const read = witnesses?.(root, kept.map(row => row.key), anchors);
     if (kept.length > 0 && (read === undefined || read.status !== "ready" || read.witnesses.length !== kept.length)) {
       const reason = read === undefined ? "statement_witness_reader_absent" : read.status === "ready" ? "statement_witness_misaligned" : read.reason;
@@ -409,7 +426,7 @@ export class StatementKeyRetention {
       if (!this.fund(characters + facts.length, 8 * characters + 64, "statement key event time")) return undefined;
       times = facts.map(fact => keyTime(fact.statement, session, window));
     }
-    return { facts, messages, times };
+    return { facts, messages, times, sessionInWindow: sessionInEvidenceWindow(session, window) };
   }
 }
 

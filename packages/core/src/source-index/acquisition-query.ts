@@ -274,7 +274,16 @@ export class AcquisitionQuery {
         observeLexicalCandidates(this.lexicalCandidates, fact => this.observe("lexical_candidate", fact), "question_time");
         this.nominated.priorOriginalNominations = originalByKey;
         try {
-          const pending = this.nominatePrefix(true, undefined, protectedHeadKeys, undefined, conditions); this.limited ||= pending;
+          if (this.requestFunded) {
+            const pending = this.nominatePrefix(true, undefined, protectedHeadKeys, undefined, conditions);
+            this.limited ||= pending;
+          } else {
+            const maxRoots = this.input.allowance.max_roots;
+            const lexicalCap = maxRoots <= 16 ? maxRoots : Math.max(16, maxRoots - Math.min(6, conditions.length));
+            const pending = this.nominatePrefix(true, undefined, protectedHeadKeys, lexicalCap);
+            if (maxRoots > 16) this.nominateConditionTail(conditions, protectedHeadKeys);
+            this.limited ||= pending;
+          }
         } finally {
           this.nominated.priorOriginalNominations = undefined;
         }
@@ -421,11 +430,11 @@ export class AcquisitionQuery {
     return discovery.candidates;
   }
 
-  private nominateConditionTail(conditions: readonly ConditionVectorRoot[]): void {
+  private nominateConditionTail(conditions: readonly ConditionVectorRoot[], protectedHeadKeys: readonly string[] = []): void {
     const { max_attempts, max_roots } = this.input.allowance;
     const end = Math.min(max_roots, this.nominations.size + (max_roots <= 16 ? max_roots : 6));
     for (const candidate of conditions) {
-      if (this.nominations.size >= end || this.counts.attempted >= max_attempts) break;
+      if (this.nominations.size + protectedHeadKeys.filter(key => !this.nominations.has(key)).length >= end || this.counts.attempted >= max_attempts) break;
       if (this.nominations.has(sourceIndexNativeRootKey(candidate.source))) continue;
       if (!this.nominated.attempt(null, candidate, candidate.binding, true)) break;
     }

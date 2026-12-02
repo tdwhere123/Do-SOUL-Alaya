@@ -62,18 +62,7 @@ export function selectEvidenceWitnesses(order: readonly string[], association: S
   // Derived relation: each placed top's condition brings its rank 2-5 witnesses from outside the first five.
   if (association.spans !== undefined) {
     meter.charge(statements * order.length * 4, statements * 5 * 64, "evidence witness variants");
-    tops.forEach((top, statement) => {
-      if (top === null || !chosen.has(order[top]!)) return;
-      const ranked = order.map((root, position) => ({ root, position, value: necessary(root, statement) }))
-        .filter((row): row is { root: string; position: number; value: number } => row.value !== null)
-        .sort((a, b) => b.value - a.value || a.position - b.position).slice(1, 5);
-      for (const { root, position } of ranked) {
-        const span = association.spans![index.get(root)!]![statement];
-        if (chosen.has(root) || span == null) continue;
-        chosen.add(root);
-        variants.push({ root, statement, root_position: position + 1, support_span: { start_byte: span[0], end_byte: span[1] } });
-      }
-    });
+    collectStatementVariants(order, tops, association, index, necessary, chosen, variants);
   }
   const origHead = order.slice(0, head);
   const bySource = (a: string, b: string) => order.indexOf(a) - order.indexOf(b);
@@ -85,4 +74,33 @@ export function selectEvidenceWitnesses(order: readonly string[], association: S
   const base_order = [...out, ...tail];
   return { order: [...out, ...moved, ...tail.filter(root => !chosen.has(root))], base_order,
     top_positions: tops.map(top => top === null ? null : top + 1), injections, variants };
+}
+
+function collectStatementVariants(
+  order: readonly string[], tops: readonly (number | null)[], association: StatementAssociation,
+  index: ReadonlyMap<string, number>, necessary: (root: string, statement: number) => number | null,
+  chosen: Set<string>, variants: EvidenceWitnessVariant[]
+): void {
+  const pushRanked = (statement: number, topPos: number | null, scoreOf: (root: string) => number | null) => {
+    if (topPos === null || !chosen.has(order[topPos]!)) return;
+    const ranked = order.map((root, position) => ({ root, position, value: scoreOf(root) }))
+      .filter((row): row is { root: string; position: number; value: number } => row.value !== null)
+      .sort((a, b) => b.value - a.value || a.position - b.position).slice(1, 5);
+    for (const { root, position } of ranked) {
+      const span = association.spans![index.get(root)!]![statement];
+      if (chosen.has(root) || span == null) continue;
+      chosen.add(root);
+      variants.push({ root, statement, root_position: position + 1, support_span: { start_byte: span[0], end_byte: span[1] } });
+    }
+  };
+  tops.forEach((top, statement) => {
+    if (top !== null) {
+      pushRanked(statement, top, root => necessary(root, statement));
+    } else if (association.derived_coverage !== undefined) {
+      const derivedVal = (root: string) => { const r = index.get(root); return r === undefined ? null : association.derived_coverage![r]![statement]!; };
+      let dTop: number | null = null, best = -Infinity;
+      order.forEach((root, position) => { const v = derivedVal(root); if (v !== null && v > best) { dTop = position; best = v; } });
+      pushRanked(statement, dTop, derivedVal);
+    }
+  });
 }

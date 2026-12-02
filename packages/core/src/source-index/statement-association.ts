@@ -45,6 +45,11 @@ export function evidenceWindow(preference: QuestionTimePreference | undefined): 
   return intervals.length === 0 ? undefined : { intervals, earliest: Math.min(...intervals.map(([start]) => start)) };
 }
 
+export function sessionInEvidenceWindow(session: number | null, window: EvidenceWindow | undefined): boolean {
+  return window !== undefined && session !== null
+    && window.intervals.some(([from, to]) => session >= from && session <= to);
+}
+
 /** Time dimension of one key: a stated event day inside the window satisfies, stated days all outside violate;
  * with none stated, a session before the window violates (a reported event precedes its session), else unknown. */
 export function keyTime(statement: string, session: number | null, window: EvidenceWindow): "satisfied" | "violated" | "unknown" {
@@ -67,6 +72,9 @@ export type StatementAssociation = Readonly<{
   roots: readonly string[];
   statements: number;
   coverage: readonly (readonly (number | null)[])[];
+  /** Derived relation under a question window: best statement-key cosine over speaker/anchor-matched
+   * non-violating keys in sessions structurally inside the window (or the necessary value when present). */
+  derived_coverage?: readonly (readonly (number | null)[])[];
   possible?: readonly (readonly boolean[])[];
   /** Same [root][condition] shape as coverage: relation cosine paired with the selected key, or null. */
   relations?: readonly (readonly (number | null)[])[];
@@ -102,22 +110,22 @@ export function quoteStatementAssociation(roots: number, windows: number, dimens
   const statements = EVIDENCE_CONDITION_LIMITS.max_conditions;
   const relationWork = retainedKeys * dimensions * (statements + 1);
   return { work_units: windows * dimensions * (1 + statements) + retainedKeys * (dimensions * 3 + 16) + roots * roots + relationWork
-      + openingRankWork(roots, statements),
+      + openingRankWork(roots, statements) + roots * statements,
     memory_bytes: windows * retentionBytes(dimensions) + retainedKeys * (dimensions * 84 + 1088)
-      + roots * roots * 128 + 4096 + retainedKeys * dimensions * 4 + roots * (16 + statements * 16) };
+      + roots * roots * 128 + 4096 + retainedKeys * dimensions * 4 + roots * (80 + statements * 88) };
 }
 
 /** Exact statement scoring over retained keys plus the retained per-root coverage frame. */
 // A retained span cell is one array node and two integers; each root keeps one opening.
 export function coverageCost(keyDimensions: number, demandDimensions: number, roots: number, statements: number,
   spans = false, relations = false): SourceSemanticResourceBudget {
-  const cells = statements * ((spans ? 2 : 1) + (relations ? 1 : 0)) + 1;
+  const cells = statements * ((spans ? 3 : 1) + (relations ? 1 : 0)) + 1;
   const finiteness = keyDimensions + demandDimensions;
   const relationDots = relations ? keyDimensions * statements : 0;
   return { work_units: keyDimensions * statements + demandDimensions + roots * cells + finiteness + relationDots
       + openingRankWork(roots, statements),
-    memory_bytes: demandDimensions * 4 + roots * (64 + 96 + statements * (spans ? 72 + 192 : 72)
-      + (relations ? statements * 72 : 0) + (spans ? 64 : 0) + 16 + statements * 16)
+    memory_bytes: demandDimensions * 4 + roots * (64 + 96 + statements * (spans ? 144 + 192 : 72)
+      + (relations ? statements * 72 : 0) + (spans ? 128 : 0) + 16 + statements * 16)
       + (relations ? keyDimensions * 4 : 0) };
 }
 
@@ -186,41 +194,39 @@ export function scoreRootStatements(
   times: readonly ("satisfied" | "violated" | "unknown")[] | undefined,
   demands: Extract<EvidenceDemands, { status: "ready" }>,
   anchorIndex: ReadonlyMap<string, number>, messages: readonly Pick<HostOccurrence, "role" | "utf8_span">[],
-  windowActive: boolean, overlays?: ReadonlyMap<string, Float32Array>
-): { coverage: (number | null)[]; possible: boolean[]; cells: ((readonly [number, number]) | null)[];
-  relations: (number | null)[] } {
+  windowActive: boolean, overlays?: ReadonlyMap<string, Float32Array>, inWindowDerived = false
+): { coverage: (number | null)[]; derivedCoverage: (number | null)[]; possible: boolean[];
+  cells: ((readonly [number, number]) | null)[]; relations: (number | null)[] } {
   const open = Array<boolean>(demands.vectors.length).fill(windowActive && kept.length === 0);
-  const cells: ((readonly [number, number]) | null)[] = [];
-  const relations: (number | null)[] = [];
+  const derivedCoverage: (number | null)[] = [], cells: ((readonly [number, number]) | null)[] = [], relations: (number | null)[] = [];
+  const betterKey = (val: number, rel: number | null, cos: number, curVal: number | null, curRel: number | null, curWin: RetainedKey | undefined) =>
+    val > (curVal ?? -Infinity) || val === curVal && ((rel ?? -Infinity) > (curRel ?? -Infinity) || rel === curRel && cos > curWin!.cosine);
   const coverage = demands.vectors.map((vector, index) => {
     const condition = demands.conditions[index]!;
-    let best: number | null = null;
-    let bestRelation: number | null = null;
-    let winner: RetainedKey | undefined;
+    let best: number | null = null, bestRelation: number | null = null, winner: RetainedKey | undefined;
+    let derivedBest: number | null = null, derivedBestRelation: number | null = null, derivedWinner: RetainedKey | undefined;
     for (let position = 0; position < kept.length; position++) {
-      const key = kept[position]!;
-      const fact = facts[position]!;
-      const time = times?.[position] ?? "satisfied";
-      if (!matchesCondition(fact, condition, anchorIndex) || time === "violated") {
-        continue;
-      }
-      if (time === "unknown") { open[index] = true; continue; }
+      const key = kept[position]!, fact = facts[position]!, time = times?.[position] ?? "satisfied";
+      if (!matchesCondition(fact, condition, anchorIndex) || time === "violated") continue;
+      if (time === "unknown") open[index] = true;
+      if (time === "unknown" && !inWindowDerived) continue;
       const value = statementKeyCosine(key.embedding, vector);
       if (!Number.isFinite(value)) continue;
       const overlay = overlays?.get(key.key.root_key);
       const relation = overlay === undefined ? null : statementKeyCosine(overlay, vector);
       const relationScore = relation !== null && Number.isFinite(relation) ? relation : null;
+      if (inWindowDerived && betterKey(value, relationScore, key.cosine, derivedBest, derivedBestRelation, derivedWinner)) {
+        derivedBest = value; derivedBestRelation = relationScore; derivedWinner = key;
+      }
       // Both cosines and the delivered span must come from one eligible key.
-      if (value > (best ?? -Infinity)
-        || value === best && ((relationScore ?? -Infinity) > (bestRelation ?? -Infinity)
-          || relationScore === bestRelation && key.cosine > winner!.cosine)) {
-        best = value;
-        bestRelation = relationScore;
-        winner = key;
+      if (time === "satisfied" && betterKey(value, relationScore, key.cosine, best, bestRelation, winner)) {
+        best = value; bestRelation = relationScore; winner = key;
       }
     }
-    relations.push(bestRelation);
-    const span = winner?.key.auxiliary?.source_span ?? null;
+    const chosenWinner = best !== null ? winner : (inWindowDerived ? derivedWinner : undefined);
+    derivedCoverage.push(best !== null ? best : (inWindowDerived ? derivedBest : null));
+    relations.push(best !== null ? bestRelation : (inWindowDerived ? derivedBestRelation : null));
+    const span = chosenWinner?.key.auxiliary?.source_span ?? null;
     if (span !== null && condition.speaker === "assistant") {
       const asked = assistantPromptSpan(messages, span[0]);
       cells.push(asked === null ? span : [asked[0], span[1]]);
@@ -229,7 +235,7 @@ export function scoreRootStatements(
     }
     return best;
   });
-  return { coverage, possible: open, cells, relations };
+  return { coverage, derivedCoverage, possible: open, cells, relations };
 }
 
 /** Membership filtering keeps each retained root's coverage and the shared decision state. */
@@ -237,8 +243,10 @@ export function restrictStatementAssociation(association: StatementAssociation,
   keep: (root: string) => boolean): StatementAssociation {
   const indices = association.roots.flatMap((root, index) => keep(root) ? [index] : []);
   const slicedRelations = association.relations === undefined ? undefined : indices.map(i => association.relations![i]!);
+  const slicedDerived = association.derived_coverage === undefined ? undefined : indices.map(i => association.derived_coverage![i]!);
   return { roots: indices.map(i => association.roots[i]!), statements: association.statements,
     coverage: indices.map(i => association.coverage[i]!),
+    ...(slicedDerived?.some(row => row.some(value => value !== null)) === true ? { derived_coverage: slicedDerived } : {}),
     ...(slicedRelations?.some(row => row.some(value => value !== null)) === true ? { relations: slicedRelations } : {}),
     ...(association.possible === undefined ? {} : { possible: indices.map(i => association.possible![i]!) }),
     ...(association.spans === undefined ? {} : { spans: indices.map(i => association.spans![i]!) }),

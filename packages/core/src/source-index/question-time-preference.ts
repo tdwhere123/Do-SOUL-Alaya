@@ -101,7 +101,7 @@ export function preferQuestionTime<N extends { source: SourceIndexTarget }>(inpu
   const matchingKeys = new Set(matchingOriginal.map(([key]) => key));
   const unseenConditions = remaining === 0 ? 0 : (input.conditionRootKeys ?? []).filter(key => !matchingKeys.has(key)).length;
   const prioritize = input.prioritizeConditionRoots === true && unseenConditions > 0;
-  const keepMatching = prioritize ? 0 : input.maxRoots - Math.min(6, unseenConditions);
+  const keepMatching = prioritize ? 0 : Math.max(16, input.maxRoots - Math.min(6, unseenConditions));
   nominations.clear();
   for (const [key, row] of matchingOriginal) {
     if (nominations.size >= keepMatching && (prioritize || !protectedHeadKeys.includes(key))) continue;

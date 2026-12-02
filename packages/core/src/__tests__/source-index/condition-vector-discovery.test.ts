@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { hashContentDigest, prepareSourceIndexDocument, sourceIndexProfileId } from "@do-soul/alaya-protocol";
+import {
+  SourceSemanticResourceLedger, hashContentDigest, prepareSourceIndexDocument, sourceIndexNativeRootKey,
+  sourceIndexProfileId, type QuestionTimePreference
+} from "@do-soul/alaya-protocol";
 import { SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
 import { applyConditionDiscoveryOutcome } from "../../source-index/condition-vector-discovery.js";
-import { bindEvidenceDemands } from "../../source-index/statement-association.js";
+import { bindEvidenceDemands, selectEvidenceWitnesses } from "../../source-index/statement-association.js";
 import { sourceEmbeddingInputDigest } from "../../embedding-recall/source-embedding-runtime.js";
 import { BUDGET, WORKSPACE, configuration, fieldSha256, fixture, type Fixture } from
   "../../../../storage/src/__tests__/repos/source-index/source-index-fixture.js";
@@ -289,5 +292,136 @@ describe("condition-vector candidate reachability and 16-root native head parity
     );
     expect(mergedOutcome.vector.completion).toBe("partial");
     expect(mergedOutcome.vector.reason).toBe("invalid_vectors");
+  });
+
+  it("preserves 16-root question_time native head parity while placing unseen in-window condition roots in 24-root tail and index_members", () => {
+    const env = fixture(); opened.push(env);
+    const config = configuration({ window_bytes: 4096, max_input_tokens: 4096 });
+    const profileId = sourceIndexProfileId(config.profile, fieldSha256);
+    const questionTime: QuestionTimePreference = {
+      interpretation_clock: "2023-06-20T00:00:00.000Z", intervals: [{ start: "2023-05-01", end: "2023-05-31" }]
+    };
+    for (let i = 0; i < 12; i++) publishMessages(env, [{ role: "user", text: `queryneedle may match ${i}` }], `match-${i}`, WORKSPACE, "2023-05-10T12:00:00.000Z");
+    for (let i = 0; i < 6; i++) publishMessages(env, [{ role: "user", text: `queryneedle april out ${i}` }], `out-${i}`, WORKSPACE, "2023-04-10T12:00:00.000Z");
+    for (let i = 0; i < 6; i++) publishMessages(env, [{ role: "user", text: `queryneedle may lex ${i}` }], `qt-lex-${i}`, WORKSPACE, "2023-05-12T12:00:00.000Z");
+    const inCond = publishMessages(env, [{ role: "user", text: "We adopted rescue beagle Milo." }], "unseen-in-window-cond", WORKSPACE, "2023-05-15T12:00:00.000Z");
+    const outCond = publishMessages(env, [{ role: "user", text: "We adopted rescue beagle Rex." }], "unseen-out-window-cond", WORKSPACE, "2023-04-15T12:00:00.000Z");
+    const inStmt = publishStatement(env, inCond, "in-cond-stmt", 0, { statement: { text: "We adopted rescue beagle Milo.", relation: "adopted rescue beagle" } });
+    const outStmt = publishStatement(env, outCond, "out-cond-stmt", 0, { statement: { text: "We adopted rescue beagle Rex.", relation: "adopted rescue beagle" } });
+
+    const gen = env.index.begin(env.index.select(WORKSPACE, config));
+    while (env.index.capturePage(WORKSPACE, gen.generation_id, 64, BUDGET).added > 0) { /* drain */ }
+    const queryVec = new Float32Array([1, 0, 0]), orthoVec = new Float32Array([0, 0, 1]), condVec = new Float32Array([0, 1, 0]);
+    for (const target of env.index.listTargets(WORKSPACE, gen.generation_id, null, 128)) {
+      const read = env.index.readDocument(WORKSPACE, gen.generation_id, target.root_key, 65_536, BUDGET);
+      if (read.status !== "ready") throw new Error(read.reason);
+      const doc = prepareSourceIndexDocument({ source: target, body: read.body, profile: config.profile }, fieldSha256);
+      env.index.writeDocument(WORKSPACE, gen.generation_id, doc, BUDGET);
+      const emb = target.root_key === inStmt.source.root_key || target.root_key === outStmt.source.root_key ? condVec
+        : (target.source_id ?? "").startsWith("match-") || (target.source_id ?? "").startsWith("out-") ? queryVec : orthoVec;
+      for (const win of doc.windows) env.index.writeVector(WORKSPACE, gen.generation_id, { window_id: win.window_id, input_digest: win.content_digest, embedding: emb, token_count: 2, truncated: false });
+      if (target.auxiliary !== undefined) {
+        const rel = env.index.readStatementRelationText(WORKSPACE, gen.generation_id, target.root_key, BUDGET);
+        if (rel.status === "ready") env.index.writeStatementRelationVector(WORKSPACE, gen.generation_id, { root_key: target.root_key, input_digest: hashContentDigest(rel.relation, fieldSha256), embedding: condVec, token_count: 2 });
+      }
+    }
+    env.index.activate(WORKSPACE, gen.generation_id);
+    const repository = new SqliteSourceIndexRepository(env.database, fieldSha256, { captureReadTargets: true });
+    const acquisition = new SourceIndexAcquisition(repository, fieldSha256);
+    const condText = "User adopted rescue beagle";
+    const queryVector = { status: "available" as const, profile_id: profileId, profile: config.profile, input_digest: hashContentDigest("queryneedle", fieldSha256), embedding: queryVec };
+    const demands = bindEvidenceDemands([{ statement: condText, speaker: "user", anchors: ["beagle"] }], [{
+      vector: { status: "available", profile_id: profileId, profile: config.profile, input_digest: sourceEmbeddingInputDigest(condText), embedding: condVec }
+    }], queryVector, "derived");
+
+    const run = (maxRoots: number, dem?: typeof demands) => {
+      const allowance = { max_attempts: 128, max_roots: maxRoots, max_vector_windows: 4096 };
+      const base = { workspace_id: WORKSPACE, navigation_text: "queryneedle", vector: queryVector, question_time: questionTime, allowance };
+      const budget = SourceIndexAcquisition.quoteAllowanceBudget(base, repository.quoteQueryCapacity(WORKSPACE, allowance));
+      return env.database.connection.transaction(() => acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, dem, undefined, undefined, 8))();
+    };
+    const base16 = run(16), with16 = run(16, demands), with24 = run(24, demands);
+    expect(with16.result.nominations.map(r => r.source.source_id)).toEqual(base16.result.nominations.map(r => r.source.source_id));
+    expect(with16.result.nominations.map(r => r.source.source_id)).not.toContain("unseen-in-window-cond");
+    expect(with16.index_members?.[0]?.source_id).toBe("unseen-in-window-cond");
+    const ids24 = with24.result.nominations.map(r => r.source.source_id);
+    expect(ids24.indexOf("unseen-in-window-cond")).toBeGreaterThanOrEqual(18);
+    expect(ids24).not.toContain("unseen-out-window-cond");
+  });
+
+  it("populates derived_coverage, spans, relations, and openings for in-window undated sessions without altering coverage or pre-window sessions", () => {
+    const env = fixture(); opened.push(env);
+    const config = configuration({ window_bytes: 4096, max_input_tokens: 4096 });
+    const profileId = sourceIndexProfileId(config.profile, fieldSha256);
+    const questionTime: QuestionTimePreference = {
+      interpretation_clock: "2023-06-20T00:00:00.000Z", intervals: [{ start: "2023-05-01", end: "2023-05-31" }]
+    };
+    const head0 = publishMessages(env, [{ role: "user", text: "queryneedle adopted rescue beagle Milo." }], "head-0", WORKSPACE, "2023-05-10T10:00:00.000Z");
+    const head0Stmt = publishStatement(env, head0, "head-0-stmt", 0, { statement: { text: "queryneedle adopted rescue beagle Milo.", relation: "adopted rescue beagle" } });
+    for (let i = 1; i <= 4; i++) publishMessages(env, [{ role: "user", text: `queryneedle filler ${i}` }], `head-${i}`, WORKSPACE, "2023-05-11T10:00:00.000Z");
+    const tailIn = publishMessages(env, [
+      { role: "user", text: "Opening greeting." },
+      { role: "user", text: "We fostered rescue beagle Daisy." }
+    ], "tail-in-window", WORKSPACE, "2023-05-18T14:00:00.000Z");
+    const tailInStmt = publishStatement(env, tailIn, "tail-in-stmt", 1, { statement: { text: "We fostered rescue beagle Daisy.", relation: "adopted rescue beagle" } });
+    const tailPre = publishMessages(env, [{ role: "user", text: "queryneedle we fostered rescue beagle Max." }], "tail-pre-window", WORKSPACE, "2023-04-02T09:00:00.000Z");
+    const tailPreStmt = publishStatement(env, tailPre, "tail-pre-stmt", 0, { statement: { text: "queryneedle we fostered rescue beagle Max.", relation: "adopted rescue beagle" } });
+
+    const gen = env.index.begin(env.index.select(WORKSPACE, config));
+    while (env.index.capturePage(WORKSPACE, gen.generation_id, 64, BUDGET).added > 0) { /* drain */ }
+    const queryVec = new Float32Array([1, 0, 0]), orthoVec = new Float32Array([0, 0, 1]), condVec = new Float32Array([0, 1, 0]);
+    const secondCondVec = new Float32Array([0, 0.96, 0.28]);
+    for (const target of env.index.listTargets(WORKSPACE, gen.generation_id, null, 128)) {
+      const read = env.index.readDocument(WORKSPACE, gen.generation_id, target.root_key, 65_536, BUDGET);
+      if (read.status !== "ready") throw new Error(read.reason);
+      const doc = prepareSourceIndexDocument({ source: target, body: read.body, profile: config.profile }, fieldSha256);
+      env.index.writeDocument(WORKSPACE, gen.generation_id, doc, BUDGET);
+      const emb = target.root_key === head0Stmt.source.root_key || target.root_key === tailPreStmt.source.root_key ? condVec
+        : target.root_key === tailInStmt.source.root_key ? secondCondVec
+        : (target.source_id ?? "").startsWith("head-") ? queryVec : orthoVec;
+      for (const win of doc.windows) env.index.writeVector(WORKSPACE, gen.generation_id, { window_id: win.window_id, input_digest: win.content_digest, embedding: emb, token_count: 2, truncated: false });
+      if (target.auxiliary !== undefined) {
+        const rel = env.index.readStatementRelationText(WORKSPACE, gen.generation_id, target.root_key, BUDGET);
+        if (rel.status === "ready") env.index.writeStatementRelationVector(WORKSPACE, gen.generation_id, { root_key: target.root_key, input_digest: hashContentDigest(rel.relation, fieldSha256), embedding: condVec, token_count: 2 });
+      }
+    }
+    env.index.activate(WORKSPACE, gen.generation_id);
+    const repository = new SqliteSourceIndexRepository(env.database, fieldSha256, { captureReadTargets: true });
+    const acquisition = new SourceIndexAcquisition(repository, fieldSha256);
+    const condText = "User adopted rescue beagle";
+    const queryVector = { status: "available" as const, profile_id: profileId, profile: config.profile, input_digest: hashContentDigest("queryneedle", fieldSha256), embedding: queryVec };
+    const demands = bindEvidenceDemands([{ statement: condText, speaker: "user", anchors: ["beagle"] }], [{
+      vector: { status: "available", profile_id: profileId, profile: config.profile, input_digest: sourceEmbeddingInputDigest(condText), embedding: condVec }
+    }], queryVector, "derived");
+    const allowance = { max_attempts: 128, max_roots: 24, max_vector_windows: 4096 };
+    const base = { workspace_id: WORKSPACE, navigation_text: "queryneedle", vector: queryVector, question_time: questionTime, allowance };
+    const budget = SourceIndexAcquisition.quoteAllowanceBudget(base, repository.quoteQueryCapacity(WORKSPACE, allowance));
+    const out = env.database.connection.transaction(() => acquisition.nominateWithWitness({ ...base, budget }, admitScope, "original", undefined, demands))();
+
+    const assoc = out.association!;
+    const head0Key = sourceIndexNativeRootKey(head0.source), tailInKey = sourceIndexNativeRootKey(tailIn.source), tailPreKey = sourceIndexNativeRootKey(tailPre.source);
+    const hIdx = assoc.roots.indexOf(head0Key), inIdx = assoc.roots.indexOf(tailInKey), preIdx = assoc.roots.indexOf(tailPreKey);
+    const msg1Span = tailIn.inventory.occurrences[1]!.utf8_span;
+    expect(assoc.coverage[hIdx]).toEqual([null]);
+    expect(assoc.possible?.[hIdx]).toEqual([true]);
+    expect(assoc.derived_coverage?.[hIdx]?.[0]).toBeCloseTo(1, 5);
+    expect(assoc.coverage[inIdx]).toEqual([null]);
+    expect(assoc.possible?.[inIdx]).toEqual([true]);
+    expect(assoc.derived_coverage?.[inIdx]?.[0]).toBeCloseTo(0.96, 2);
+    expect(assoc.relations?.[inIdx]?.[0]).toBeCloseTo(1, 5);
+    expect(assoc.spans?.[inIdx]).toEqual([msg1Span]);
+    expect(assoc.openings?.[inIdx]).toEqual({ statement: 0, span: msg1Span });
+    expect(assoc.coverage[preIdx]).toEqual([null]);
+    expect(assoc.possible?.[preIdx]).toEqual([false]);
+    expect(assoc.derived_coverage?.[preIdx]).toEqual([null]);
+    expect(assoc.spans?.[preIdx]).toEqual([null]);
+
+    const order = out.question_time_order!;
+    const selected = selectEvidenceWitnesses(order, assoc, new SourceSemanticResourceLedger({ work_units: 1_000_000, memory_bytes: 1_000_000 }));
+    expect(selected.order.slice(0, 5)).toEqual(order.slice(0, 5));
+    expect(selected.variants).toEqual([{
+      root: tailInKey, statement: 0, root_position: order.indexOf(tailInKey) + 1,
+      support_span: { start_byte: msg1Span[0], end_byte: msg1Span[1] }
+    }]);
   });
 });

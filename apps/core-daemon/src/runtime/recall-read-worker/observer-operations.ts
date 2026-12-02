@@ -314,11 +314,12 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
     try { authorizeSourceIndexScope(scope, source, input.authorizedScopes); return "admitted" as const; }
     catch { return "denied" as const; }
   };
-  const canFundVector = funding === "request" && input.budget.work_units >= 65_536 && input.budget.memory_bytes >= 393_216;
-  const allowance: SourceIndexNominationAllowance = funding === "request"
+  const isBridgeRequest = input.funding === "request";
+  const canFundVector = isBridgeRequest && input.budget.work_units >= 65_536 && input.budget.memory_bytes >= 393_216;
+  const allowance: SourceIndexNominationAllowance = isBridgeRequest
     ? { max_attempts: 48, max_roots: 8, max_vector_windows: canFundVector ? 1024 : 0 }
     : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
-  const effectiveVector: SourceIndexQueryVector = funding === "request" && !canFundVector && queryVector.status === "available"
+  const effectiveVector: SourceIndexQueryVector = isBridgeRequest && !canFundVector && queryVector.status === "available"
     ? { status: "unavailable", reason: "request_budget_insufficient" }
     : queryVector;
   const fields = { workspace_id: input.workspaceId, vector: effectiveVector,
@@ -356,7 +357,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
       }, observer === undefined ? undefined : input.sourceId,
       invocation === "original" && capacity !== undefined
         ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0,
-      funding);
+      isBridgeRequest ? "request" : "allowance");
     meter.charge(capture.result.resources.work, capture.result.resources.memory_bytes, "source native acquisition");
     return capture;
   };

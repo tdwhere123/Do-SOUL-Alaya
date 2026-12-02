@@ -167,13 +167,17 @@ export function exchangeStatementParetoSecondary(input: Readonly<{
   const quote = quoteStatementParetoExchange(sizedRoots, association.statements);
   meter.charge(quote.work_units, quote.memory_bytes, "statement relation witness exchange");
   if (relations.every(row => row.every(value => value === null))) return { executed: true, swapped: false };
-  const n = association.statements;
-  const rows = rankWitnessRows(association, pool);
+  const n = association.statements, derived = association.spans !== undefined ? association.derived_coverage : undefined;
+  const useDerived = derived === undefined ? undefined : Array.from({ length: n }, (_, d) => association.coverage.every(row => row[d] === null));
+  const effAssoc = useDerived?.some(Boolean) === true
+    ? { ...association, coverage: association.coverage.map((row, r) => row.map((v, d) => useDerived[d] ? derived![r]![d]! : v)) }
+    : association;
+  const rows = rankWitnessRows(effAssoc, pool);
   const { ranks, marginal, match } = rows;
   const placed = new Set((match?.roots ?? []).filter((id): id is string => id !== null && head.includes(id)));
   const tailRows = Int32Array.from(tail, id => rows.rootRow.get(id) ?? -1);
   const placement = { ...rows, head, tail, tailRows, relations, n, placed,
-    coverageRows: association.coverage, agreedSet: new Set(agreed),
+    coverageRows: effAssoc.coverage, agreedSet: new Set(agreed),
     marginalSet: new Set(marginal.filter((id): id is string => id !== null)),
     slotDominated: new Int8Array(head.length).fill(-1),
     preservingRank: preserveHeadMatching(head, n, rows.coverageMask) };

@@ -402,7 +402,7 @@ function exchangeAgreedHead(
   };
 }
 
-function validateAssociation({ roots, statements, coverage, possible, spans, openings, decision, relations }: StatementAssociation): void {
+function validateAssociation({ roots, statements, coverage, derived_coverage, possible, spans, openings, decision, relations }: StatementAssociation): void {
   requireFact(Array.isArray(roots) && Array.isArray(coverage) && new Set(roots).size === roots.length
     && roots.every(nonempty) && coverage.length === roots.length, "evidence coverage roots must be distinct identities");
   requireFact(integer(statements, 1) && statements <= EVIDENCE_CONDITION_LIMITS.max_conditions && decision !== null && typeof decision === "object",
@@ -413,6 +413,10 @@ function validateAssociation({ roots, statements, coverage, possible, spans, ope
       && row.every((value, j) => Object.hasOwn(row, j) && (value === null || Number.isFinite(value))),
     "evidence coverage must hold one finite value or null per statement");
   }
+  requireFact(derived_coverage === undefined || spans !== undefined && Array.isArray(derived_coverage) && derived_coverage.length === roots.length
+    && derived_coverage.every(row => Array.isArray(row) && row.length === statements
+      && row.every((value, j) => Object.hasOwn(row, j) && (value === null || Number.isFinite(value)))),
+  "derived coverage must hold one finite value or null per statement under derived spans");
   requireFact(possible === undefined || Array.isArray(possible) && possible.length === roots.length
     && possible.every(row => Array.isArray(row) && row.length === statements && row.every(value => typeof value === "boolean")),
   "possible witnesses must hold one boolean per root and statement");
