@@ -65,6 +65,7 @@ export interface AcquirePublicQaPassagesInput {
   readonly maxOpenPointerCalls?: number;
   readonly maxDirectoryOpens?: number;
   readonly shortTurnFirst?: boolean;
+  readonly onlyWireSignaledContinuity?: boolean;
 }
 
 function surfaceTokens(text: string): ReadonlySet<string> {
@@ -207,13 +208,18 @@ function collectDirectoryOpens(
 function collectShortTurnExpansions(
   rows: readonly Record<string, unknown>[],
   deliveryId: string,
-  usedLabels: Set<string>
+  usedLabels: Set<string>,
+  requireWireContinuity = false
 ): PlannedOpenPointerCall[] {
   const out: PlannedOpenPointerCall[] = [];
   for (const [index, row] of rows.entries()) {
     if (out.length >= MAX_SHORT_TURN_ADJACENT) break;
     const label = validLabel(row.label) ?? `R${String(index + 1).padStart(2, "0")}`;
     if (usedLabels.has(label)) continue;
+    if (requireWireContinuity) {
+      const continuity = asPublicRecord(row.continuity);
+      if (continuity?.has_prev_turn !== true && continuity?.has_next_turn !== true) continue;
+    }
     const textBytes = Buffer.byteLength(publicRecallContentText(row), "utf8");
     if (textBytes <= 0 || textBytes >= SHORT_TURN_MAX_UTF8_BYTES) continue;
     usedLabels.add(label);
@@ -353,7 +359,7 @@ export function planDeterministicOpenPointers(
   maxCalls = DEFAULT_MAX_OPEN_POINTER_CALLS,
   preferredDirectoryLabels: readonly string[] = [],
   preferZeroStartUnderBytes = 0,
-  options?: Readonly<{ maxDirectoryOpens?: number; shortTurnFirst?: boolean }>
+  options?: Readonly<{ maxDirectoryOpens?: number; shortTurnFirst?: boolean; onlyWireSignaledContinuity?: boolean }>
 ): readonly PlannedOpenPointerCall[] {
   const record = asPublicRecord(initialRecall);
   const deliveryId = typeof record?.delivery_id === "string" && record.delivery_id.length > 0
@@ -371,9 +377,9 @@ export function planDeterministicOpenPointers(
     preferredDirectoryLabels,
     deliveryId,
     usedLabels,
-    options?.maxDirectoryOpens ?? MAX_DIRECTORY_OPENS
+    options?.onlyWireSignaledContinuity === true ? 0 : (options?.maxDirectoryOpens ?? MAX_DIRECTORY_OPENS)
   );
-  const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels);
+  const shortTurns = collectShortTurnExpansions(rows, deliveryId, usedLabels, options?.onlyWireSignaledContinuity === true);
   return (options?.shortTurnFirst === true
     ? [...continuations, ...shortTurns.slice(0, 1), ...directoryOpens, ...shortTurns.slice(1)]
     : [...continuations, ...directoryOpens, ...shortTurns]
@@ -428,7 +434,8 @@ export async function acquirePublicQaPassages(
         input.preferZeroStartUnderBytes ?? 0,
         {
           ...(input.maxDirectoryOpens === undefined ? {} : { maxDirectoryOpens: input.maxDirectoryOpens }),
-          ...(input.shortTurnFirst === undefined ? {} : { shortTurnFirst: input.shortTurnFirst })
+          ...(input.shortTurnFirst === undefined ? {} : { shortTurnFirst: input.shortTurnFirst }),
+          ...(input.onlyWireSignaledContinuity === undefined ? {} : { onlyWireSignaledContinuity: input.onlyWireSignaledContinuity })
         }
       );
   const acquisition = createPublicQaPointerAcquisition();

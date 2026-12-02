@@ -1,5 +1,8 @@
 import { bindCallerTaskEvidence, fieldContractSha256, issuePublicSpansForSlice, verifyDecodedDeliveryEvidence } from "@do-soul/alaya-core";
-import { CallerTaskEvidenceRequestSchema, SoulRecallPassageResponseSchema, bridgeRecallQuery, type PublicIssuedSpan } from "@do-soul/alaya-protocol";
+import {
+  CallerTaskEvidenceRequestSchema, SoulRecallPassageResponseSchema, bridgeRecallQuery, projectPassageRecallResponse,
+  type FragmentSpanIssuer, type PassageContinuity, type PublicIssuedSpan, type SoulMemorySearchResponseWire
+} from "@do-soul/alaya-protocol";
 import { expect, it, vi } from "vitest";
 import { COORDINATE_PLANNER_SYSTEM } from "../../../runs/qa/qa-contract-compiler.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
@@ -49,6 +52,11 @@ it("distinguishes physical roots with identical text and excludes already expose
   const issued = issuePublicSpansForSlice({ workspaceId, rootId: pin.root_id, sourceVersion: pin.source_version,
     contentDigest: pin.content_digest, startByte: 0, endByte: seedText.length, text: seedText });
   const seen = page("already-read", [], issued);
+  const otherPin = target("other-source", seedText);
+  const otherIssuedPassage = page("other-read", [], issuePublicSpansForSlice({
+    workspaceId, rootId: otherPin.root_id, sourceVersion: otherPin.source_version,
+    contentDigest: otherPin.content_digest, startByte: 0, endByte: seedText.length, text: seedText
+  }));
   const splitAt = 17;
   const differentFragmentLayout = { results: [{ object_kind: "source_evidence", target: { kind: "source_evidence", ...pin },
     fragments: [
@@ -59,6 +67,8 @@ it("distinguishes physical roots with identical text and excludes already expose
   expect(hasNewReceiptSourceIntervals([differentFragmentLayout], [seen], workspaceId)).toBe(false);
   expect(hasNewReceiptSourceIntervals([opened("other-source", seedText)], [opened(pin.root_id, seedText)], workspaceId)).toBe(true);
   expect(hasNewReceiptSourceIntervals([page("unbound")], [seen], workspaceId)).toBe(false);
+  expect(hasNewReceiptSourceIntervals([seen], [seen], workspaceId)).toBe(false);
+  expect(hasNewReceiptSourceIntervals([otherIssuedPassage], [seen], workspaceId)).toBe(true);
 });
 
 it.each([true, false])("uses early Core actions before grounding and keeps the fallback for unreadable opens (%s)", async (readable) => {
@@ -165,4 +175,114 @@ it.each([true, false])("uses early Core actions before grounding and keeps the f
   if (readable) expect(openedLabels).toEqual([...nativeLabels.map((label) => `contract-page:${label}`), "seed-page:R03"]);
   else expect(openedLabels).toContain("seed-page:R04");
   expect(nav.distilledPassages.map((candidate) => candidate.content)).toEqual(expect.arrayContaining([seedText, explicitText, readable ? nativeText : fallbackText]));
+});
+
+it("expands newly issued continuity-signaled bridge turns and step-2 frontier targets under open native coverage", async () => {
+  const issueFragmentSpans: FragmentSpanIssuer = ({ start_byte, end_byte, text }, sourcePin) =>
+    sourcePin === undefined ? [] : issuePublicSpansForSlice({
+      workspaceId, rootId: sourcePin.root_id, sourceVersion: sourcePin.source_version,
+      contentDigest: sourcePin.content_digest, startByte: start_byte, endByte: end_byte, text
+    });
+  const issuedPage = (deliveryId: string, rootId: string, text: string, continuity?: PassageContinuity) => {
+    const bytes = Buffer.byteLength(text, "utf8");
+    const wire: SoulMemorySearchResponseWire = {
+      delivery_id: deliveryId, total_count: 1, results: [{
+        object_kind: "source_evidence",
+        target: { ...target(rootId, text), kind: "source_evidence", workspace_id: workspaceId, evidence_object_id: null,
+          span: { content_start: 0, content_end: bytes, retained_extent: "body", content_complete: true, original_complete: true } },
+        relevance_score: 1, content_preview: text, payload_available: true, evidence_pointers: [],
+        selection_reason: "Source match", source_channels: ["conditional_field"],
+        score_factors: { activation: 1, relevance: 1 },
+        budget_state: { token_estimate: 32, max_entries: 24, max_total_tokens: 4_000, remaining_entries: 23, remaining_tokens: 3_968, within_budget: true },
+        source_disclosure: [1, "original_body", "checked_record", null, isoClock, { kind: "known", at: isoClock },
+          { kind: "open", from: isoClock }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }]
+      }]
+    };
+    const opts = { issueFragmentSpans, ...(continuity === undefined ? {} : { continuityByLabel: { R01: continuity } }) };
+    return { wire, opts, passage: projectPassageRecallResponse(wire, opts) };
+  };
+  const openedSessionTurn = (rootId: string, text: string, adjacent: readonly { step: 1 | 2; rootId: string; text: string }[] = []) => {
+    const pin = target(rootId, text), bytes = Buffer.byteLength(text, "utf8");
+    return {
+      object_kind: "source_evidence", target: { kind: "source_evidence", workspace_id: workspaceId, ...pin },
+      content: { content: text, span: { content_start: 0, content_end: bytes, content_complete: true },
+        issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: pin.root_id, sourceVersion: pin.source_version, contentDigest: pin.content_digest, startByte: 0, endByte: bytes, text }) },
+      adjacent_context: adjacent.map((adj) => {
+        const adjPin = target(adj.rootId, adj.text), adjBytes = Buffer.byteLength(adj.text, "utf8");
+        return { step: adj.step, relation: "next_round_in_session" as const,
+          target: { kind: "source_evidence", workspace_id: workspaceId, ...adjPin },
+          content: adj.text, span: { content_start: 0, content_end: adjBytes, content_complete: true },
+          issued_spans: issuePublicSpansForSlice({ workspaceId, rootId: adjPin.root_id, sourceVersion: adjPin.source_version, contentDigest: adjPin.content_digest, startByte: 0, endByte: adjBytes, text: adj.text }) };
+      })
+    };
+  };
+
+  const turn1Text = "User: Did Elena finalize her studio choice?";
+  const turn2Text = "Assistant: Which kiln studio did she pick?";
+  const turn3Text = "User: Checking the studio receipt she sent.";
+  const turn4Text = "Assistant: Elena joined Lantern Clay Collective.";
+  const seed = issuedPage("seed-page", "seed-root", seedText);
+  const contract = issuedPage("contract-page", "contract-root", nativeText);
+  const alreadyCovered = issuedPage("covered-bridge", "seed-root", seedText, { has_next_turn: true });
+  const standalone = issuedPage("standalone-bridge", "standalone-root", "User: Standalone studio note.");
+  const connected = issuedPage("connected-bridge", "bridge-turn-1", turn1Text, { has_next_turn: true });
+  const pointerCalls: Record<string, unknown>[] = [];
+
+  const nav = await runPublicQaNavigation({
+    question, questionDate: "2023-06-20", isoClock, workspaceId,
+    runRecall: vi.fn(async (args: Record<string, unknown>) => {
+      if (args.query === "already covered log") return alreadyCovered.passage;
+      if (args.query === "standalone note") return standalone.passage;
+      if (args.query === "connected session") return connected.passage;
+      if (args.query !== question) return alreadyCovered.passage;
+      if (args.task_evidence === undefined) return seed.passage;
+      const taskEvidence = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
+      if (args.max_results === 20) return page("grounded-page");
+      const receipt = verifyDecodedDeliveryEvidence({
+        wire: contract.passage, companion_wire: contract.wire, companion_projection_options: contract.opts,
+        workspace_id: workspaceId, request_digest: "qa-read", snapshot_id: "qa-snapshot",
+        program_kind: "native_query", selector_mode: "select", candidate_count: 1, selected_roots: ["contract-root"],
+        task_evidence: bindCallerTaskEvidence(taskEvidence, { queryText: question }),
+        stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+        resource_vector: { max_encoded_bytes: 32_768, max_total_tokens: 4_000, max_total_tokens_unit: "utf8_bytes", page_budget: 24,
+          work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: nativeText.length, provider_calls: 0, garden_enqueue: 0,
+          open_actions_taken: 1 }
+      });
+      expect(receipt.scope_status).toBe("open");
+      return SoulRecallPassageResponseSchema.parse({ ...contract.passage, task_delivery_receipt: receipt });
+    }),
+    chat: vi.fn(async (system: string, user: string) => {
+      if (system === COORDINATE_PLANNER_SYSTEM) {
+        return JSON.stringify({ objective_kind: "enumerate", subject_requirement: "attributed_match", directory_labels: [],
+          bridge_queries: ["already covered log", "standalone note", "connected session"], premise_goals: premiseGoals,
+          evidence_conditions: [{ statement: "Elena joined a kiln studio", speaker: "user", anchors: ["Elena", "kiln"] }] });
+      }
+      const row = user.split("\n").find((line) => line.includes(turn4Text));
+      expect(row).toBeDefined();
+      const ref = /^\[(C\d+)/u.exec(row!)?.[1];
+      return JSON.stringify({ observations: [{ ref, entity_slug: "lantern-clay-collective", goal_ids: ["membership"] }] });
+    }),
+    runOpenPointer: vi.fn(async (args) => {
+      pointerCalls.push(args);
+      if (args.delivery_id === "connected-bridge" && args.label === "R01") {
+        return openedSessionTurn("bridge-turn-1", turn1Text, [
+          { step: 1, rootId: "bridge-turn-2", text: turn2Text },
+          { step: 2, rootId: "bridge-turn-3", text: turn3Text }
+        ]);
+      }
+      if ((args.source_target as { root_id?: string } | undefined)?.root_id === "bridge-turn-3") {
+        return openedSessionTurn("bridge-turn-3", turn3Text, [{ step: 1, rootId: "bridge-turn-4", text: turn4Text }]);
+      }
+      throw new Error(`Unexpected open_pointer call: ${JSON.stringify(args)}`);
+    })
+  });
+
+  expect(pointerCalls).toEqual([
+    expect.objectContaining({ delivery_id: "connected-bridge", label: "R01", byte_budget: 24_576, adjacent_turns: 2 }),
+    expect.objectContaining({ source_target: target("bridge-turn-3", turn3Text), byte_budget: 24_576, adjacent_turns: 2 })
+  ]);
+  expect(nav.taskEvidence.observation_proposals).toEqual([
+    expect.objectContaining({ source_target: target("bridge-turn-4", turn4Text) })
+  ]);
+  expect(nav.distilledPassages.map((candidate) => candidate.content)).toContain(turn4Text);
 });

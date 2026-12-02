@@ -260,6 +260,7 @@ async function acquireFirstRound(
   const taskPage = await readFirstTaskPage(input, plan, coords);
   const round1Queries: string[] = taskPage === undefined ? [] : [input.question];
   const bridgeResponses: unknown[] = taskPage === undefined ? [] : [taskPage];
+  const receiptBridgeResponses: unknown[] = [], plannerBridgeResponses: unknown[] = [];
   const pointerAcq = createPublicQaPointerAcquisition();
   const receipt = inspectTaskDeliveryReceipt(taskPage), workspaceId = input.workspaceId ?? receipt.workspaceId;
   let firstDirectoryRootIds = new Set<string>();
@@ -268,20 +269,24 @@ async function acquireFirstRound(
     const priorResponses = [initialRecall, taskPage];
     const reads = await executeReceiptReads({ receipt, workspaceId, priorQueries: [input.question], priorResponses,
       pointers: pointerAcq, pointerBudget: PRE_GROUNDING_POINTER_BUDGET, recallBridge, openPointer: openFullPointer });
-    const receiptBridgeResponses = reads.bridges.map(({ response }) => response);
-    const receiptPointerResponses = reads.pointerReads.map(({ response }) => response);
+    receiptBridgeResponses.push(...reads.bridges.map(({ response }) => response));
     round1Queries.push(...reads.bridges.map(({ query }) => query));
     bridgeResponses.push(...receiptBridgeResponses);
-    pointerAcq.pointerResponses.push(...receiptPointerResponses);
+    for (const { read, response } of reads.pointerReads) {
+      if (read.kind === "expand_short_turn") pointerAcq.shortTurnResponseIndices.push(pointerAcq.pointerResponses.length);
+      pointerAcq.pointerResponses.push(response);
+    }
     firstDirectoryRootIds = reads.directoryRootIds;
-    nativeAcquisitionCovered = hasNewReceiptSourceIntervals([...receiptBridgeResponses, ...receiptPointerResponses], priorResponses, workspaceId, receipt.recoverableProofPins) ||
+    nativeAcquisitionCovered = hasNewReceiptSourceIntervals([...receiptBridgeResponses, ...pointerAcq.pointerResponses], priorResponses, workspaceId, receipt.recoverableProofPins) ||
       ((receipt.openActionsTaken ?? 0) > 0 && hasNewReceiptSourceIntervals([taskPage], [initialRecall], workspaceId, receipt.recoverableProofPins));
   }
   const readQueries = new Set(round1Queries.map((query) => query.toLowerCase()));
   for (const rq of plan.bridgeQueries) {
     if (readQueries.has(rq.toLowerCase())) continue;
+    const br = await recallBridge(rq);
     round1Queries.push(rq);
-    bridgeResponses.push(await recallBridge(rq));
+    plannerBridgeResponses.push(br);
+    bridgeResponses.push(br);
   }
   const focusTokens = surfaceTokenSet([input.question, ...round1Queries].join(" "));
   if (nativeAcquisitionCovered) {
@@ -289,6 +294,18 @@ async function acquireFirstRound(
       if (pointerAcq.stats.openPointerAttempts >= PRE_GROUNDING_POINTER_BUDGET) break;
       if (pointerAcq.openedSlotKeys.has(`${String(args.delivery_id)}:${String(args.label)}`)) continue;
       await openFallbackPointer(pointerAcq, args, kind, openFullPointer);
+    }
+    if (!receipt.scopeExhaustedWithinBudget) {
+      for (const br of [...receiptBridgeResponses, ...plannerBridgeResponses]) {
+        const rem = MAX_OPEN_POINTER_TOTAL - 10 - pointerAcq.stats.openPointerAttempts;
+        if (rem <= 0) break;
+        if (!hasNewReceiptSourceIntervals([br], [initialRecall, taskPage, ...pointerAcq.pointerResponses], workspaceId, receipt.recoverableProofPins)) continue;
+        mergeAcquisitionState(pointerAcq, await acquirePublicQaPassages({
+          question: input.question, initialRecall: br, preferZeroStartUnderBytes: PREFER_ZERO_START_UNDER_BYTES,
+          maxOpenPointerCalls: Math.min(2, rem), maxDirectoryOpens: 0, shortTurnFirst: true, onlyWireSignaledContinuity: true, runOpenPointer: openFullPointer
+        }));
+      }
+      await expandTwoAndThreeHopFrontier(pointerAcq, PRE_GROUNDING_POINTER_BUDGET, 0, openFullPointer);
     }
   } else {
     // Keep the original fallback inputs when returned slices do not establish physical progress.

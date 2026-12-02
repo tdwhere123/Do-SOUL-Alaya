@@ -1,10 +1,10 @@
-import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, versionedPinKey } from "@do-soul/alaya-core";
+import { isSpanPhysicallyCovered, mergeVersionedPhysicalIntervals, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
 import {
-  GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
+  GapLegalActionSchema, PublicIssuedSpanSchema, RecallLabelSchema, SemanticStatusSchema, TaskObservationGapSchema, bridgeRecallQuery,
   type GapLegalAction, type PhysicalByteInterval, type PremiseGoal
 } from "@do-soul/alaya-protocol";
 import { openTrackedPublicQaPointer, openedPointerRootId, parseCleanSourceTarget, type PublicQaPointerAcquisition } from "./qa-public-acquisition.js";
-import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, collectResponseRows, sourceTargetOf } from "./qa-public-recall.js";
+import { asPublicRecord, collectOpenPointerRows, collectPublicRecallRows, collectResponseRows, extractRowFragments, sourceTargetOf } from "./qa-public-recall.js";
 import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import { calculationProofPins, operandProofPins, readCalculationProofBundle, readReaderTaskReceipt } from "./qa-visible-calculation.js";
 
@@ -220,24 +220,60 @@ export async function executeReceiptReads(input: Readonly<{
   return { attemptedBridgeQueries, bridges, pointerReads, directoryRootIds, failures };
 }
 
+function issuedExposureSlicePin(
+  fragment: Readonly<{ start_byte: number; end_byte: number; text: string; issued_spans?: unknown }>
+): string | undefined {
+  const { start_byte, end_byte, text, issued_spans } = fragment;
+  if (!Array.isArray(issued_spans) || !Number.isSafeInteger(start_byte) || start_byte < 0 ||
+    !Number.isSafeInteger(end_byte) || end_byte <= start_byte || Buffer.byteLength(text, "utf8") !== end_byte - start_byte) return undefined;
+  const exposures = issued_spans.filter((entry) => asPublicRecord(entry)?.kind === "exposure");
+  if (exposures.length !== 1) return undefined;
+  const parsed = PublicIssuedSpanSchema.safeParse(exposures[0]);
+  if (!parsed.success) return undefined;
+  const span = parsed.data;
+  if (span.rel_start !== 0 || span.rel_end !== end_byte - start_byte || span.abs_start !== start_byte ||
+    span.abs_end !== end_byte || span.text !== text) return undefined;
+  return parsePinnedPublicSpanPin(span.span_id);
+}
+
 /** Tests observed navigation progress. A displayed passage with no physical identity still goes to the reader. */
 export function hasNewReceiptSourceIntervals(
   responses: readonly unknown[], prior: readonly unknown[], workspaceId?: string, receiptPins: readonly PhysicalByteInterval[] = []
 ): boolean {
+  const resolvedRow = (row: Record<string, unknown>, known: readonly PhysicalByteInterval[], digests?: ReadonlySet<string>) => {
+    const target = sourceTargetOf(row);
+    return projectReaderSourceRow(row, parseCleanSourceTarget(target) === undefined ? undefined : target, known, workspaceId, digests);
+  };
   const collectIntervals = (pages: readonly unknown[], known: readonly PhysicalByteInterval[]) => pages.flatMap((page) => {
     const digests = receiptExposureDigests(page);
-    return collectResponseRows(page).flatMap((row) => {
-      const target = sourceTargetOf(row);
-      const verifiedTarget = parseCleanSourceTarget(target) === undefined ? undefined : target;
-      return projectReaderSourceRow(row, verifiedTarget, known, workspaceId, digests).segments;
-    });
+    return collectResponseRows(page).flatMap((row) => resolvedRow(row, known, digests).segments);
   });
   // Candidate pins only help resolve server-issued handles. The exact returned fragment supplies the interval.
   const knownPins = [...receiptPins, ...collectIntervals(prior, []), ...collectIntervals(responses, [])];
   const coverage = mergeVersionedPhysicalIntervals(collectIntervals(prior, knownPins), workspaceId);
-  return collectIntervals(responses, knownPins).some((span) => !isSpanPhysicallyCovered({
+  if (collectIntervals(responses, knownPins).some((span) => !isSpanPhysicallyCovered({
     ...span, abs_start: span.start_byte, abs_end: span.end_byte
-  }, coverage, workspaceId));
+  }, coverage, workspaceId))) return true;
+  const rowSlicePins = (row: Record<string, unknown>) => extractRowFragments(row).flatMap((f) => {
+    if (f.exactSlice === undefined) return [];
+    const pin = issuedExposureSlicePin({ start_byte: f.startByte, end_byte: f.endByte, text: f.text, issued_spans: f.exactSlice.issuedSpans });
+    return pin === undefined ? [] : [pin];
+  });
+  const priorSlicePins = new Set<string>();
+  for (const page of prior) {
+    const digests = receiptExposureDigests(page);
+    if (digests !== undefined && digests.size === 0) continue;
+    for (const row of collectResponseRows(page)) for (const pin of rowSlicePins(row)) priorSlicePins.add(pin);
+  }
+  for (const page of responses) {
+    const digests = receiptExposureDigests(page);
+    if (digests !== undefined && digests.size === 0) continue;
+    for (const row of collectResponseRows(page)) {
+      if (resolvedRow(row, knownPins, digests).pin !== undefined) continue;
+      if (rowSlicePins(row).some((pin) => !priorSlicePins.has(pin))) return true;
+    }
+  }
+  return false;
 }
 
 /** Formats a concise `[Receipt gaps]` section for Call-2b over newly collected Round-2 spans. */
