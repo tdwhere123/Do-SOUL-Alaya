@@ -23,7 +23,7 @@ export type GuardWorldModel =
       constraints?: readonly PremiseGuardExpr[];
     }>;
 
-function collectGuardVariables(exprs: readonly PremiseGuardExpr[], meter?: SourceSemanticResourceLedger): readonly string[] {
+export function collectGuardVariables(exprs: readonly PremiseGuardExpr[], meter?: SourceSemanticResourceLedger): readonly string[] {
   const vars = new Set<string>();
   const visit = (expr: PremiseGuardExpr): void => {
     meter?.charge(1, 0, "guard variable traversal");

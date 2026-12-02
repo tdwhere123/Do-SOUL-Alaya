@@ -36,7 +36,7 @@ import {
   mergePinnedByteRuns, mergeVersionedPhysicalIntervals, observationOperandPins, observationOperandSpans,
   observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey, type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
-import { reduceTaskEvidence } from "./task-evidence-reducer.js";
+import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
 import { budgetExhaustedReduction, revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
   findUnopenedMatchingDirectoryClues,
@@ -266,7 +266,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     input, extracted, recoverableObs, recoverableEq, recoverableDiff, recoverableGuards,
     droppedObsIds, deliveredIntervals, effectiveCert, certExposures, hasInvalidation, unpinnedPublic, meter, verifiedSession
   } = args;
-  let reduction = reduceTaskEvidence({
+  let { reduction } = reduceTaskEvidenceWithGrounding({
     contract: input.task_evidence.contract,
     observations: recoverableObs,
     equality_edges: recoverableEq,
@@ -278,7 +278,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     directory_entries: extracted.directory_entries,
     unread_span_count: extracted.unread_spans.filter((span) => span.next_offset !== null).length,
     meter
-  });
+  }, "receipt");
   reduction = applyPostDecodeRevocation(
     reduction, input.task_evidence, hasInvalidation, extracted.disclosure_invalid,
     args.droppedEq + args.droppedDiff + args.droppedGuards > 0, droppedObsIds.length > 0, unpinnedPublic

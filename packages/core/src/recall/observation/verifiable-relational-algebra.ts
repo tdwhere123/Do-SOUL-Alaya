@@ -10,6 +10,7 @@ import {
 import { buildComponentAliasCanonicalizer, type BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, readJoinDomainValue } from "./premise-bindings.js";
+import type { RelationalProofDependencies } from "./relational-proof-dependencies.js";
 
 type Bindings = Readonly<VariableBindings>;
 type DayWindow = readonly [string, string];
@@ -65,7 +66,8 @@ export function summarizePremiseJoin(
   guardModel?: GuardWorldModel,
   canonicalizeArg?: BindingCanonicalizer,
   meter?: SourceSemanticResourceLedger,
-  feasibleGuardModel = guardModel
+  feasibleGuardModel = guardModel,
+  attributeProof?: RelationalProofDependencies
 ) {
   const goals = contract.premise_goals ?? [];
   if (goals.length === 0) return null;
@@ -101,7 +103,7 @@ export function summarizePremiseJoin(
     .map(({ component_id, status, bindings, missing_vars }) => ({
       goal_id: relation.goal_id, component_id, status, bindings, ...(missing_vars === undefined ? {} : { missing_vars })
     })));
-  const endpointProjection = resolveGoalDayRange(endpoints, relations, feasibleGuardModel, meter);
+  const endpointProjection = resolveGoalDayRange(endpoints, relations, feasibleGuardModel, meter, attributeProof);
   const dayRange = endpointProjection.range;
   const summary: RelationalJoinSummary = {
     goal_satisfaction: goalSatisfaction, joined_bindings: matched, partial_bindings: partialBindings,
@@ -140,7 +142,7 @@ function worldEvalContextFromGuardModel(guardModel?: GuardWorldModel): WorldEval
 
 function resolveGoalDayRange(
   endpoints: readonly [PremiseGoal, PremiseGoal] | null, relations: readonly GoalRelation[],
-  guardModel: GuardWorldModel | undefined, suppliedMeter?: SourceSemanticResourceLedger
+  guardModel: GuardWorldModel | undefined, suppliedMeter?: SourceSemanticResourceLedger, attributeProof?: RelationalProofDependencies
 ): Readonly<{ range: readonly [number, number] | null; alternatives: readonly EndpointAlternative[] }> {
   if (endpoints === null) return { range: null, alternatives: [] };
   const meter = suppliedMeter ?? new SourceSemanticResourceLedger({ work_units: 65_536, memory_bytes: 16_777_216 });
@@ -172,6 +174,9 @@ function resolveGoalDayRange(
             return;
           }
           meter.charge(1 + guards.length + premises.length, 128 + 24 * (guards.length + premises.length), "relational conditional tuple");
+          const proof = attributeProof?.([
+            start.obs.observation_id, end.obs.observation_id, ...premises.map(({ observation_id }) => observation_id)
+          ], meter);
           const alternative: EndpointAlternative = {
             bindings: joinedBindings, day_range: range,
             endpoints: [
@@ -181,7 +186,8 @@ function resolveGoalDayRange(
             ...(premises.length === 0 ? {} : { premises: [...premises] }),
             guards: [...new Map(guards.map((condition) => [
               canonicalJson([condition.observation_id, condition.kind, condition.required_value]), condition
-            ])).values()]
+            ])).values()],
+            ...(proof === undefined ? {} : { proof_dependencies: proof })
           };
           meter.retain(alternative, "relational conditional tuple");
           alternatives.set(canonicalJson(alternative), alternative);
