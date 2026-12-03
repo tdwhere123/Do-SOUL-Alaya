@@ -25,12 +25,15 @@ describe("manifest-qa execution", () => {
       { task_delivery_receipt: false },
       { task_delivery_receipt: false, observation_steps_used: 1 },
       { task_delivery_receipt: false, observation_steps_used: 2, execution_stop_reason: "step_budget_exhausted",
-        acquisitionStats: { step2ExpandCount: 2, step2BridgeQuery: "signed ledger", step2NovelCount: 3 } },
+        acquisitionStats: { step2ExpandCount: 2, step2BridgeQuery: "signed ledger", step2NovelCount: 3,
+          nav_memory_probes_total: 1, nav_memory_grounded_total: 2, nav_memory_novel_total: 1 } },
       { task_delivery_receipt: false, observation_steps_used: 2, execution_stop_reason: "no_novel_evidence",
-        acquisitionStats: { step2ExpandCount: 1, step2BridgeQuery: null, step2NovelCount: 0 } }
+        acquisitionStats: { step2ExpandCount: 1, step2BridgeQuery: null, step2NovelCount: 0,
+          nav_memory_probes_total: 1, nav_memory_grounded_total: 0, nav_memory_novel_total: 0 } }
     ], stats, { status: "aborted", plannedItems: [] });
     expect(summary.audit).toMatchObject({ step2_exercised_count: 2, step2_expand_total: 3,
       step2_bridge_total: 1, step2_novel_total: 3, task_evidence_exercised: false,
+      nav_memory_probes_total: 2, nav_memory_grounded_total: 2, nav_memory_novel_total: 1,
       task_receipt_attached: 0, false_certified_complete: null });
   });
 

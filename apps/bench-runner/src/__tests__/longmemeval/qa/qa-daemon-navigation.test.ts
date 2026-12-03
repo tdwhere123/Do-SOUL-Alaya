@@ -73,9 +73,14 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
     runRecall: async (args) => {
       recallQueries.push(args.query);
       expect(args).not.toHaveProperty("task_evidence");
-      expect(args.include_issued_spans).toBe(true);
       const real = SoulRecallPassageResponseSchema.parse(await callMcpTool(client, "soul.recall", args));
       expect(real.task_delivery_receipt).toBeUndefined();
+      if (args.result_kind_view === "memory_only") {
+        expect(args).not.toHaveProperty("include_issued_spans");
+        expect(real.items).toEqual([]);
+        return real;
+      }
+      expect(args.include_issued_spans).toBe(true);
       expect(real.items.length).toBeGreaterThan(0);
       const passages = collectPublicQaEvidence(real).passages;
       recallPages.push(passages);
@@ -122,7 +127,7 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
     expect.objectContaining({ label: primaryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
     expect.objectContaining({ label: directoryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true })
   ]);
-  expect(recallQueries).toEqual([question, bridgeQuery]);
+  expect(recallQueries).toEqual([question, bridgeQuery, bridgeQuery]);
   expect(result.stats.actionLog.filter(({ status }) => status === "error")).toEqual([]);
   expect(recallPages[0]?.some((p) => p.content.includes(bridgeText))).toBe(false);
   expect(recallPages[1]).toContainEqual(expect.objectContaining({ content: expect.stringContaining(bridgeText), pinned: true }));

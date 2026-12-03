@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { encodeSourceDisclosure } from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { extractReaderFinalAnswer, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { collectOpenedQaPassages, collectPublicQaEvidence, deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
@@ -195,7 +196,7 @@ it("rejects clipped UTF-8 wire coordinates and extracts source version, digest a
   expect(malformed).toMatchObject({ pinned: false, fragments: [{ text: part.text, issuedSpanIds: [] }] });
 });
 
-it("preserves an explicit unknown recorded time and excludes directory text from delivered passages", () => {
+it("preserves an unknown source clock separately from recording time and excludes directory text", () => {
   const page = collectPublicQaEvidence({
     delivery_id: "delivery_example",
     results: [{ label: "R01", object_id: "a", content_preview: "An excerpt.",
@@ -203,8 +204,62 @@ it("preserves an explicit unknown recorded time and excludes directory text from
     member_index: [{ label: "R01", line: "Already read." }, { label: "R02", line: "Unread.", attribution: { recorded_role: "user" } }]
   });
   expect(page.passages).toMatchObject([{ objectId: "a", content: "An excerpt." }]);
-  expect(page.passages[0]?.recordedAt).toBeUndefined();
+  expect(page.passages[0]).toMatchObject({ sourceTime: undefined, eventDate: undefined, recordedAt: "2023-05-25T00:00:00.000Z" });
   expect(page.directory).toMatchObject([{ label: "R02", line: "Unread.", speaker: "user" }]);
+});
+
+it("merges shared and item disclosure while keeping distinct source, recording, and event clocks in the Reader receipt", () => {
+  const sourceTime = "2025-05-25T00:00:00.000Z", recordedAt = "2025-05-26T00:00:00.000Z", eventDate = "2025-05-24";
+  const { passages, rankedPointers } = collectPublicQaEvidence({
+    shared_qualifiers: { source_disclosure: {
+      material_kind: "original_body", source_binding: "checked_record", source_representation: { kind: "original_body" },
+      validity: { kind: "open", from: sourceTime }, temporal_state: "within_interval",
+      proof_use: { kind: "source_only", qualification: "not_current_proof" }
+    } },
+    items: [
+      { kind: "memory_entry", label: "R01", text: "Unverified summary.", root_id: "pretend-source" },
+      { object_kind: "memory_entry", label: "R02", content: "Another summary." },
+      { target: { kind: "memory_entry", object_id: "memory-target" }, content: "A legacy memory summary." },
+      { kind: "source_passage", label: "R03", content: "Raw source.", recorded_role: "user",
+        source_time: { kind: "known", at: sourceTime }, recorded_at: recordedAt, event_date: eventDate,
+        source_disclosure: { material_kind: "retained_excerpt" } }
+    ]
+  });
+  const sourceDisclosure = { materialKind: "retained_excerpt", sourceBinding: "checked_record",
+    sourceRepresentationKind: "original_body", validity: "open", temporalState: "within_interval", proofUse: "source_only" };
+  expect(rankedPointers.map(({ objectKind }) => objectKind))
+    .toEqual(["memory_entry", "memory_entry", "memory_entry", "source_evidence"]);
+  expect(rankedPointers[0]?.sourceDisclosure).toBeUndefined();
+  expect(passages).toMatchObject([{ label: "R03", sourceTime, recordedAt, eventDate, sourceDisclosure }]);
+  const receipt = buildQaAnswerContextReceipt(passages);
+  expect(receipt.exposures).toMatchObject([{ sourceTime, recordedAt, eventDate, sourceDisclosure }]);
+  expect(receipt.context).toBe("[Memory 1 | recorded=2025-05-26T00:00:00.000Z (2025-05-26 Mon) | speaker=user]\nRaw source.");
+});
+
+it("decodes full recall disclosure deltas and preserves an undisclosed source clock", () => {
+  const clock = "2025-05-25T00:00:00.000Z";
+  const disclosure = encodeSourceDisclosure({
+    material_kind: "original_body", source_binding: "checked_record", evaluated_as_of: clock,
+    source_time: { kind: "known", at: clock }, validity: { kind: "open", from: clock }, temporal_state: "within_interval",
+    proof_use: { kind: "source_only", qualification: "not_current_proof" }
+  });
+  const { passages } = collectPublicQaEvidence({ results: [
+    { object_kind: "source_evidence", object_id: "full", content: "Anchor.", source_disclosure: disclosure },
+    { object_kind: "source_evidence", object_id: "delta", content: "Delta.", source_disclosure: {
+      v: 2, 1: "retained_excerpt", 5: null, 8: { kind: "conditional_support", qualification: "not_world_claim" }
+    } }
+  ] });
+  expect(passages).toMatchObject([
+    { sourceTime: clock, recordedAt: undefined, eventDate: undefined, sourceDisclosure: {
+      materialKind: "original_body", sourceBinding: "checked_record", validity: "open", temporalState: "within_interval", proofUse: "source_only"
+    } },
+    { sourceTime: undefined, recordedAt: undefined, eventDate: undefined, sourceDisclosure: {
+      materialKind: "retained_excerpt", sourceBinding: "checked_record", validity: "open", temporalState: "within_interval",
+      proofUse: "conditional_support"
+    } }
+  ]);
+  expect(buildQaAnswerContextReceipt(passages).context)
+    .toBe("[Memory 1 | recorded=2025-05-25T00:00:00.000Z (2025-05-25 Sun)]\nAnchor.\n\n[Memory 2]\nDelta.");
 });
 
 it("uses recorded roles without treating transcript prefixes as attribution", () => {

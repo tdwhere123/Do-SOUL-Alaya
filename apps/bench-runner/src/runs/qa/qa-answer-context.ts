@@ -1,6 +1,6 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
-import type { QaDeliveredCandidate, QaEvidenceFragment } from "./qa-public-recall.js";
+import { qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary } from "./qa-public-recall.js";
 
 const MAX_CONTEXT_CHARS = 18_000;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -18,6 +18,10 @@ export interface QaContextExposure {
   readonly rootId?: string;
   readonly sourceVersion?: string;
   readonly contentDigest?: string;
+  readonly sourceTime?: string;
+  readonly recordedAt?: string;
+  readonly eventDate?: string;
+  readonly sourceDisclosure?: QaSourceDisclosureSummary;
 }
 
 export function sliceQaText(text: string, maxChars: number): string {
@@ -48,7 +52,7 @@ function formatRecordedDate(raw: string | undefined): string | undefined {
 
 function renderHeader(candidate: QaDeliveredCandidate, memoryNumber: number): string {
   const fields = [`Memory ${memoryNumber}`];
-  const recorded = formatRecordedDate(candidate.recordedAt ?? candidate.eventDate);
+  const recorded = formatRecordedDate(qaDisplayDate(candidate));
   if (recorded !== undefined) fields.push(`recorded=${recorded}`);
   if (candidate.speaker?.trim()) fields.push(`speaker=${candidate.speaker.trim()}`);
   return `[${fields.join(" | ")}]\n`;
@@ -122,7 +126,7 @@ function orderTiedPassages(passages: readonly QaDeliveredCandidate[]): QaDeliver
 function orderChronologically(delivered: readonly QaDeliveredCandidate[]): QaDeliveredCandidate[] {
   const byTime = new Map<number, QaDeliveredCandidate[]>();
   for (const passage of delivered) {
-    const time = dateCoordinate(passage.recordedAt ?? passage.eventDate);
+    const time = dateCoordinate(qaDisplayDate(passage));
     const ties = byTime.get(time) ?? [];
     ties.push(passage);
     byTime.set(time, ties);
@@ -188,7 +192,9 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
       spanIds: pinned ? fragments.flatMap(({ exposureSpanId }) => exposureSpanId === undefined ? [] : [exposureSpanId]) : [],
       slicePins: pinned ? fragments.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]) : [],
       byteSpans: byteSpans(passage, fragments),
-      rootId: passage.rootId, sourceVersion: passage.sourceVersion, contentDigest: passage.contentDigest
+      rootId: passage.rootId, sourceVersion: passage.sourceVersion, contentDigest: passage.contentDigest,
+      sourceTime: passage.sourceTime, recordedAt: passage.recordedAt, eventDate: passage.eventDate,
+      sourceDisclosure: passage.sourceDisclosure
     });
     if (text.length > 0) {
       context += separator + header + text;

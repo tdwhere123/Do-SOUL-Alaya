@@ -2,12 +2,14 @@ import { RecallLabelSchema } from "@do-soul/alaya-protocol";
 import { sliceQaText } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
 import { parseQaReply } from "./qa-harness.js";
+import { runGroundedMemoryNavigation } from "./qa-memory-nav-bridge.js";
 import {
   asPublicRecord,
   collectOpenedQaPassages,
   collectPublicQaEvidence,
   deduplicateQaPassages,
   novelQaPassages,
+  qaDisplayDate,
   type QaDeliveredCandidate
 } from "./qa-public-recall.js";
 import {
@@ -40,7 +42,7 @@ type OpenedPassages = ReturnType<typeof collectOpenedQaPassages>;
 interface QaNavigationAction {
   readonly step: 0 | 1 | 2;
   readonly kind: "primary_recall" | "selector" | "open_directory" | "complete_primary" | "followup_recall" |
-    "curator" | "expand_adjacent" | "bridge_query" | "final_curator";
+    "curator" | "expand_adjacent" | "bridge_query" | "memory_nav_probe" | "final_curator";
   readonly status: "ok" | "empty" | "error";
   readonly novelCount: number;
   readonly detail?: Readonly<{
@@ -50,6 +52,11 @@ interface QaNavigationAction {
     query?: string;
     code?: string | number;
     message?: string;
+    memoryHits?: number;
+    boundStatements?: number;
+    groundedCount?: number;
+    failures?: number;
+    errors?: readonly string[];
   }>;
 }
 
@@ -63,7 +70,7 @@ function previewMetadata(recordedAt?: string, speaker?: string | null): string {
 
 function selectorPrompt(input: QaNavigationInput, page: EvidencePage): string {
   const passages = page.passages.map((p, i) => {
-    const header = [i + 1, p.label, previewMetadata(p.recordedAt ?? p.eventDate, p.speaker)].filter(Boolean);
+    const header = [i + 1, p.label, previewMetadata(qaDisplayDate(p), p.speaker)].filter(Boolean);
     return `[${header.join(" | ")}]\n${preview(p.content)}`;
   });
   const directory = page.directory.map((entry, i) => {
@@ -130,6 +137,7 @@ function expandPassage(prior: QaDeliveredCandidate, full: QaDeliveredCandidate):
     speaker: full.speaker ?? prior.speaker, sessionId: full.sessionId ?? prior.sessionId,
     sourceId: full.sourceId ?? prior.sourceId, rootId: full.rootId ?? prior.rootId,
     recordedAt: full.recordedAt ?? prior.recordedAt, eventDate: full.eventDate ?? prior.eventDate,
+    sourceTime: full.sourceTime ?? prior.sourceTime, sourceDisclosure: full.sourceDisclosure ?? prior.sourceDisclosure,
     continuity: { ...prior.continuity, ...full.continuity }
   };
 }
@@ -137,11 +145,12 @@ function expandPassage(prior: QaDeliveredCandidate, full: QaDeliveredCandidate):
 function createObserver(input: QaNavigationInput) {
   const timings = {
     primary_recall_ms: 0, selector_ms: 0, pointer_ms: 0, followup_recall_ms: 0,
-    curator_ms: 0, step2_recall_ms: 0
+    curator_ms: 0, step2_recall_ms: 0, step2_memory_nav_ms: 0
   };
   const actions: QaNavigationAction[] = [];
   const openedBody = new Set<string>();
   const openedAdjacent = new Set<string>();
+  let memoryNav: Awaited<ReturnType<typeof runGroundedMemoryNavigation>> | undefined;
 
   const timed = async <T>(phase: keyof typeof timings, run: () => Promise<T>): Promise<T> => {
     const start = performance.now();
@@ -194,7 +203,20 @@ function createObserver(input: QaNavigationInput) {
       return collectPublicQaEvidence(response).passages;
     }, (passages) => passages);
 
-  return { actions, timings, timed, openedBody, openedAdjacent, open, recall };
+  const probeMemory = async (query: string, known: readonly QaDeliveredCandidate[]) => {
+    const knownRootIds = new Set(known.flatMap(({ rootId }) => rootId === undefined ? [] : [rootId]));
+    memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({ ...input, query, knownRootIds }));
+    const { passages, memoryHits, boundStatements, groundedCount, failures, errors } = memoryNav;
+    actions.push({
+      step: 2, kind: "memory_nav_probe", status: groundedCount > 0 ? "ok" : failures > 0 ? "error" : "empty",
+      novelCount: novelQaPassages(known, passages).length,
+      detail: { query, memoryHits, boundStatements, groundedCount, failures, ...(errors.length > 0 ? { errors } : {}) }
+    });
+    return passages;
+  };
+
+  return { actions, timings, timed, openedBody, openedAdjacent, open, recall, probeMemory,
+    get memoryNav() { return memoryNav; } };
 }
 
 type Observer = ReturnType<typeof createObserver>;
@@ -284,6 +306,9 @@ async function curateObservation(
     const bridged = await observer.recall(2, curated.bridgeQuery, [...pool, ...candidates]);
     if (bridged !== undefined) candidates.push(...bridged);
   }
+  const navQuery = curated.bridgeQuery || followupQuery || input.question;
+  const groundedPassages = await observer.probeMemory(navQuery, [...pool, ...candidates]);
+  candidates.push(...groundedPassages);
   const novel = novelQaPassages(pool, candidates);
   const stepTwo = {
     observationStepsUsed: 2 as const, step2BridgeQuery: curated.bridgeQuery || null,
@@ -299,7 +324,8 @@ async function curateObservation(
   const finalPool = deduplicateQaPassages([...anchoredKept, ...novel]);
   let delivered = finalPool;
   if (finalPool.length > MAX_READER_PASSAGES) {
-    const final = await observer.timed("curator_ms", () => curateFinalQaWitnesses({ ...witnessInput, pool: finalPool }));
+    const final = await observer.timed("curator_ms", () =>
+      curateFinalQaWitnesses({ ...witnessInput, pool: finalPool, groundedPassages }));
     observer.actions.push({ step: 2, kind: "final_curator", status: final.length > 0 ? "ok" : "empty", novelCount: 0 });
     delivered = final.length > 0 ? final : deduplicateQaPassages([...novel.slice(0, 6), ...anchoredKept]).slice(0, MAX_READER_PASSAGES);
   }
@@ -317,12 +343,17 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   const actionLog: readonly QaNavigationAction[] = observer.actions;
   const pointerActions = actionLog.filter(({ kind }) =>
     kind === "open_directory" || kind === "complete_primary" || kind === "expand_adjacent");
-  const openPointerFailures = pointerActions.filter(({ status }) => status === "error").length;
+  const nav = observer.memoryNav;
+  const openPointerAttempts = pointerActions.length + (nav?.capsuleOpens ?? 0) + (nav?.sourceOpens ?? 0);
+  const openPointerFailures = pointerActions.filter(({ status }) => status === "error").length + (nav?.openPointerFailures ?? 0);
   return {
     delivered, primaryRecall,
     stats: {
-      ...execution, timings: observer.timings, openPointerAttempts: pointerActions.length,
-      openPointerCalls: pointerActions.length - openPointerFailures, openPointerFailures,
+      ...execution, timings: observer.timings, openPointerAttempts,
+      openPointerCalls: openPointerAttempts - openPointerFailures, openPointerFailures,
+      nav_memory_probes_total: Number(nav !== undefined),
+      nav_memory_grounded_total: nav?.groundedCount ?? 0,
+      nav_memory_novel_total: actionLog.find(({ kind }) => kind === "memory_nav_probe")?.novelCount ?? 0,
       curatorCalls: actionLog.filter(({ kind }) => kind === "curator" || kind === "final_curator").length,
       actionLog
     }

@@ -18,12 +18,23 @@ export interface QaEvidenceFragment {
   readonly issuedSpanIds: readonly string[];
 }
 
+export interface QaSourceDisclosureSummary {
+  readonly materialKind?: string;
+  readonly sourceBinding?: string;
+  readonly sourceRepresentationKind?: string;
+  readonly validity?: string;
+  readonly temporalState?: string;
+  readonly proofUse?: string;
+}
+
 export interface QaDeliveredCandidate {
   readonly objectId: string;
   readonly objectKind?: "memory_entry" | "synthesis_capsule" | "evidence_capsule" | "source_evidence";
   readonly content: string;
   readonly eventDate?: string;
   readonly recordedAt?: string;
+  readonly sourceTime?: string;
+  readonly sourceDisclosure?: QaSourceDisclosureSummary;
   readonly speaker?: string | null;
   readonly sessionId?: string | null;
   readonly sourceId?: string;
@@ -83,10 +94,13 @@ function passageText(row: Record<string, unknown>, fragments: Record<string, unk
   return [main ?? payload(row.excerpt) ?? payload(row.gist), ...extras].filter(Boolean).join("\n");
 }
 
-function recordedTime(sourceTime: unknown, legacyTime: unknown): string | undefined {
+function knownSourceTime(sourceTime: unknown): string | undefined {
   const time = asPublicRecord(sourceTime);
-  if (time?.kind === "known") return firstText(time.at);
-  return time?.kind === "unknown" ? undefined : firstText(legacyTime);
+  return time?.kind === "known" ? firstText(time.at) : undefined;
+}
+
+export function qaDisplayDate(passage: QaDeliveredCandidate): string | undefined {
+  return passage.recordedAt ?? passage.eventDate ?? passage.sourceTime;
 }
 
 function byteSpan(start: unknown, end: unknown): QaDeliveredCandidate["byteSpan"] {
@@ -153,7 +167,7 @@ function readContinuity(value: unknown): QaDeliveredCandidate["continuity"] {
 }
 
 function readPassage(
-  row: Record<string, unknown>, index: number, sourceTime: unknown, deliveryId?: string,
+  row: Record<string, unknown>, index: number, disclosure: Record<string, unknown> | undefined, deliveryId?: string,
   label?: string, directorySpeaker?: string
 ): QaDeliveredCandidate {
   const target = asPublicRecord(row.source_target ?? row.target);
@@ -163,22 +177,24 @@ function readPassage(
   const roles = new Set(parts.map((fragment) => firstText(fragment.recorded_role)).filter(Boolean));
   const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passageText(row, parts);
   const speaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
-  const recordedAt = recordedTime(row.source_time ?? sourceTime, row.recorded_at);
   const sourceId = firstText(row.source_id, target?.source_id);
   const continuity = readContinuity(row.continuity);
   const alias = continuity?.sessionAlias;
-  const sessionId = firstText(row.session_id, sourceId) ?? (alias === undefined ? undefined : `${deliveryId ?? ""}:${alias}`);
+  const sessionId = firstText(row.session_id, sourceId) ??
+    (alias === undefined || deliveryId === undefined ? undefined : `${deliveryId}:${alias}`);
   const rootId = firstText(row.root_id, target?.root_id);
   const single = fragments.length === 1 ? fragments[0] : undefined;
   const extent = single === undefined
     ? Array.isArray(row.fragments) ? undefined : byteSpan(span?.content_start, span?.content_end)
     : byteSpan(single.startByte, single.endByte);
-  const kind = objectKind(row.object_kind ?? (row.kind === "source_passage" || rootId !== undefined
-    ? "source_evidence" : row.kind ?? target?.kind ?? "memory_entry"));
+  const kind = objectKind(row.object_kind ?? row.kind) ?? (row.kind === "source_passage" ? "source_evidence"
+    : objectKind(target?.kind) ?? (rootId === undefined ? "memory_entry" : "source_evidence"));
   return {
     objectId: firstText(row.object_id, target?.object_id, rootId) ?? `${deliveryId ?? "passage"}:${label ?? index + 1}`,
     objectKind: kind, content, sourceRank: typeof row.rank === "number" ? row.rank : index + 1,
-    recordedAt, eventDate: firstText(row.event_date) ?? recordedAt, speaker, rootId, sourceId, sessionId,
+    sourceTime: knownSourceTime(row.source_time ?? disclosure?.source_time),
+    recordedAt: firstText(row.recorded_at), eventDate: firstText(row.event_date), sourceDisclosure: summarizeDisclosure(disclosure),
+    speaker, rootId, sourceId, sessionId,
     deliveryId, label, byteSpan: extent, continuity,
     sourceVersion: firstText(target?.source_version), contentDigest: firstText(target?.content_digest),
     fragments: fragments.length > 0 ? fragments : undefined,
@@ -189,15 +205,28 @@ function readPassage(
   };
 }
 
-// Full recall pages can share protocol disclosure fields through a page delta.
-function pageTimes(slots: readonly unknown[]): (unknown | undefined)[] {
+function summarizeDisclosure(disclosure: Record<string, unknown> | undefined): QaSourceDisclosureSummary | undefined {
+  if (disclosure === undefined) return undefined;
+  return {
+    materialKind: firstText(disclosure.material_kind),
+    sourceBinding: firstText(disclosure.source_binding),
+    sourceRepresentationKind: firstText(asPublicRecord(disclosure.source_representation)?.kind),
+    validity: firstText(asPublicRecord(disclosure.validity)?.kind),
+    temporalState: firstText(disclosure.temporal_state),
+    proofUse: firstText(asPublicRecord(disclosure.proof_use)?.kind)
+  };
+}
+
+// Full rows use a page-local tuple/delta. Passage rows carry named qualifiers.
+function pageDisclosures(slots: readonly unknown[]) {
   let anchor: SourceDisclosure | undefined;
   return slots.map((slot) => {
-    if (slot === undefined || slot === null) return undefined;
+    const named = asPublicRecord(slot);
+    if (!Array.isArray(slot) && named?.v === undefined) return named;
     try {
       const decoded = decodePageSourceDisclosure(slot as Parameters<typeof decodePageSourceDisclosure>[0], anchor);
       if (Array.isArray(slot)) anchor ??= decoded;
-      return sourceDisclosure(decoded).source_time;
+      return { ...sourceDisclosure(decoded) };
     } catch {
       return undefined;
     }
@@ -207,10 +236,16 @@ function pageTimes(slots: readonly unknown[]): (unknown | undefined)[] {
 export function normalizeArchivedQaPassages<T extends QaDeliveredCandidate>(rows: readonly (T & {
   readonly source_time?: unknown; readonly source_disclosure?: unknown; readonly recorded_at?: string | null;
 })[]): T[] {
-  const times = pageTimes(rows.map((row) => row.source_disclosure));
-  return rows.map((row, index) => ({
-    ...row, recordedAt: row.recordedAt ?? row.eventDate ?? recordedTime(row.source_time ?? times[index], row.recorded_at)
-  }));
+  const disclosures = pageDisclosures(rows.map((row) => row.source_disclosure));
+  return rows.map((row, index) => {
+    const time = row.source_time ?? disclosures[index]?.source_time;
+    // Legacy archives could supply a fallback recorded_at even when the source explicitly reported unknown time.
+    const archivedRecordedAt = asPublicRecord(time)?.kind === "unknown" ? undefined : firstText(row.recorded_at);
+    return {
+      ...row, recordedAt: row.recordedAt ?? archivedRecordedAt, sourceTime: row.sourceTime ?? knownSourceTime(time),
+      sourceDisclosure: row.sourceDisclosure ?? summarizeDisclosure(disclosures[index])
+    };
+  });
 }
 
 export function collectPublicQaEvidence(response: unknown) {
@@ -227,35 +262,44 @@ export function collectPublicQaEvidence(response: unknown) {
     directoryByLabel.set(label, { label, line, recordedAt: firstText(entry.recorded_at, entry.date), speaker: firstText(entry.speaker, role) });
   }
   const rows = [page.items, page.passage, page.results].map(records).find((entries) => entries.length > 0) ?? [];
-  const times = pageTimes(rows.map((row) => row.source_disclosure));
-  const rankedPointers = rows.map((row, rank) => {
+  const shared = asPublicRecord(asPublicRecord(page.shared_qualifiers)?.source_disclosure);
+  const disclosures = pageDisclosures(rows.map((row) => row.source_disclosure));
+  const parsed = rows.map((row, rank) => {
+    const target = asPublicRecord(row.source_target ?? row.target);
+    const governed = [row.kind, row.object_kind, target?.kind].some((kind) =>
+      kind === "memory_entry" || kind === "evidence_capsule" || kind === "synthesis_capsule" || kind === "governed_object");
+    const disclosure = governed || shared === undefined ? disclosures[rank] : { ...shared, ...disclosures[rank] };
     const label = firstText(row.label, index[rank]?.label);
-    return readPassage(row, rank, times[rank], firstText(row.delivery_id, deliveryId), label,
+    const passage = readPassage(row, rank, disclosure, firstText(row.delivery_id, deliveryId), label,
       label === undefined ? undefined : directoryByLabel.get(label)?.speaker);
+    return { passage, governed };
   });
-  const passages = rankedPointers.filter((passage) => passage.content.trim().length > 0);
+  // The legacy runner uses ranked pointers for governed-object accounting.
+  const rankedPointers = parsed.map(({ passage }) => passage);
+  const passages = parsed.flatMap(({ passage, governed }) => !governed && passage.content.trim().length > 0 ? [passage] : []);
   const readLabels = new Set(passages.map((passage) => passage.label));
   const directory = [...directoryByLabel.values()].filter((entry) => !readLabels.has(entry.label));
   return { deliveryId, passages, directory, rankedPointers };
 }
 
-export function collectOpenedQaPassages(response: unknown, deliveryId: string, label: string) {
+export function collectOpenedQaPassages(response: unknown, deliveryId?: string, label?: string) {
   const result = asPublicRecord(response) ?? {};
   const item = asPublicRecord(result.item);
   const content = asPublicRecord(result.content);
   const focal = item ?? (content === undefined ? undefined : { ...result, ...content });
   const neighbors = item === undefined ? records(result.adjacent_context) : records(result.adjacent);
   const rows = focal === undefined ? neighbors : [focal, ...neighbors];
-  const times = pageTimes(rows.map((row) => row.source_disclosure));
-  const withAnchor = (passage: QaDeliveredCandidate, turnOffset: number): QaDeliveredCandidate => ({
-    ...passage, continuity: { ...passage.continuity, turnOffset, anchorDeliveryId: deliveryId, anchorLabel: label }
-  });
-  const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, times[0], deliveryId, label), 0);
+  const disclosures = pageDisclosures(rows.map((row) => (asPublicRecord(row.passage) ?? row).source_disclosure));
+  const withAnchor = (passage: QaDeliveredCandidate, turnOffset: number): QaDeliveredCandidate =>
+    deliveryId === undefined || label === undefined ? passage : {
+      ...passage, continuity: { ...passage.continuity, turnOffset, anchorDeliveryId: deliveryId, anchorLabel: label }
+    };
+  const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, disclosures[0], deliveryId, label), 0);
   const adjacent = neighbors.flatMap((row, index) => {
     if ((row.step !== 1 && row.step !== 2) ||
         (row.relation !== "prev_round_in_session" && row.relation !== "next_round_in_session")) return [];
     const offset = row.relation === "prev_round_in_session" ? -row.step : row.step;
-    const opened = readPassage(asPublicRecord(row.passage) ?? row, index, times[index + Number(focal !== undefined)],
+    const opened = readPassage(asPublicRecord(row.passage) ?? row, index, disclosures[index + Number(focal !== undefined)],
       firstText(row.delivery_id), firstText(row.label));
     return opened.content.trim().length > 0 ? [{ offset, passage: withAnchor(opened, offset) }] : [];
   }).sort((a, b) => a.offset - b.offset);
@@ -263,7 +307,7 @@ export function collectOpenedQaPassages(response: unknown, deliveryId: string, l
 }
 
 function recordedKey(passage: QaDeliveredCandidate): string | undefined {
-  const raw = passage.recordedAt ?? passage.eventDate;
+  const raw = qaDisplayDate(passage);
   const iso = raw === undefined ? undefined : normalizeObservationInstantToUtc(raw);
   return iso === undefined ? raw : new Date(iso).toISOString();
 }
@@ -337,7 +381,8 @@ function prefersDelivery(candidate: QaDeliveredCandidate, prior: QaDeliveredCand
     continuity.anchorLabel !== undefined && continuity.turnOffset !== undefined;
   if (anchored(candidate) !== anchored(prior)) return anchored(candidate);
   const metadata = (passage: QaDeliveredCandidate) => [
-    passage.rootId, passage.sourceVersion, passage.contentDigest, passage.recordedAt, passage.speaker,
+    passage.rootId, passage.sourceVersion, passage.contentDigest, passage.recordedAt, passage.eventDate,
+    passage.sourceTime, passage.sourceDisclosure, passage.speaker,
     passage.sessionId, passage.turnIndex, passage.deliveryId, passage.label,
     passage.continuity?.prevLabel, passage.continuity?.nextLabel, passage.fragments
   ].filter((value) => value != null).length;

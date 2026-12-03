@@ -214,7 +214,7 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
     curatorCalls: 1, step2ExpandCount: 1, step2BridgeQuery: "harbor office", step2NovelCount: 2 });
 });
 
-it.each([true, false])("makes one final ID-only selection for overflow and keeps novel evidence (valid=%s)", async (valid) => {
+it.each([true, false])("makes one reasoned final selection for overflow and keeps novel evidence (valid=%s)", async (valid) => {
   const items = page.items.slice(3);
   const bridged = [{ content: "A bridge witness.", root_id: "bridge" }];
   const runRecall = vi.fn().mockResolvedValueOnce({ items }).mockResolvedValueOnce({ items: bridged });
@@ -222,7 +222,8 @@ it.each([true, false])("makes one final ID-only selection for overflow and keeps
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
     if (system === FINAL_CURATOR_SYSTEM) {
       expect(prompt).toContain("[#17] A bridge witness.");
-      return valid ? JSON.stringify({ keep: [17, 1, 18], expand_adjacent: [1], bridge_query: "ignored request" }) : "{}";
+      return valid ? JSON.stringify({ reasoning: "The bridge witness adds a detail.", keep: [17, 1, 18],
+        expand_adjacent: [1], bridge_query: "ignored request" }) : "{}";
     }
     if (system === CURATOR_SYSTEM) {
       return JSON.stringify({ keep: items.slice(0, 16).map((_, i) => i + 1), expand_adjacent: [], bridge_query: "bridge clue" });
@@ -231,8 +232,10 @@ it.each([true, false])("makes one final ID-only selection for overflow and keeps
   });
   const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
   expect(selectorChat).toHaveBeenCalledTimes(3);
-  expect(selectorChat).toHaveBeenNthCalledWith(3, FINAL_CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 180 });
-  expect(runRecall).toHaveBeenCalledTimes(2);
+  expect(selectorChat).toHaveBeenNthCalledWith(3, FINAL_CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 280 });
+  expect(FINAL_CURATOR_SYSTEM).toMatch(/JSON[^\n]*"reasoning"[^\n]*"keep"/u);
+  expect(runRecall).toHaveBeenCalledTimes(3);
+  expect(runRecall).toHaveBeenNthCalledWith(3, expect.objectContaining({ result_kind_view: "memory_only", query: "bridge clue" }));
   expect(runOpenPointer).not.toHaveBeenCalled();
   expect(result.delivered.map((p) => p.content)).toEqual([bridged[0]!.content, ...items.slice(0, valid ? 1 : 15).map((p) => p.content)]);
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",

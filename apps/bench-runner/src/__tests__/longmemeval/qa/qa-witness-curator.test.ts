@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 import { deduplicateQaPassages, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
-import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
+import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM, curateFinalQaWitnesses, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
 
 const question = "Which room was booked?";
 const followup = "conference room";
@@ -49,6 +49,18 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
 it("includes JSON in both curator system prompts for json_object response_format compatibility", () => {
   expect(CURATOR_SYSTEM).toMatch(/\bjson\b/iu);
   expect(FINAL_CURATOR_SYSTEM).toMatch(/\bjson\b/iu);
+});
+
+it("presents grounded witnesses to the final curator even when earlier acquisitions fill the prompt", async () => {
+  const earlier = Array.from({ length: 40 }, (_, index) => passage(index + 1));
+  const grounded = passage(41, { pinned: true, objectKind: "source_evidence" });
+  const chat = vi.fn<QaChatFn>(async (_system, prompt) => {
+    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(36);
+    expect(prompt).toContain("[#36] Witness 41");
+    return '{"reasoning":"The grounded witness fills the earlier gap.","keep":[36]}';
+  });
+  expect(await curateFinalQaWitnesses({ ...input(chat), pool: [...earlier, grounded], groundedPassages: [grounded] }))
+    .toEqual([grounded]);
 });
 
 it("deduplicates a truncated cross-delivery passage prefix covered by an exact wider UTF-8 byte slice", () => {
