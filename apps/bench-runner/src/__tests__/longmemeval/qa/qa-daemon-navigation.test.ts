@@ -21,14 +21,14 @@ afterAll(() => {
   expect(isolation.violations).toEqual([]);
 });
 
-it("opens selector labels and automatically expands two short primary labels through the daemon", async () => {
+it("opens annotated directory and short primary labels through the daemon and exposes the opened evidence to the Reader", async () => {
   const documents = Array.from({ length: 36 }, (_, i) => `The harbor permit log contains reference code ${100 + i}.`);
   const snapshot = await ordinaryIndexedSnapshot(documents);
   try {
     await withSemanticChainDaemon(snapshot.config, join(snapshot.root, "daemon-open"), async (daemon) => {
-      const pointerTexts: (string | null)[] = [];
+      let pointerText: string | null | undefined;
       let directoryLabel: string | undefined;
-      let primaryLabels: (string | undefined)[] = [];
+      let primaryLabel: string | undefined;
       const pointerArgs: Record<string, unknown>[] = [];
       const clock = snapshot.config.interpretation_clock;
       const question = "What reference codes are in the harbor permit log?";
@@ -38,49 +38,43 @@ it("opens selector labels and automatically expands two short primary labels thr
           expect(args).not.toHaveProperty("task_evidence");
           const real = SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", args));
           expect(real.task_delivery_receipt).toBeUndefined();
-          const primary = collectPublicQaEvidence(real).passages.slice(0, 3);
-          expect(primary).toHaveLength(3);
-          for (const passage of primary) {
-            expect(passage).toMatchObject({ isTruncated: false, label: expect.stringMatching(/^R\d+$/u) });
-            expect(passage.content.length).toBeLessThanOrEqual(600);
-          }
-          primaryLabels = primary.map((passage) => passage.label);
+          expect(real.items.length).toBeGreaterThan(0);
+          const first = collectPublicQaEvidence(real).passages[0];
+          expect(first).toMatchObject({ isTruncated: false });
+          primaryLabel = first?.label;
           return real;
         },
         selectorChat: async (_system, prompt) => {
           const directoryHeader = /\[(D1 \| (R\d+)[^\]]*)\]/u.exec(prompt);
           expect(directoryHeader).not.toBeNull();
           directoryLabel = directoryHeader?.[2];
-          expect(prompt).toContain(`[1 | ${primaryLabels[0]}`);
-          return JSON.stringify({ target_person: null, relevant: [1, 2, 3],
-            open_directory: [directoryHeader?.[1], primaryLabels[0]], followup_query: null });
+          expect(primaryLabel).toMatch(/^R\d+$/u);
+          expect(prompt).toContain(`[1 | ${primaryLabel}`);
+          return JSON.stringify({ target_person: null, relevant: [1],
+            open_directory: [directoryHeader?.[1], primaryLabel], followup_query: null });
         },
         runOpenPointer: async (args) => {
           pointerArgs.push(args);
           const result = SoulOpenPointerResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.open_pointer", args));
-          pointerTexts.push(result.content.content);
+          if (args.label === directoryLabel) pointerText = result.content.content;
           return result;
         }
       });
       expect(pointerArgs).toEqual([
-        expect.objectContaining({ label: directoryLabel, adjacent_turns: 2, byte_budget: 16_384 }),
-        expect.objectContaining({ label: primaryLabels[0], adjacent_turns: 2, byte_budget: 16_384 }),
-        ...primaryLabels.slice(1).map((label) => expect.objectContaining({ label, adjacent_turns: 2, byte_budget: 8_192 }))
+        expect.objectContaining({ label: directoryLabel, adjacent_turns: 1, byte_budget: 16_384 }),
+        expect.objectContaining({ label: primaryLabel, adjacent_turns: 1, byte_budget: 16_384 })
       ]);
-      expect(result.stats).toMatchObject({ openPointerAttempts: 4, openPointerCalls: 4, openPointerFailures: 0 });
+      expect(result.stats).toMatchObject({ openPointerAttempts: 2, openPointerCalls: 2, openPointerFailures: 0 });
+      expect(pointerText).toContain("harbor permit log");
       const scored = await scoreQaQuestion({
         questionId: "permit", questionType: "multi-session", isAbstention: false,
         question, questionDate: clock, goldAnswer: "test-only", delivered: result.delivered
       }, async (_system, prompt) => {
-        for (const text of pointerTexts) {
-          expect(text).toContain("harbor permit log");
-          expect(prompt).toContain(text);
-        }
+        expect(prompt).toContain(pointerText);
         expect(prompt).not.toContain("test-only");
         return '{"reasoning":"Read the opened permit log.","attested_holders":[],"insufficient":false,"final_answer":"Reference codes are recorded."}';
       }, async () => "yes");
-      expect(scored.contextExposure).toHaveLength(4);
-      expect(scored.contextExposure.every((entry) => entry.includedContentChars === entry.contentChars)).toBe(true);
+      expect(scored.contextExposure.some((entry) => entry.includedContentChars === pointerText?.length)).toBe(true);
     });
   } finally {
     rmSync(snapshot.root, { recursive: true, force: true });
