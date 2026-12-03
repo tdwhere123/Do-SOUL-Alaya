@@ -132,7 +132,7 @@ it("lists further members once on the first page through real SQLite, built Work
   });
 }, 60_000);
 
-it("delivers explicit max_results: 24 from 24 nominated roots while defaulting omitted max_results to 10 with 6,000 B budget", async () => {
+it("hydrates the widened passage pool within explicit and default delivery limits", async () => {
   const searchable = Array.from({ length: 34 }, (_, i) => ({
     id: `short-root-${i}`, text: `Needle event at station ${i}.`, eventTime: CLOCK, vector: [1, 0, 0]
   }));
@@ -152,13 +152,19 @@ it("delivers explicit max_results: 24 from 24 nominated roots while defaulting o
     };
 
     const wide = await call(24);
+    const expanded = await call(32);
     const defaulted = await call();
     expect(wide.items).toHaveLength(24);
+    expect(expanded.items.length).toBeGreaterThan(24);
+    expect(expanded.items.length).toBeLessThanOrEqual(32);
     expect(defaulted.items).toHaveLength(10);
-    for (const page of [wide, defaulted]) {
-      expect(page.directory?.filter(entry => entry.in_pool)).toHaveLength(24 - page.items.length);
-      expect(page.directory?.filter(entry => !entry.in_pool)).toHaveLength(8);
-      expect(page.items.length + (page.directory?.length ?? 0)).toBe(32);
+    const fragments = (item: (typeof wide.items)[number]) => item.kind === "source_passage" ? item.fragments : undefined;
+    expect(expanded.items.slice(0, 24).map(fragments)).toEqual(wide.items.map(fragments));
+    for (const page of [wide, expanded, defaulted]) {
+      const directory = page.directory ?? [];
+      expect(directory.filter(entry => entry.in_pool)).toHaveLength(32 - page.items.length);
+      expect(directory.filter(entry => !entry.in_pool)).toHaveLength(0);
+      expect(page.items.length + directory.length).toBe(32);
     }
   });
 

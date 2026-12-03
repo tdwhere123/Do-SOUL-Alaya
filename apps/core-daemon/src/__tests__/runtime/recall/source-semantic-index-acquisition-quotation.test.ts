@@ -6,9 +6,10 @@ const isolation = await vi.hoisted(async () => {
 afterEach(() => { expect(isolation.violations).toEqual([]); vi.restoreAllMocks(); });
 afterAll(() => { isolation.restore(); });
 import { createSourceSemanticAccessPolicy, SourceIndexAcquisition } from "@do-soul/alaya-core";
-import { SourceSemanticResourceExhausted } from "@do-soul/alaya-protocol";
+import { SourceSemanticResourceExhausted, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { SourceSemanticReadBudget } from "../../../runtime/field/source-semantic-read-stores.js";
-import { acquireSourceSemanticIndex } from "../../../runtime/recall-read-worker/source-semantic-index-acquisition.js";
+import { acquireSourceSemanticIndex, retainBaseNomination } from "../../../runtime/recall-read-worker/source-semantic-index-acquisition.js";
+import { nominateNativeSources } from "../../../runtime/recall-read-worker/observer-operations.js";
 import type { RecallReadWorkerRuntime } from "../../../runtime/recall-read-worker/runtime.js";
 import { ORIGINAL, QUERY_BUDGET, RAW, WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
 
@@ -101,3 +102,20 @@ it("leaves acquisition unexecuted when remaining capacity cannot reserve the quo
       .toThrow(SourceSemanticResourceExhausted);
   });
 }, 60_000);
+
+
+it("retains source targets shared by lexical and vector hits once", async () => {
+  await withIndexedSources([{ id: "raw", text: RAW, vector: [1, 0, 0] }], async fixture => {
+    const prepared = await fixture.prepareQuery({ navigation: RAW, signal: new AbortController().signal,
+      remainingMs: () => 60_000 });
+    const captured = fixture.database.connection.transaction(() => nominateNativeSources(fixture.database, {
+      workspaceId: WS, query: RAW, authorizedScopes: ["project"], budget: QUERY_BUDGET
+    }, prepared.vector))();
+    expect(captured.witness.map(({ route }) => route.kind)).toEqual(expect.arrayContaining(["lexical", "vector"]));
+    const meter = new SourceSemanticResourceLedger(QUERY_BUDGET);
+    const retained = retainBaseNomination(captured, meter);
+    expect(retained).toBe(QUERY_BUDGET.memory_bytes - meter.bytes);
+    const copied = { ...captured, witness: captured.witness.map(hit => ({ ...hit, source: structuredClone(hit.source) })) };
+    expect(retained).toBeLessThan(retainBaseNomination(copied, new SourceSemanticResourceLedger(QUERY_BUDGET)));
+  });
+});

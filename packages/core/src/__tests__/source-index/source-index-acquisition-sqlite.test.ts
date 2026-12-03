@@ -114,6 +114,27 @@ describe("source index acquisition through native SQLite", () => {
     expect(result.completion).toBe("partial");
   });
 
+  it("widens the witnessed pool while preserving the lexical and vector admission prefix", () => {
+    const environment = setup();
+    const candidates = Array.from({ length: 36 }, (_, offset) => ({
+      id: `candidate-${offset}`,
+      body: offset % 2 === 0 ? `needle ${offset.toString(36)}` : `other ${String(offset).padStart(2, "0")}`,
+      scope: "project" as const, vectors: [offset % 2 === 0 ? [0, 1, 0] : [1, 0, 0]]
+    }));
+    publishIndex(environment, candidates);
+    const acquisition = new SourceIndexAcquisition(environment.index, fieldSha256);
+    const narrow = queryInput(configuration(), { allowance: { max_attempts: 128, max_roots: 24, max_vector_windows: 128 } });
+    const wide = { ...narrow, allowance: { ...narrow.allowance, max_roots: 32 } };
+    const [before, after] = environment.database.connection.transaction(() => [narrow, wide].map(input =>
+      acquisition.nominateWithWitness(input, admitScope).result.nominations
+    ))();
+    expect(before).toHaveLength(24);
+    expect(after).toHaveLength(32);
+    expect(after!.slice(0, before!.length).map(({ source }) => source)).toEqual(before!.map(({ source }) => source));
+    expect(after!.slice(24).some(({ lexical }) => lexical.length > 0)).toBe(true);
+    expect(after!.slice(24).some(({ vector }) => vector !== null)).toBe(true);
+  });
+
   it("reports only the inspected window prefix, not a global nearest-neighbor result or source absence", () => {
     const environment = setup();
     const { documents } = publishIndex(environment);

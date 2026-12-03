@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EvidenceHealthState, hashSourceRecordId, sourceRecallTarget } from "@do-soul/alaya-protocol";
 import { SqliteEvidenceCapsuleRepo, SqliteFieldSourceRecordRepo, SqliteSourceRootRecallReader, type StorageDatabase } from "@do-soul/alaya-storage";
-import { sourceDisclosure, InformationIndexSchema, sourceIndexEntry } from "@do-soul/alaya-protocol";
+import { sourceDisclosure, InformationIndexSchema, indexEntryCacheKey, sourceIndexEntry } from "@do-soul/alaya-protocol";
 import { sourceRootEligible } from "../../../../../../packages/core/src/recall/conditional-field/observers/observation-admission.js";
 import { BoundedIndexPayload } from "../../../../../../packages/core/src/recall/runtime/index-payload.js";
 import { encodeRecallResult } from "../../../../../../packages/core/src/recall/runtime/recall-result-encoding.js";
@@ -100,6 +100,37 @@ describe("worker source-root hydrate", () => {
     expect(payload.remainingMemoryBytes).toBe(100_000);
     expect(payload.previews.size).toBe(0);
     expect(payload.releaseSourceHydration()).toBe(0);
+  });
+
+  it("keeps long native chunk reads from exhausting the first-page hydration allowance", () => {
+    const database = openFieldDatabase();
+    tracked.add(database);
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const entries = Array.from({ length: 12 }, (_, offset) => {
+      const row = records.insert(hashedOriginalRecord("workspace-1", `${offset} ${"recorded material ".repeat(3000)}`, `src-${offset}`));
+      return sourceIndexEntry({ workspace_id: "workspace-1", root_kind: "source_record",
+        root_id: row.record_id, source_version: row.source_version, content_digest: row.content_digest,
+        evidence_object_id: null, hypothesis_id: "h0", output_binding: "source-evidence", role: "requested",
+        association_milligrades: 1000, claim: "unknown", explanation_ids: [] });
+    });
+    const allowance = 104_000;
+    const payload = new BoundedIndexPayload({ readers: createConditionalFieldObserverReaders(database),
+      workspaceId: "workspace-1", asOf: "2026-09-09T12:00:00.000Z", remainingMemoryBytes: allowance,
+      membershipTokenBudget: 6000, balanceMembershipHydration: true, manifestationFor: () => "excerpt" });
+    payload.finalize(entries, 1000);
+    for (const [position, entry] of entries.slice(0, 6).entries()) {
+      const text = payload.previews.get(indexEntryCacheKey(entry));
+      expect(text?.length).toBeGreaterThan(0);
+      expect(Buffer.byteLength(text!)).toBeLessThanOrEqual(position < 3 ? 4096 : 1500);
+    }
+    const work = payload.takeWork();
+    expect(work.native_bytes).toBeGreaterThan(work.charged_retained_bytes);
+    expect(payload.remainingMemoryBytes).toBeGreaterThan(60_000);
+    payload.discardSourceHydration();
+    expect(payload.previews.size).toBe(0);
+    expect(payload.remainingMemoryBytes).toBe(allowance);
+    payload.finalize(entries.slice(0, 3), 1000);
+    expect(payload.previews.size).toBe(3);
   });
 
   it("maps persisted scope_class so project authorization includes only that native root", () => {

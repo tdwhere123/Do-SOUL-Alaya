@@ -217,7 +217,7 @@ export function firstRecordedMessageCapEnd(
 export function encodeIndexResults(index: InformationIndex, previews: ReadonlyMap<string, string> = new Map(),
   maxTotalTokens = 2_000, sourceMetadata: RecallPageSourceMetadata = {}, onEntry?: () => void,
   observe?: (observation: RecallResultEncodingObservation) => void,
-  options: Readonly<{ dependency_byte_limit?: number; first_recorded_message_only?: boolean; meter?: SourceSemanticResourceLedger }> = {}): readonly MemorySearchResult[] {
+  options: Readonly<{ dependency_byte_limit?: number; first_recorded_message_only?: boolean; preferred_message_ends?: ReadonlyMap<string, number>; meter?: SourceSemanticResourceLedger }> = {}): readonly MemorySearchResult[] {
   const meter = options.meter;
   const slots = Math.min(index.entries.length, index.representation.page_budget);
   const scratch = 48 + slots * 112; // Encoder rows and the membership slice.
@@ -292,9 +292,9 @@ function buildIndexResults(index: InformationIndex, previews: ReadonlyMap<string
     if (boundaryCount > 0) meter?.charge(RecallEnvelopeFraming.workForBytes(boundaryCount * 24), 48 + boundaryCount * 16,
       "recall recorded delivery ends");
     const rawBoundaryEnds = span === undefined || retainedPreview === undefined ? undefined : sourceDeliveryEnds(boundaries, span.content_start);
-    const capEnd = options.first_recorded_message_only === true
+    const capEnd = options.preferred_message_ends?.get(cacheKey) ?? (options.first_recorded_message_only === true
       ? firstRecordedMessageCapEnd(entry, retainedPreview, metadata, rawBoundaryEnds, meter)
-      : undefined;
+      : undefined);
     const preview = capEnd !== undefined ? truncateEncodedPreview(rawPreview, capEnd, meter) : rawPreview;
     const boundaryEnds = capEnd !== undefined ? [capEnd] : rawBoundaryEnds;
     return { entry, objectId, retainedPreview, preview, evidencePointers, stagedWarnings, reasons, disclosure, disclosedTime,

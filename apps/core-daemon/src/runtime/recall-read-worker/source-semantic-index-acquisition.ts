@@ -171,10 +171,35 @@ export type NominationCapture = Omit<ReturnType<SourceIndexAcquisition["nominate
 
 /** The same actual capture is paid either at the late preference choice or after ordinary acquisition. */
 export function retainBaseNomination(captured: NativeSourceNomination, meter: SourceSemanticResourceLedger): number {
-  const { association: _association, ...baseCapture } = captured, before = meter.spentBytes;
-  meter.retain({ ...baseCapture, association: null, retained_bytes: 0, association_retained_bytes: 0,
-    acquisition_resources: captured.result!.resources }, "source retained nomination");
-  return meter.spentBytes - before;
+  const { association: _association, result, witness, ...baseCapture } = captured;
+  const phase = "source retained nomination";
+  const before = meter.bytes;
+  const nominations = result!.nominations;
+  const scratch = 64 + (nominations.length + witness.length) * 32;
+  meter.charge(1, scratch, phase);
+  try {
+    // The native capture shares validated target objects across lane hits and
+    // the nomination result. Settle each actual target once, then its references.
+    const paid = new Set<SourceIndexTarget>();
+    const retainSource = (source: SourceIndexTarget) => {
+      meter.charge(1, 64, phase); // Source field and array slot.
+      if (paid.has(source)) return;
+      meter.retain(source, phase);
+      paid.add(source);
+    };
+    meter.retain({ ...baseCapture, result: { ...result!, nominations: [] }, witness: [],
+      association: null, retained_bytes: 0, association_retained_bytes: 0,
+      acquisition_resources: result!.resources }, phase);
+    for (const { source, ...row } of nominations) {
+      meter.retain(row, phase);
+      retainSource(source);
+    }
+    for (const { source, ...hit } of witness) {
+      meter.retain(hit, phase);
+      retainSource(source);
+    }
+  } finally { meter.bytes += scratch; }
+  return before - meter.bytes;
 }
 
 /** Frozen captures are already paid; reuse reports their real membership and totals. */
@@ -233,4 +258,30 @@ export function nominationFromCaptures(captures: readonly NominationCapture[], s
     ...(options?.catalog_positions === undefined ? {} : { catalog_positions: options.catalog_positions }),
     ...(options?.charged_by_caller === true ? { charged_by_caller: true as const } : {})
   };
+}
+
+export function computeBridgeMaxVectorWindows(
+  budget: Readonly<{ work_units: number; memory_bytes: number }>,
+  effectiveVector: SourceIndexQueryVector,
+  evidence: Parameters<typeof import("@do-soul/alaya-core").bindEvidenceDemands>[1],
+  hasReadyConditions: boolean
+): number {
+  let dims = 384;
+  if (effectiveVector.status === "available") {
+    dims = effectiveVector.profile.dimensions;
+  } else {
+    const firstAvail = evidence?.find((entry) => entry.vector.status === "available")?.vector;
+    if (firstAvail?.status === "available") dims = firstAvail.profile.dimensions;
+  }
+  const reserveMemory = Math.min(288_000, Math.floor(budget.memory_bytes * 0.5));
+  const reserveWork = Math.min(40_000, Math.floor(budget.work_units * 0.4));
+  let usableMemory = Math.max(0, budget.memory_bytes - reserveMemory);
+  let usableWork = Math.max(0, budget.work_units - reserveWork);
+  if (hasReadyConditions) {
+    usableMemory = Math.floor(usableMemory / 3);
+    usableWork = Math.floor(usableWork / 3);
+  }
+  const perWindowMemory = Math.max(4_096, 3_072 + dims * 12);
+  const perWindowWork = Math.max(1_024, 1_280 + dims * 4);
+  return Math.max(1, Math.min(1024, Math.floor(usableMemory / perWindowMemory), Math.floor(usableWork / perWindowWork)));
 }

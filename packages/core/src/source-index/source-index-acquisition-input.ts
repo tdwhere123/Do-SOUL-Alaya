@@ -2,7 +2,7 @@ import { BoundedIdSchema, QuestionTimePreferenceSchema, SourceTemplateProposalSc
   type SourceIndexScopeAdmission } from "@do-soul/alaya-protocol";
 import { CoreError } from "../shared/errors.js";
 
-export const WITNESSED_SOURCE_INDEX_ROOT_CEILING = 24;
+export const WITNESSED_SOURCE_INDEX_ROOT_CEILING = 32;
 
 export function validateInput(input: SourceIndexAcquisitionInput, admitScope: SourceIndexScopeAdmission, rootCeiling = 16): void {
   BoundedIdSchema.parse(input.workspace_id);

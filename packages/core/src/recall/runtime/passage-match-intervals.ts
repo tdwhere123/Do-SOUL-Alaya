@@ -153,9 +153,13 @@ export type MatchWindowBounds = Readonly<{
 // Null stops a bounded read. Undefined allows trying the next UTF-8 boundary.
 type MatchWindowReader = (offset: number, byteLimit: number) => ReadableSourceWindow | null | undefined;
 
-export function matchWindowPlan(bounds: Pick<MatchWindowBounds, "occUnreadStart" | "overlapStart" | "wantInlineFragment">) {
+export function matchWindowPlan(bounds: Pick<MatchWindowBounds, "occUnreadStart" | "overlapStart" | "wantInlineFragment">
+  & Partial<Pick<MatchWindowBounds, "occUnreadEnd">>) {
+  const startsAtBoundary = bounds.occUnreadEnd !== undefined
+    && bounds.occUnreadEnd - bounds.occUnreadStart <= PASSAGE_FRAGMENT_CAP_LADDER[0];
   return {
-    start: bounds.wantInlineFragment ? Math.max(bounds.occUnreadStart, bounds.overlapStart - MATCH_ANCHOR_PREFIX_BYTES) : bounds.overlapStart,
+    start: !bounds.wantInlineFragment ? bounds.overlapStart : startsAtBoundary ? bounds.occUnreadStart
+      : Math.max(bounds.occUnreadStart, bounds.overlapStart - MATCH_ANCHOR_PREFIX_BYTES),
     maxBytes: bounds.wantInlineFragment ? MAX_OCCURRENCE_READ_BYTES : PROBE_BYTE_LIMIT
   };
 }
@@ -292,6 +296,7 @@ export function sliceOccurrenceFragment(params: Readonly<{
 }
 
 function fragmentStartBeforeUtf8Snap(occStart: number, occEnd: number, openAt: number, matchEnd: number, cap: number): number {
+  if (occEnd - occStart <= cap) return occStart;
   const matchEndInOcc = Math.min(occEnd, matchEnd);
   if (matchEndInOcc - openAt > cap) return openAt;
   return Math.max(occStart, openAt - MATCH_ANCHOR_PREFIX_BYTES, matchEndInOcc - cap);

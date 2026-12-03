@@ -100,6 +100,7 @@ export function observeField(
   );
   let initial = startObservedField(interpretation, input, residuals);
   const initialWork = initial.remaining_exploration + initial.remaining_reserve;
+  let nativeReaderBytes = 0;
   // A wider passage page must leave room for grounding, hydration and the delivery
   // ledger before observation can spend the field's remaining memory.
   const finalizationLimit = input.initial_passage_page === true
@@ -131,6 +132,7 @@ export function observeField(
         initial = { ...initial, last_observer_status: "interrupted",
           memory_exhausted: initial.memory_exhausted || error.constraints?.memory !== undefined };
       } finally {
+        nativeReaderBytes = bridge.spentBytes;
         input.cost?.add("observe", { budget_work: bridge.spentWork });
         initial = { ...initial, remaining_exploration: Math.max(0, initial.remaining_exploration - bridge.spentWork),
           remaining_memory_bytes: bridge.bytes,
@@ -148,7 +150,8 @@ export function observeField(
   // would restart a settled membership scan and charge it again.
   const unchangedNative = observed.residuals.some(row => row.region_id === "native-source-membership"
     && row.status === nativeStatus);
-  const completed = { ...observed, remaining_memory_bytes: observed.remaining_memory_bytes + finalizationBytes,
+  // The frozen lookup dies here. Observation state already owns its admitted witnesses.
+  const completed = { ...observed, remaining_memory_bytes: observed.remaining_memory_bytes + finalizationBytes + nativeReaderBytes,
     ...(incompleteNative && !unchangedNative ? { residuals: [...observed.residuals.filter(row => row.region_id !== "native-source-membership"),
       { schema_version: 1 as const, region_id: "native-source-membership", kind: "source_domain" as const,
         status: nativeStatus, semantic_effects: ["membership" as const, "order" as const] }] } : {}) };

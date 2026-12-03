@@ -12,9 +12,11 @@ import { deliveryBudgetOf, framingReserve } from "./recall-page-fit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
+import { preferredPassageMessageEnds } from "./passage-message-units.js";
 
 const PAGE_DELTA_PREFIX_LIMIT = 16;
 const PASSAGE_PAGE_DELTA_PREFIX_LIMIT = 24;
+const ORDINARY_PASSAGE_PAGE_DELTA_PREFIX_LIMIT = 32;
 const CORE_MATCH_PRIORITY_SLOTS = 5;
 const MAX_MATCH_REACH_PASSES = 4;
 const MAX_RESIDUAL_NEXT_PASSES = 4;
@@ -74,15 +76,19 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
     return { candidate, packed: false };
   }
   const stampedIndex = candidate.payload.applyDeliveredSpans(candidate.index);
-  const prefixLimit = Math.min(input.response_view === "passage" ? PASSAGE_PAGE_DELTA_PREFIX_LIMIT : PAGE_DELTA_PREFIX_LIMIT,
-    stampedIndex.entries.length);
+  const ordinaryPassage = candidate.payload.balancedMembershipHydration;
+  const prefixLimit = Math.min(stampedIndex.entries.length, ordinaryPassage ? ORDINARY_PASSAGE_PAGE_DELTA_PREFIX_LIMIT
+    : input.response_view === "passage" ? PASSAGE_PAGE_DELTA_PREFIX_LIMIT : PAGE_DELTA_PREFIX_LIMIT);
   const available = candidate.retained.remaining_exploration + candidate.retained.remaining_reserve;
   const stage1WorkBudget = Math.max(0, available - framingReserve(prefixLimit + 1));
   if (stage1WorkBudget < prefixLimit) return { candidate, packed: false };
 
   const maxTotalTokens = deliveryBudgetOf(input).max_total_tokens;
   const ledger = new SourceSemanticResourceLedger({ work_units: stage1WorkBudget, memory_bytes: candidate.payload.remainingMemoryBytes });
-  const partitioned = partitionVirtualLiteralPages(stampedIndex, prefixLimit, maxTotalTokens, candidate.payload, ledger, cost);
+  const preferredEnds = ordinaryPassage
+    ? preferredPassageMessageEnds(stampedIndex.entries.slice(0, CORE_MATCH_PRIORITY_SLOTS), candidate.payload, maxTotalTokens)
+    : undefined;
+  const partitioned = partitionVirtualLiteralPages(stampedIndex, prefixLimit, maxTotalTokens, candidate.payload, ledger, cost, preferredEnds);
   const postStage1Work = Math.max(0, available - ledger.spentWork);
   const withStage1Spend = (target: TCandidate): TCandidate => ({
     ...target, retained: { ...target.retained, ...remainingWorkFields(target.retained, postStage1Work) }
@@ -108,7 +114,9 @@ export function prepareInitialPageDeltaPacking<TCandidate extends PackableMember
   const hasCoreUnreachedMatch = partitioned.fragments.slice(0, core.j).some((frag, i) =>
     unreachedMatchStart(stampedIndex.entries[i]!, frag.target.kind === "source_evidence" ? frag.target.span : undefined) !== undefined
   );
-  const packedPlan = hasCoreUnreachedMatch
+  // Ordinary passage pages fund the ordered membership prefix first. A distant
+  // match can extend in the residual pass without removing already-fitted roots.
+  const packedPlan = hasCoreUnreachedMatch && !ordinaryPassage
     ? prepareMatchReachingPlan({ candidate, stampedEntries: stampedIndex.entries, partitioned, prefixLimit, core, postStage1Work,
       deliveredEntries: projectionProgress.delivered_entries, cost, remainingWorkFields, projectAtWidth })
     : prepareFastPathPlan({ candidate, partitioned, prefixLimit, maxTotalTokens, postStage1Work, withStage1Spend,
@@ -277,7 +285,8 @@ function deltaStepBytes(
 
 function partitionVirtualLiteralPages(
   stampedIndex: InformationIndex, prefixLimit: number, maxTotalTokens: number,
-  payload: BoundedIndexPayload, ledger: SourceSemanticResourceLedger, cost: RequestCostLedger
+  payload: BoundedIndexPayload, ledger: SourceSemanticResourceLedger, cost: RequestCostLedger,
+  preferredEnds?: ReadonlyMap<string, number>
 ): Readonly<{ fragments: readonly MemorySearchResult[]; firstVirtualWidth: number; exceedsPrefixLimit: boolean }> | null {
   const entries = stampedIndex.entries, fragments: MemorySearchResult[] = [];
   let firstVirtualWidth = 0, exceedsPrefixLimit = false, cursor = 0, exhausted = false;
@@ -291,7 +300,7 @@ function partitionVirtualLiteralPages(
           const enc = encodeIndexResults(
             virtualIndexSlice(stampedIndex, slice.slice(0, w)), payload.previews, maxTotalTokens, payload.sourceMetadata,
             () => ledger.charge(1, 0, "virtual page fragment partition"), undefined,
-            { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1 }
+            { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1, preferred_message_ends: preferredEnds }
           );
           if (enc.length === w || w <= 1) { fittedSlice = enc; break; }
           const nextW = Math.min(w - 1, enc.length, slice.length - 1);
@@ -312,7 +321,7 @@ function partitionVirtualLiteralPages(
         const probe = encodeIndexResults(
           virtualIndexSlice(stampedIndex, entries.slice(0, probeWidth)), payload.previews, maxTotalTokens,
           payload.sourceMetadata, () => ledger.charge(1, 0, "virtual page prefix limit probe"), undefined,
-          { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1 }
+          { dependency_byte_limit: 0, first_recorded_message_only: entries.length > 1, preferred_message_ends: preferredEnds }
         );
         exceedsPrefixLimit = probe.length === probeWidth;
       }

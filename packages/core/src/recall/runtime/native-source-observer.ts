@@ -6,6 +6,9 @@ import { CoreError } from "../../shared/errors.js";
 /** A frozen nomination inventory is a read frontier, never a new discovery cursor. */
 export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSourceNomination | null,
   meter: SourceSemanticResourceLedger): ObserverReaders {
+  const readerFrameBytes = 64 + Object.keys(readers).length * 8;
+  // Both resources are mandatory, even if the first witness cannot be visited.
+  meter.reserve(1, 16 + readerFrameBytes, "native source reader frame");
   const witnesses = new Map<string, RecallNavigationWitness>();
   const positions = { lexical: 0, vector: 0 };
   for (const occurrence of captured?.witness ?? []) {
@@ -36,7 +39,7 @@ export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSo
   // Retain the producer's arrays; do not construct another target-only inventory.
   meter.charge(0, 16, "native source frontier references");
   const rootCount = roots?.length ?? nominations?.length ?? 0;
-  meter.charge(1, 64 + Object.keys(readers).length * 8, "native source reader frame");
+  meter.charge(1, readerFrameBytes, "native source reader frame");
   // A failed nomination has no frozen inventory to enumerate. Source discovery is
   // then explicitly unavailable (the observation residual owns that fact), and the
   // independently supported memory lane must keep running instead of being closed

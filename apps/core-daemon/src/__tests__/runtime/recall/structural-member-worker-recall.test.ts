@@ -8,7 +8,7 @@ afterAll(() => isolation.restore());
 
 import { createHash } from "node:crypto";
 import {
-  QUESTION_TIME_PROPOSAL_PRODUCER_ID, SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, formatConditionalFieldDigest
+  QUESTION_TIME_PROPOSAL_PRODUCER_ID, SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, formatConditionalFieldDigest
 } from "@do-soul/alaya-protocol";
 import {
   EventPublisher, RecallService, RelationAssertionService, capableRecallConsumerDeclaration,
@@ -319,5 +319,52 @@ it("orders equal-grade structural neighbors by earliest anchor rank instead of S
     expect(neighbors).toHaveLength(6);
     expect(neighbors[0]?.target.root_id).toBe(rank1Neighbor);
     expect(neighbors.slice(1).map(n => n.target.root_id)).toEqual(rank15Neighbors.slice(0, 5));
+  });
+});
+
+it("appends complete nearby turns after the native passage anchors without running Garden", async () => {
+  const sources = Array.from({ length: 6 }, (_, index) => ({
+    id: `host-session:conv:r${index}`,
+    text: index < 2 ? `Lantern Archive hall ${index}` : `A neighboring turn ${index} records a detail.`,
+    eventTime: `2026-09-10T10:0${index}:00.000Z`,
+    ...(index < 2 ? { vector: [1, 0, 0] as const } : { indexed: false as const })
+  }));
+  await withIndexedSources(sources, async (fixture) => {
+    const { database } = fixture;
+    const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256).listByWorkspace(WS);
+    const rounds = sources.map(source => ({
+      root: records.find(record => record.source_id === source.id)!.record_id, time: source.eventTime
+    }));
+    const client = await fixture.openClient();
+    const handler = createMcpMemoryToolHandler({
+      ...createDeps(), now: () => CLOCK,
+      recallService: new RecallService({
+        ...createDependencies().dependencies, now: () => CLOCK,
+        readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort,
+        activeConstraintsPort: client.activeConstraintsPort
+      })
+    });
+    const recall = async (sessionId: string) => {
+      const output = await handler.call({
+        toolName: "soul.recall",
+        arguments: { ...capableRecallConsumerDeclaration(), query: "Lantern Archive", scope_class: "project",
+          response_view: "passage", max_results: 8, result_kind_view: "source_only" },
+        context: { workspaceId: WS, runId: null, sessionId, agentTarget: "codex" }
+      });
+      if (!output.ok) throw new Error(JSON.stringify(output.error));
+      return SoulRecallPassageResponseSchema.parse(output.output).items
+        .map(item => item.fragments.map(fragment => fragment.text).join(""));
+    };
+    const countGardenTasks = () => database.connection.prepare("SELECT count(*) AS count FROM garden_tasks").pluck().get();
+    const before = await recall("before-continuity");
+    expect(before).toHaveLength(2);
+    insertSessionRounds(database, rounds);
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const gardenBefore = countGardenTasks();
+    const after = await recall("after-continuity");
+    expect(countGardenTasks()).toEqual(gardenBefore);
+    expect(after.slice(0, 2)).toEqual(before);
+    expect(after.slice(2)).toEqual([sources[2]!.text, sources[3]!.text]);
   });
 });

@@ -30,6 +30,7 @@ import { prepareWorkerDelivery } from "./prepared-delivery.js";
 import { MEMBER_INDEX_OVERFLOW, MEMBER_INDEX_ROOTS, renderPageMemberIndexWithAttribution, type MemberIndexInputs } from "./member-index.js";
 import { resolveVisibleMemberContinuity } from "./member-index-continuity.js";
 import {
+  computeBridgeMaxVectorWindows,
   nominationFromCaptures,
   retainBaseNomination,
   sourceSemanticAcquisitionOutcome,
@@ -37,6 +38,7 @@ import {
 } from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
+import { appendShortTurnContinuity } from "./short-turn-continuity.js";
 import { capturePassageFitRequest } from "./passage-fit-request.js";
 
 const readersByRuntime = new WeakMap<RecallReadWorkerRuntime, Readonly<{ version: number; readers: ObserverReaders }>>();
@@ -48,6 +50,9 @@ export const NATIVE_SOURCE_NOMINATION_ALLOWANCE = Object.freeze({
 export const PASSAGE_SOURCE_NOMINATION_ALLOWANCE = Object.freeze({
   max_attempts: 128, max_roots: 24, max_vector_windows: 4096
 } as const);
+const ORDINARY_PASSAGE_NOMINATION_ALLOWANCE = Object.freeze({
+  ...PASSAGE_SOURCE_NOMINATION_ALLOWANCE, max_roots: MEMBER_INDEX_ROOTS
+});
 const PASSAGE_MEMBER_INDEX_OVERFLOW = MEMBER_INDEX_ROOTS - PASSAGE_SOURCE_NOMINATION_ALLOWANCE.max_roots;
 
 /** Structural discovery policy shared between live worker dispatch and passage-fit replay. */
@@ -133,9 +138,18 @@ export function runConditionalFieldWorkerRecall(
         };
       });
     };
+    const shortTurnContinuity = firstPage && isPassage && payload.task_evidence === undefined && adapters.readers === undefined;
+    const observedReaders: ObserverReaders = instrumented.nominateSources === undefined || (!shortTurnContinuity && observer === undefined)
+      ? instrumented : { ...instrumented, nominateSources: input => {
+        const captured = instrumented.nominateSources!(input);
+        const nomination = shortTurnContinuity && input.funding !== "request"
+          ? appendShortTurnContinuity(captured, instrumented.adjacentSourceRoots, input, payload.as_of) : captured;
+        if (input.funding !== "request") observer?.nomination(nomination);
+        return nomination;
+      } };
     const readersWithSurface: ObserverReaders = (firstPage || isPassage) && payload.task_evidence !== undefined
       ? {
-          ...instrumented,
+          ...observedReaders,
           renderMemberIndex: ({ deliveredRootIds, deliveredSourceEntries, shownCount }) => computeMemberSurface(
             deliveredSourceEntries ?? deliveredRootIds.map((rootId, offset) => ({
               label: `R${String(offset + 1).padStart(2, "0")}`,
@@ -144,7 +158,7 @@ export function runConditionalFieldWorkerRecall(
             shownCount
           )
         }
-      : instrumented;
+      : observedReaders;
     const recallExecuted = runConditionalFieldRecallWithReceipt({
       workspace_id: workspaceId,
       query_text: payload.query_text,
@@ -281,17 +295,10 @@ function workerReaders(runtime: RecallReadWorkerRuntime, payload: ConditionalFie
         input.funding === "request" ? "request" : "allowance",
         payload.prepared_query?.evidence,
         input.funding === "request" ? undefined : (firstPage ? inputs => { memberInputs ??= inputs; } : undefined),
-        input.funding === "request" ? false : isPassage
+        input.funding === "request" ? false : isPassage, payload.task_evidence === undefined
       )
     };
-  const readers: ObserverReaders = observer === undefined || base.nominateSources === undefined ? base : {
-    ...base, nominateSources: input => {
-      const nomination = base.nominateSources!(input);
-      if (input.funding !== "request") observer.nomination(nomination);
-      return nomination;
-    }
-  };
-  return { readers, memberInputs: () => memberInputs };
+  return { readers: base, memberInputs: () => memberInputs };
 }
 
 type NominationInput = Parameters<NonNullable<ObserverReaders["nominateSources"]>>[0];
@@ -307,7 +314,7 @@ type PreparedEvidence = Parameters<typeof bindEvidenceDemands>[1];
 export function nominateNativeSources(database: StorageDatabase, input: NominationInput,
   queryVector: SourceIndexQueryVector, observer?: SourceSemanticObserver,
   funding: AcquisitionFunding = "allowance", evidence?: PreparedEvidence,
-  onMemberIndex?: (inputs: MemberIndexInputs) => void, isPassage = false): NativeSourceNomination {
+  onMemberIndex?: (inputs: MemberIndexInputs) => void, isPassage = false, ordinary = false): NativeSourceNomination {
   const repository = new SqliteSourceIndexRepository(database, fieldContractSha256, { captureReadTargets: true });
   const acquisition = new SourceIndexAcquisition(repository, fieldContractSha256);
   const admit: Parameters<SourceIndexAcquisition["nominateWithWitness"]>[1] = (scope, source) => {
@@ -325,7 +332,7 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
     : 0;
   const allowance: SourceIndexNominationAllowance = isBridgeRequest
     ? { max_attempts: 48, max_roots: 8, max_vector_windows: bridgeMaxVectorWindows }
-    : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
+    : (isPassage ? (ordinary ? ORDINARY_PASSAGE_NOMINATION_ALLOWANCE : PASSAGE_SOURCE_NOMINATION_ALLOWANCE) : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
   const fields = { workspace_id: input.workspaceId, vector: effectiveVector,
     allowance,
     ...(input.questionTime === undefined ? {} : { question_time: input.questionTime }),
@@ -455,32 +462,6 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
       input.funding === "request" ? undefined : onMemberIndex
     )
   };
-}
-
-function computeBridgeMaxVectorWindows(
-  budget: NominationInput["budget"],
-  effectiveVector: SourceIndexQueryVector,
-  evidence: PreparedEvidence | undefined,
-  hasReadyConditions: boolean
-): number {
-  let dims = 384;
-  if (effectiveVector.status === "available") {
-    dims = effectiveVector.profile.dimensions;
-  } else {
-    const firstAvail = evidence?.find((entry) => entry.vector.status === "available")?.vector;
-    if (firstAvail?.status === "available") dims = firstAvail.profile.dimensions;
-  }
-  const reserveMemory = Math.min(288_000, Math.floor(budget.memory_bytes * 0.5));
-  const reserveWork = Math.min(40_000, Math.floor(budget.work_units * 0.4));
-  let usableMemory = Math.max(0, budget.memory_bytes - reserveMemory);
-  let usableWork = Math.max(0, budget.work_units - reserveWork);
-  if (hasReadyConditions) {
-    usableMemory = Math.floor(usableMemory / 3);
-    usableWork = Math.floor(usableWork / 3);
-  }
-  const perWindowMemory = Math.max(4_096, 3_072 + dims * 12);
-  const perWindowWork = Math.max(1_024, 1_280 + dims * 4);
-  return Math.max(1, Math.min(1024, Math.floor(usableMemory / perWindowMemory), Math.floor(usableWork / perWindowWork)));
 }
 
 function readersFor(runtime: RecallReadWorkerRuntime): ObserverReaders {
