@@ -136,7 +136,9 @@ it("sends a label-blind reasoning-first prompt at 450 tokens and passes only the
     expect.stringContaining("[Memory 1]\nThe count is three."),
     { maxOutputTokens: 450 }
   );
-  expect(reader.mock.calls[0]?.join(" ")).toContain("use the latest dated memory even when it is approximate or tentative");
+  expect(reader.mock.calls[0]?.join(" ")).toContain(
+    "latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates"
+  );
   expect(reader.mock.calls[0]?.join(" ")).not.toContain("PRIVATE_EXPLANATION");
   expect(judge).toHaveBeenCalledWith(
     expect.stringContaining("strict grader"),

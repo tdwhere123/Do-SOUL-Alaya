@@ -16,7 +16,8 @@ const SELECTOR_SYSTEM = [
   'target_person: copy the exact named person asked about from the Question alone. Never copy a name from Passages or Unread directory. Use "user" for a first-person question, or null if no specific person is asked about.',
   "relevant: read each full preview, including incidental remarks near the end. Keep up to 14 passage numbers that may contribute an item, event, date, schedule, count, update, or context. Compare recorded= dates with Current date. Omit only clearly off-topic passages.",
   "open_directory: pick up to 4 labels from Unread directory whose summary or recorded= date may be relevant when checked against Current date, or from short Passages whose adjacent conversation turns may contain the answer. Return only the R label for each (such as R22).",
-  "followup_query: null when the passages and directory already cover the question. Otherwise return one concise 2–5 word search query for a missing facet or related clue."
+  "For relative-time questions, compute the target calendar period from Current date. Prefer Passages and Unread directory entries whose recorded= date matches that period over older memories that merely contain relative-time phrases.",
+  "followup_query: null only if the Passages already fully answer the Question. Otherwise return a concise 2–6 word keyword search query for missing evidence, using different related concepts, synonyms, entities, or clues seen in the memories. Do not simply rephrase the Question."
 ].join("\n");
 
 interface QaNavigationInput {
@@ -109,10 +110,11 @@ function equivalentQuery(left: string, right: string): boolean {
   return key(left) === key(right);
 }
 
-function orderedOpen(open: OpenedPassages, passage: QaDeliveredCandidate): QaDeliveredCandidate[] {
+function orderedOpen(open: OpenedPassages, focal: QaDeliveredCandidate): QaDeliveredCandidate[] {
+  if (focal.content.length > 800) return [focal];
   return [
     ...open.adjacent.filter(({ offset }) => offset < 0).map((row) => row.passage),
-    passage,
+    focal,
     ...open.adjacent.filter(({ offset }) => offset >= 0).map((row) => row.passage)
   ];
 }
@@ -141,13 +143,14 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
 
   const attempted = new Set<string>();
   let openPointerFailures = 0;
-  const open = async (deliveryId: string, label: string, adjacentTurns: 0 | 2) => {
+  const open = async (deliveryId: string, label: string, adjacentTurns: 0 | 1) => {
     const address = JSON.stringify([deliveryId, label]);
     if (attempted.has(address)) return undefined;
     attempted.add(address);
     try {
       const response = await timed("pointer_ms", () => input.runOpenPointer({
-        delivery_id: deliveryId, label, response_view: "full", adjacent_turns: adjacentTurns, byte_budget: 16_384
+        delivery_id: deliveryId, label, response_view: "full",
+        adjacent_turns: adjacentTurns, byte_budget: adjacentTurns === 0 ? 8_192 : 16_384
       }));
       return collectOpenedQaPassages(response, deliveryId, label);
     } catch {
@@ -160,7 +163,7 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
     const prior = page.passages.find((candidate) => candidate.label === label);
     const deliveryId = prior?.deliveryId ?? page.deliveryId;
     if (deliveryId === undefined) continue;
-    const opened = await open(deliveryId, label, 2);
+    const opened = await open(deliveryId, label, 1);
     if (opened?.passage === undefined) continue;
     const entry = page.directory.find((candidate) => candidate.label === label);
     const focal = prior === undefined
@@ -200,8 +203,8 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   // Leave room for direct hits from bounded reads and the follow-up before
   // using the remaining primary picks and adjacent turns.
   const prioritized = deduplicateQaPassages([
-    ...selected.slice(0, 10), ...openedFocals, ...novel.slice(0, 2),
-    ...selected.slice(10), ...novel.slice(2), ...openedBlocks
+    ...selected.slice(0, 10), ...openedFocals, ...novel.slice(0, 4),
+    ...selected.slice(10), ...novel.slice(4), ...openedBlocks
   ]).slice(0, MAX_READER_PASSAGES);
   const chosen = new Set(prioritized);
   const primaryOrder = selected.flatMap((p) => primaryOpens.get(p) ?? [p]);

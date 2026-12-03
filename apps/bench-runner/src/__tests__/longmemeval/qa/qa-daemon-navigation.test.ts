@@ -61,8 +61,8 @@ it("opens annotated directory and short primary labels through the daemon and ex
         }
       });
       expect(pointerArgs).toEqual([
-        expect.objectContaining({ label: directoryLabel, adjacent_turns: 2 }),
-        expect.objectContaining({ label: primaryLabel, adjacent_turns: 2 })
+        expect.objectContaining({ label: directoryLabel, adjacent_turns: 1, byte_budget: 16_384 }),
+        expect.objectContaining({ label: primaryLabel, adjacent_turns: 1, byte_budget: 16_384 })
       ]);
       expect(result.stats).toMatchObject({ openPointerAttempts: 2, openPointerCalls: 2, openPointerFailures: 0 });
       expect(pointerText).toContain("harbor permit log");
@@ -104,7 +104,7 @@ it("reopens a real truncated primary passage with zero adjacent turns and keeps 
       });
       const [prior] = collectPublicQaEvidence(result.primaryRecall).passages;
       expect(prior).toMatchObject({ isTruncated: true });
-      expect(pointerArgs).toEqual([expect.objectContaining({ label: prior?.label, adjacent_turns: 0 })]);
+      expect(pointerArgs).toEqual([expect.objectContaining({ label: prior?.label, adjacent_turns: 0, byte_budget: 8_192 })]);
       expect(result.stats).toMatchObject({ openPointerAttempts: 1, openPointerCalls: 1, openPointerFailures: 0 });
       expect(openedText).toContain(opening);
       expect(result.delivered.map((p) => p.content)).toContain(openedText);

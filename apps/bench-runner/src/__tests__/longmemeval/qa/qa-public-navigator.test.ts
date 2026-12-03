@@ -60,7 +60,12 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
   expect(selectorChat).toHaveBeenCalledExactlyOnceWith(
     expect.stringContaining("including incidental remarks near the end"), expect.any(String), { maxOutputTokens: 220 }
   );
-  const prompt = selectorChat.mock.calls[0]![1];
+  const [system, prompt] = selectorChat.mock.calls[0]!;
+  expect(system).toContain("compute the target calendar period from Current date");
+  expect(system).toContain("whose recorded= date matches that period");
+  expect(system).toContain("null only if the Passages already fully answer the Question");
+  expect(system).toContain("2–6 word keyword search query");
+  expect(system).toContain("Do not simply rephrase the Question");
   expect(prompt.startsWith(`Question: ${question}\n\nCurrent date: ${clock}\n\nPassages:\n`)).toBe(true);
   expect(prompt).toContain(`[1 | R01 | recorded=${clock} | speaker=User]`);
   expect(prompt).toContain(`[D1 | R21 | recorded=${clock} | speaker=Assistant]`);
@@ -80,7 +85,8 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
   ]);
   expect(runOpenPointer.mock.calls.map(([args]) => args)).toEqual(
     ["R21", "R22", "R23", "R01", "R02", "R03"].map((label, index) => ({
-      label, delivery_id: "delivery_1", response_view: "full", adjacent_turns: index < 4 ? 2 : 0, byte_budget: 16_384
+      label, delivery_id: "delivery_1", response_view: "full",
+      adjacent_turns: index < 4 ? 1 : 0, byte_budget: index < 4 ? 16_384 : 8_192
     }))
   );
   expect(result.targetPerson).toBe("Ren");
@@ -124,24 +130,46 @@ it("accepts annotated directory labels and numbered directory references from th
   expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0 });
 });
 
-it("opens a complete primary passage for neighbors and completes a truncated passage alone", async () => {
+it.each([
+  { length: 800, includeAdjacent: true },
+  { length: 801, includeAdjacent: false }
+])("includes adjacent turns = $includeAdjacent for a $length-character opened focal", async ({ length, includeAdjacent }) => {
+  const focal = page.items[6]!.content.padEnd(length, "x");
+  const next = "The next turn supplies the detail.";
+  const completed = `${page.items[0]!.content} The missing ending.`;
   const runOpenPointer = vi.fn(async ({ label }: Record<string, unknown>) => label === "R07"
     ? {
-      content: { content: page.items[6]!.content },
-      adjacent_context: [{ relation: "next_round_in_session", step: 1, content: "The next turn supplies the detail." }]
+      content: { content: focal },
+      adjacent_context: [{ relation: "next_round_in_session", step: 1, content: next }]
     }
-    : { content: { content: `${page.items[0]!.content} The missing ending.` } });
+    : { content: { content: completed } });
   const result = await runPublicQaNavigation({
     question, questionDate: clock, runRecall: async () => page, runOpenPointer,
     selectorChat: async () => JSON.stringify({ relevant: [1, 7], open_directory: ["R07"] })
   });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
-    expect.objectContaining({ label: "R07", adjacent_turns: 2 }),
-    expect.objectContaining({ label: "R01", adjacent_turns: 0 })
+    expect.objectContaining({ label: "R07", adjacent_turns: 1, byte_budget: 16_384 }),
+    expect.objectContaining({ label: "R01", adjacent_turns: 0, byte_budget: 8_192 })
   ]);
   expect(result.delivered.map((p) => p.content)).toEqual([
-    `${page.items[0]!.content} The missing ending.`, page.items[6]!.content, "The next turn supplies the detail."
+    completed, focal, ...(includeAdjacent ? [next] : [])
   ]);
+});
+
+it("reserves room for four novel follow-up passages before filling with tail primary picks", async () => {
+  const items = page.items.slice(3, 17);
+  const followup = Array.from({ length: 6 }, (_, i) => ({ content: `Follow-up clue ${i + 1}.` }));
+  const runRecall = vi.fn().mockResolvedValueOnce({ items })
+    .mockResolvedValueOnce({ items: [items[0], ...followup] });
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall, runOpenPointer: vi.fn(),
+    selectorChat: async () => JSON.stringify({
+      relevant: items.map((_, i) => i + 1), followup_query: "nota relacionada"
+    })
+  });
+  expect(result.delivered.map((p) => p.content)).toEqual(
+    [...items.slice(0, 12), ...followup.slice(0, 4)].map((p) => p.content)
+  );
 });
 
 it.each([
