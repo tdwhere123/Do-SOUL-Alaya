@@ -497,6 +497,48 @@ describe("qa thin real-wiring fixes", () => {
     expect(sameDecodedClockReuse.pointerReads).toHaveLength(0);
     expect(tupleOpens).toBe(2);
 
+    // 4b. Clockless direct open regression: if a direct open response omits source_disclosure/as_of,
+    //     it must NEVER record canonical adjacency coverage under assumed directAsOf and suppress a historical delivery open.
+    const clocklessPointers = createPublicQaPointerAcquisition();
+    let clocklessOpens = 0;
+    await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [{ kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin } }]
+      },
+      workspaceId: "ws-pin", directAsOf: asOfDay1, priorQueries: [], priorResponses: [delivery1],
+      pointers: clocklessPointers, pointerBudget: 12, recallBridge: async () => ({}),
+      openPointer: async () => {
+        clocklessOpens += 1;
+        return {
+          object_kind: "source_evidence", target: targetPin,
+          content: { content: "User: Full turn body.", span: { content_start: 0, content_end: 21, content_complete: true } }
+        };
+      }
+    });
+    expect(clocklessOpens).toBe(1);
+    const afterClocklessDelivery = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [{ kind: "open_directory_entry", label: "R05", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d1", label: "R05" } }]
+      },
+      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1],
+      pointers: clocklessPointers, pointerBudget: 12, recallBridge: async () => ({}),
+      openPointer: async () => {
+        clocklessOpens += 1;
+        return {
+          object_kind: "source_evidence", target: targetPin,
+          content: { content: "User: Full turn body.", span: { content_start: 0, content_end: 21, content_complete: true } }
+        };
+      }
+    });
+    expect(afterClocklessDelivery.pointerReads).toHaveLength(1);
+    expect(clocklessOpens).toBe(2);
+
     // 5. Medium Finding 5 regression: a prior signed passage fragment [20, 44) (label-addressed, no source_target)
     //    plus a prior pinned pointer read [0, 20) jointly cover a re-sliced live passage fragment [0, 44).
     const partA = "User: Elena visited ";

@@ -92,19 +92,28 @@ function responseClock(response: unknown): string | undefined {
 function clockKeyForWindow(window: ReceiptPointerRead["window"], clock: string | undefined): string | null {
   return "adjacent_turns" in window ? (clock ?? "direct:live") : null;
 }
+function deliveryResponseClock(deliveryId: string, responses: readonly unknown[]): string | undefined {
+  for (const response of responses) {
+    if (asPublicRecord(response)?.delivery_id !== deliveryId) continue;
+    const clk = responseClock(response);
+    if (clk !== undefined) return clk;
+  }
+  return undefined;
+}
 function effectiveReadClock(
   args: Record<string, unknown>, responses: readonly unknown[], directAsOf?: string
 ): string | undefined {
   const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
-  if (deliveryId !== undefined) {
-    for (const response of responses) {
-      if (asPublicRecord(response)?.delivery_id !== deliveryId) continue;
-      const clk = responseClock(response);
-      if (clk !== undefined) return clk;
-    }
-    return directAsOf ?? `delivery:${deliveryId}`;
-  }
+  if (deliveryId !== undefined) return deliveryResponseClock(deliveryId, responses) ?? directAsOf ?? `delivery:${deliveryId}`;
   return directAsOf;
+}
+function canonicalAdjacencyClock(
+  args: Record<string, unknown>, response: unknown, responses: readonly unknown[]
+): string | undefined {
+  const fromResp = responseClock(response);
+  if (fromResp !== undefined) return fromResp;
+  const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+  return deliveryId === undefined ? undefined : deliveryResponseClock(deliveryId, responses);
 }
 function actionBatchDedupKey(
   target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string
@@ -264,7 +273,10 @@ function recordCompletedPointerFromArgs(
   if (resolved === undefined) return;
   const pinKey = versionedPinKey(resolved.clean, resolved.ws ?? "");
   state.openedPinTargets.set(pinKey, resolved);
-  state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, postClock));
+  const canonicalClock = "adjacent_turns" in window ? canonicalAdjacencyClock(args, response, responses) : undefined;
+  if (!("adjacent_turns" in window) || canonicalClock !== undefined) {
+    state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, canonicalClock));
+  }
   if (deliveryId !== undefined && label !== undefined) {
     state.openedSlotPins.set(`${deliveryId}:${label}`, pinKey);
     recordStatementSetAlias(state, deliveryId, label, pinKey, responses);
@@ -487,7 +499,10 @@ export async function executeReceiptReads(input: Readonly<{
         if (postTarget !== undefined) {
           const postPin = versionedPinKey(postTarget.clean, postTarget.ws ?? "");
           pointers.openedPinTargets.set(postPin, postTarget);
-          pointers.completedPointerCallKeys.add(resolvedPointerCallKey(postPin, read.window, postClock));
+          const canonicalClock = "adjacent_turns" in read.window ? canonicalAdjacencyClock(args, response, seenResponses) : undefined;
+          if (!("adjacent_turns" in read.window) || canonicalClock !== undefined) {
+            pointers.completedPointerCallKeys.add(resolvedPointerCallKey(postPin, read.window, canonicalClock));
+          }
           const argDeliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
           const argLabel = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
           if (argDeliveryId !== undefined && argLabel !== undefined) {
