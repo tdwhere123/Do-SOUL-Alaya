@@ -12,7 +12,7 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   "In reasoning, check every memory from first to last. List every distinct qualifying item, event, date, or day across the memories, including closely related activities and varieties. Derive the count or answer directly from that list.",
   'Check speaker= and attribution carefully. Keep each person’s facts, items, and plans with that person. List the exact people (or "user") who actually hold or performed the queried fact, including when another speaker reports it about them.',
   "Distinguish recording time from event time. Resolve relative dates against each memory’s recorded= timestamp. Past events recalled at that time occurred on or before it. For changing attributes or counts, use the latest dated memory and preserve its approximation or uncertainty.",
-  "Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. In that case explain that the provided memories do not contain enough information. Otherwise answer concisely and directly. Write final_answer in the question’s language."
+  "Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
 ].join("\n");
 
 const INSUFFICIENT_ANSWER = "The provided memories do not contain enough information to answer this question.";

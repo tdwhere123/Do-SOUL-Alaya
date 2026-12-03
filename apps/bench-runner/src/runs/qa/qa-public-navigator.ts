@@ -42,14 +42,34 @@ function previewMetadata(recordedAt?: string, speaker?: string | null): string {
 function selectorPrompt(input: QaNavigationInput, page: EvidencePage): string {
   const passages = page.passages.map((p, i) =>
     `[${i + 1}] ${previewMetadata(p.recordedAt ?? p.eventDate, p.speaker)}\n${preview(p.content)}`);
-  const directory = page.directory.map((entry, i) =>
-    `[D${i + 1}] ${entry.label} ${previewMetadata(entry.recordedAt, entry.speaker)}\n${preview(entry.line)}`);
+  const directory = page.directory.map((entry, i) => {
+    const meta = previewMetadata(entry.recordedAt, entry.speaker);
+    return `[D${i + 1} | ${entry.label}${meta ? ` | ${meta}` : ""}]\n${preview(entry.line)}`;
+  });
   return [
     `Current date: ${input.questionDate}`,
     `Passages:\n${passages.join("\n")}`,
     `Unread directory:\n${directory.join("\n")}`,
     `Question: ${input.question}`
   ].join("\n\n");
+}
+
+function resolveDirectoryLabel(raw: unknown, page: EvidencePage, unreadLabels: ReadonlySet<string>): string | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= page.directory.length) {
+    const label = page.directory[raw - 1]?.label;
+    return label !== undefined && unreadLabels.has(label) ? label : undefined;
+  }
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  const rMatch = /^R\d+/iu.exec(trimmed)?.[0]?.toUpperCase();
+  if (rMatch !== undefined && unreadLabels.has(rMatch)) return rMatch;
+  const dMatch = /^D(\d+)$/iu.exec(trimmed);
+  if (dMatch !== null) {
+    const idx = Number(dMatch[1]);
+    const label = idx >= 1 && idx <= page.directory.length ? page.directory[idx - 1]?.label : undefined;
+    return label !== undefined && unreadLabels.has(label) ? label : undefined;
+  }
+  return unreadLabels.has(trimmed) ? trimmed : undefined;
 }
 
 function selectPassages(raw: string, page: EvidencePage) {
@@ -61,9 +81,10 @@ function selectPassages(raw: string, page: EvidencePage) {
   const relevant = picks.size === 0 ? page.passages.slice(0, 12)
     : page.passages.filter((_, i) => picks.has(i + 1)).slice(0, 14);
   const unreadLabels = new Set(page.directory.map((entry) => entry.label).filter((label) => RecallLabelSchema.safeParse(label).success));
-  const labels = Array.isArray(reply?.open_directory) ? reply.open_directory.filter(
-    (label): label is string => typeof label === "string" && unreadLabels.has(label)
-  ) : [];
+  const labels = Array.isArray(reply?.open_directory) ? reply.open_directory.flatMap((rawLabel) => {
+    const label = resolveDirectoryLabel(rawLabel, page, unreadLabels);
+    return label === undefined ? [] : [label];
+  }) : [];
   const followupQuery = typeof reply?.followup_query === "string"
     ? reply.followup_query.replace(/\s+/gu, " ").trim() : "";
   return { targetPerson, relevant, labels: [...new Set(labels)].slice(0, 4), followupQuery };
@@ -71,7 +92,8 @@ function selectPassages(raw: string, page: EvidencePage) {
 
 function recallArgs(input: QaNavigationInput, query: string, limit: number): Record<string, unknown> {
   return {
-    query, max_results: limit, response_view: "passage", supports_source_evidence: true,
+    query, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
+    max_results: limit, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
     ...(input.isoClock === undefined ? {} : { source_observed_at: input.isoClock })
   };
 }

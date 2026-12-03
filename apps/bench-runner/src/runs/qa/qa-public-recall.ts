@@ -74,6 +74,16 @@ function objectKind(value: unknown): QaDeliveredCandidate["objectKind"] {
     value === "evidence_capsule" || value === "source_evidence" ? value : undefined;
 }
 
+const DIALOGUE_SPEAKER_RE = /^User:\s*([^\s:]{1,24}):\s/u;
+const GENERIC_ROLE_RE = /^(?:user|assistant|system)$/iu;
+
+function inferDialogueSpeaker(content: string, currentSpeaker: string | undefined): string | undefined {
+  if (currentSpeaker !== undefined && !GENERIC_ROLE_RE.test(currentSpeaker.trim())) return currentSpeaker;
+  const candidate = DIALOGUE_SPEAKER_RE.exec(content.trimStart())?.[1]?.trim();
+  if (candidate !== undefined && !GENERIC_ROLE_RE.test(candidate)) return candidate;
+  return currentSpeaker;
+}
+
 function readPassage(
   row: Record<string, unknown>, index: number, sourceTime: unknown, deliveryId?: string,
   label?: string, directorySpeaker?: string
@@ -82,7 +92,9 @@ function readPassage(
   const span = asPublicRecord(row.span ?? target?.span);
   const fragments = records(row.fragments);
   const roles = new Set(fragments.map((fragment) => firstText(fragment.recorded_role)).filter(Boolean));
-  const speaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
+  const content = passageText(row, fragments);
+  const rawSpeaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
+  const speaker = inferDialogueSpeaker(content, rawSpeaker);
   const recordedAt = recordedTime(row.source_time ?? sourceTime, row.recorded_at);
   const sourceId = firstText(row.source_id, target?.source_id);
   const alias = firstText(asPublicRecord(row.continuity)?.session_alias);
@@ -95,7 +107,7 @@ function readPassage(
     ? "source_evidence" : row.kind ?? target?.kind ?? "memory_entry"));
   return {
     objectId: firstText(row.object_id, target?.object_id, rootId) ?? `${deliveryId ?? "passage"}:${label ?? index + 1}`,
-    objectKind: kind, content: passageText(row, fragments), sourceRank: typeof row.rank === "number" ? row.rank : index + 1,
+    objectKind: kind, content, sourceRank: typeof row.rank === "number" ? row.rank : index + 1,
     recordedAt, eventDate: firstText(row.event_date) ?? recordedAt, speaker, rootId, sourceId, sessionId,
     deliveryId, label, byteSpan: extent,
     turnIndex: typeof row.turn_index === "number" ? row.turn_index : undefined,

@@ -39,7 +39,7 @@ it("carries a real daemon directory open into the Reader through public recall a
           return real;
         },
         selectorChat: async (_system, prompt) => {
-          selectedLabel = /\[D1\] (R\d+)/u.exec(prompt)?.[1];
+          selectedLabel = /\[D1 \| (R\d+)/u.exec(prompt)?.[1];
           expect(selectedLabel).toBeDefined();
           return JSON.stringify({ target_person: null, relevant: [1], open_directory: [selectedLabel], followup_query: null });
         },

@@ -63,6 +63,17 @@ it("preserves an explicit unknown recorded time and excludes directory text from
   expect(page.directory).toMatchObject([{ label: "R02", line: "Unread.", speaker: "user" }]);
 });
 
+it("infers dialogue speaker names from transcript turns while keeping generic single-user roles", () => {
+  const page = collectPublicQaEvidence({
+    delivery_id: "delivery_dialogue",
+    items: [
+      { label: "R01", recorded_role: "user", fragments: [{ text: "User: Ren: We visited Kyoto yesterday." }] },
+      { label: "R02", recorded_role: "User", fragments: [{ text: "User: I went hiking last weekend." }] }
+    ]
+  });
+  expect(page.passages.map((p) => p.speaker)).toEqual(["Ren", "User"]);
+});
+
 const insufficient = "The provided memories do not contain enough information to answer this question.";
 const reply = (holders: unknown, answer = "Around three.", missing = false) => JSON.stringify({
   reasoning: "Checked the memories in order and kept the latest approximate value.",

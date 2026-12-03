@@ -61,12 +61,20 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
     expect.stringContaining("cross sessions"), expect.stringContaining(`Question: ${question}`), { maxOutputTokens: 220 }
   );
   const prompt = selectorChat.mock.calls[0]![1];
-  expect(prompt).toContain(`[D1] R21 recorded=${clock} | speaker=Assistant`);
+  expect(prompt).toContain(`[D1 | R21 | recorded=${clock} | speaker=Assistant]`);
   expect(prompt).toContain("a".repeat(420));
   expect(prompt).not.toContain("a".repeat(421));
   expect(runRecall.mock.calls).toEqual([
-    [{ query: question, max_results: 32, response_view: "passage", supports_source_evidence: true, source_observed_at: clock }],
-    [{ query: "nota relacionada", max_results: 16, response_view: "passage", supports_source_evidence: true, source_observed_at: clock }]
+    [{
+      query: question, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
+      max_results: 32, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
+      source_observed_at: clock
+    }],
+    [{
+      query: "nota relacionada", scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
+      max_results: 16, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
+      source_observed_at: clock
+    }]
   ]);
   expect(runOpenPointer.mock.calls.map(([args]) => args)).toEqual(
     ["R21", "R22", "R23", "R24", "R01", "R02"].map((label) => ({
@@ -94,4 +102,22 @@ it("does not repeat a follow-up equivalent to the primary question", async () =>
   });
   expect(runRecall).toHaveBeenCalledTimes(1);
   expect(runOpenPointer).not.toHaveBeenCalled();
+});
+
+it("accepts annotated directory labels and numbered directory references from the selector", async () => {
+  const runRecall = vi.fn(async () => page);
+  const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => ({
+    object_kind: "source_evidence",
+    content: { content: `Opened ${String(args.label)}.`, source_time: { kind: "known", at: clock } }
+  }));
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall, runOpenPointer,
+    selectorChat: async () => JSON.stringify({
+      target_person: "Ren", relevant: [7],
+      open_directory: [`R21 recorded=${clock}`, "D2", 3, "R99"],
+      followup_query: null
+    })
+  });
+  expect(runOpenPointer.mock.calls.map(([args]) => args.label)).toEqual(["R21", "R22", "R23"]);
+  expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0 });
 });
