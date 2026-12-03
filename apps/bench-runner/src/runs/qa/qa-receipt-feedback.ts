@@ -110,8 +110,8 @@ function pointerCallKey(
   target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string, clock?: string
 ): string {
   const address = target.kind === "delivery_slot"
-    ? ["slot", target.delivery_id, target.label]
-    : ["pin", versionedPinKey(target, workspaceId ?? target.workspace_id)];
+    ? ["addr", "slot", target.delivery_id, target.label]
+    : ["addr", "pin", versionedPinKey(target, workspaceId ?? target.workspace_id)];
   return JSON.stringify([address, window, clockKeyForWindow(window, clock)]);
 }
 function pointerWindowFromArgs(args: Record<string, unknown>): ReceiptPointerRead["window"] | undefined {
@@ -192,7 +192,7 @@ function resolvedTargetForRead(
   return undefined;
 }
 function resolvedPointerCallKey(pinKey: string, window: ReceiptPointerRead["window"], clock?: string): string {
-  return JSON.stringify([["pin", pinKey], window, clockKeyForWindow(window, clock)]);
+  return JSON.stringify([["canonical_pin", pinKey], window, clockKeyForWindow(window, clock)]);
 }
 export function isCompletedPointerRead(
   pointers: PublicQaPointerAcquisition, read: ReceiptPointerRead, args: Record<string, unknown>,

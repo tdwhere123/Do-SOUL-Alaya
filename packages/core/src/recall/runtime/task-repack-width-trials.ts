@@ -340,14 +340,20 @@ function collectWidthTrials(params: Readonly<{
   const seenKeys = new Set<string>();
   const fitted: RepackSlotTrial[] = [];
   for (const candMap of [selectedSlotByRoot, shareSlots, witnessSlots]) {
-    if (!slotsFitTokenBudget(trimmed, candMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage, maxEncodedBytes)) continue;
-    const key = trimmed.map((r) => {
-      const s = candMap.get(r) ?? pool.byRoot.get(r)!;
-      return `${r}:${slotWindowKey(s, isPassage)}`;
-    }).join("|");
+    const fittedMap = new Map<string, PoolSlot>();
+    let allRepresentable = true;
+    for (const r of trimmed) {
+      const raw = candMap.get(r) ?? pool.byRoot.get(r);
+      const bounded = raw === undefined ? undefined : fitSlotToMaxIntervals(raw, isPassage);
+      if (bounded === undefined) { allRepresentable = false; break; }
+      fittedMap.set(r, bounded.slot);
+    }
+    if (!allRepresentable) continue;
+    if (!slotsFitTokenBudget(trimmed, fittedMap, pool, baseIndex, nonSourceCount, input.workspace_id, maxTotalTokens, isPassage, maxEncodedBytes)) continue;
+    const key = trimmed.map((r) => `${r}:${slotWindowKey(fittedMap.get(r)!, isPassage)}`).join("|");
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
-    fitted.push({ roots: [...trimmed], slotMap: candMap });
+    fitted.push({ roots: [...trimmed], slotMap: fittedMap });
   }
   return fitted;
 }

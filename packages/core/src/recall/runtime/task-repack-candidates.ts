@@ -146,20 +146,21 @@ export function buildRepackCandidates(
       const key = slotWindowKey(witness, isPassage);
       if (seenWindows.has(key)) continue;
       seenWindows.add(key);
-      const witnessCandidate = buildSlotCandidate(
+      const built = buildFittedSlotCandidate(
         witness, `cand-loop-${pos}-wit-${i}`, baseAccessPos + 3,
         input.workspace_id, baseTask, isPassage, manifestPins
       );
-      if (witnessCandidate === undefined) continue;
+      if (built === undefined) continue;
+      const { cand: witnessCandidate, slot: fittedWitness } = built;
       candidates.push(witnessCandidate);
       rootCands.push(witnessCandidate);
-      byCandId.set(witnessCandidate.candidate_id, witness);
+      byCandId.set(witnessCandidate.candidate_id, fittedWitness);
       // Witness-only windows are cheapest to encode when a fallback has just one fit left.
       if (bestWitness === undefined || witnessCandidate.obligation_ids.length > bestWitness.obligation_ids.length ||
         (witnessCandidate.obligation_ids.length === bestWitness.obligation_ids.length &&
           computeVersionedIntervalUnionBytes([witnessCandidate]) < computeVersionedIntervalUnionBytes([bestWitness]))) {
         bestWitness = witnessCandidate;
-        witnessSlotByRoot.set(t.root_id, witness);
+        witnessSlotByRoot.set(t.root_id, fittedWitness);
       }
     }
     candsByRoot.set(t.root_id, rootCands);
@@ -193,27 +194,31 @@ export function captureBaseIndexSlots(
   return out;
 }
 
-/** Builds PackCandidatePassage entries from selected roots and slot overrides for PackScore evaluation. */
+/** Builds PackCandidatePassage entries together with their exact fitted PoolSlots so scoring and assembly always match. */
 export function buildPackCandidatesForEvaluation(
   roots: readonly string[], slotOverrides: ReadonlyMap<string, PoolSlot>, pool: ReadonlyMap<string, PoolSlot>,
   workspaceId: string, baseTask: RecallTaskEvidenceContext, isPassage: boolean,
   manifestPins?: readonly ScopeInventoryPin[]
-): PackCandidatePassage[] {
-  const out: PackCandidatePassage[] = [];
+): Readonly<{ candidates: PackCandidatePassage[]; fittedSlots: Map<string, PoolSlot>; complete: boolean }> {
+  const candidates: PackCandidatePassage[] = [];
+  const fittedSlots = new Map<string, PoolSlot>();
   for (let i = 0; i < roots.length; i += 1) {
-    const slot = slotOverrides.get(roots[i]!) ?? pool.get(roots[i]!);
+    const rootId = roots[i]!;
+    const slot = slotOverrides.get(rootId) ?? pool.get(rootId);
     if (slot === undefined) continue;
-    const cand = buildSlotCandidate(slot, `eval-${i}`, i * 4, workspaceId, baseTask, isPassage, manifestPins);
-    if (cand !== undefined) out.push(cand);
+    const built = buildFittedSlotCandidate(slot, `eval-${i}`, i * 4, workspaceId, baseTask, isPassage, manifestPins);
+    if (built === undefined) continue;
+    candidates.push(built.cand);
+    fittedSlots.set(rootId, built.slot);
   }
-  return out;
+  return { candidates, fittedSlots, complete: candidates.length === roots.length };
 }
 
-function buildSlotCandidate(
+function buildFittedSlotCandidate(
   slot: PoolSlot, candidateId: string, accessPosition: number,
   workspaceId: string, task: RecallTaskEvidenceContext, isPassage: boolean,
   manifestPins?: readonly ScopeInventoryPin[]
-): PackCandidatePassage | undefined {
+): Readonly<{ cand: PackCandidatePassage; slot: PoolSlot }> | undefined {
   const target = slot.entry.target;
   if (target.kind !== "source_evidence") return undefined;
   const fitted = fitSlotToMaxIntervals(slot, isPassage);
@@ -222,8 +227,11 @@ function buildSlotCandidate(
     intervals: fitted.intervals, workspaceId, taskEvidence: task, ...(manifestPins === undefined ? {} : { manifestPins })
   });
   return {
-    candidate_id: candidateId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest,
-    intervals: fitted.intervals, unlocked_component_ids: [], access_position: accessPosition,
-    obligation_ids: obligations
+    cand: {
+      candidate_id: candidateId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest,
+      intervals: fitted.intervals, unlocked_component_ids: [], access_position: accessPosition,
+      obligation_ids: obligations
+    },
+    slot: fitted.slot
   };
 }

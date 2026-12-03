@@ -15,6 +15,7 @@ import {
   inferDefaultWorkspaceId,
   isEdgePhysicallyCovered,
   isObservationPhysicallyCovered,
+  mergePinnedByteRuns,
   mergeVersionedPhysicalIntervals,
   observationOperandSpans,
   observationSpanMatchesPin,
@@ -102,7 +103,7 @@ function computeLatestOrderKey(synthesis: TaskEvidenceReduction["evidence_synthe
   return maxKey;
 }
 
-/** Slices pool exposures down to the exact delivered byte intervals so scoring/reconciliation match receipt attribution byte-for-byte. */
+/** Slices pool exposures down to the exact delivered byte intervals (including intervals spanning adjacent chunks) for byte-exact receipt parity. */
 export function sliceExposuresToDeliveredIntervals(
   exposures: readonly SourceExposureDescriptor[] | undefined,
   intervals: readonly PhysicalByteInterval[],
@@ -116,6 +117,15 @@ export function sliceExposuresToDeliveredIntervals(
     list.push(exp);
     byPin.set(key, list);
   }
+  const mergedRunsByPin = new Map<string, ReturnType<typeof mergePinnedByteRuns>>();
+  const runsForPin = (pinKey: string, list: readonly SourceExposureDescriptor[]) => {
+    if (mergedRunsByPin.has(pinKey)) return mergedRunsByPin.get(pinKey);
+    const merged = mergePinnedByteRuns(list.map((exp) => ({
+      start_byte: exp.start_byte, end_byte: exp.end_byte, bytes: Buffer.from(exp.text, "utf8")
+    })));
+    mergedRunsByPin.set(pinKey, merged);
+    return merged;
+  };
   const seen = new Set<string>();
   const sliced: SourceExposureDescriptor[] = [];
   for (const iv of intervals) {
@@ -123,21 +133,32 @@ export function sliceExposuresToDeliveredIntervals(
     const pinKey = versionedPinKey(iv, defaultWorkspaceId);
     const sliceKey = `${pinKey}:${iv.start_byte}:${iv.end_byte}`;
     if (seen.has(sliceKey)) continue;
-    const source = byPin.get(pinKey)?.find((exp) => exp.start_byte <= iv.start_byte && exp.end_byte >= iv.end_byte);
-    if (source === undefined) continue;
+    const pinExps = byPin.get(pinKey);
+    if (pinExps === undefined || pinExps.length === 0) continue;
+    const singleSource = pinExps.find((exp) => exp.start_byte <= iv.start_byte && exp.end_byte >= iv.end_byte);
+    let text: string | undefined;
+    let template: SourceExposureDescriptor | undefined = singleSource;
+    if (singleSource !== undefined) {
+      const relStart = iv.start_byte - singleSource.start_byte;
+      const relEnd = iv.end_byte - singleSource.start_byte;
+      text = relStart === 0 && iv.end_byte === singleSource.end_byte
+        ? singleSource.text
+        : Buffer.from(singleSource.text, "utf8").subarray(relStart, relEnd).toString("utf8");
+    } else {
+      const run = runsForPin(pinKey, pinExps)?.find((r) => r.start_byte <= iv.start_byte && r.end_byte >= iv.end_byte);
+      if (run !== undefined) {
+        text = run.bytes.subarray(iv.start_byte - run.start_byte, iv.end_byte - run.start_byte).toString("utf8");
+        template = pinExps[0];
+      }
+    }
+    if (text === undefined || template === undefined || Buffer.byteLength(text, "utf8") !== iv.end_byte - iv.start_byte) continue;
     seen.add(sliceKey);
-    const relStart = iv.start_byte - source.start_byte;
-    const relEnd = iv.end_byte - source.start_byte;
-    const text = relStart === 0 && iv.end_byte === source.end_byte
-      ? source.text
-      : Buffer.from(source.text, "utf8").subarray(relStart, relEnd).toString("utf8");
-    if (Buffer.byteLength(text, "utf8") !== iv.end_byte - iv.start_byte) continue;
     sliced.push({
-      workspace_id: source.workspace_id, root_id: source.root_id,
-      source_version: source.source_version, content_digest: source.content_digest,
+      workspace_id: template.workspace_id, root_id: template.root_id,
+      source_version: template.source_version, content_digest: template.content_digest,
       start_byte: iv.start_byte, end_byte: iv.end_byte, text,
-      ...(source.recorded_at === undefined ? {} : { recorded_at: source.recorded_at }),
-      ...(source.turn_attribution === undefined ? {} : { turn_attribution: source.turn_attribution })
+      ...(singleSource?.recorded_at === undefined ? {} : { recorded_at: singleSource.recorded_at }),
+      ...(singleSource?.turn_attribution === undefined ? {} : { turn_attribution: singleSource.turn_attribution })
     });
   }
   return sliced;

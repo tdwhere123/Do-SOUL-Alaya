@@ -615,6 +615,23 @@ describe("caller observation admission", () => {
     });
     expect(packScoreHeaderFreeWitness?.min_distinct).toBe(0);
 
+    // Adjacent-chunk exposure parity: a delivered fragment [0, 36) spanning two adjacent pool exposures
+    // [0, 13) ("User: Alice: ") + [13, 36) ("I visited The Art Cube.") preserves Alice turn attribution.
+    const aliceChunkHeader = {
+      ...aliceVisitExp, start_byte: 0, end_byte: aliceVisitSpan.abs_start,
+      text: aliceVisitExp.text.slice(0, aliceVisitSpan.abs_start)
+    };
+    const aliceChunkBody = {
+      ...aliceVisitExp, start_byte: aliceVisitSpan.abs_start, end_byte: aliceVisitExp.end_byte,
+      text: aliceVisitExp.text.slice(aliceVisitSpan.abs_start)
+    };
+    const packScoreJoinedChunks = evaluatePack([alicePackCand], {
+      contract: alicePackContract,
+      observations: [aliceVisitAdmitted.admitted[0]!],
+      attribution_exposures: [aliceChunkHeader, aliceChunkBody]
+    });
+    expect(packScoreJoinedChunks?.min_distinct).toBe(1);
+
     // Blocker regression: in a mixed-attribution candidate equality component (both category_match="unknown"),
     // an unattributed later-dated member must NEVER become representative for earliest/latest_active_component.
     const attrMember = {

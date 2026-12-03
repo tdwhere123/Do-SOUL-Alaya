@@ -331,6 +331,7 @@ export function filterResponseToUncoveredSourceBytes(
   if (rec === undefined) return undefined;
   const priorPinnedIntervals: PhysicalByteInterval[] = [];
   const priorTargetsByPin = new Map<string, Readonly<{ clean: SourceOpenTarget; ws: string }>>();
+  const priorUnpinnedSigned: Array<Readonly<{ slicePin: string; startByte: number; endByte: number }>> = [];
   const priorSliceRanges = new Map<string, Array<readonly [number, number]>>();
   const priorTexts: string[] = [];
   for (const prior of priorResponses) {
@@ -358,6 +359,7 @@ export function filterResponseToUncoveredSourceBytes(
         }
         const slicePin = fragmentSlicePin(frag.exactSlice?.issuedSpans);
         if (slicePin !== undefined && frag.endByte > frag.startByte) {
+          if (cleanTarget === undefined) priorUnpinnedSigned.push({ slicePin, startByte: frag.startByte, endByte: frag.endByte });
           const list = priorSliceRanges.get(slicePin) ?? [];
           list.push([frag.startByte, frag.endByte]);
           priorSliceRanges.set(slicePin, list);
@@ -365,7 +367,6 @@ export function filterResponseToUncoveredSourceBytes(
       }
     }
   }
-  const mergedPrior = mergeVersionedPhysicalIntervals(priorPinnedIntervals, workspaceId ?? "");
   const resolveSlicePinToPinKey = (slicePin: string, startByte: number, endByte: number): string | undefined => {
     let matched: string | undefined;
     for (const [pinKey, { clean, ws }] of priorTargetsByPin) {
@@ -376,6 +377,17 @@ export function filterResponseToUncoveredSourceBytes(
     }
     return matched;
   };
+  for (const signed of priorUnpinnedSigned) {
+    const pinKey = resolveSlicePinToPinKey(signed.slicePin, signed.startByte, signed.endByte);
+    const resolved = pinKey === undefined ? undefined : priorTargetsByPin.get(pinKey);
+    if (resolved !== undefined) {
+      priorPinnedIntervals.push({
+        workspace_id: resolved.ws, root_id: resolved.clean.root_id, source_version: resolved.clean.source_version,
+        content_digest: resolved.clean.content_digest, start_byte: signed.startByte, end_byte: signed.endByte
+      });
+    }
+  }
+  const mergedPrior = mergeVersionedPhysicalIntervals(priorPinnedIntervals, workspaceId ?? "");
   const isFragmentCovered = (
     pinKey: string | undefined, startByte: number, endByte: number, text: string, issuedSpans: unknown
   ): boolean => {

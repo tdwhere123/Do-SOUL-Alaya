@@ -412,8 +412,9 @@ describe("qa thin real-wiring fixes", () => {
     expect(opens).toBe(4);
     expect(diffClockBatch.pointerReads).toHaveLength(1);
 
-    // 4. High Finding 4 regression: direct source_target open decodes tuple source_disclosure.evaluated_as_of
-    //    and NEVER suppresses a delivery_slot open under a different clock.
+    // 4. High Finding 4 regression: direct source_target open decodes tuple source_disclosure.evaluated_as_of,
+    //    NEVER leaks preClock (directAsOf) into the canonical cross-address namespace on clock mismatch,
+    //    and DOES deduplicate cross-address delivery_slot reuse when decoded evaluated_as_of matches.
     const tuplePointers = createPublicQaPointerAcquisition();
     const liveTupleClock = "2026-12-03T11:00:00.000Z";
     const tupleDisclosure = (evaluatedAt: string) => encodeSourceDisclosure({
@@ -432,7 +433,7 @@ describe("qa thin real-wiring fixes", () => {
         partialBindings: [], goalSatisfaction: [],
         nextActions: [{ kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin } }]
       },
-      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1],
+      workspaceId: "ws-pin", directAsOf: asOfDay1, priorQueries: [], priorResponses: [delivery1],
       pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
       openPointer: async () => {
         tupleOpens += 1;
@@ -448,7 +449,7 @@ describe("qa thin real-wiring fixes", () => {
     });
     expect(directLiveBatch.pointerReads).toHaveLength(1);
     expect(tupleOpens).toBe(1);
-    // Delivery d1 uses historical asOfDay1 !== liveTupleClock -> MUST NOT be suppressed!
+    // Delivery d1 uses historical asOfDay1 !== liveTupleClock -> MUST NOT be suppressed even though directAsOf was asOfDay1!
     const histDeliveryBatch = await executeReceiptReads({
       receipt: {
         scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
@@ -472,19 +473,42 @@ describe("qa thin real-wiring fixes", () => {
     });
     expect(histDeliveryBatch.pointerReads).toHaveLength(1);
     expect(tupleOpens).toBe(2);
+    // Same-clock cross-address reuse: now that asOfDay1 is decoded in canonical_pin, d2:R07 (as_of=asOfDay1) IS suppressed!
+    const sameDecodedClockReuse = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [{ kind: "open_directory_entry", label: "R07", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d2", label: "R07" } }]
+      },
+      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1, delivery2],
+      pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
+      openPointer: async () => { tupleOpens += 1; return {}; }
+    });
+    expect(sameDecodedClockReuse.pointerReads).toHaveLength(0);
+    expect(tupleOpens).toBe(2);
 
-    // 5. Medium Finding 5 regression: two prior pinned pointer fragments [0, 20) and [20, 44) jointly cover
-    //    a live passage fragment spanning [0, 44) even though its combined slice pin and text differ from each part.
+    // 5. Medium Finding 5 regression: a prior signed passage fragment [20, 44) (label-addressed, no source_target)
+    //    plus a prior pinned pointer read [0, 20) jointly cover a re-sliced live passage fragment [0, 44).
     const partA = "User: Elena visited ";
     const partB = "The Art Cube studio now.";
     const fullCombined = partA + partB;
+    const priorSignedPassageB = {
+      response_view: "passage", delivery_id: "d-prior-b",
+      items: [{
+        kind: "source_passage", rank: 1, label: "R01", payload_available: true,
+        fragments: [{
+          start_byte: partA.length, end_byte: fullCombined.length, text: partB,
+          issued_spans: issuePublicSpansForSlice({
+            workspaceId: "ws-pin", rootId: targetPin.root_id, sourceVersion: targetPin.source_version, contentDigest: targetPin.content_digest,
+            startByte: partA.length, endByte: fullCombined.length, text: partB
+          })
+        }]
+      }]
+    };
     const priorPartA = {
       object_kind: "source_evidence", target: targetPin,
       content: { content: partA, span: { content_start: 0, content_end: partA.length, content_complete: false } }
-    };
-    const priorPartB = {
-      object_kind: "source_evidence", target: targetPin,
-      content: { content: partB, span: { content_start: partA.length, content_end: fullCombined.length, content_complete: true } }
     };
     const reslicedPassage = {
       response_view: "passage", delivery_id: "d-combined",
@@ -499,6 +523,6 @@ describe("qa thin real-wiring fixes", () => {
         }]
       }]
     };
-    expect(filterResponseToUncoveredSourceBytes(reslicedPassage, [priorPartA, priorPartB], "ws-pin")).toBeUndefined();
+    expect(filterResponseToUncoveredSourceBytes(reslicedPassage, [priorSignedPassageB, priorPartA], "ws-pin")).toBeUndefined();
   });
 });
