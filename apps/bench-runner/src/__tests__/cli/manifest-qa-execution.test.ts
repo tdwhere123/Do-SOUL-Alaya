@@ -1,0 +1,335 @@
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import * as cacheModule from "../../cli/manifest-qa/cache.js";
+import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } from "../../cli/manifest-qa/cache.js";
+import { runCli } from "../../cli/index.js";
+import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
+
+const roots: string[] = [];
+const selection = JSON.stringify({ target_person: null, relevant: [1], open_directory: [], followup_query: null });
+const readerAnswer = (final_answer: string) => JSON.stringify({
+  reasoning: "Read the delivered passage.", attested_holders: [], insufficient: false, final_answer
+});
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+describe("manifest-qa execution", () => {
+  it("refuses paid cache misses under --usd-cap 0 before making any provider call and isolates distinct snapshot groups", async () => {
+    const f1 = await nativeRecallFixture("Alpha launch date is 2023-09-10.");
+    const f2 = await nativeRecallFixture("Beta launch date is 2023-09-11.");
+    roots.push(f1.root, f2.root);
+    const runRoot = mkdtempSync(join(tmpdir(), "manifest-qa-zero-cap-"));
+    roots.push(runRoot);
+    const manifest = join(runRoot, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      items: [
+        { question_id: "q1", question: "When was Alpha launched?", question_date: "2023/09/13 (Wed) 00:00", question_type: "single-session-user", gold_answer: "2023-09-10", config: f1.admitted.plan.config },
+        { question_id: "q2", question: "When was Beta launched?", question_date: "2023/09/13 (Wed) 00:00", question_type: "single-session-user", gold_answer: "2023-09-11", config: f2.admitted.plan.config }
+      ]
+    }));
+    const savedUrl = process.env.ALAYA_QA_PROVIDER_URL;
+    const savedKey = process.env.ALAYA_QA_API_KEY;
+    const savedModel = process.env.ALAYA_QA_MODEL;
+    const savedJudge = process.env.ALAYA_QA_JUDGE_MODEL;
+    process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9";
+    process.env.ALAYA_QA_API_KEY = "unused-under-zero-cap";
+    process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+    process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+    try {
+      const outDir = join(runRoot, "out");
+      const cacheDb = join(runRoot, "cache.sqlite");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", outDir, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+      const summary = JSON.parse(readFileSync(join(outDir, "summary.json"), "utf8")) as {
+        status: string;
+        complete: boolean;
+        planned_total: number;
+        completed_total: number;
+        overall: { planned: number; total: number; accuracy: number | null };
+        usd: { api_calls: number };
+      };
+      expect(summary.usd.api_calls).toBe(0);
+      expect(summary.status).toBe("aborted");
+      expect(summary.complete).toBe(false);
+      expect(summary.planned_total).toBe(2);
+      expect(summary.completed_total).toBe(0);
+      expect(summary.overall).toMatchObject({ planned: 2, total: 0, accuracy: null });
+
+      // Refuses unpriced provider URLs and unknown model snapshots fail-closed when --usd-cap > 0, and rejects insufficient micro-caps before network calls
+      expect(resolveQaModelPricing("https://api.openai.com/v1", "gpt-4o-2099-01-01")).toBeUndefined();
+      expect(resolveQaModelPricing("http://127.0.0.1:9/v1", "gpt-4o-mini")).toBeUndefined();
+      expect(requireQaModelPricing("https://api.openai.com/v1", "gpt-4o-2024-05-13")).toEqual({
+        inputUsdPerMillion: 5.0,
+        outputUsdPerMillion: 15.0
+      });
+      const unpricedProviderOut = join(runRoot, "out-unpriced-provider");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", unpricedProviderOut, "--usd-cap", "1.0"
+      ])).toBe(2);
+      expect(existsSync(unpricedProviderOut)).toBe(false);
+
+      process.env.ALAYA_QA_PROVIDER_URL = "https://api.openai.com/v1";
+      process.env.ALAYA_QA_MODEL = "gpt-4o-2099-01-01";
+      const unpricedOut = join(runRoot, "out-unpriced");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", unpricedOut, "--usd-cap", "1.0"
+      ])).toBe(2);
+      expect(existsSync(unpricedOut)).toBe(false);
+
+      process.env.ALAYA_QA_MODEL = "gpt-4o";
+      const microCapOut = join(runRoot, "out-micro-cap");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", microCapOut, "--cache-sqlite", cacheDb, "--usd-cap", "0.0001"
+      ])).toBe(2);
+      const microSummary = JSON.parse(readFileSync(join(microCapOut, "summary.json"), "utf8")) as {
+        status: string;
+        usd: { api_calls: number; estimated_usd: number };
+      };
+      expect(microSummary.status).toBe("aborted");
+      expect(microSummary.usd.api_calls).toBe(0);
+      expect(microSummary.usd.estimated_usd).toBe(0);
+
+      // Missing usage from gateway retains full worst-case reservation without refund; malformed judge verdict suppresses complete/accuracy and fails run
+      process.env.ALAYA_QA_MODEL = "gpt-4o-mini";
+      process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+      const unmeteredSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsed = JSON.parse(rawBody) as {
+          messages?: Array<{ role?: string; content?: string }>;
+          response_format?: { type?: string };
+        };
+        const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
+        const content = systemPrompt.includes("open_directory") ? selection
+          : isJudge ? "MAYBE_UNJUDGED" : readerAnswer("Alpha");
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-test",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-4o-mini",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      });
+      try {
+        const malformedJudgeOut = join(runRoot, "out-malformed-judge-unmetered");
+        expect(await runCli([
+          "manifest-qa", "--manifest", manifest, "--out", malformedJudgeOut, "--limit", "1", "--usd-cap", "1.0"
+        ])).toBe(2);
+        const malformedSummary = JSON.parse(readFileSync(join(malformedJudgeOut, "summary.json"), "utf8")) as {
+          status: string;
+          complete: boolean;
+          planned_total: number;
+          completed_total: number;
+          invalid_verdict_total: number;
+          overall: { planned: number; total: number; invalid: number; accuracy: number | null };
+          usd: { api_calls: number; unmetered_calls: number; estimated_usd: number };
+        };
+        expect(malformedSummary.status).toBe("aborted");
+        expect(malformedSummary.complete).toBe(false);
+        expect(malformedSummary.planned_total).toBe(1);
+        expect(malformedSummary.completed_total).toBe(0);
+        expect(malformedSummary.invalid_verdict_total).toBe(1);
+        expect(malformedSummary.overall).toMatchObject({ planned: 1, total: 0, invalid: 1, accuracy: null });
+        const malformedReceipts = readFileSync(join(malformedJudgeOut, "receipts.jsonl"), "utf8")
+          .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { scored?: boolean });
+        expect(malformedReceipts).toHaveLength(1);
+        expect(malformedReceipts[0]?.scored).toBe(false);
+        expect(malformedSummary.usd.api_calls).toBe(3);
+        expect(malformedSummary.usd.unmetered_calls).toBe(malformedSummary.usd.api_calls);
+        // Unmetered completions retain the output reservation for all three stages plus their input cost.
+        expect(malformedSummary.usd.estimated_usd).toBeGreaterThan((220 + 450 + 1600) * 0.60 / 1_000_000);
+      } finally {
+        unmeteredSpy.mockRestore();
+      }
+
+      // Transient provider timeout retries cleanly and succeeds within --usd-cap
+      let timeoutAttemptCount = 0;
+      const retrySpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+        timeoutAttemptCount += 1;
+        if (timeoutAttemptCount === 1) {
+          throw new Error("provider chat completion timed out");
+        }
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const parsed = JSON.parse(rawBody) as {
+          messages?: Array<{ role?: string; content?: string }>;
+          response_format?: { type?: string };
+        };
+        const systemPrompt = parsed.messages?.find((m) => m.role === "system")?.content ?? "";
+        const userPrompt = parsed.messages?.find((m) => m.role === "user")?.content ?? "";
+        const isJudge = userPrompt.includes("GOLD") || systemPrompt.includes("grader") || systemPrompt.includes("Judge");
+        const content = systemPrompt.includes("open_directory") ? selection : isJudge ? "yes" : readerAnswer("Alpha");
+        return new Response(
+          JSON.stringify({
+            id: "chatcmpl-retry-test",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-4o-mini",
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content } }]
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      });
+      try {
+        const retryOut = join(runRoot, "out-timeout-retry");
+        expect(await runCli([
+          "manifest-qa", "--manifest", manifest, "--out", retryOut, "--limit", "1", "--usd-cap", "1.0"
+        ])).toBe(0);
+        const retrySummary = JSON.parse(readFileSync(join(retryOut, "summary.json"), "utf8")) as {
+          status: string;
+          complete: boolean;
+          overall: { total: number; correct: number };
+          usd: { failed_attempts: number };
+        };
+        expect(retrySummary.status).toBe("complete");
+        expect(retrySummary.complete).toBe(true);
+        expect(retrySummary.overall).toMatchObject({ total: 1, correct: 1 });
+        expect(retrySummary.usd.failed_attempts).toBe(1);
+      } finally {
+        retrySpy.mockRestore();
+      }
+    } finally {
+      if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
+      if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
+      if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
+    }
+  }, 45_000);
+
+  it("executes multiple snapshot and clock groups end-to-end without cross-item clock inheritance and replays cached runs at $0", async () => {
+    const f1 = await nativeRecallFixture("Alpha project was mentioned on 2023-09-10.");
+    const f2 = await nativeRecallFixture("Beta project was mentioned on 2023-09-11.");
+    roots.push(f1.root, f2.root);
+    const seenPrompts: string[] = [];
+
+    const runRoot = mkdtempSync(join(tmpdir(), "manifest-qa-multigroup-"));
+    roots.push(runRoot);
+    const clockA = "2020-01-01T00:00:00.000Z";
+    const clockB = "2035-09-15T00:00:00.000Z";
+    const clockC = "2035-09-20T00:00:00.000Z";
+    const manifest = join(runRoot, "manifest.json");
+    writeFileSync(manifest, JSON.stringify({
+      items: [
+        {
+          question_id: "q-clock-a",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Alpha project",
+          config: { ...f1.admitted.plan.config, interpretation_clock: clockA }
+        },
+        {
+          question_id: "q-clock-b",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Alpha project",
+          config: { ...f1.admitted.plan.config, interpretation_clock: clockB }
+        },
+        {
+          question_id: "q-snap-2",
+          question: QUESTION,
+          question_type: "single-session-user",
+          gold_answer: "Beta project",
+          config: { ...f2.admitted.plan.config, interpretation_clock: clockC }
+        }
+      ]
+    }));
+
+    const savedUrl = process.env.ALAYA_QA_PROVIDER_URL;
+    const savedKey = process.env.ALAYA_QA_API_KEY;
+    const savedModel = process.env.ALAYA_QA_MODEL;
+    const savedJudge = process.env.ALAYA_QA_JUDGE_MODEL;
+    process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:9/v1";
+    process.env.ALAYA_QA_API_KEY = "unused-provider-free-key";
+    process.env.ALAYA_QA_MODEL = "gpt-4o";
+    process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+    try {
+      const warmOut = join(runRoot, "out-warm");
+      const cacheDb = join(runRoot, "cache.sqlite");
+      const realOpenCache = openCompletionCache;
+      const cacheSpy = vi.spyOn(cacheModule, "openCompletionCache").mockImplementation((dbPath) => {
+        const inner = realOpenCache(dbPath);
+        return {
+          ...inner,
+          get(key) {
+            const hit = inner.get(key);
+            if (hit !== undefined) return hit;
+            const sysText = key.messages.find((m) => m.role === "system")?.content ?? "";
+            const userText = key.messages.find((m) => m.role === "user")?.content ?? "";
+            seenPrompts.push(userText);
+            const isSelector = sysText.includes("open_directory");
+            const isJudge = sysText.includes("grader");
+            expect(key).toMatchObject({
+              model: isSelector || isJudge ? "gpt-4o-mini" : "gpt-4o",
+              temperature: 0, maxTokens: isSelector ? 220 : isJudge ? 1600 : 450
+            });
+            const synthetic = isSelector ? selection
+              : isJudge ? "yes" : readerAnswer(userText.includes("Beta") ? "Beta project" : "Alpha project");
+            inner.put(key, synthetic, { prompt_tokens: 10, completion_tokens: 2 });
+            return inner.get(key);
+          }
+        };
+      });
+
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", warmOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(0);
+      cacheSpy.mockRestore();
+
+      const groupDirs = readdirSync(join(warmOut, "_sessions")).sort();
+      expect(groupDirs).toHaveLength(3);
+      expect(seenPrompts.some((p) => p.includes(clockA))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes(clockB))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes(clockC))).toBe(true);
+      expect(seenPrompts.some((p) => p.includes("[Public calculation]"))).toBe(false);
+      const warmReceipts = readFileSync(join(warmOut, "receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(warmReceipts).toHaveLength(3);
+      for (const receipt of warmReceipts) {
+        expect(receipt).toMatchObject({
+          task_delivery_receipt: false, scored: true,
+          timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
+            pointer_ms: 0, followup_recall_ms: 0, reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
+        });
+      }
+
+      // Replay with zero mocks and --usd-cap 0 succeeds purely from completion cache across all 3 groups
+      const replayOut = join(runRoot, "out-replay");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", replayOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(0);
+      const summary = JSON.parse(readFileSync(join(replayOut, "summary.json"), "utf8")) as {
+        overall: { total: number; correct: number };
+        audit: { task_evidence_exercised: boolean; false_scope_closure: number | null; false_certified_complete: number | null };
+        usd: { api_calls: number; cache_hits: number };
+      };
+      expect(summary.overall.total).toBe(3);
+      expect(summary.overall.correct).toBe(3);
+      expect(summary.audit).toMatchObject({
+        task_evidence_exercised: false, false_scope_closure: null, false_certified_complete: null,
+        open_pointer_attempts: 0, open_pointer_calls: 0, open_pointer_failures: 0
+      });
+      expect(summary.usd.api_calls).toBe(0);
+      expect(summary.usd.cache_hits).toBeGreaterThanOrEqual(9);
+
+      // Changing ALAYA_QA_PROVIDER_URL misses the completion cache rather than reusing completions across endpoints
+      process.env.ALAYA_QA_PROVIDER_URL = "http://127.0.0.1:10/v1";
+      const diffEndpointOut = join(runRoot, "out-diff-endpoint");
+      expect(await runCli([
+        "manifest-qa", "--manifest", manifest, "--out", diffEndpointOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+      ])).toBe(2);
+    } finally {
+      vi.restoreAllMocks();
+      if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
+      if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
+      if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
+      if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
+    }
+  }, 45_000);
+});

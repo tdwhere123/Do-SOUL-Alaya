@@ -73,9 +73,7 @@ export async function buildLongMemEvalQuestionResult(input: {
       goldMemoryIds: input.goldMemoryIds,
       goldObjectIdentities: buildGoldObjectIdentities(input),
       sidecar: input.seedState.sidecar,
-      recallResponse: input.recallCycle.scoredRecallResult,
-      workspace: input.workspace,
-      recallOptions: input.recallCycle.scoredRecallOptions
+      recallResponse: input.recallCycle.scoredRecallResult
     });
     return qaVerdict === undefined ? result : { ...result, qaVerdict };
   } catch (error) {

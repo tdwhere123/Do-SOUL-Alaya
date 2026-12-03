@@ -2,15 +2,11 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { AlayaError } from "@do-soul/alaya-protocol";
+import { buildQaAnswerContextReceipt } from "../../qa/qa-answer-context.js";
 import {
-  formatPublicRecallContext,
-  type QaMemberIndexLine
-} from "../../qa/qa-answer-context.js";
-import {
-  normalizePublicQaPassages,
-  type QaPublicPassage
-} from "../../qa/qa-session-passage-pack.js";
-import { buildAnswerPrompt, extractReaderFinalAnswer, type QaDeliveredCandidate } from "../../qa/qa-harness.js";
+  collectPublicQaEvidence, deduplicateQaPassages, normalizeArchivedQaPassages
+} from "../../qa/qa-public-recall.js";
+import { buildAnswerPrompt, extractReaderFinalAnswer, QA_READER_MAX_TOKENS } from "../../qa/qa-harness.js";
 import type {
   OpenAiBatchHttp,
   OpenAiBatchLimits,
@@ -45,8 +41,12 @@ const DeliveredCandidateSchema = z
     objectKind: z.enum(["memory_entry", "synthesis_capsule", "evidence_capsule", "source_evidence"]).optional(),
     content: z.string(),
     eventDate: z.string().optional(),
+    recordedAt: z.string().optional(),
+    speaker: z.string().nullable().optional(),
+    rootId: z.string().optional(),
     sessionId: z.string().nullable().optional(),
     sourceRank: z.number().int().positive().optional(),
+    turnIndex: z.number().int().optional(),
     source_time: SourceTimeEntrySchema.optional(),
     source_disclosure: z.unknown().optional(),
     recorded_at: z.string().nullable().optional()
@@ -124,70 +124,6 @@ export interface PreparedSingleRoundQaWorkset {
   >;
 }
 
-type SingleRoundCandidateInput = z.infer<typeof DeliveredCandidateSchema>;
-type FirstPageResultInput = z.infer<typeof FirstPageResultSchema>;
-
-function mapFirstPageResultsToCandidates(
-  results: readonly FirstPageResultInput[] | undefined
-): SingleRoundCandidateInput[] {
-  if (results === undefined) return [];
-  return results.map((result, index) => {
-    const objectId = result.target.kind === "source_evidence"
-      ? String((result.target as { readonly root_id: string }).root_id)
-      : String((result.target as { readonly object_id: string }).object_id);
-    const objectKind =
-      result.object_kind === "memory_entry" ||
-      result.object_kind === "synthesis_capsule" ||
-      result.object_kind === "evidence_capsule" ||
-      result.object_kind === "source_evidence"
-        ? result.object_kind
-        : undefined;
-    return {
-      objectId,
-      ...(objectKind === undefined ? {} : { objectKind }),
-      content: result.content_preview,
-      sourceRank: index + 1,
-      ...(result.source_time === undefined ? {} : { source_time: result.source_time }),
-      ...(result.source_disclosure === undefined ? {} : { source_disclosure: result.source_disclosure }),
-      ...(result.recorded_at === undefined ? {} : { recorded_at: result.recorded_at })
-    };
-  });
-}
-
-/**
- * Resolve every known source timestamp (`eventDate`, `source_time`, `source_disclosure`,
- * or `recorded_at`) onto `QaDeliveredCandidate.eventDate`, leaving unknown/undisclosed times omitted.
- */
-export function normalizeSingleRoundDeliveredCandidates(
-  delivered: readonly QaPublicPassage[]
-): QaDeliveredCandidate[] {
-  return normalizePublicQaPassages(delivered);
-}
-
-function toMemberIndexLines(
-  memberIndex: readonly z.infer<typeof MemberIndexItemSchema>[] | undefined
-): readonly QaMemberIndexLine[] | undefined {
-  if (memberIndex === undefined || memberIndex.length === 0) return undefined;
-  return memberIndex.map((item) => ({
-    line: item.line,
-    ...(item.label === undefined ? {} : { label: item.label }),
-    ...(item.date === undefined ? {} : { date: item.date })
-  }));
-}
-
-/** Format `page1` slots + optional `member_index` lines into the single-round QA memory context. */
-export function formatSingleRoundRecallContext(
-  delivered: readonly QaPublicPassage[],
-  memberIndex?: readonly z.infer<typeof MemberIndexItemSchema>[],
-  questionDate?: string
-): { readonly context: string; readonly contextChars: number; readonly clipped: boolean } {
-  const lines = toMemberIndexLines(memberIndex);
-  return formatPublicRecallContext(delivered, {
-    ...(lines === undefined ? {} : { memberIndex: lines }),
-    ...(questionDate === undefined ? {} : { questionDate })
-  });
-}
-
 export function parseSingleRoundDeliveryJsonl(jsonl: string): SingleRoundDeliveryRow[] {
   const rows: SingleRoundDeliveryRow[] = [];
   for (const line of jsonl.split("\n")) {
@@ -195,6 +131,14 @@ export function parseSingleRoundDeliveryJsonl(jsonl: string): SingleRoundDeliver
     rows.push(SingleRoundDeliveryRowSchema.parse(JSON.parse(line)));
   }
   return rows;
+}
+
+function buildSingleRoundContext(row: SingleRoundDeliveryRow) {
+  const archived = row.delivered ?? row.page1;
+  const delivered = archived === undefined
+    ? collectPublicQaEvidence(row.first_page).passages
+    : normalizeArchivedQaPassages(archived);
+  return buildQaAnswerContextReceipt(deduplicateQaPassages(delivered));
 }
 
 export function prepareSingleRoundQaBatchWorkset(input: {
@@ -206,6 +150,7 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   readonly requestLimit?: number;
 }): PreparedSingleRoundQaWorkset {
   const model = input.model ?? "gpt-4o-mini";
+  const limits = { ...input.limits, maxOutputTokens: Math.min(input.limits.maxOutputTokens, QA_READER_MAX_TOKENS) };
   const start = input.offset ?? 0;
   const sliced = input.requestLimit === undefined ? input.rows.slice(start) : input.rows.slice(start, start + input.requestLimit);
   const rowsByCustomId = new Map<
@@ -215,9 +160,7 @@ export function prepareSingleRoundQaBatchWorkset(input: {
   const lines: OpenAiBatchLine[] = [];
 
   for (const row of sliced) {
-    const delivered = row.delivered ?? row.page1 ?? mapFirstPageResultsToCandidates(row.first_page?.results);
-    const memberIndex = row.member_index ?? row.first_page?.member_index;
-    const formatted = formatSingleRoundRecallContext(delivered, memberIndex, row.question_date);
+    const formatted = buildSingleRoundContext(row);
     const prompt = buildAnswerPrompt({
       questionDate: row.question_date,
       context: formatted.context,
@@ -229,13 +172,14 @@ export function prepareSingleRoundQaBatchWorkset(input: {
     }
     rowsByCustomId.set(customId, {
       row,
-      contextChars: formatted.contextChars,
+      contextChars: formatted.context.length,
       contextClipped: formatted.clipped
     });
     const body = {
       model,
       temperature: 0,
-      max_completion_tokens: input.limits.maxOutputTokens,
+      max_completion_tokens: limits.maxOutputTokens,
+      response_format: { type: "json_object" as const },
       messages: [
         { role: "system" as const, content: prompt.system },
         { role: "user" as const, content: prompt.user }
@@ -254,12 +198,12 @@ export function prepareSingleRoundQaBatchWorkset(input: {
       workload: "single-round-qa",
       window: input.window ?? "default",
       model,
-      limits: input.limits,
+      limits,
       requests: lines.map((l) => [l.customId, l.requestSha256])
     })
   );
   return {
-    plan: { identity, workload: "single-round-qa", model, lines, limits: input.limits },
+    plan: { identity, workload: "single-round-qa", model, lines, limits },
     rowsByCustomId
   };
 }
@@ -302,7 +246,7 @@ export async function executeSingleRoundQaBatch(input: {
         question: row.question,
         question_date: row.question_date,
         gold_answer: row.gold_answer,
-        model_answer: extractReaderFinalAnswer(content, row.question).trim(),
+        model_answer: extractReaderFinalAnswer(content),
         context_chars: contextChars,
         context_clipped: contextClipped,
         ...(row.cohort === undefined ? {} : { cohort: row.cohort }),

@@ -41,7 +41,7 @@ it.each([false, true])("attributes withheld gold to clipping even when another g
   const root = mkdtempSync(join(tmpdir(), "qa-exposure-"));
   try {
     vi.stubEnv("ALAYA_BENCH_QA_DUMP", join(root, "qa.jsonl"));
-    vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "45");
+    vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "25");
     const fixture = input();
     const results = anotherGoldExposed
       ? fixture.results

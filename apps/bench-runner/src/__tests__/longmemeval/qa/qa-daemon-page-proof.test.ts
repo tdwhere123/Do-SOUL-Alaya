@@ -3,9 +3,6 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
-import { buildQaAnswerContextReceipt, selectReaderCalculationDisclosure } from "../../../runs/qa/qa-answer-context.js";
-import { packDeliveredPassagesForReader } from "../../../runs/qa/qa-session-passage-pack.js";
-import { collectCandidateSpanMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
@@ -14,7 +11,7 @@ const isolation = await vi.hoisted(async () => {
   return installProviderFreeBoundary();
 });
 
-describe("public passage evidence in the answer context", () => {
+describe("explicit Core task evidence on the public MCP boundary", () => {
   let snap: Awaited<ReturnType<typeof ordinaryIndexedSnapshot>>;
 
   beforeAll(async () => {
@@ -29,7 +26,7 @@ describe("public passage evidence in the answer context", () => {
     expect(isolation.violations).toEqual([]);
   });
 
-  it("carries an open-scope threshold proof from an issued public passage to the reader that shows its bytes", async () => {
+  it("issues an open-scope threshold proof only after a caller opts in with a public span", async () => {
     await withSemanticChainDaemon(snap.config, join(snap.root, "daemon-page-threshold-proof"), async (daemon) => {
       const args = {
         query: "Did I purchase at least one laptop for the team?", max_results: 2,
@@ -39,17 +36,20 @@ describe("public passage evidence in the answer context", () => {
       const recall = async (options: Record<string, unknown>) =>
         SoulRecallPassageResponseSchema.parse(await callMcpTool(daemon.mcpClient, "soul.recall", options));
       const first = await recall(args);
-      const menu = collectCandidateSpanMenu([first], [], surfaceTokenSet("purchased laptops team"));
-      const purchase = menu.find((span) => span.text.includes("Purchased 2 laptops"));
-      expect(purchase).toBeDefined();
-      if (purchase === undefined) return;
+      expect(first.task_delivery_receipt).toBeUndefined();
+      const purchase = first.items.find((item) =>
+        item.kind === "source_passage" && item.fragments.some((fragment) => fragment.text.includes("Purchased 2 laptops")));
+      assert(purchase?.kind === "source_passage" && purchase.label !== undefined, "expected a delivered purchase passage");
+      const span = purchase.fragments.flatMap((fragment) => fragment.issued_spans ?? [])
+        .find((issued) => issued.kind === "exposure" && issued.text.includes("Purchased 2 laptops"));
+      assert(span !== undefined, "expected a public exposure span");
 
       const final = await recall({ ...args, task_evidence: {
         mode: "select", max_observation_steps: 0,
         contract: { objective: { kind: "at_least_k", threshold_k: 1 }, identity_sort: { kind: "entity" } },
         observation_proposals: [{
-          observation_id: "purchase", delivery_id: purchase.deliveryId, label: purchase.label,
-          mention_span_id: purchase.spanId, exposure_start_byte: purchase.startByte, exposure_end_byte: purchase.endByte,
+          observation_id: "purchase", delivery_id: first.delivery_id, label: purchase.label,
+          mention_span_id: span.span_id, exposure_start_byte: span.abs_start, exposure_end_byte: span.abs_end,
           canonical_key: "laptop", subject_match: "true", category_match: "true", realization_state: "realized_current"
         }]
       } });
@@ -57,16 +57,6 @@ describe("public passage evidence in the answer context", () => {
         scope_status: "open", semantic_status: "certified_complete", recoverable_observation_ids: ["purchase"],
         task_answer_bounds: { min: 1, max: "unbounded", singleton_answer: "true" }
       });
-      const { passages } = packDeliveredPassagesForReader({ finalRecall: final });
-      const calculation = selectReaderCalculationDisclosure(final);
-      const reader = buildQaAnswerContextReceipt(passages, { calculation });
-      expect(reader.context).toContain("Purchased 2 laptops");
-      expect(reader.calculationDisclosed).toBe(true);
-      expect(reader.context).toMatch(/task_answer_bounds\.singleton_answer\s*=\s*true/u);
-
-      const withoutPurchase = passages.filter((passage) => !passage.content.includes("Purchased 2 laptops"));
-      const missing = buildQaAnswerContextReceipt(withoutPurchase, { calculation });
-      expect(missing.context).not.toContain("task_answer_bounds.singleton_answer");
     });
   }, 60_000);
 

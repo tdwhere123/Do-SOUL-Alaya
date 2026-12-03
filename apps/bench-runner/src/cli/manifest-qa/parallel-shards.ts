@@ -38,7 +38,7 @@ export function assignGroupsToShards<T extends { readonly items: readonly unknow
 
 function resolveManifestQaChildArgv(cliArgs: readonly string[]): string[] {
   const binCandidates = [
-    fileURLToPath(new URL("../../../../bin/alaya-bench-runner.mjs", import.meta.url)),
+    fileURLToPath(new URL("../../../bin/alaya-bench-runner.mjs", import.meta.url)),
     join(process.cwd(), "apps/bench-runner/bin/alaya-bench-runner.mjs"),
     join(process.cwd(), "bin/alaya-bench-runner.mjs")
   ];

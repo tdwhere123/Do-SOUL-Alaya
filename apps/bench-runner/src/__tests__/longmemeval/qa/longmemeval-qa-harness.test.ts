@@ -7,7 +7,6 @@ import {
   scoreQaQuestion,
   type QaQuestionVerdict
 } from "../../../runs/qa/qa-harness.js";
-import { buildQaAnswerContext } from "../../../runs/qa/qa-answer-context.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 import {
   QA_ENV_API_KEY,
@@ -39,58 +38,6 @@ function fakeChat(replies: readonly string[]): {
   return { chat, calls };
 }
 
-describe("qa-harness context stitching", () => {
-  it("joins delivered top-k content in rank order and caps length", () => {
-    const ctx = buildQaAnswerContext([
-      { objectId: "a", content: "first fact" },
-      { objectId: "b", content: "" },
-      { objectId: "c", content: "second fact" }
-    ]);
-    // empty content is dropped; order preserved; each survivor gets a header.
-    expect(ctx).toBe("[Memory 1 | rank=1]\nfirst fact\n\n[Memory 2 | rank=2]\nsecond fact");
-  });
-
-  it("caps the stitched context at 60000 chars by default", () => {
-    const long = "x".repeat(80_000);
-    const ctx = buildQaAnswerContext([{ objectId: "a", content: long }]);
-    expect(ctx.length).toBe(60_000);
-  });
-
-  it("headers each candidate with recorded date, session, and rank; drops empty", () => {
-    const ctx = buildQaAnswerContext([
-      {
-        objectId: "a",
-        content: "visited MoMA",
-        eventDate: "2023/01/08 (Sun) 12:49",
-        sessionId: "session-3",
-        sourceRank: 7
-      },
-      { objectId: "b", content: "", eventDate: "2023/01/10 (Tue) 09:00" },
-      { objectId: "c", content: "no date fact" }
-    ]);
-    // header carries the present fields; empty content is dropped even with a
-    // date; an undated/sessionless candidate still gets a positional rank.
-    expect(ctx).toBe(
-      "[Memory 1 | recorded=2023/01/08 (Sun) 12:49 | session=session-3 | rank=7]\nvisited MoMA\n\n[Memory 2 | rank=2]\nno date fact"
-    );
-  });
-
-  it("includes speaker attribution in the passage header when provided", () => {
-    const ctx = buildQaAnswerContext([
-      {
-        objectId: "a",
-        content: "I bought watercolor brushes.",
-        eventDate: "2023-05-08T13:56:00.000Z",
-        sessionId: "sess-1",
-        speaker: "user",
-        sourceRank: 1
-      }
-    ]);
-    expect(ctx).toBe(
-      "[Memory 1 | recorded=2023-05-08T13:56:00.000Z (2023-05-08 Mon) | session=sess-1 | speaker=user | rank=1]\nI bought watercolor brushes."
-    );
-  });
-});
 
 describe("qa-harness judge verdict (one-word yes/no)", () => {
   it("treats yes-only as correct, no or yes+no as wrong", () => {
@@ -415,7 +362,7 @@ describe("buildAnswerPrompt reader invariance", () => {
   it("uses one label-blind reader prompt regardless of questionType or abstention", () => {
     const base = {
       questionDate: "2023/08/10",
-      context: "[Memory 1 | recorded=2023-05-08T13:56:00.000Z | rank=1]\nCaroline went yesterday.",
+      context: "[Memory 1 | recorded=2023-05-08T13:56:00.000Z]\nCaroline went yesterday.",
       question: "When did Caroline go?"
     };
     const variants = [

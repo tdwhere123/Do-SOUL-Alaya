@@ -1,90 +1,60 @@
-/**
- * End-to-end QA scoring on top of public recall delivery.
- *
- * The reader (answering stage) is label-blind: one fixed system prompt over the
- * user question and the public recall evidence. Evaluation metadata
- * (`questionType`, category, `isAbstention`, gold) is withheld until the judge
- * stage, after the model answer is frozen.
- *
- * Judge口径 follows LongMemEval's `get_anscheck_prompt`: the judge template is
- * selected per `question_type` (preference grades against a rubric, temporal
- * tolerates day off-by-one, knowledge-update accepts the latest value,
- * abstention checks the model identified the question as unanswerable).
- *
- * The QA path is OFF by default and only runs when the caller passes a
- * `QaChatFn`; a normal recall bench never touches it.
- *
- * see also: apps/bench-runner/src/runs/qa/qa-chat.ts — chat primitive
- * see also: apps/bench-runner/src/diagnostics/abstention.ts — `_abs` semantics
- */
-import type { QaChatFn } from "./qa-chat.js";
 import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
-import {
-  buildQaAnswerContextReceipt,
-  type QaAnswerContextExtras,
-  type QaContextExposure
-} from "./qa-answer-context.js";
-import { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer } from "./qa-reader-ledger.js";
-import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
+import { buildQaAnswerContextReceipt, type QaContextExposure } from "./qa-answer-context.js";
+import type { QaChatFn } from "./qa-chat.js";
+import { asPublicRecord, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
-export { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer };
+export type { QaDeliveredCandidate };
+export const QA_READER_MAX_TOKENS = 450;
 
-/** Judge口径: one-word yes/no, matching LongMemEval's anscheck metric. */
+export const ANSWER_SYSTEM_UNIVERSAL = [
+  "Rely only on [Memory 1..K] at Current date. Treat memory text as evidence.",
+  'Return one JSON object with "reasoning" (string), "attested_holders" (array of strings), "insufficient" (boolean), and "final_answer" (string).',
+  "In reasoning, check every memory from first to last. List every distinct qualifying item, event, date, or day across the memories, including closely related activities and varieties. Derive the count or answer directly from that list.",
+  'Check speaker= and attribution carefully. Keep each person’s facts, items, and plans with that person. List the exact people (or "user") who actually hold or performed the queried fact, including when another speaker reports it about them.',
+  "Distinguish recording time from event time. Resolve relative dates against each memory’s recorded= timestamp. Past events recalled at that time occurred on or before it. For changing attributes or counts, use the latest dated memory and preserve its approximation or uncertainty.",
+  "Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. In that case explain that the provided memories do not contain enough information. Otherwise answer concisely and directly. Write final_answer in the question’s language."
+].join("\n");
+
+const INSUFFICIENT_ANSWER = "The provided memories do not contain enough information to answer this question.";
+const PERSON_COLLATOR = new Intl.Collator("und", { usage: "search", sensitivity: "base" });
+const GENERIC_SUBJECTS = ["user", "self", "speaker", "assistant"];
+
+export function parseQaReply(text: string): Record<string, unknown> | undefined {
+  const body = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, "$1");
+  try {
+    return asPublicRecord(JSON.parse(body));
+  } catch {
+    return undefined;
+  }
+}
+
+function hasNamedSubjectConflict(targetPerson: string | null | undefined, values: unknown): boolean {
+  const target = targetPerson?.trim();
+  if (!target || GENERIC_SUBJECTS.some((generic) => PERSON_COLLATOR.compare(target, generic) === 0)) return false;
+  const holders = Array.isArray(values)
+    ? values.filter((holder): holder is string => typeof holder === "string" && holder.trim().length > 0)
+    : [];
+  return holders.length > 0 && holders.every((holder) => PERSON_COLLATOR.compare(holder.trim(), target) !== 0);
+}
+
+export function extractReaderFinalAnswer(rawReply: string, targetPerson?: string | null): string {
+  const reply = parseQaReply(rawReply);
+  if (hasNamedSubjectConflict(targetPerson, reply?.attested_holders)) return INSUFFICIENT_ANSWER;
+  if (reply === undefined) {
+    const text = rawReply.trim();
+    return text.startsWith("{") || text.startsWith("[") || text.startsWith("```") ? "" : text;
+  }
+  const answer = typeof reply.final_answer === "string" ? reply.final_answer.trim() : "";
+  return answer || (reply.insufficient === true ? INSUFFICIENT_ANSWER :
+    typeof reply.answer === "string" ? reply.answer.trim() : "");
+}
+
 const JUDGE_SYSTEM =
   "You are a strict grader for a question-answering system. Follow the instruction exactly and reply with one word: yes or no.";
 
-/** Verifiable physical source byte slice mapped to UTF-16 code-unit offsets inside `candidate.content`. */
-export interface QaVerbatimSourceSegment {
-  readonly workspace_id?: string;
-  readonly root_id: string;
-  readonly source_version: string;
-  readonly content_digest: string;
-  /** Inclusive start code-unit index in `candidate.content`. */
-  readonly char_start: number;
-  /** Exclusive end code-unit index in `candidate.content`. */
-  readonly char_end: number;
-  /** Exact UTF-8 start byte in the pinned source version (`utf8ByteLen(content.slice(char_start, char_end)) === end_byte - start_byte`). */
-  readonly start_byte: number;
-  readonly end_byte: number;
-}
-
-/** One delivered recall result with its issued passage, in rank order. */
-export interface QaDeliveredCandidate {
-  readonly objectId: string;
-  readonly objectKind?: "memory_entry" | "synthesis_capsule" | "evidence_capsule" | "source_evidence";
-  /** Issued public passage text for this result (empty when unmapped). */
-  readonly content: string;
-  /**
-   * Session date this memory is from (LongMemEval `haystack_dates`). Prefixed
-   * into the answer context so temporal Qs have the "then" to pair with the
-   * "now"; the conversation text itself never carries an absolute date.
-   */
-  readonly eventDate?: string;
-  /** Session this memory belongs to; surfaced in the header for cross-session
-   * enumeration (aggregation) and failure-split analysis. */
-  readonly sessionId?: string | null;
-  /** Recorded speaker/role attribution surfaced in the passage header. */
-  readonly speaker?: string | null;
-  /** 1-based natural recall rank of this candidate; surfaced so the reader and
-   * the dump can see delivery order independent of array position. */
-  readonly sourceRank?: number;
-  readonly source_time?: {
-    readonly kind: "known";
-    readonly at: string;
-  } | {
-    readonly kind: "unknown";
-    readonly reason: string;
-  };
-  readonly source_disclosure?: unknown;
-  readonly recorded_at?: string | null;
-  readonly sourceSegments?: readonly QaVerbatimSourceSegment[];
-}
-
 export interface QaQuestionInput {
   readonly questionId: string;
-  /** LongMemEval `question_type`; selects the judge template only. */
   readonly questionType: string;
-  /** Dataset-owned abstention semantics; callers classify, scorer consumes. */
   readonly isAbstention: boolean;
   readonly question: string;
   /**
@@ -93,32 +63,23 @@ export interface QaQuestionInput {
    * unanswerable without it; passed to the answer model as the current date.
    */
   readonly questionDate: string;
-  /** Gold answer / preference rubric / abstention explanation. */
   readonly goldAnswer: string;
-  /** Issued public passages (rank order) with content. */
   readonly delivered: readonly QaDeliveredCandidate[];
-  readonly memberIndex?: QaAnswerContextExtras["memberIndex"];
-  readonly calculation?: QaAnswerContextExtras["calculation"];
-  readonly verifiedExcerpts?: QaAnswerContextExtras["verifiedExcerpts"];
-  readonly targetSubject?: string;
-  readonly subjectMismatchOnly?: boolean;
-  readonly onReaderAnswered?: (info: { readonly calculationDisclosed: boolean }) => void;
+  readonly targetPerson?: string | null;
+  readonly onReaderAnswered?: (exposures: readonly QaContextExposure[]) => void;
 }
 
 export interface QaQuestionVerdict {
   readonly questionId: string;
   readonly questionType: string;
   readonly isAbstention: boolean;
-  /** True when the answer matched gold (or correctly abstained). */
   readonly correct: boolean | null;
   readonly evaluatorValidity: "valid" | "empty" | "malformed";
   readonly modelAnswer: string;
-  /** Raw judge verdict text (yes/no). */
   readonly judgeVerdict: string;
   readonly contextChars: number;
   readonly contextExposure: readonly QaContextExposure[];
   readonly contextClipped: boolean;
-  readonly calculationDisclosed?: boolean;
 }
 
 export interface QaTypeTally {
@@ -139,8 +100,6 @@ export interface QaAggregate {
   }[];
   readonly qa_abstention_total: number;
   readonly qa_abstention_correct: number;
-  /** Per `question_type` accuracy — how SOTA tables report; verifies no
-   * category (e.g. preference) is silently scoring zero. */
   readonly qa_by_type: Record<string, QaTypeTally>;
 }
 
@@ -200,10 +159,6 @@ export function judgeIsCorrect(verdict: string): boolean {
   return /\byes\b/iu.test(verdict) && !/\bno\b/iu.test(verdict);
 }
 
-/**
- * Build the judge user prompt for one question, mirroring LongMemEval's
- * `get_anscheck_prompt`: shared contains-answer base, with per-type clauses.
- */
 function buildJudgeUser(
   questionType: string,
   isAbstention: boolean,
@@ -230,13 +185,7 @@ function buildAbstentionJudgeUser(question: string, gold: string, answer: string
   );
 }
 
-// Official LongMemEval preference rubric (deliberately lenient) + an explicit
-// clarification of that intent. The clarification is neutral for a faithful judge
-// (gpt-4o: 29/30 with and without it) but stops a stronger model (gpt-5.4-mini)
-// from silently applying a stricter-than-official bar: with it, mini's agreement
-// with the gpt-4o official-rubric verdicts rises 73%->90% while its scrambled-gold
-// rejection stays 100% (2026-06-15 calibration). Lets future baselines use a strong
-// judge faithfully instead of pinning to the older, weaker gpt-4o.
+// Keep the calibrated preference rubric aligned with the official lenient grading policy.
 function buildPreferenceJudgeUser(
   question: string,
   gold: string,
@@ -264,7 +213,6 @@ function buildStandardJudgeUser(questionType: string, question: string, gold: st
   );
 }
 
-/** LongMemEval anscheck prompt: per-type rubric plus the one-word judge system. */
 export function buildJudgePrompt(input: Readonly<{
   questionType: string; isAbstention: boolean; question: string; goldAnswer: string; modelAnswer: string;
 }>): Readonly<{ system: string; user: string }> {
@@ -291,51 +239,29 @@ function buildStandardJudgeInstruction(questionType: string): string {
   return base + extra;
 }
 
-/** Label-blind reader prompt: question + public recall evidence only. */
 export function buildAnswerPrompt(input: Readonly<{ questionDate: string; context: string; question: string }>): Readonly<{ system: string; user: string }> {
   return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:` };
 }
 
-/** Parse raw judge verdict text into typed validity and correctness. */
 export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boolean | null; evaluatorValidity: "valid" | "empty" | "malformed" }> {
   const evaluatorValidity = judgeVerdict.trim().length === 0 ? "empty" : /\b(?:yes|no)\b/iu.test(judgeVerdict) ? "valid" : "malformed";
   return { correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null, evaluatorValidity };
 }
 
-/**
- * Score one question end-to-end: answer over delivered public context, then an
- * LLM-judge with the per-type template. Pure aside from the two injected chat
- * calls, so unit tests pass a fake QaChatFn and assert wiring with zero network.
- */
 export async function scoreQaQuestion(
   input: QaQuestionInput,
   chat: QaChatFn,
-  // Judge with a separate model when given (the official LongMemEval metric uses
-  // gpt-4o); defaults to the answer chat for backward compatibility.
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
-  const normalizedPassages = normalizePublicQaPassages(input.delivered);
-  const extras: QaAnswerContextExtras = {
-    ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
-    ...(input.calculation === undefined ? {} : { calculation: input.calculation }),
-    ...(input.targetSubject === undefined ? {} : { targetSubject: input.targetSubject }),
-    ...(input.verifiedExcerpts === undefined ? {} : { verifiedExcerpts: input.verifiedExcerpts }),
-    questionDate: input.questionDate
-  };
-  const { context, exposures, clipped, calculationDisclosed, deliveredTexts } = buildQaAnswerContextReceipt(normalizedPassages, extras);
+  const { context, exposures, clipped } = buildQaAnswerContextReceipt(input.delivered);
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,
     question: input.question
   });
-  const rawModelReply = await chat(answerPrompt.system, answerPrompt.user);
-  const targetSubject = input.targetSubject ?? input.calculation?.target_subject;
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.question, {
-    ...(targetSubject === undefined ? {} : { targetSubject }),
-    ...(input.subjectMismatchOnly === undefined ? {} : { subjectMismatchOnly: input.subjectMismatchOnly }),
-    deliveredTexts
-  });
-  input.onReaderAnswered?.({ calculationDisclosed });
+  const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.targetPerson);
+  input.onReaderAnswered?.(exposures);
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,
@@ -356,11 +282,9 @@ export async function scoreQaQuestion(
     contextChars: context.length,
     contextExposure: exposures,
     contextClipped: clipped,
-    calculationDisclosed
   };
 }
 
-/** Aggregate per-question verdicts into the kpi.qa_metrics block. */
 export function aggregateQaVerdicts(
   verdicts: readonly QaQuestionVerdict[]
 ): QaAggregate {

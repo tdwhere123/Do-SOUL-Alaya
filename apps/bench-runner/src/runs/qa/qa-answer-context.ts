@@ -1,354 +1,97 @@
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
-import type { QaDeliveredCandidate } from "./qa-harness.js";
-import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
-import { renderVerifiedExcerpts, type QaVerifiedExcerpt } from "./qa-verbatim-excerpts.js";
-import {
-  attachReceiptProofBundle, clampHighSurrogateBoundary, collectVisibleIntervalsFromExposures,
-  getCalculationProofBundle, readPublicCalculationDisclosure, readReaderTaskReceipt, selectReaderCalculationDisclosure,
-  verifyAndFilterCalculationForVisibleBytes, type QaObservedCountBounds, type QaPublicCalculationDisclosure,
-  type QaTaskAnswerBounds, type QaUnresolvedResiduals
-} from "./qa-visible-calculation.js";
-export {
-  readPublicCalculationDisclosure, selectReaderCalculationDisclosure,
-  type QaObservedCountBounds, type QaPublicCalculationDisclosure, type QaTaskAnswerBounds, type QaUnresolvedResiduals
-};
-export interface QaContextExposure { readonly objectId: string; readonly objectKind: string; readonly contentChars: number; readonly includedContentChars: number }
-export interface QaMemberIndexLine { readonly label?: string; readonly deliveryId?: string; readonly date?: string | null; readonly line: string }
-export interface QaAnswerContextExtras {
-  readonly memberIndex?: readonly QaMemberIndexLine[]; readonly calculation?: QaPublicCalculationDisclosure;
-  readonly targetSubject?: string; readonly verifiedExcerpts?: readonly QaVerifiedExcerpt[];
-  readonly questionDate?: string; readonly maxChars?: number;
+import type { QaDeliveredCandidate } from "./qa-public-recall.js";
+
+const MAX_CONTEXT_CHARS = 18_000;
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export interface QaContextExposure {
+  readonly objectId: string;
+  readonly objectKind: string;
+  readonly contentChars: number;
+  readonly includedContentChars: number;
 }
-const MS_PER_DAY = 86_400_000, MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000, DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
-const asRecord = (v: unknown): Record<string, unknown> | undefined => v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-const assignedLine = (key: string, v: unknown): string[] => v === undefined ? [] : [`${key}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`];
-function boundSynthesisLines(lines: readonly string[], maxChars: number): string[] {
-  const out: string[] = [];
-  let used = 0;
-  for (const line of lines) {
-    const added = line.length + (out.length === 0 ? 0 : 1);
-    if (used + added > maxChars) { if (used + 4 <= maxChars) out.push("..."); break; }
-    out.push(line); used += added;
-  }
-  return out;
+
+export function sliceQaText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const last = text.codePointAt(maxChars - 1);
+  return text.slice(0, last !== undefined && last > 0xFFFF ? maxChars - 1 : maxChars);
 }
-/** Parse an ISO-8601 instant or `YYYY-MM-DD` / `YYYY/MM/DD` prefix into UTC midnight milliseconds. */
-export function parseUtcCalendarDayMs(raw: string | undefined): number | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return undefined;
-  const utc = normalizeObservationInstantToUtc(trimmed);
-  let y: number, m: number, d: number;
-  if (utc !== undefined) { y = Number(utc.slice(0, 4)); m = Number(utc.slice(5, 7)); d = Number(utc.slice(8, 10)); }
-  else {
-    const match = /^(\d{4})[-/](\d{2})[-/](\d{2})(?:\b|T)/u.exec(trimmed);
-    if (match === null) return undefined;
-    y = Number(match[1]); m = Number(match[2]); d = Number(match[3]);
-  }
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? dt.getTime() : undefined;
+
+function dateCoordinate(raw: string | undefined): number {
+  if (raw === undefined) return Infinity;
+  const iso = normalizeObservationInstantToUtc(raw);
+  const legacy = /^(\d{4})[/-](\d{2})[/-](\d{2})(?:\s+\([^)]*\))?(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$/u.exec(raw);
+  const date = iso ?? (legacy === null ? undefined :
+    `${legacy[1]}-${legacy[2]}-${legacy[3]}T${legacy[4] ?? "00:00"}Z`);
+  const time = date === undefined ? NaN : Date.parse(date);
+  return Number.isNaN(time) ? Infinity : time;
 }
-export function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
-  const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0 ? candidate.speaker.trim() : undefined;
-  if (rawSpeaker === undefined || rawSpeaker.toLowerCase() === "user") {
-    const match = DIALOGUE_SPEAKER_RE.exec(candidate.content);
-    if (match !== null && match[1]!.trim().length > 0) return match[1]!.trim();
-  }
-  return rawSpeaker;
+
+function formatRecordedDate(raw: string | undefined): string | undefined {
+  const time = dateCoordinate(raw);
+  if (!Number.isFinite(time)) return undefined;
+  const date = new Date(time);
+  const day = date.toISOString().slice(0, 10);
+  return raw === day || normalizeObservationInstantToUtc(raw!) !== undefined
+    ? `${raw} (${day} ${WEEKDAYS[date.getUTCDay()]})`
+    : raw;
 }
-/** Format bracketed passage header parts (`Memory k` or custom handle, `recorded`, `delta_days`, `session`, `speaker`, `rank`). */
-export function formatPassageHeaderParts(
-  candidate: QaDeliveredCandidate, memoryNum: number, questionDayMs?: number, handleLabel = `Memory ${memoryNum}`
-): string[] {
-  const parts = [handleLabel], formattedDate = formatIsoWithUtcWeekday(candidate.eventDate);
-  if (formattedDate !== undefined && formattedDate.length > 0) parts.push(`recorded=${formattedDate}`);
-  const eventDayMs = parseUtcCalendarDayMs(candidate.eventDate);
-  if (questionDayMs !== undefined && eventDayMs !== undefined) {
-    const delta = Math.round((questionDayMs - eventDayMs) / MS_PER_DAY);
-    parts.push(`delta_days=${delta >= 0 ? `${delta}d_before_current` : `${-delta}d_after_current`}`);
-  }
-  if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) parts.push(`session=${candidate.sessionId}`);
-  const speaker = resolveDialogueSpeaker(candidate);
-  if (speaker !== undefined && speaker.length > 0) parts.push(`speaker=${speaker}`);
-  parts.push(`rank=${candidate.sourceRank ?? memoryNum}`);
-  return parts;
+
+function renderHeader(candidate: QaDeliveredCandidate, memoryNumber: number): string {
+  const fields = [`Memory ${memoryNumber}`];
+  const recorded = formatRecordedDate(candidate.recordedAt ?? candidate.eventDate);
+  if (recorded !== undefined) fields.push(`recorded=${recorded}`);
+  if (candidate.speaker?.trim()) fields.push(`speaker=${candidate.speaker.trim()}`);
+  return `[${fields.join(" | ")}]\n`;
 }
-function contextCap(): number {
-  const raw = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 60_000;
+
+function orderChronologically(delivered: readonly QaDeliveredCandidate[]): QaDeliveredCandidate[] {
+  const ordered = delivered.map((passage) => ({
+    passage, time: dateCoordinate(passage.recordedAt ?? passage.eventDate)
+  })).sort((a, b) => a.time - b.time);
+  // Explicit turn positions order a tied session within its original slots.
+  const positions = new Map<string, number[]>();
+  for (const [index, { passage, time }] of ordered.entries()) {
+    if (passage.sessionId == null || passage.turnIndex === undefined) continue;
+    const key = JSON.stringify([passage.sessionId, String(time)]);
+    const session = positions.get(key) ?? [];
+    session.push(index);
+    positions.set(key, session);
+  }
+  for (const ties of positions.values()) {
+    const turns = ties.map((index) => ordered[index]!).sort((a, b) => a.passage.turnIndex! - b.passage.turnIndex!);
+    ties.forEach((index, position) => { ordered[index] = turns[position]!; });
+  }
+  return ordered.map(({ passage }) => passage);
 }
-function stitchPassages(
-  delivered: readonly QaDeliveredCandidate[], effectivePassageCap: number, questionDayMs?: number
-): { readonly text: string; readonly exposures: QaContextExposure[]; readonly contentStarts: number[]; readonly clipped: boolean } {
-  const exposures: QaContextExposure[] = [], contentStarts: number[] = [];
-  let text = "", clipped = false;
-  for (const [index, candidate] of delivered.entries()) {
-    const header = `${text.length === 0 ? "" : "\n\n"}[${formatPassageHeaderParts(candidate, index + 1, questionDayMs).join(" | ")}]\n`;
-    const remaining = Math.max(0, effectivePassageCap - (text.length + header.length));
-    const includedContentChars = clampHighSurrogateBoundary(candidate.content, Math.min(candidate.content.length, remaining), "floor");
-    if (includedContentChars < candidate.content.length) clipped = true;
-    contentStarts.push(text.length + header.length);
-    exposures.push({ objectId: candidate.objectId, objectKind: candidate.objectKind ?? "memory_entry", contentChars: candidate.content.length, includedContentChars });
-    if (includedContentChars > 0) text += header + candidate.content.slice(0, includedContentChars);
-  }
-  return { text, exposures, contentStarts, clipped };
-}
-function formatSpeaker(item: Record<string, unknown>): string {
-  const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
-  return `${item.speaker_basis === "caller_actor_fallback" ? "caller_speaker" : "speaker"}=${speaker}`;
-}
-function formatComponentTime(item: Record<string, unknown>, forceChat: boolean, conditional: boolean): string {
-  const hasInterval = !forceChat && asRecord(item.resolved_interval) !== undefined;
-  const rawWhen = (hasInterval || (!conditional && typeof item.recorded_at !== "string")) && typeof item.effective_iso === "string"
-    ? item.effective_iso : typeof item.recorded_at === "string" ? item.recorded_at : undefined;
-  const when = formatIsoWithUtcWeekday(rawWhen) ?? "undated";
-  const timeLabel = hasInterval ? (conditional ? "proposed_event_date" : "event_date") : "chat_recorded";
-  return `${timeLabel}=${when}`;
-}
-function formatComponentLine(item: Record<string, unknown>, forceChat: boolean, conditional: boolean): string {
-  const m = asRecord(item.measure);
-  const measurePart = m && typeof m.value === "number" && Number.isFinite(m.value) && typeof m.unit === "string" && m.unit.length > 0 ? ` | measure=${m.value} ${m.unit}` : "";
-  const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
-  const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
-  return `  - [key=${String(item.canonical_key ?? item.component_id ?? "")} | ${formatComponentTime(item, forceChat, conditional)} | ${formatSpeaker(item)}${measurePart}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`;
-}
-function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[]): void {
-  const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [], partial = Array.isArray(rj.partial_bindings) ? rj.partial_bindings : [], sat = Array.isArray(rj.goal_satisfaction) ? rj.goal_satisfaction : [];
-  const delta = typeof rj.goal_pair_day_delta === "number" && Number.isFinite(rj.goal_pair_day_delta) ? rj.goal_pair_day_delta : null;
-  const range = Array.isArray(rj.goal_pair_day_range) ? rj.goal_pair_day_range : null;
-  const alts = Array.isArray(rj.conditional_endpoint_alternatives) ? rj.conditional_endpoint_alternatives : [];
-  if (joined.length > 0) lines.push(`evidence_synthesis.relational_join.joined_bindings=${JSON.stringify(joined)}`);
-  else if (partial.length > 0) {
-    lines.push("evidence_synthesis.relational_join.joined_bindings=[]", `evidence_synthesis.relational_join.partial_bindings=${JSON.stringify(partial.slice(0, 8))}`);
-    if (sat.length > 0) lines.push(`evidence_synthesis.relational_join.goal_satisfaction=${JSON.stringify(sat)}`);
-  }
-  if (delta !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_delta=${delta}`);
-  if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
-  if (alts.length > 0) lines.push(`evidence_synthesis.relational_join.conditional_endpoint_alternatives=${JSON.stringify(alts.slice(0, 6))}`);
-}
-function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial: boolean, conditional: boolean): string[] {
-  if (synthesis === undefined) return [];
-  const rec = asRecord(synthesis);
-  if (rec === undefined) return assignedLine("evidence_synthesis", synthesis);
-  const lines = [...assignedLine("evidence_synthesis.confirmed_component_count", rec.confirmed_component_count), ...assignedLine("evidence_synthesis.candidate_unknown_component_count", rec.candidate_unknown_component_count)];
-  const iq = asRecord(rec.identity_quotient);
-  if (iq !== undefined) {
-    const range = Array.isArray(iq.observed_count_range) ? iq.observed_count_range : [];
-    const keys = Array.isArray(iq.witnessed) ? iq.witnessed.flatMap((w) => { const wr = asRecord(w); return typeof wr?.key === "string" ? [wr.key] : []; }) : [];
-    const weekdayRecurrence = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k) || k.includes("weekday:"));
-    const distinctPart = weekdayRecurrence && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
-    const rangePart = isOpenPartial
-      ? `${conditional ? "conditional_min" : "verified_min"}=${String(range[0] ?? "")} (open_subset)`
-      : `range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]`;
-    const weekdayNums = iq.sort === "recurrence_slot"
-      ? [...new Set(keys.flatMap((k) => {
-        const m = /^([1-7])$/u.exec(k) ?? /weekday:([1-7])/u.exec(k);
-        return m !== null ? [m[1]!] : [];
-      }))].sort()
-      : [];
-    const weekdayNames = weekdayNums.map((n) => ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][Number(n) - 1]!).join(", ");
-    const weekdayBasis = conditional ? "conditional" : "verified";
-    const weekdaysPart = weekdayNums.length > 0 ? ` distinct_weekdays=[${weekdayNames}] (${weekdayBasis}_weekday_min=${String(weekdayNums.length)})` : "";
-    if (weekdayNums.length > 0) lines.push(`evidence_synthesis.distinct_weekdays=[${weekdayNames}] (${weekdayBasis}_weekday_count=${String(weekdayNums.length)})`);
-    lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]${weekdaysPart}`);
-  }
-  const isRecurrenceSlot = iq?.sort === "recurrence_slot";
-  for (const [label, arr, forceChat] of [["confirmed_components", rec.confirmed_components, false], ["candidate_components", rec.candidate_components, true]] as const) {
-    if (!Array.isArray(arr) || arr.length === 0) continue;
-    const records = arr.flatMap((item) => { const r = asRecord(item); return r ? [r] : []; });
-    const ordered = isRecurrenceSlot && !forceChat
-      ? [...records].sort((a, b) => Number(asRecord(b.resolved_interval) !== undefined) - Number(asRecord(a.resolved_interval) !== undefined))
-      : records;
-    const seen = new Set<string>(), uniqueLines: string[] = [];
-    for (const r of ordered) {
-      const keyStr = String(r.canonical_key ?? r.component_id ?? "");
-      const dedupKey = isRecurrenceSlot && !forceChat && keyStr.length > 0
-        ? keyStr
-        : `${keyStr}\u0000${String(r.representative_quote ?? "").trim()}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-      uniqueLines.push(formatComponentLine(r, forceChat || isRecurrenceSlot, conditional));
-      if (uniqueLines.length >= (forceChat ? 12 : 20)) break;
-    }
-    if (uniqueLines.length > 0) lines.push(`evidence_synthesis.${label}${conditional ? " (caller-proposed candidates)" : ""}:`, ...uniqueLines);
-  }
-  const rj = asRecord(rec.relational_join);
-  if (rj !== undefined) appendRelationalJoinLines(rj, lines);
-  if (Array.isArray(rec.extensive_sums) && rec.extensive_sums.length > 0) {
-    lines.push("evidence_synthesis.extensive_sums:");
-    for (const rawSum of rec.extensive_sums) {
-      const s = asRecord(rawSum); if (!s) continue;
-      const terms = Array.isArray(s.terms) ? s.terms.flatMap((t) => { const tr = asRecord(t); return tr ? [`${String(tr.canonical_key ?? tr.component_id ?? "")}=${String(tr.value ?? "")}`] : []; }).join(", ") : "";
-      lines.push(`  - ${String(s.unit ?? "")}${typeof s.state_key === "string" ? ` (${s.state_key})` : ""}: total=${String(s.total ?? "null")} bounds=[${String(s.lower_bound ?? "")}, ${String(s.upper_bound ?? "")}]${terms.length > 0 ? ` terms=[${terms}]` : ""}`);
-    }
-  }
-  if (typeof rec.numeric_component_sum === "number") lines.push(`evidence_synthesis.numeric_component_sum=${rec.numeric_component_sum}`);
-  if (Array.isArray(rec.numeric_component_terms) && rec.numeric_component_terms.length > 0) {
-    const terms = rec.numeric_component_terms.flatMap((t) => { const tr = asRecord(t); return tr ? [`${String(tr.canonical_key ?? "")}=${String(tr.value ?? "")}`] : []; }).join(", ");
-    if (terms.length > 0) lines.push(`evidence_synthesis.numeric_component_terms=[${terms}]`);
-  }
-  if (!isRecurrenceSlot && Array.isArray(rec.chronological_timeline) && rec.chronological_timeline.length > 0) {
-    const hasExp = rec.chronological_timeline.some((raw) => asRecord(asRecord(raw)?.resolved_interval) !== undefined);
-    const datedCnt = Array.isArray(rec.confirmed_components) ? rec.confirmed_components.filter((raw) => typeof asRecord(raw)?.effective_iso === "string" && (asRecord(raw)!.effective_iso as string).length > 0).length : 0;
-    if (hasExp || datedCnt >= 2) {
-      lines.push("evidence_synthesis.chronological_timeline:");
-      for (const rawItem of rec.chronological_timeline.slice(0, 24)) {
-        const item = asRecord(rawItem); if (!item) continue;
-        lines.push(`  - [${formatComponentTime(item, false, conditional)} | ${formatSpeaker(item)} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
-      }
-    }
-  }
-  if (!isRecurrenceSlot && Array.isArray(rec.consecutive_date_deltas) && rec.consecutive_date_deltas.length > 0) {
-    lines.push("evidence_synthesis.consecutive_date_deltas:");
-    for (const rawDelta of rec.consecutive_date_deltas) {
-      const d = asRecord(rawDelta); if (!d) continue;
-      lines.push(`  - ${String(d.earlier_key ?? "")} (${typeof d.earlier_date === "string" ? (formatIsoWithUtcWeekday(d.earlier_date) ?? d.earlier_date) : ""}) -> ${String(d.later_key ?? "")} (${typeof d.later_date === "string" ? (formatIsoWithUtcWeekday(d.later_date) ?? d.later_date) : ""}): ${String(d.exact_days ?? "")} days`);
-    }
-  }
-  if (!isRecurrenceSlot && typeof rec.span_days_earliest_to_latest === "number" && Number.isFinite(rec.span_days_earliest_to_latest)) lines.push(`evidence_synthesis.span_days_earliest_to_latest=${rec.span_days_earliest_to_latest}`);
-  if (Array.isArray(rec.intensive_state_resolutions) && rec.intensive_state_resolutions.length > 0) {
-    lines.push("evidence_synthesis.intensive_state_resolutions:");
-    for (const rawRes of rec.intensive_state_resolutions) {
-      const r = asRecord(rawRes); if (!r) continue;
-      const when = formatIsoWithUtcWeekday(typeof r.effective_iso === "string" ? r.effective_iso : undefined) ?? "undated";
-      const alts = Array.isArray(r.maximal_alternatives) && r.maximal_alternatives.length > 1
-        ? r.maximal_alternatives.flatMap((a) => {
-          const ar = asRecord(a);
-          return ar && typeof ar.value === "string" ? [`${ar.value}(${String(ar.qualification ?? "unknown")})`] : [];
-        }).join(", ")
-        : "";
-      lines.push(`  - ${String(r.state_key ?? "")}=${String(r.value ?? "")}${typeof r.unit === "string" && r.unit.length > 0 ? ` ${r.unit}` : ""} (${String(r.status ?? "")}, ${when})${alts.length > 0 ? ` | alternatives=[${alts}]` : ""}: "${String(r.representative_quote ?? "")}"`);
-    }
-  }
-  const latest = asRecord(rec.latest_active_component);
-  if (!isRecurrenceSlot && latest !== undefined) {
-    const when = conditional ? formatComponentTime(latest, false, true)
-      : formatIsoWithUtcWeekday(typeof latest.effective_iso === "string" ? latest.effective_iso : undefined) ?? "undated";
-    lines.push(`evidence_synthesis.latest_active_component=[${when} | ${formatSpeaker(latest)} | key=${String(latest.canonical_key ?? latest.component_id ?? "")}]: "${String(latest.representative_quote ?? "")}"`);
-  }
-  if (Array.isArray(rec.disqualified_mentions) && rec.disqualified_mentions.length > 0) {
-    lines.push("evidence_synthesis.disqualified_mentions:");
-    for (const rawItem of rec.disqualified_mentions.slice(0, 10)) {
-      const item = asRecord(rawItem); if (!item) continue;
-      lines.push(`  - [disqualified: ${String(item.reason ?? "")} | ${formatSpeaker(item)}]: "${String(item.verbatim_quote ?? "")}"`);
-    }
-  }
-  if (lines.length === 0) {
-    const { abstention_guard: _omitted, ...rest } = rec;
-    return Object.keys(rest).length === 0 ? [] : assignedLine("evidence_synthesis", rest);
-  }
-  return boundSynthesisLines(lines, MAX_EVIDENCE_SYNTHESIS_CHARS);
-}
-function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined, targetSubject?: string): string {
-  const subject = targetSubject ?? calculation?.target_subject;
-  if (calculation === undefined) return subject === undefined ? "" : `[Public calculation]\ntarget_subject=${subject}`;
-  const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
-  const isOpenPartial = calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete";
-  const syn = asRecord(calculation.evidence_synthesis);
-  const conditional = calculation.conditional_on_extraction === true || syn?.qualification_basis === "conditional_on_extraction";
-  const zeroQualifying = syn?.confirmed_component_count === 0 && Array.isArray(syn.disqualified_mentions) && syn.disqualified_mentions.length > 0;
-  const lines = [
-    ...assignedLine("target_subject", subject),
-    ...(conditional
-      ? [`${isOpenPartial ? "scope=open_partial | " : ""}caller-proposed candidates (quotes byte-verified in source; category/realization/date and entity binding interpretations unverified). Verify each quote against full Memories and include ALL other qualifying facts from Memories.`]
-      : isOpenPartial
-      ? [zeroQualifying
-        ? "scope=open_partial: zero qualifying components in verified subset (disqualified mentions below failed subject/scope checks — verify speaker/holder strictly)"
-        : "scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
-    ...(!conditional || (ob === undefined && syn === undefined) ? [] : [
-      "Host calculation: deterministic arithmetic over the cited quotes and proposed operands. Recheck each quote's qualification and count every valid cited day or item. Preserve approximate wording and uncertainty from each quote."
-    ]),
-    ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
-    ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
-    ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
-    ...(ob === undefined ? [] : [...assignedLine("observed_count_bounds.min", ob.min), ...(isOpenPartial ? [] : [...assignedLine("observed_count_bounds.max", ob.max), ...assignedLine("observed_count_bounds.bound_status", ob.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", ob.feasible_counts)])]),
-    ...(ab === undefined ? [] : [...assignedLine("task_answer_bounds.min", ab.min), ...assignedLine("task_answer_bounds.max", ab.max), ...assignedLine("task_answer_bounds.singleton_answer", ab.singleton_answer)]),
-    ...renderEvidenceSynthesis(calculation.evidence_synthesis, isOpenPartial, conditional),
-    ...(u === undefined ? [] : [...assignedLine("unresolved.dropped_or_stale_observation_ids", u.dropped_or_stale_observation_ids), ...assignedLine("unresolved.unopened_directory_labels", u.unopened_directory_labels), ...assignedLine("unresolved.recoverable_observation_ids", u.recoverable_observation_ids), ...assignedLine("unresolved.rejected_observation_proposals", u.rejected_observation_proposals), ...(Array.isArray(u.operand_gaps) && u.operand_gaps.length > 0 ? [`unresolved.operand_gap_count=${u.operand_gaps.length}`] : [])])
-  ];
-  return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
-}
-function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
-  if (memberIndex.length === 0) return "";
-  return `[Member Index]\n${memberIndex.map((item, idx) => {
-    const formatted = typeof item.date === "string" && item.date.length > 0 ? formatIsoWithUtcWeekday(item.date) : undefined;
-    return `[${item.label ?? `M${idx + 1}`}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
-  }).join("\n")}`;
-}
-function appendSection(base: string, section: string): string {
-  return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
-}
-/** Record the exact selected content exposed after applying the prompt cap and proof-verified calculation filtering. */
-export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
-  const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
-  const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
-  const nonEmpty = delivered.filter((item) => item.content.length > 0);
-  const memberSection = renderMemberIndex(extras.memberIndex ?? []);
-  const baseSuffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
-  const bundle = getCalculationProofBundle(extras.calculation);
-  const target = extras.targetSubject ?? extras.calculation?.target_subject;
-  let activeCalc = extras.calculation;
-  for (let pass = 0; ; pass += 1) {
-    let calculationSection = renderCalculation(activeCalc, target);
-    if (calculationSection.length > cap) {
-      activeCalc = undefined;
-      calculationSection = renderCalculation(undefined, target);
-      if (calculationSection.length > cap) calculationSection = "";
-    }
-    const excerptBudget = cap - calculationSection.length - (calculationSection.length > 0 ? 2 : 0);
-    const excerpts = renderVerifiedExcerpts(extras.verifiedExcerpts ?? [], excerptBudget);
-    const prefixSection = appendSection(calculationSection, excerpts.text);
-    const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
-    const reservedOverhead = prefixLen + (bundle !== undefined && activeCalc !== undefined ? 0 : baseSuffixLen);
-    const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
-    const { text, exposures, contentStarts, clipped: passagesClipped } = stitchPassages(nonEmpty, Math.min(passageBudget, Math.max(0, cap - prefixLen)), questionDayMs);
-    const clampExposures = (bound: number, offset: number) => exposures.map((exp, idx) => {
-      const actualIncluded = clampHighSurrogateBoundary(nonEmpty[idx]!.content, Math.max(0, Math.min(exp.includedContentChars, bound - (offset + contentStarts[idx]!))), "floor");
-      return actualIncluded === exp.includedContentChars ? exp : { ...exp, includedContentChars: actualIncluded };
+
+export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[]) {
+  const configured = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
+  const cap = Number.isFinite(configured) && configured > 0
+    ? Math.min(Math.floor(configured), MAX_CONTEXT_CHARS) : MAX_CONTEXT_CHARS;
+  const exposures: QaContextExposure[] = [];
+  const deliveredTexts: string[] = [];
+  let context = "";
+  for (const passage of orderChronologically(delivered)) {
+    const separator = context.length === 0 ? "" : "\n\n";
+    const header = renderHeader(passage, deliveredTexts.length + 1);
+    const remaining = Math.max(0, cap - context.length - separator.length - header.length);
+    const text = sliceQaText(passage.content, remaining);
+    exposures.push({
+      objectId: passage.objectId,
+      objectKind: passage.objectKind ?? "memory_entry",
+      contentChars: passage.content.length,
+      includedContentChars: text.length
     });
-    const suffixSection = memberSection;
-    const combined = appendSection(appendSection(prefixSection, text), suffixSection);
-    const safeCap = clampHighSurrogateBoundary(combined, cap, "floor");
-    const context = combined.slice(0, safeCap);
-    const actualExposures = clampExposures(safeCap, prefixLen);
-    const clipped = passagesClipped || combined.length > safeCap || actualExposures.some((e) => e.includedContentChars < e.contentChars);
-    const calculationDisclosed = activeCalc !== undefined && calculationSection.length > 0 && context.length >= calculationSection.length;
-    const nextCalc = bundle === undefined || activeCalc === undefined ? activeCalc
-      : verifyAndFilterCalculationForVisibleBytes(activeCalc, bundle, collectVisibleIntervalsFromExposures(nonEmpty, actualExposures));
-    if (activeCalc === nextCalc || renderCalculation(nextCalc, target) === calculationSection) {
-      const deliveredTexts = [...excerpts.quotes];
-      for (const [index, exposure] of actualExposures.entries()) {
-        if (exposure.includedContentChars > 0) deliveredTexts.push(nonEmpty[index]!.content.slice(0, exposure.includedContentChars));
-      }
-      return { context, exposures: actualExposures, clipped, calculationDisclosed, deliveredTexts };
+    if (text.length > 0) {
+      context += separator + header + text;
+      deliveredTexts.push(text);
     }
-    activeCalc = pass >= 3 ? undefined : nextCalc;
   }
+  const clipped = exposures.some((entry) => entry.contentChars > entry.includedContentChars);
+  return { context, exposures, clipped, deliveredTexts };
 }
+
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {
   return buildQaAnswerContextReceipt(delivered).context;
-}
-export function formatPublicRecallContext(delivered: readonly QaPublicPassage[], extras: QaAnswerContextExtras = {}) {
-  const receipt = buildQaAnswerContextReceipt(normalizePublicQaPassages(delivered), extras);
-  return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
-}
-function readMemberIndex(value: unknown, fallbackDeliveryId: unknown): QaMemberIndexLine[] | undefined {
-  const lines = Array.isArray(value) ? value.flatMap((item) => {
-    const r = asRecord(item);
-    const deliveryId = typeof r?.delivery_id === "string" && r.delivery_id.length > 0 ? r.delivery_id : fallbackDeliveryId;
-    return r !== undefined && typeof r.line === "string"
-      ? [{ line: r.line, ...(typeof r.label === "string" && r.label.length > 0 ? { label: r.label } : {}),
-        ...(typeof deliveryId === "string" && deliveryId.length > 0 ? { deliveryId } : {}),
-        ...(r.date === null || typeof r.date === "string" ? { date: r.date } : {}) }] : [];
-  }) : [];
-  return lines.length === 0 ? undefined : lines;
-}
-/** Pull optional public member_index and task_delivery_receipt fields from a recall response. */
-export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContextExtras {
-  const record = asRecord(recallResult);
-  if (record === undefined) return {};
-  const rawReceipt = readReaderTaskReceipt(record);
-  const calculation = attachReceiptProofBundle(readPublicCalculationDisclosure(rawReceipt), rawReceipt);
-  const memberIndex = readMemberIndex(record.member_index ?? record.directory, record.delivery_id);
-  return { ...(memberIndex === undefined ? {} : { memberIndex }), ...(calculation === undefined ? {} : { calculation }) };
 }

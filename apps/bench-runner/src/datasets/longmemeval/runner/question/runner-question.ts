@@ -16,7 +16,6 @@ import {
 } from "./runner-question-delivery.js";
 export {
   buildQaDeliveredCandidates,
-  dedupeQaDeliveredCandidates,
   resolveQaDeliveryBudget,
   shouldDedupQaDelivery
 } from "./runner-question-delivery.js";

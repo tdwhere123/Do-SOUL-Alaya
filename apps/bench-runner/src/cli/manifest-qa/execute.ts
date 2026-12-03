@@ -1,13 +1,11 @@
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { AlayaError, IsoDatetimeStringSchema, ftsSurfaceTokens } from "@do-soul/alaya-protocol";
+import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
-import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
-import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
+import { QA_READER_MAX_TOKENS, scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
-import { hasSubjectMismatchOnly, readReaderTaskReceipt } from "../../runs/qa/qa-visible-calculation.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -38,8 +36,8 @@ import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./su
 
 const MAX_PAID_RETRIES = 3;
 const RETRY_DELAYS_MS = [800, 2000, 4000] as const;
-const ANSWER_MAX_OUTPUT_TOKENS = 2800;
 const JUDGE_MAX_OUTPUT_TOKENS = 1600;
+const SELECTOR_MODEL = "gpt-4o-mini";
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
   const openSnapshots = new Map<string, OpenAdmittedRegularFile>();
@@ -61,12 +59,16 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
     plannedItems = admitted.preflighted.map((entry) => entry.item);
     const answerCfg = resolveQaChatConfig();
     const judgeCfg = resolveQaJudgeChatConfig();
+    const selectorCfg = { ...answerCfg, model: SELECTOR_MODEL };
     const answerPricing = rawArgs.usdCap !== undefined && rawArgs.usdCap > 0
       ? requireQaModelPricing(answerCfg.url, answerCfg.model)
       : resolveQaModelPricing(answerCfg.url, answerCfg.model);
     const judgePricing = rawArgs.usdCap !== undefined && rawArgs.usdCap > 0
       ? requireQaModelPricing(judgeCfg.url, judgeCfg.model)
       : resolveQaModelPricing(judgeCfg.url, judgeCfg.model);
+    const selectorPricing = rawArgs.usdCap !== undefined && rawArgs.usdCap > 0
+      ? requireQaModelPricing(selectorCfg.url, selectorCfg.model)
+      : resolveQaModelPricing(selectorCfg.url, selectorCfg.model);
 
     boundOut = admitted.boundOut;
     ensureContainedPhysicalDirectory(boundOut, boundOut, "out", false);
@@ -100,7 +102,8 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
       addCompletionCacheStats(cache.stats, merged.stats);
       if (merged.failed !== undefined) throw new AlayaError("CONFLICT", merged.failed);
     } else {
-      const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, ANSWER_MAX_OUTPUT_TOKENS, true);
+      const answer = cachedChat(answerCfg, answerPricing, cache, rawArgs.usdCap, QA_READER_MAX_TOKENS, true);
+      const selector = cachedChat(selectorCfg, selectorPricing, cache, rawArgs.usdCap, QA_READER_MAX_TOKENS, true);
       const judge = cachedChat(judgeCfg, judgePricing, cache, rawArgs.usdCap, JUDGE_MAX_OUTPUT_TOKENS, false);
       for (const [groupIndex, group] of grouped.entries()) {
         const groupSessionRoot = join(
@@ -111,7 +114,7 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
         await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
           for (const item of group.items) {
             const verdict = await evaluateItem(
-              daemon, item, group.config.interpretation_clock, answer, judge,
+              daemon, item, group.config.interpretation_clock, selector, answer, judge,
               (receiptRow) => receipts.push(receiptRow)
             );
             verdicts.push(verdict);
@@ -205,9 +208,10 @@ function delayMs(ms: number): Promise<void> { return new Promise((resolve) => se
 
 function cachedChat(
   config: ReturnType<typeof resolveQaChatConfig>, resolvedPricing: QaModelPricing | undefined, cache: CompletionCache,
-  usdCap: number | undefined, maxOutputTokens: number, jsonObject: boolean
+  usdCap: number | undefined, defaultMaxOutputTokens: number, jsonObject: boolean
 ): QaChatFn {
-  return async (system, user) => {
+  return async (system, user, options) => {
+    const maxOutputTokens = options?.maxOutputTokens ?? defaultMaxOutputTokens;
     const key: CompletionCacheKey = {
       providerUrl: config.url, model: config.model, temperature: 0, maxTokens: maxOutputTokens, mode: "json", jsonObject,
       messages: [{ role: "system", content: system }, { role: "user", content: user }]
@@ -267,6 +271,7 @@ async function evaluateItem(
   daemon: BenchDaemonHandle,
   item: ManifestQaItem,
   configClock: string | undefined,
+  selectorChat: QaChatFn,
   answerChat: QaChatFn,
   judgeChat: QaChatFn,
   onReceipt: (receiptRow: Record<string, unknown>) => void
@@ -274,131 +279,48 @@ async function evaluateItem(
   const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
   const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
   const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
-  const workspaceId = item.workspace_id ?? daemon.workspaceId;
   const nav = await runPublicQaNavigation({
     question: item.question,
     questionDate,
     ...(isoClock === undefined ? {} : { isoClock }),
-    workspaceId,
-    chat: answerChat,
+    selectorChat,
     runRecall: async (args) => callMcpTool(daemon.mcpClient, "soul.recall", args),
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
-  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall);
-  const receipt = asPublicRecord(nav.finalRecall);
-  const taskReceipt = readReaderTaskReceipt(nav.finalRecall);
-  const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
+  const primary = asPublicRecord(nav.primaryRecall);
   const timings = { ...nav.stats.timings, reader_ms: 0, judge_ms: 0 };
-  const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt) => {
+  const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt, options) => {
     const start = performance.now();
-    try { return await chat(system, prompt); }
+    try { return await chat(system, prompt, options); }
     finally { timings[phase] += performance.now() - start; }
   };
-  const scopeKind = nav.taskEvidence.contract.declared_scope?.scope_kind ?? "open_corpus";
-  const objective = nav.taskEvidence.contract.objective;
   const receiptRow: Record<string, unknown> = {
     question_id: item.question_id,
     cohort: item.cohort,
-    task_delivery_receipt: taskReceipt !== undefined,
-    scope_kind: scopeKind,
-    objective_kind: objective.kind,
-    ...(objective.kind === "at_least_k" ? { threshold_k: objective.threshold_k } : {}),
-    semantic_status: taskReceipt?.semantic_status,
-    scope_status: taskReceipt?.scope_status,
-    execution_stop_reason: taskReceipt?.execution_stop_reason,
-    within_wire_budget: taskReceipt?.within_wire_budget,
-    ...(bounds === undefined ? {} : { task_answer_bounds: bounds }),
-    recoverable_observation_ids: taskReceipt?.recoverable_observation_ids,
-    recoverable_edge_ids: taskReceipt?.recoverable_edge_ids,
-    dropped_or_stale_observation_ids: taskReceipt?.dropped_or_stale_observation_ids,
-    selected_roots: taskReceipt?.selected_roots,
-    anytime_bounds: taskReceipt?.anytime_bounds,
-    stage_timings_ms: taskReceipt?.stage_timings_ms ?? receipt?.stage_timings_ms,
-    resource_vector: taskReceipt?.resource_vector ?? receipt?.resource_vector,
-    candidate_count: taskReceipt?.candidate_count ?? receipt?.candidate_count,
+    task_delivery_receipt: false,
+    stage_timings_ms: primary?.stage_timings_ms,
+    resource_vector: primary?.resource_vector,
+    candidate_count: primary?.candidate_count,
     timings,
-    round2_skipped: nav.stats.round2Skipped,
-    packed_dropped_count: nav.stats.packedDroppedCount,
-    packed_dropped_root_ids: nav.stats.packedDroppedRootIds,
-    reader_calculation_disclosed: false,
     acquisitionStats: nav.stats,
-    delivered_count: nav.distilledPassages.length,
+    delivered_count: nav.delivered.length,
     exposed_pinned_count: 0,
     exposed_unpinned_count: 0,
     scored: false
   };
   onReceipt(receiptRow);
-  const mergedMemberIndex = mergeMemberIndex(
-    [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses, ...(nav.priorEvidenceRecalls ?? [])],
-    item.question,
-    nav.distilledPassages.map((c) => c.content)
-  );
-  const extras = {
-    ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
-    ...(nav.taskEvidence.contract.target_subject === undefined ? {} : { targetSubject: nav.taskEvidence.contract.target_subject }),
-    subjectMismatchOnly: hasSubjectMismatchOnly(taskReceipt),
-    verifiedExcerpts: nav.verifiedExcerpts
-  };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
-    question: item.question, questionDate, goldAnswer: item.gold_answer, delivered: nav.distilledPassages, ...extras,
-    onReaderAnswered: ({ calculationDisclosed }) => {
-      receiptRow.reader_calculation_disclosed = calculationDisclosed;
+    question: item.question, questionDate, goldAnswer: item.gold_answer,
+    delivered: nav.delivered, targetPerson: nav.targetPerson,
+    onReaderAnswered: (exposures) => {
+      receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0).length;
+      receiptRow.contextExposure = exposures;
     }
   }, timeChat("reader_ms", answerChat), timeChat("judge_ms", judgeChat));
-  receiptRow.reader_calculation_disclosed = verdict.calculationDisclosed ?? receiptRow.reader_calculation_disclosed;
   const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
-  const exposed = verdict.contextExposure.filter((entry) => entry.includedContentChars > 0);
-  const exposedPinnedCount = exposed.filter((entry) => nav.pinnedObjectIds.has(entry.objectId)).length;
-  receiptRow.exposed_pinned_count = exposedPinnedCount;
-  receiptRow.exposed_unpinned_count = exposed.length - exposedPinnedCount;
   receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
   return verdictRow;
-}
-
-const SUB_RUN_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+|[^\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]+/gu;
-const CJK_SCRIPT_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u;
-const HAN_CHAR_RE = /\p{scx=Han}/u;
-
-export function mergeMemberIndex(
-  recalls: readonly unknown[], question: string, candidateTexts: readonly string[]
-): readonly QaMemberIndexLine[] {
-  const seen = new Set<string>();
-  const entries: QaMemberIndexLine[] = [];
-  for (const recall of recalls) {
-    for (const entry of publicRecallReaderExtras(recall).memberIndex ?? []) {
-      const key = entry.deliveryId !== undefined && entry.label !== undefined
-        ? JSON.stringify(["slot", entry.deliveryId, entry.label])
-        : JSON.stringify(["details", entry.deliveryId ?? null, entry.label ?? null, entry.date ?? null, entry.line]);
-      if (!seen.has(key)) { seen.add(key); entries.push(entry); }
-    }
-  }
-  if (entries.length <= 24) return entries;
-  const toks = (s: string): ReadonlySet<string> => {
-    const out = new Set<string>();
-    for (const tok of ftsSurfaceTokens(s.normalize("NFKC").toLowerCase())) {
-      for (const sub of tok.text.match(SUB_RUN_RE) ?? []) {
-        if (CJK_SCRIPT_RE.test(sub)) {
-          const chars = [...sub];
-          if (chars.length === 1) out.add(chars[0]!);
-          else {
-            for (let i = 0; i < chars.length - 1; i += 1) out.add(`${chars[i]!}${chars[i + 1]!}`);
-            for (const ch of chars) if (HAN_CHAR_RE.test(ch)) out.add(ch);
-          }
-        } else if ([...sub].length >= 2) out.add(sub);
-      }
-    }
-    return out;
-  };
-  const qToks = toks(question);
-  const cToks = toks(candidateTexts.join(" "));
-  return entries.map((entry, idx) => {
-    const lToks = toks(entry.line);
-    let score = 0;
-    for (const t of lToks) if (qToks.has(t)) score += 3; else if (cToks.has(t)) score += 1;
-    return { entry, idx, score };
-  }).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 24).map((x) => x.entry);
 }
 
 function writeOutputs(

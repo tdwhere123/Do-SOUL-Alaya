@@ -12,9 +12,7 @@ import {
   type QaQuestionVerdict
 } from "../../runs/qa/qa-harness.js";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
-import { publicRecallReaderExtras, selectReaderCalculationDisclosure } from "../../runs/qa/qa-answer-context.js";
-import { normalizePublicQaPassages } from "../../runs/qa/qa-session-passage-pack.js";
-import { collectPublicRecallRows, publicRecallContentText } from "../../runs/qa/qa-public-recall.js";
+import { collectPublicQaEvidence, deduplicateQaPassages } from "../../runs/qa/qa-public-recall.js";
 import { resolveQaDeliveryBudget } from "../longmemeval/runner/question/runner-question.js";
 import { extractRecallTokenEconomy } from "../../runs/qa/recall-token-economy.js";
 import type { LocomoQa, LocomoSample } from "./dataset.js";
@@ -231,19 +229,10 @@ async function recordQaOutcome(
 ): Promise<void> {
   const qaConfig = input.opts.qa;
   if (qaConfig === undefined) return;
-  const delivered = buildPublicQaPassages(result.recallResult, result.pointers);
+  const delivered = deduplicateQaPassages(collectPublicQaEvidence(result.recallResult).passages);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const rawExtras = publicRecallReaderExtras(result.recallResult);
-  const calculation = selectReaderCalculationDisclosure(result.recallResult);
-  const extras = {
-    ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
-    ...(calculation === undefined ? {} : { calculation })
-  };
   const qaVerdict = await scoreQaQuestion(
-    {
-      ...buildQaQuestionInput(input, context, questionType, delivered),
-      ...extras
-    },
+    buildQaQuestionInput(input, context, questionType, delivered),
     qaConfig.chat,
     qaConfig.judgeChat ?? qaConfig.chat
   );
@@ -253,64 +242,6 @@ async function recordQaOutcome(
     ? computeRetrievalHits(input.seeded, context.evidenceSet, result).hit5
     : null;
   writeQaDumpIfRequested(context, hitAt5, delivered, qaVerdict);
-}
-
-function publicObjectId(row: Record<string, unknown>): string {
-  if (typeof row.object_id === "string" && row.object_id.length > 0) return row.object_id;
-  const target = row.target;
-  if (target !== null && typeof target === "object" && !Array.isArray(target) && "root_id" in target) {
-    const rootId = (target as { readonly root_id?: unknown }).root_id;
-    if (typeof rootId === "string" && rootId.length > 0) return rootId;
-  }
-  return "";
-}
-
-function publicObjectKind(
-  row: Record<string, unknown>
-): QaDeliveredCandidate["objectKind"] {
-  const kind = row.object_kind;
-  if (
-    kind === "memory_entry" ||
-    kind === "synthesis_capsule" ||
-    kind === "evidence_capsule" ||
-    kind === "source_evidence"
-  ) {
-    return kind;
-  }
-  return undefined;
-}
-
-function buildPublicQaPassages(
-  recallResult: unknown,
-  pointers: QaResult["pointers"]
-): QaDeliveredCandidate[] {
-  const rows = collectPublicRecallRows(recallResult);
-  if (rows.length === 0) {
-    return pointers.map((pointer, index) => ({
-      objectId: pointer.object_id ?? "",
-      content: "",
-      sessionId: null,
-      sourceRank: index + 1
-    }));
-  }
-  return normalizePublicQaPassages(rows.map((row, index) => mapRecallPassage(row, index)));
-}
-
-function mapRecallPassage(
-  row: Record<string, unknown>,
-  index: number
-): QaDeliveredCandidate {
-  const objectKind = publicObjectKind(row);
-  return {
-    objectId: publicObjectId(row),
-    ...(objectKind === undefined ? {} : { objectKind }),
-    content: publicRecallContentText(row),
-    sessionId: null,
-    sourceRank: index + 1,
-    ...(row.source_time === undefined ? {} : { source_time: row.source_time as QaDeliveredCandidate["source_time"] }),
-    ...(row.source_disclosure === undefined ? {} : { source_disclosure: row.source_disclosure }),
-    ...(row.recorded_at === undefined ? {} : { recorded_at: row.recorded_at as string | null })
-  };
 }
 
 function buildQaQuestionInput(

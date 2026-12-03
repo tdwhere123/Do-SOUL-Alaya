@@ -17,7 +17,9 @@ import {
 } from "@do-soul/alaya-engine-gateway";
 
 /** A single chat turn: system + user prompt -> assistant text. */
-export type QaChatFn = (system: string, user: string) => Promise<string>;
+export type QaChatFn = (
+  system: string, user: string, options?: { readonly maxOutputTokens: number }
+) => Promise<string>;
 
 export interface QaChatConfig {
   /** OpenAI-compatible provider base URL without a trailing slash. */
@@ -99,7 +101,7 @@ export class QaChatError extends Error {
  * transient provider error never scores a blank answer as WRONG.
  */
 export function createGardenChatFn(config: QaChatConfig): QaChatFn {
-  return async (system: string, user: string): Promise<string> => {
+  return async (system, user, options): Promise<string> => {
     try {
       const execution = await executeProviderChatCompletion({
         providerUrl: config.url,
@@ -107,8 +109,10 @@ export function createGardenChatFn(config: QaChatConfig): QaChatFn {
         model: config.model,
         systemPrompt: system,
         userPrompt: user,
+        temperature: 0,
+        maxOutputTokens: options?.maxOutputTokens,
         mode: "json",
-        jsonObject: false,
+        jsonObject: options !== undefined,
         env: process.env
       }, {
         maxRetries: QA_MAX_ATTEMPTS - 1,

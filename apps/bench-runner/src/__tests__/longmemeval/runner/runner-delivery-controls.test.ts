@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { recallOptionsForPolicyShape } from "../../../datasets/longmemeval/runner/runner-helpers.js";
 import {
-  dedupeQaDeliveredCandidates,
   resolveQaDeliveryBudget,
   shouldDedupQaDelivery
 } from "../../../datasets/longmemeval/runner/question/runner-question.js";
+import { deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -66,7 +66,7 @@ describe("QA delivery dedup", () => {
 
   it("drops duplicate delivered turn content while keeping distinct memories", () => {
     expect(
-      dedupeQaDeliveredCandidates([
+      deduplicateQaPassages([
         { objectId: "m1", content: "Alice fixed the violin project." },
         { objectId: "m2", content: " Alice   fixed  the violin project. " },
         { objectId: "m3", content: "Bob started the mural project." }
@@ -80,7 +80,7 @@ describe("QA delivery dedup", () => {
   it("keeps long same-prefix memories distinct and backfills from deeper unique candidates", () => {
     const sharedPrefix = "A".repeat(240);
     expect(
-      dedupeQaDeliveredCandidates(
+      deduplicateQaPassages(
         [
           {
             objectId: "m1",
@@ -102,9 +102,8 @@ describe("QA delivery dedup", () => {
             eventDate: "2026-01-02",
             content: "Tail unique memory that should refill the budget."
           }
-        ],
-        3
-      )
+        ]
+      ).slice(0, 3)
     ).toEqual([
       {
         objectId: "m1",
@@ -126,7 +125,7 @@ describe("QA delivery dedup", () => {
 
   it("treats identical text on different dates as distinct delivered evidence", () => {
     expect(
-      dedupeQaDeliveredCandidates([
+      deduplicateQaPassages([
         {
           objectId: "m1",
           eventDate: "2026-01-01",
