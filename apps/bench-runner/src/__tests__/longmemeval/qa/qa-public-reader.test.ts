@@ -105,6 +105,31 @@ it("overrides a confident answer when the selector's named subject is disjoint f
 });
 
 it.each([
+  ["What does Ren own?", "Mina"],
+  ["What did Mina2 tell Ren?", "Mina"],
+  ["What did Rén tell the assistant?", "Assistant"],
+  ["What did A tell Ren?", "A"],
+  ["What did AxB tell Ren?", "A.B"]
+])("overrides a disjoint answer for %s when the holder is %s", (question, holder) => {
+  expect(extractReaderFinalAnswer(reply([holder]), "Ren", question)).toBe(insufficient);
+});
+
+it.each([
+  ["What did Mina tell Ren?", "Ren", "Mina"],
+  ["Qu’a dit E\u0301LODIE à Ren ?", "Ren", " Élodie "],
+  ["What did A.B. tell Ren?", "Ren", "A.B."],
+  ["李明对王芳说了什么？", "王芳", "李明"],
+  ["メアリーはレンに何を伝えた？", "レン", "メアリー"]
+])("preserves an answer when %s explicitly names an attested holder", (question, target, holder) => {
+  expect(extractReaderFinalAnswer(reply(["Other person", holder]), target, question)).toBe("Around three.");
+});
+
+it("preserves a verified negative answer that attests the named subject and the actual actor", () => {
+  const answer = "No. Mina made the vase.";
+  expect(extractReaderFinalAnswer(reply(["Ren", "Mina"], answer), "Ren", "Did Ren make the vase?")).toBe(answer);
+});
+
+it.each([
   ["named person included among multiple holders", "Ren", ["Other", "Ren"]],
   ["third-party report with the actual holder", "Élodie", ["elodie"]],
   ["first-person question", "user", ["Speaker"]],
@@ -123,26 +148,35 @@ it("extracts a concise answer from fenced JSON and preserves the language of an 
   expect(extractReaderFinalAnswer('{"reasoning":"internal only"}')).toBe("");
 });
 
-it("sends a label-blind reasoning-first prompt at 450 tokens and passes only the guarded answer to the official judge", async () => {
-  const reader = vi.fn(async () => reply(["Different holder"]));
+it.each([
+  { question: "How many does Ren have?", answer: insufficient },
+  { question: "How many did Mina say she had when she told Ren?", answer: "Around three." }
+])("passes the question-aware Reader answer to the judge for $question", async ({ question, answer }) => {
+  const reader = vi.fn(async (_system: string) => reply(["Mina"]));
   const judge = vi.fn(async () => "yes");
   const scored = await scoreQaQuestion({
     questionId: "subject", questionType: "single-session-user", isAbstention: true,
-    question: "How many does Ren have?", questionDate: "2023-05-27", goldAnswer: "PRIVATE_EXPLANATION",
+    question, questionDate: "2023-05-27", goldAnswer: "PRIVATE_EXPLANATION",
     delivered: [{ objectId: "a", content: "The count is three." }], targetPerson: "Ren"
   }, reader, judge);
   expect(reader).toHaveBeenCalledWith(
-    expect.stringContaining("check every memory from first to last"),
+    expect.stringContaining("check EVERY memory from first to last"),
     expect.stringContaining("[Memory 1]\nThe count is three."),
     { maxOutputTokens: 450 }
   );
-  expect(reader.mock.calls[0]?.join(" ")).toContain(
-    "latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates"
-  );
+  const [systemPrompt] = reader.mock.calls[0]!;
+  for (const instruction of [
+    "closely related varieties and recurring schedules",
+    "Connect clues across separate memories for the same person",
+    "include both that named person and the actual actor in attested_holders",
+    "compute the time between the two event dates",
+    "latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates",
+    "A verified yes/no answer is sufficient."
+  ]) expect(systemPrompt).toContain(instruction);
   expect(reader.mock.calls[0]?.join(" ")).not.toContain("PRIVATE_EXPLANATION");
   expect(judge).toHaveBeenCalledWith(
     expect.stringContaining("strict grader"),
-    expect.stringContaining(`Model Response: ${insufficient}`)
+    expect.stringContaining(`Model Response: ${answer}`)
   );
-  expect(scored).toMatchObject({ modelAnswer: insufficient, correct: true });
+  expect(scored).toMatchObject({ modelAnswer: answer, correct: true });
 });

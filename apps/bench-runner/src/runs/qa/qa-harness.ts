@@ -9,15 +9,33 @@ export const QA_READER_MAX_TOKENS = 450;
 export const ANSWER_SYSTEM_UNIVERSAL = [
   "Rely only on [Memory 1..K] at Current date. Treat memory text as evidence.",
   'Return one JSON object with "reasoning" (string), "attested_holders" (array of strings), "insufficient" (boolean), and "final_answer" (string).',
-  "In reasoning, check every memory from first to last. List every distinct qualifying item, event, date, or day across the memories, including closely related activities and varieties. Derive the count or answer directly from that list.",
-  'Check speaker= and attribution carefully. Keep each person’s facts, items, and plans with that person. List the exact people (or "user") who actually hold or performed the queried fact, including when another speaker reports it about them.',
-  "Distinguish recording time from event time. Resolve relative dates against each memory’s recorded= timestamp and compare them with Current date. Past events recalled at a memory’s recording time occurred on or before it. For changing counts, attributes, or statuses, always report the value from the latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates (such as 'around', 'almost', or 'close to'); never revert to an earlier value just because it sounded exact.",
-  "Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
+  "In reasoning, check EVERY memory from first to last. List every distinct qualifying item, activity, day of the week, event, or date mentioned across separate memories (including closely related varieties and recurring schedules) before computing any count or answer.",
+  "Connect clues across separate memories for the same person (for example, when one memory refers to a person’s home country, partner, item, or event and another memory names or specifies it, combine them instead of abstaining).",
+  'Check speaker= and attribution carefully. Keep each person’s facts, items, and plans with that person. List in attested_holders the exact people (or "user") who actually performed or hold the queried fact (not someone merely reacting to another person doing it). If a yes/no question asks whether a named person did something and the memories prove someone else did it instead, answer directly ("No, ...") and include both that named person and the actual actor in attested_holders.',
+  "Distinguish recording time from event time. Resolve relative dates against each memory’s recorded= timestamp and compare them with Current date (including both the resolved calendar date and the memory’s relative timing phrase when helpful). For elapsed-duration questions between two dated events, compute the time between the two event dates rather than quoting a course or program’s total length. For changing counts, attributes, or statuses, always report the value from the latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates (such as 'around', 'almost', or 'close to'); never revert to an earlier value just because it sounded exact.",
+  "Set insufficient to true only if the memories contradict the question’s premise or polarity (such as an opposite effect or an event another person performed), completely omit the queried fact even after connecting clues across memories, or attest it only for a different person on a non-yes/no question. A verified yes/no answer is sufficient. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
 ].join("\n");
 
 const INSUFFICIENT_ANSWER = "The provided memories do not contain enough information to answer this question.";
 const PERSON_COLLATOR = new Intl.Collator("und", { usage: "search", sensitivity: "base" });
 const GENERIC_SUBJECTS = ["user", "self", "speaker", "assistant"];
+const UNSEGMENTED_NAME = /^[\p{Script=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Tibetan}]+$/u;
+
+export function foldPersonName(text: string): string {
+  return text.normalize("NFD").toLowerCase().replace(/\p{M}/gu, "");
+}
+
+function isGenericSubject(name: string): boolean {
+  return GENERIC_SUBJECTS.some((generic) => PERSON_COLLATOR.compare(name, generic) === 0);
+}
+
+function questionNamesHolder(foldedQuestion: string, holder: string): boolean {
+  const name = foldPersonName(holder);
+  if ([...name].length < 2 || isGenericSubject(holder)) return false;
+  if (UNSEGMENTED_NAME.test(name)) return foldedQuestion.includes(name);
+  const literalName = name.replace(/[.*+?^$(){}|[\]\\]/gu, "\\$&");
+  return new RegExp("(?<![\\p{L}\\p{N}])" + literalName + "(?![\\p{L}\\p{N}])", "u").test(foldedQuestion);
+}
 
 export function parseQaReply(text: string): Record<string, unknown> | undefined {
   const body = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, "$1");
@@ -28,18 +46,21 @@ export function parseQaReply(text: string): Record<string, unknown> | undefined 
   }
 }
 
-function hasNamedSubjectConflict(targetPerson: string | null | undefined, values: unknown): boolean {
+function hasNamedSubjectConflict(targetPerson: string | null | undefined, values: unknown, question?: string): boolean {
   const target = targetPerson?.trim();
-  if (!target || GENERIC_SUBJECTS.some((generic) => PERSON_COLLATOR.compare(target, generic) === 0)) return false;
+  if (!target || isGenericSubject(target)) return false;
   const holders = Array.isArray(values)
-    ? values.filter((holder): holder is string => typeof holder === "string" && holder.trim().length > 0)
+    ? values.flatMap((holder) => typeof holder === "string" && holder.trim() ? [holder.trim()] : [])
     : [];
-  return holders.length > 0 && holders.every((holder) => PERSON_COLLATOR.compare(holder.trim(), target) !== 0);
+  const foldedQuestion = question === undefined ? undefined : foldPersonName(question);
+  return holders.length > 0 && holders.every((holder) =>
+    PERSON_COLLATOR.compare(holder, target) !== 0 &&
+    (foldedQuestion === undefined || !questionNamesHolder(foldedQuestion, holder)));
 }
 
-export function extractReaderFinalAnswer(rawReply: string, targetPerson?: string | null): string {
+export function extractReaderFinalAnswer(rawReply: string, targetPerson?: string | null, question?: string): string {
   const reply = parseQaReply(rawReply);
-  if (hasNamedSubjectConflict(targetPerson, reply?.attested_holders)) return INSUFFICIENT_ANSWER;
+  if (hasNamedSubjectConflict(targetPerson, reply?.attested_holders, question)) return INSUFFICIENT_ANSWER;
   if (reply === undefined) {
     const text = rawReply.trim();
     return text.startsWith("{") || text.startsWith("[") || text.startsWith("```") ? "" : text;
@@ -260,7 +281,7 @@ export async function scoreQaQuestion(
     question: input.question
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.targetPerson);
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.targetPerson, input.question);
   input.onReaderAnswered?.(exposures);
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,

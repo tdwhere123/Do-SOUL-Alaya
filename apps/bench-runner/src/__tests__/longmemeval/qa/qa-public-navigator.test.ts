@@ -86,12 +86,12 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
   expect(runOpenPointer.mock.calls.map(([args]) => args)).toEqual(
     ["R21", "R22", "R23", "R01", "R02", "R03"].map((label, index) => ({
       label, delivery_id: "delivery_1", response_view: "full",
-      adjacent_turns: index < 4 ? 1 : 0, byte_budget: index < 4 ? 16_384 : 8_192
+      adjacent_turns: index < 4 ? 2 : 0, byte_budget: index < 4 ? 16_384 : 8_192
     }))
   );
   expect(result.targetPerson).toBe("Ren");
   expect(result.stats).toMatchObject({ openPointerAttempts: 6, openPointerCalls: 5, openPointerFailures: 1 });
-  expect(result.delivered.length).toBeLessThanOrEqual(16);
+  expect(result.delivered).toHaveLength(17);
   expect(result.delivered.filter((p) => p.content === primary.items[3]!.content)).toHaveLength(1);
   expect(result.delivered.find((p) => p.label === "R02")?.content).toContain("Full recorded text.");
   expect(result.delivered.some((p) => p.content === "Distinct follow-up passage.")).toBe(true);
@@ -109,7 +109,6 @@ it("does not repeat a follow-up equivalent to the primary question", async () =>
     })
   });
   expect(runRecall).toHaveBeenCalledTimes(1);
-  expect(runOpenPointer).not.toHaveBeenCalled();
 });
 
 it("accepts annotated directory labels and numbered directory references from the selector", async () => {
@@ -126,8 +125,8 @@ it("accepts annotated directory labels and numbered directory references from th
       followup_query: null
     })
   });
-  expect(runOpenPointer.mock.calls.map(([args]) => args.label)).toEqual(["R25", "R22", "R23"]);
-  expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0 });
+  expect(runOpenPointer.mock.calls.map(([args]) => args.label)).toEqual(["R25", "R22", "R23", "R07"]);
+  expect(result.stats).toMatchObject({ openPointerAttempts: 4, openPointerCalls: 4, openPointerFailures: 0 });
 });
 
 it.each([
@@ -148,7 +147,7 @@ it.each([
     selectorChat: async () => JSON.stringify({ relevant: [1, 7], open_directory: ["R07"] })
   });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
-    expect.objectContaining({ label: "R07", adjacent_turns: 1, byte_budget: 16_384 }),
+    expect.objectContaining({ label: "R07", adjacent_turns: 2, byte_budget: 16_384 }),
     expect.objectContaining({ label: "R01", adjacent_turns: 0, byte_budget: 8_192 })
   ]);
   expect(result.delivered.map((p) => p.content)).toEqual([
@@ -156,20 +155,78 @@ it.each([
   ]);
 });
 
-it("reserves room for four novel follow-up passages before filling with tail primary picks", async () => {
-  const items = page.items.slice(3, 17);
-  const followup = Array.from({ length: 6 }, (_, i) => ({ content: `Follow-up clue ${i + 1}.` }));
-  const runRecall = vi.fn().mockResolvedValueOnce({ items })
-    .mockResolvedValueOnce({ items: [items[0], ...followup] });
+it("packs 32 short passages with selector and primary neighbors and deduplicates follow-up evidence", async () => {
+  const items = page.items.slice(3, 17).map((item, i) => ({
+    ...item, content: item.content.padEnd([601, 600][i] ?? 250, ".")
+  }));
+  const directories = ["R21", "R22"];
+  const primaryOpens = ["R05", "R06"];
+  const adjacentTo = (label: string) => [-2, -1, 1, 2].map((offset) => ({
+    relation: offset < 0 ? "prev_round_in_session" : "next_round_in_session",
+    step: Math.abs(offset), content: `Adjacent to ${label} at offset ${offset}.`.padEnd(250, ".")
+  }));
+  const followup = Array.from({ length: 6 }, (_, i) => ({ content: `Follow-up clue ${i + 1}.`.padEnd(250, ".") }));
+  const runRecall = vi.fn().mockResolvedValueOnce({ ...page, items })
+    .mockResolvedValueOnce({ items: [adjacentTo("R05")[0], ...followup] });
+  const runOpenPointer = vi.fn(async ({ label }: Record<string, unknown>) => ({
+    content: { content: items.find((item) => item.label === label)?.content ?? `Opened ${label}.`.padEnd(250, ".") },
+    adjacent_context: adjacentTo(String(label))
+  }));
   const result = await runPublicQaNavigation({
-    question, questionDate: clock, runRecall, runOpenPointer: vi.fn(),
+    question, questionDate: clock, runRecall, runOpenPointer,
     selectorChat: async () => JSON.stringify({
-      relevant: items.map((_, i) => i + 1), followup_query: "nota relacionada"
+      relevant: items.map((_, i) => i + 1), open_directory: directories, followup_query: "nota relacionada"
     })
   });
+  expect(runOpenPointer.mock.calls.flat()).toEqual([
+    ...directories.map((label) => expect.objectContaining({ label, adjacent_turns: 2, byte_budget: 16_384 })),
+    ...primaryOpens.map((label) => expect.objectContaining({ label, adjacent_turns: 2, byte_budget: 8_192 }))
+  ]);
+  expect(result.delivered).toHaveLength(32);
+  const delivered = result.delivered.map((p) => p.content);
+  expect(new Set(delivered)).toEqual(new Set([
+    ...items.slice(0, 10).map((p) => p.content),
+    ...directories.map((label) => `Opened ${label}.`.padEnd(250, ".")),
+    ...followup.slice(0, 4).map((p) => p.content),
+    ...[...directories, ...primaryOpens].flatMap((label) => adjacentTo(label).map((p) => p.content))
+  ]));
+  for (const label of primaryOpens) {
+    const focal = items.find((item) => item.label === label)!.content;
+    const index = delivered.indexOf(focal);
+    const neighbors = adjacentTo(label).map((p) => p.content);
+    expect(delivered.slice(index - 2, index + 3)).toEqual([
+      ...neighbors.slice(0, 2), focal, ...neighbors.slice(2)
+    ]);
+  }
+  expect(buildQaAnswerContextReceipt(result.delivered).clipped).toBe(false);
+});
+
+it("keeps long opened focals without their neighbors and fills space left by oversized tail picks", async () => {
+  const items = page.items.slice(3, 17).map((item) => ({ ...item, content: item.content.padEnd(1_100, ".") }));
+  const focal = "Opened reference.".padEnd(1_100, ".");
+  const followup = Array.from({ length: 6 }, (_, i) => ({
+    content: `Follow-up clue ${i + 1}.`.padEnd(i < 4 ? 1_100 : 100, ".")
+  }));
+  const runOpenPointer = vi.fn(async () => ({
+    content: { content: focal },
+    adjacent_context: [{ relation: "next_round_in_session", step: 1, content: "Adjacent turn." }]
+  }));
+  const runRecall = vi.fn().mockResolvedValueOnce({ ...page, items })
+    .mockResolvedValueOnce({ items: [items[0], ...followup] });
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall, runOpenPointer,
+    selectorChat: async () => JSON.stringify({
+      relevant: items.map((_, i) => i + 1), open_directory: ["R21"], followup_query: "nota relacionada"
+    })
+  });
+  expect(runOpenPointer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    label: "R21", adjacent_turns: 2, byte_budget: 16_384
+  }));
   expect(result.delivered.map((p) => p.content)).toEqual(
-    [...items.slice(0, 12), ...followup.slice(0, 4)].map((p) => p.content)
+    [...items.slice(0, 9).map((p) => p.content), focal, ...followup.slice(0, 5).map((p) => p.content)]
   );
+  expect(result.delivered.reduce((total, p) => total + p.content.length, 0)).toBe(15_500);
+  expect(buildQaAnswerContextReceipt(result.delivered).clipped).toBe(false);
 });
 
 it.each([
