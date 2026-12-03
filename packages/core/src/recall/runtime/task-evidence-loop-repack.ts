@@ -33,6 +33,7 @@ import { availableLoopWork, remainingLoopMemoryBytes, type PoolSlot } from "./ta
 import {
   buildPackCandidatesForEvaluation,
   buildRepackCandidates,
+  buildRootRetentionPriority,
   captureBaseIndexSlots
 } from "./task-repack-candidates.js";
 import { buildFallbackIncrementalRoots, dropTrailingLowestTierRoot, nextFittingWidthTrials } from "./task-repack-width-trials.js";
@@ -88,9 +89,10 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   } = params;
   const isPassage = input.response_view === "passage";
   const initialSeedRootIds = params.initialSeedRootIds ?? new Set(incumbentRoots);
+  const rootRetentionPriority = buildRootRetentionPriority(trialAcquiredRootIds, initialSeedRootIds);
   const incumbentSlots = captureBaseIndexSlots(baseIndex, input.workspace_id, baseEnrichment, basePreviews, baseMetadata);
   const incumbentCands = buildPackCandidatesForEvaluation(
-    incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds
+    incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, manifestPins
   ).map((cand) => ({ ...cand, candidate_id: `incumbent-${cand.candidate_id}` }));
   const completeIncumbent = incumbentCands.length === incumbentRoots.length;
   const priorOpenAt = isPassage ? captureOpenAtByPin(incumbentSlots, baseEnrichment ?? captureIndexPassageEnrichment(baseIndex)) : undefined;
@@ -123,7 +125,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     };
   }
   const { candidates, byCandId, candsByRoot, singletonSlotByRoot, witnessSlotByRoot } = buildRepackCandidates(
-    input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, trialAcquiredRootIds, manifestPins, initialSeedRootIds
+    input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, manifestPins
   );
   for (const cand of incumbentCands) {
     candidates.push(cand);
@@ -147,7 +149,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       selection = runRepackSelection({
         candidates, byCandId, maxSourceSlots, budget,
         incumbentIds: completeIncumbent && admissibleIncumbent ? incumbentCands.map((c) => c.candidate_id) : [],
-        incumbentFitVerified: admissibleIncumbent, baseTask, repackMeter, assemble, fitCandidate
+        incumbentFitVerified: admissibleIncumbent, baseTask, rootRetentionPriority, repackMeter, assemble, fitCandidate
       });
       meter.charge(repackMeter.spentWork, 0, "repack interval selection");
       meter.spentBytes += repackMeter.spentBytes;
@@ -161,7 +163,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     }
     const incremental = tryIncrementalRepackFallback({
       input, baseTask, baseIndex, pool, incumbentRoots, incumbentSlots, incumbentCands, budget, nonSourceEntries, meter,
-      manifestPins, trialAcquiredRootIds, initialSeedRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+      manifestPins, trialAcquiredRootIds, rootRetentionPriority, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
       selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, assemble, fitCandidate, startedAt,
       incumbentFitVerified: admissibleIncumbent
     });
@@ -204,11 +206,12 @@ function runRepackSelection(params: Readonly<{
   incumbentIds: readonly string[];
   incumbentFitVerified: boolean;
   baseTask: RecallTaskEvidenceContext;
+  rootRetentionPriority: ReadonlyMap<string, number>;
   repackMeter: SourceSemanticResourceLedger;
   assemble: (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) => RepackCandidateAssembly & { bytes: number };
   fitCandidate: RepackWithAcquiredParams["fitCandidate"];
 }>) {
-  const { candidates, byCandId, maxSourceSlots, budget, incumbentIds, incumbentFitVerified, baseTask, repackMeter, assemble, fitCandidate } = params;
+  const { candidates, byCandId, maxSourceSlots, budget, incumbentIds, incumbentFitVerified, baseTask, rootRetentionPriority, repackMeter, assemble, fitCandidate } = params;
   return selectJointIntervalUnionPack({
     candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
     ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
@@ -218,7 +221,8 @@ function runRepackSelection(params: Readonly<{
       ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
       ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
       ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
-      ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
+      ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate }),
+      root_retention_priority: rootRetentionPriority
     },
     fit_pack: (selected) => {
       const available = repackMeter.bytes;
@@ -244,7 +248,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
   incumbentSlots: ReadonlyMap<string, PoolSlot>; incumbentCands: readonly PackCandidatePassage[]; incumbentFitVerified: boolean;
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>; nonSourceEntries: readonly IndexEntry[];
   meter: SourceSemanticResourceLedger; manifestPins?: readonly ScopeInventoryPin[];
-  trialAcquiredRootIds: ReadonlySet<string>; initialSeedRootIds: ReadonlySet<string>; addedRootIds: readonly string[]; newlyCoveredBytes: number;
+  trialAcquiredRootIds: ReadonlySet<string>; rootRetentionPriority: ReadonlyMap<string, number>; addedRootIds: readonly string[]; newlyCoveredBytes: number;
   maxSourceSlots: number; selectorWork: number; selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
   selectedRootIds: readonly string[]; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
   singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
@@ -253,7 +257,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
 }>) {
   const {
     input, baseTask, baseIndex, pool, incumbentRoots, incumbentSlots, incumbentCands, incumbentFitVerified, budget, nonSourceEntries, meter: fallbackMeter,
-    manifestPins, trialAcquiredRootIds, initialSeedRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+    manifestPins, trialAcquiredRootIds, rootRetentionPriority, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
     selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, assemble, fitCandidate, startedAt
   } = params;
   const needsFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
@@ -262,7 +266,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
   const hasVerifiedSelection = selection?.score_verified === true && selection.anytime_bounds?.encoder_fit_verified === true;
   const baseIncumbentRoots = (hasVerifiedSelection ? selectedRootIds : incumbentRoots).filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
   const pendingAdditions = addedRootIds.filter((id) => pool.byRoot.has(id) && !baseIncumbentRoots.includes(id));
-  const incrementalRoots = buildFallbackIncrementalRoots(baseIncumbentRoots, pendingAdditions, maxSourceSlots, candsByRoot);
+  const incrementalRoots = buildFallbackIncrementalRoots(baseIncumbentRoots, pendingAdditions, maxSourceSlots, candsByRoot, trialAcquiredRootIds);
   if (incrementalRoots.length === 0) return undefined;
   const isPassage = input.response_view === "passage";
   const taskContext: PackTaskContext = {
@@ -270,14 +274,15 @@ function tryIncrementalRepackFallback(params: Readonly<{
     ...(baseTask.equality_edges === undefined ? {} : { equality_edges: baseTask.equality_edges }),
     ...(baseTask.difference_edges === undefined ? {} : { difference_edges: baseTask.difference_edges }),
     ...(baseTask.guard_constraints === undefined ? {} : { guard_constraints: baseTask.guard_constraints }),
-    ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate })
+    ...(baseTask.scope_certificate === undefined ? {} : { scope_certificate: baseTask.scope_certificate }),
+    root_retention_priority: rootRetentionPriority
   };
   const obsCount = baseTask.observations.length;
   const singleTrialWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 1 + 2 * Math.min(32, obsCount * obsCount) + Math.max(2, 2 * Math.max(1, maxSourceSlots) + 1);
   try {
     if (incumbentFitVerified && incumbentRoots.length !== incumbentCands.length) return undefined;
     const prior = hasVerifiedSelection ? buildPackCandidatesForEvaluation(
-      baseIncumbentRoots, selectedSlotByRoot, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds
+      baseIncumbentRoots, selectedSlotByRoot, incumbentSlots, input.workspace_id, baseTask, isPassage, manifestPins
     ) : incumbentFitVerified ? incumbentCands : [];
     const incumbentScore = prior.length === 0 ? emptyPackScore(true) : evaluatePack(prior, taskContext, undefined, fallbackMeter);
     const trimmed = [...incrementalRoots];
@@ -288,14 +293,14 @@ function tryIncrementalRepackFallback(params: Readonly<{
       const fitted = nextFittingWidthTrials({
         trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens, maxEncodedBytes: budget.max_encoded_bytes,
         meter: fallbackMeter, nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot,
-        witnessSlotByRoot, candsByRoot, preferredRoots
+        witnessSlotByRoot, candsByRoot, acquiredRootIds: trialAcquiredRootIds, preferredRoots
       });
       if (fitted.length === 0) break;
       const slotTrials = fallbackMeter.work < singleTrialWork * 2
         ? [...fitted].reverse()
         : (fallbackMeter.work < singleTrialWork * 3 && fitted.length === 3 ? [fitted[0]!, fitted[2]!, fitted[1]!] : fitted);
       for (const { roots: trialRoots, slotMap } of slotTrials) {
-        const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds);
+        const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, manifestPins);
         const assemblyWork = Math.max(1, trialCands.length);
         const verifyWork = Math.max(1, trialRoots.length + 1);
         if (fallbackMeter.work < assemblyWork + verifyWork) continue;
@@ -329,7 +334,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
           };
         }
       }
-      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot, preferredRoots)) break;
+      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot, trialAcquiredRootIds, preferredRoots)) break;
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;

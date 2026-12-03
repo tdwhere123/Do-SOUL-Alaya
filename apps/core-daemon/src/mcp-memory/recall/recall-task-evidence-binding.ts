@@ -241,7 +241,6 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
         ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort }),
         ...(caller.contract.target_subject === undefined ? {} : { target_subject: caller.contract.target_subject }),
         ...(caller.contract.premise_goals === undefined ? {} : { premise_goals: caller.contract.premise_goals }),
-        objective_kind: caller.contract.objective.kind,
         ...(objectiveAsOfIso === undefined ? {} : { objective_as_of_iso: objectiveAsOfIso }),
         temporal_requirement_kind: effectiveTempKind
       });
@@ -256,8 +255,9 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
     });
     const { equality_edges, difference_edges, ...observationRequest } = caller;
+    const hostExposures = [...catalogsBySliceKey.values()].map((catalog) => catalog.exposure);
     const admission = bindCallerTaskEvidence({ ...observationRequest, observations }, {
-      ...bindOptions, resolvedObservationAdmissions, meter
+      ...bindOptions, resolvedObservationAdmissions, hostExposures, meter
     });
     const allObservations = admission.observations;
     const rejectedObservationIds = new Set(admission.rejected_observation_proposals?.map((row) => row.observation_id));

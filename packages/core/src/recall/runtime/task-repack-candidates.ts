@@ -15,26 +15,22 @@ import type { PoolSlot } from "./task-pinned-hydration.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
 import { slotIntervals, slotWindowKey, taskWitnessRanges, witnessSlotVariants } from "./task-witness-windows.js";
 
-/** Assigns repack obligation weights so newly acquired roots beat trailing initial seeds while keeping top seeds when room exists. */
-export function resolveSlotObligationIds(
-  rootId: string,
-  baseObligations: readonly string[],
-  _task: RecallTaskEvidenceContext,
+/** Builds non-evidence retention priority weights (acquired=2 > initial seed=1) outside the bounded obligation_ids list. */
+export function buildRootRetentionPriority(
   trialAcquiredRootIds: ReadonlySet<string>,
   initialSeedRootIds: ReadonlySet<string>
-): string[] {
-  if (baseObligations.length > 0) return [...baseObligations, `acquired:${rootId}`, `seed:${rootId}`];
-  if (trialAcquiredRootIds.has(rootId)) return [`acquired:${rootId}`, `seed:${rootId}`];
-  if (initialSeedRootIds.has(rootId)) return [`seed:${rootId}`];
-  return [];
+): ReadonlyMap<string, number> {
+  const priority = new Map<string, number>();
+  for (const rootId of initialSeedRootIds) priority.set(rootId, 1);
+  for (const rootId of trialAcquiredRootIds) priority.set(rootId, 2);
+  return priority;
 }
 
 /** Builds base and budget/witness-trimmed candidate variants while preserving passage extra fragments. */
 export function buildRepackCandidates(
   input: ConditionalFieldRecallRequest, baseTask: RecallTaskEvidenceContext, baseIndex: InformationIndex,
   pool: Readonly<{ byRoot: Map<string, PoolSlot> }>, maxTotalTokens: number, maxSourceSlots: number,
-  trialAcquiredRootIds: ReadonlySet<string>, manifestPins: readonly ScopeInventoryPin[] | undefined,
-  initialSeedRootIds: ReadonlySet<string> = new Set()
+  manifestPins: readonly ScopeInventoryPin[] | undefined
 ) {
   const isPassage = input.response_view === "passage";
   const byCandId = new Map<string, PoolSlot>();
@@ -54,14 +50,14 @@ export function buildRepackCandidates(
     const cand: PackCandidatePassage = {
       candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
       intervals, unlocked_component_ids: [], access_position: pos * 4,
-      obligation_ids: resolveSlotObligationIds(t.root_id, baseObligations, baseTask, trialAcquiredRootIds, initialSeedRootIds)
+      obligation_ids: baseObligations
     };
     const rootCands: PackCandidatePassage[] = [cand];
     candidates.push(cand);
     byCandId.set(cand.candidate_id, slot);
     const addVariant = (suffix: string, rank: number, preview: string | undefined): PoolSlot | undefined => {
       if (preview === undefined) return undefined;
-      const view = makeTrimmedSlotView(slot, pos, suffix, rank, preview, input, baseTask, trialAcquiredRootIds, manifestPins, initialSeedRootIds);
+      const view = makeTrimmedSlotView(slot, pos, suffix, rank, preview, input, baseTask, manifestPins);
       if (view === undefined) return undefined;
       const key = slotWindowKey(view.slot, isPassage);
       if (seenWindows.has(key)) return view.slot;
@@ -85,7 +81,7 @@ export function buildRepackCandidates(
       seenWindows.add(key);
       const witnessCandidate = buildSlotCandidate(
         witness, `cand-loop-${pos}-wit-${i}`, cand.access_position + 3,
-        input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds
+        input.workspace_id, baseTask, isPassage, manifestPins
       );
       if (witnessCandidate === undefined) continue;
       candidates.push(witnessCandidate);
@@ -134,14 +130,13 @@ export function captureBaseIndexSlots(
 export function buildPackCandidatesForEvaluation(
   roots: readonly string[], slotOverrides: ReadonlyMap<string, PoolSlot>, pool: ReadonlyMap<string, PoolSlot>,
   workspaceId: string, baseTask: RecallTaskEvidenceContext, isPassage: boolean,
-  trialAcquiredRootIds: ReadonlySet<string>, manifestPins?: readonly ScopeInventoryPin[],
-  initialSeedRootIds: ReadonlySet<string> = new Set()
+  manifestPins?: readonly ScopeInventoryPin[]
 ): PackCandidatePassage[] {
   const out: PackCandidatePassage[] = [];
   for (let i = 0; i < roots.length; i += 1) {
     const slot = slotOverrides.get(roots[i]!) ?? pool.get(roots[i]!);
     if (slot === undefined) continue;
-    const cand = buildSlotCandidate(slot, `eval-${i}`, i * 4, workspaceId, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds);
+    const cand = buildSlotCandidate(slot, `eval-${i}`, i * 4, workspaceId, baseTask, isPassage, manifestPins);
     if (cand !== undefined) out.push(cand);
   }
   return out;
@@ -150,8 +145,7 @@ export function buildPackCandidatesForEvaluation(
 function buildSlotCandidate(
   slot: PoolSlot, candidateId: string, accessPosition: number,
   workspaceId: string, task: RecallTaskEvidenceContext, isPassage: boolean,
-  acquiredRoots: ReadonlySet<string>, manifestPins?: readonly ScopeInventoryPin[],
-  initialSeedRootIds: ReadonlySet<string> = new Set()
+  manifestPins?: readonly ScopeInventoryPin[]
 ): PackCandidatePassage | undefined {
   const target = slot.entry.target;
   if (target.kind !== "source_evidence") return undefined;
@@ -162,6 +156,6 @@ function buildSlotCandidate(
   return {
     candidate_id: candidateId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest,
     intervals, unlocked_component_ids: [], access_position: accessPosition,
-    obligation_ids: resolveSlotObligationIds(target.root_id, obligations, task, acquiredRoots, initialSeedRootIds)
+    obligation_ids: obligations
   };
 }

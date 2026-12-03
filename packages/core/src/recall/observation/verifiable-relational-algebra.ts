@@ -11,6 +11,7 @@ import type { BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import type { RelationalBindingAlias, RelationalProofDependencies, RelationalProofWitness } from "./relational-proof-dependencies.js";
+import { findExposureForObservation, hasConcretePersonAttribution } from "./subject-attribution.js";
 
 type Bindings = Readonly<VariableBindings>;
 type DayWindow = readonly [string, string];
@@ -79,7 +80,7 @@ export function summarizePremiseJoin(
   }
   const relations = goals.map((goal) => {
     const vars = [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort();
-    return buildGoalRelation(goal, vars, contract, components, canonicalize, endpoints === null ? undefined : ctx, endpoints?.includes(goal) ?? false,
+    return buildGoalRelation(goal, vars, contract, components, canonicalize, ctx, endpoints !== null, endpoints?.includes(goal) ?? false,
       attributeProof !== undefined, meter);
   });
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
@@ -314,10 +315,13 @@ export function observationDayWindow(obs: GroundedObservation): DayWindow | null
 
 function buildGoalRelation(
   goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
-  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext | undefined, endpoint: boolean, traceProof: boolean,
+  canonicalize: BindingCanonicalizer, ctx: WorldEvalContext, computeEndpointSupport: boolean, endpoint: boolean, traceProof: boolean,
   meter?: SourceSemanticResourceLedger
 ): GoalRelation {
   const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
+  const hasPersonRequiredBinding = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
+    .some((val) => val !== undefined && normalizeBindingValue(val).length > 0);
+  const isNonPersonJoinGoal = joinVars.length > 0 && !hasPersonRequiredBinding;
   const deduped = new Map<string, {
     component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
     observation_ids: string[]; windows: DayWindow[]; missing_vars?: readonly string[]; support: GoalSupport[];
@@ -331,11 +335,26 @@ function buildGoalRelation(
       const obsBindings = canonicalizeObsBindings(obs, canonicalize);
       const bindings = projectBindings(obsBindings, operands);
       const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
-      const status: "witnessed" | "candidate" = isConfirmed && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
+      // Keep subject qualification strictly separate from non-person join-operand eligibility:
+      // an unattributed entity-property fact may witness a shared non-person join goal without
+      // ever entering confirmed_components or certifying count/threshold/latest/sum bounds.
+      let nonPersonJoinWitness = false;
+      if (!isConfirmed && isNonPersonJoinGoal && match.status === "witnessed" && missing.length === 0) {
+        const hostExposure = findExposureForObservation(obs, ctx.exposures);
+        if (!hasConcretePersonAttribution(obs, hostExposure)) {
+          const dims = evaluateSingleObservationDimensions(obs, contract, ctx);
+          nonPersonJoinWitness =
+            dims.subject === "unknown" &&
+            dims.category === "true" &&
+            dims.realization === "true" &&
+            dims.temporal === "true";
+        }
+      }
+      const status: "witnessed" | "candidate" = (isConfirmed || nonPersonJoinWitness) && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
       const days = isConfirmed ? observationDayWindow(obs) : null;
       const anchored = !endpoint || joinVars.length > 0 ||
         readJoinDomainValue(obsBindings, "actor") !== undefined || readJoinDomainValue(obsBindings, "referent") !== undefined;
-      const qualification = ctx === undefined || match.status !== "witnessed" || missing.length > 0 ? null
+      const qualification = !computeEndpointSupport || match.status !== "witnessed" || missing.length > 0 ? null
         : qualifyGoalSupport(obs, contract, ctx, isConfirmed, anchored, traceProof);
       const support: GoalSupport | null = qualification === null ? null : {
         ...qualification, aliases: traceProof ? usedBindingAliases(obs, obsBindings, bindings, meter) : []

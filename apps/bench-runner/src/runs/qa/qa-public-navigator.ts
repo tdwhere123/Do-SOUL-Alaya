@@ -8,7 +8,7 @@ import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { asPublicRecord } from "./qa-public-recall.js";
 import {
   canonicalBridgeQuery, createPublicQaPointerAcquisition, executeReceiptReads, formatReceiptGapsBlock, inspectTaskDeliveryReceipt,
-  isCancellationError, isRound1ReceiptSettled, openTrackedPublicQaPointer, recoverableTaskCode,
+  isCancellationError, isCompletedPointerRead, isRound1ReceiptSettled, openTrackedPublicQaPointer, recoverableTaskCode,
   type PublicQaAcquisitionStats, type RecoverableTaskCode
 } from "./qa-receipt-feedback.js";
 import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
@@ -187,15 +187,22 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       pointerAcq.pointerResponses.push(response);
     }
   }
-  const deliveryId = asPublicRecord(initialRecall)?.delivery_id;
+  const rawDeliveryId = asPublicRecord(initialRecall)?.delivery_id;
+  const deliveryId = typeof rawDeliveryId === "string" && rawDeliveryId.length > 0 ? rawDeliveryId : undefined;
   let openedDirs = 0;
-  for (const label of typeof deliveryId === "string" && deliveryId.length > 0 ? plan.directoryLabels : []) {
+  if (deliveryId !== undefined) for (const label of plan.directoryLabels) {
     if (openedDirs >= 2 || pointerAcq.stats.openPointerAttempts >= DISCOVERY_POINTER_BUDGET) break;
     if (pointerAcq.openedSlotKeys.has(`${deliveryId}:${label}`)) continue;
+    const dirWindow = { adjacent_turns: 2 } as const;
+    const dirArgs = { delivery_id: deliveryId, label, byte_budget: 24_576, ...dirWindow };
+    const dirResponses = [discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses];
+    if (isCompletedPointerRead(pointerAcq, { kind: "open_directory", target: { kind: "delivery_slot", delivery_id: deliveryId, label }, window: dirWindow }, dirArgs, dirResponses, workspaceId)) {
+      continue;
+    }
     try {
       pointerAcq.pointerResponses.push(await openTrackedPublicQaPointer(pointerAcq, {
-        kind: "open_directory", args: { delivery_id: deliveryId, label, byte_budget: 24_576, adjacent_turns: 2 }
-      }, openFullPointer));
+        kind: "open_directory", args: dirArgs
+      }, openFullPointer, workspaceId));
       openedDirs += 1;
     } catch (error) { if (isCancellationError(error)) throw error; }
   }
@@ -229,10 +236,23 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   let recovery = round1Run.recovery;
   let round2PartialRecoveryCode: RecoverableTaskCode | undefined;
   const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
-  const round1AcquiredNatively = (receipt1.openActionsTaken ?? 0) > 0;
-  if (!isRound1ReceiptSettled(receipt1) && (receipt1.nextActions.length > 0 || round1AcquiredNatively)) {
+  const round2FocusText = [
+    ...receipt1.partialBindings.flatMap((pb) => Object.values(asPublicRecord(pb.bindings) ?? {}).filter((v): v is string => typeof v === "string")),
+    ...receipt1.unresolvedResiduals.map((r) => r.bound_value).filter((v): v is string => typeof v === "string"),
+    ...(plan.premiseGoals ?? []).flatMap((g) => [...(g.focus_tokens ?? []), g.predicate])
+  ].join(" ");
+  const round2Focus = round2FocusText.length > 0 ? new Set([...focusTokens, ...surfaceTokenSet(round2FocusText)]) : focusTokens;
+  const seenMenuSpanIds = new Set(menu.map((m) => m.spanId));
+  const round1NativeSpans = receipt1.semanticStatus !== "certified_complete" && (receipt1.openActionsTaken ?? 0) > 0
+    ? collectCandidateSpanMenu(
+      [round1Run.response], [], round2Focus, seenMenuSpanIds,
+      round2FocusText.length > 0 ? new Map([[round1Run.response, surfaceTokenSet(round2FocusText)]]) : undefined
+    )
+    : [];
+  const needsReceiptReads = !isRound1ReceiptSettled(receipt1) && receipt1.nextActions.length > 0;
+  if (needsReceiptReads || round1NativeSpans.length > 0) {
     const ws = input.workspaceId ?? receipt1.workspaceId;
-    const reads = receipt1.nextActions.length > 0
+    const reads = needsReceiptReads
       ? await executeReceiptReads({
         receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...executedBridgeQueries],
         priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
@@ -245,18 +265,11 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       pointerAcq.pointerResponses.push(response);
       round2PtrResponses.push(response);
     }
-    const round2FocusText = [
-      ...receipt1.partialBindings.flatMap((pb) => Object.values(asPublicRecord(pb.bindings) ?? {}).filter((v): v is string => typeof v === "string")),
-      ...receipt1.unresolvedResiduals.map((r) => r.bound_value).filter((v): v is string => typeof v === "string"),
-      ...(plan.premiseGoals ?? []).flatMap((g) => [...(g.focus_tokens ?? []), g.predicate])
-    ].join(" ");
-    const round2Focus = round2FocusText.length > 0 ? new Set([...focusTokens, ...surfaceTokenSet(round2FocusText)]) : focusTokens;
     const extraFocus = new Map(reads.bridges.map((r2) => [r2.response, surfaceTokenSet(r2.query)]));
-    if (round1AcquiredNatively && round2FocusText.length > 0) extraFocus.set(round1Run.response, surfaceTokenSet(round2FocusText));
+    if (round1NativeSpans.length > 0 && round2FocusText.length > 0) extraFocus.set(round1Run.response, surfaceTokenSet(round2FocusText));
     const newMenu = collectCandidateSpanMenu(
-      [...(round1AcquiredNatively ? [round1Run.response] : []), ...reads.bridges.map(({ response }) => response)],
-      round2PtrResponses, round2Focus,
-      new Set(menu.map((m) => m.spanId)), extraFocus, adjacentPointerActions
+      [...(round1NativeSpans.length > 0 ? [round1Run.response] : []), ...reads.bridges.map(({ response }) => response)],
+      round2PtrResponses, round2Focus, seenMenuSpanIds, extraFocus, adjacentPointerActions
     );
     if (newMenu.length > 0) {
       offeredSpanCount += newMenu.length;

@@ -46,6 +46,8 @@ export type PackTaskContext = Readonly<{
   guard_constraints?: readonly GuardConstraint[];
   scope_certificate?: ScopeCertificate;
   candidate_observation_ids?: ReadonlyMap<string, readonly string[]>;
+  /** Non-evidence retention preference weights (e.g. acquired=2, initial seed=1), ranked strictly after semantic & evidence obligations. */
+  root_retention_priority?: ReadonlyMap<string, number>;
   exposures?: readonly SourceExposureDescriptor[]; catalogs?: readonly HostSpanCatalog[];
   max_window_bytes?: number; max_windows_per_exposure?: number; window_header_cost?: number;
 }>;

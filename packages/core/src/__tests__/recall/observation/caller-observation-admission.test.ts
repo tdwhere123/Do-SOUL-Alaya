@@ -403,23 +403,130 @@ describe("caller observation admission", () => {
       { goal_id: "g1", join_vars: ["venue"], required_bindings: { actor: "alice" }, predicate: "Alice visited venue" },
       { goal_id: "g2", join_vars: ["venue"], output_vars: ["weekday"], predicate: "venue operating hours" }
     ];
-    const venueNoticeExp = makeExp("venue-notice", "The Art Cube operates every Friday.");
-    const venueNoticeCat = catWith(venueNoticeExp, ["The Art Cube operates every Friday."]);
-    const venueSpan = venueNoticeCat.spans[0]!;
+    const aliceVisitExp = makeExp("alice-visit", "User: Alice: I visited The Art Cube.");
+    const aliceVisitCat = catWith(aliceVisitExp, ["I visited The Art Cube."]);
+    const aliceVisitSpan = requireHostSpan(aliceVisitCat, "I visited The Art Cube.");
+    const venueNoticeExp = makeExp("venue-notice", "The Art Cube operates every Friday for 50 EUR.");
+    const venueNoticeCat = catWith(venueNoticeExp, ["The Art Cube operates every Friday for 50 EUR."]);
+    const venueSpan = requireHostSpan(venueNoticeCat, "The Art Cube operates every Friday for 50 EUR.");
     const venueProposal = {
       ...base, root_id: venueNoticeExp.root_id, source_version: venueNoticeExp.source_version,
       content_digest: venueNoticeExp.content_digest, canonical_key: "art-cube",
       observation_id: "venue-hours", mention_span_id: venueSpan.span_id,
-      bindings: { venue: "Art Cube", weekday: "Friday" }, goal_ids: ["g2"]
+      bindings: { venue: "Art Cube", weekday: "Friday" }, goal_ids: ["g2"],
+      value_quote: "50", measure: measure(50)
     };
-    const openQaVenue = admitGroundedObservations(venueNoticeCat, [venueProposal], {
-      verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals, objective_kind: "open_qa"
+    const venueAdmitted = admitGroundedObservations(venueNoticeCat, [venueProposal], {
+      verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals
     });
-    const thresholdVenue = admitGroundedObservations(venueNoticeCat, [venueProposal], {
-      verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals, objective_kind: "at_least_k"
+    expect(venueAdmitted.admitted[0]?.subject_match).toBe("unknown");
+
+    // Unattributed prerequisite fact can never certify at_least_k, enter confirmed_components, or contribute to extensive_sums.
+    const thresholdReduction = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "at_least_k", threshold_k: 1 }),
+        task_revision: "rev-sound",
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: joinGoals
+      },
+      observations: [venueAdmitted.admitted[0]!],
+      exposures: [venueNoticeExp]
     });
-    expect(openQaVenue.admitted[0]?.subject_match).toBe("true");
-    expect(thresholdVenue.admitted[0]?.subject_match).toBe("unknown");
+    expect(thresholdReduction.observed_count_bounds.min).toBe(0);
+    expect(thresholdReduction.semantic_status).not.toBe("certified_complete");
+    expect(thresholdReduction.evidence_synthesis.confirmed_components).toEqual([]);
+    expect(thresholdReduction.evidence_synthesis.extensive_sums).toEqual([]);
+
+    // Paired with confirmed Alice g1, the same unattributed venue notice still witnesses g2 and produces joined_bindings without certifying counts/sums.
+    const aliceVisitAdmitted = admitGroundedObservations(aliceVisitCat, [{
+      ...base, root_id: aliceVisitExp.root_id, source_version: aliceVisitExp.source_version,
+      content_digest: aliceVisitExp.content_digest, canonical_key: "alice-visit-cube",
+      observation_id: "alice-visit", mention_span_id: aliceVisitSpan.span_id,
+      bindings: { actor: "Alice", venue: "Art Cube" }, goal_ids: ["g1"]
+    }], { verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals });
+    expect(aliceVisitAdmitted.admitted[0]?.subject_match).toBe("true");
+    const joinReduction = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "open_qa" }),
+        task_revision: "rev-sound",
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: joinGoals
+      },
+      observations: [aliceVisitAdmitted.admitted[0]!, venueAdmitted.admitted[0]!],
+      exposures: [aliceVisitExp, venueNoticeExp]
+    });
+    expect(joinReduction.evidence_synthesis.confirmed_components.map((c) => c.observation_ids)).toEqual([["alice-visit"]]);
+    expect(joinReduction.evidence_synthesis.extensive_sums).toEqual([]);
+    expect(joinReduction.evidence_synthesis.relational_join?.goal_satisfaction).toEqual(expect.arrayContaining([
+      expect.objectContaining({ goal_id: "g1", status: "witnessed" }),
+      expect.objectContaining({ goal_id: "g2", status: "witnessed" })
+    ]));
+    expect(joinReduction.evidence_synthesis.relational_join?.joined_bindings).toEqual([
+      expect.objectContaining({ venue: "art-cube" })
+    ]);
+
+    // Finding 2: full caller row quoting only the body of Bob's turn must inherit host turn attribution and never self-exempt normTarget.
+    const bobFullHostExp = makeExp("bob-full-host", "User: Bob: I went hiking alone.");
+    const bobFullHostCat = catWith(bobFullHostExp, ["I went hiking alone."]);
+    const bobBodyFullObs = {
+      ...admitObs(bobFullHostCat, "bob-body-claims-alice", "I went hiking alone."),
+      bindings: { actor: "alice" },
+      goal_ids: ["alice-hike"]
+    };
+    const boundBobBody = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract: {
+        task_revision: "rev-bob-body",
+        objective: { kind: "enumerate" },
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: [{ goal_id: "alice-hike", required_bindings: { actor: "alice" }, predicate: "hiking" }]
+      },
+      observations: [bobBodyFullObs]
+    }), { hostExposures: [bobFullHostExp] });
+    expect(boundBobBody.observations[0]?.subject_match).toBe("false");
+    const directBobBodyRed = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "enumerate" }),
+        task_revision: "rev-plan",
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: [{ goal_id: "alice-hike", required_bindings: { actor: "alice" }, predicate: "hiking" }]
+      },
+      observations: [bobBodyFullObs],
+      exposures: [bobFullHostExp],
+      scope_certificate: closedCert("dom-bob-body", "rev-plan", [bobFullHostExp], [bobBodyFullObs])
+    });
+    expect(directBobBodyRed.evidence_synthesis.confirmed_components).toEqual([]);
+    expect(directBobBodyRed.evidence_synthesis.disqualified_mentions).toEqual([
+      expect.objectContaining({ observation_id: "bob-body-claims-alice", reason: "subject_mismatch" })
+    ]);
+
+    // Unattributed text with Alice-targeted goal must NOT self-exempt normTarget; ungrounded Bob goal must NOT exempt either.
+    const unattrBodyExp = makeExp("unattr-body-host", "I went hiking alone.");
+    const unattrBodyCat = catWith(unattrBodyExp, ["I went hiking alone."]);
+    const boundUnattrAliceGoal = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract: {
+        task_revision: "rev-unattr-alice-goal",
+        objective: { kind: "enumerate" },
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: [
+          { goal_id: "alice-hike", required_bindings: { actor: "alice" }, predicate: "hiking" },
+          { goal_id: "bob-hike", required_bindings: { actor: "bob" }, predicate: "hiking" }
+        ]
+      },
+      observations: [
+        { ...admitObs(unattrBodyCat, "unattr-alice-goal", "I went hiking alone."), bindings: { actor: "alice" }, goal_ids: ["alice-hike"] },
+        { ...admitObs(unattrBodyCat, "unattr-bob-goal", "I went hiking alone."), bindings: { actor: "bob" }, goal_ids: ["bob-hike"] },
+        { ...admitObs(bobFullHostCat, "grounded-bob-goal", "I went hiking alone."), bindings: { actor: "bob" }, goal_ids: ["bob-hike"] }
+      ]
+    }), { hostExposures: [unattrBodyExp, bobFullHostExp] });
+    const byUnattrId = new Map(boundUnattrAliceGoal.observations.map((o) => [o.observation_id, o.subject_match]));
+    expect(byUnattrId.get("unattr-alice-goal")).toBe("unknown");
+    expect(byUnattrId.get("unattr-bob-goal")).toBe("unknown");
+    expect(byUnattrId.get("grounded-bob-goal")).toBe("true");
 
     const annAdmitted = admitGroundedObservations(cat, [
       { ...base, observation_id: "joann-not-ann", mention_span_id: joannSpan.span_id }

@@ -288,6 +288,7 @@ export function isDominatedByBucket(
     if (a1.residual_count > a2.residual_count || a1.temporal_grounded_count < a2.temporal_grounded_count) continue;
     if (a1.scope_closed ? a1.ambiguity_width > a2.ambiguity_width : a1.max_distinct < a2.max_distinct) continue;
     if (a1.has_tentative_conflict && !a2.has_tentative_conflict) continue;
+    if (a1.retention_priority_sum < a2.retention_priority_sum) continue;
     if (a1.min_distinct === 0 && a1.obligation_count === 0 && a1.slot_count !== a2.slot_count) continue;
     return true;
   }
@@ -345,10 +346,27 @@ export function evaluateSubtreeBound(params: Readonly<{
   const minExtBytes = current.length > 0 ? currentBytes : Math.min(...remaining.map((c) => candidateUnionBytes(c, defaultWs)));
   const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
   const maxOrderKey = maxCoverableOrderKey(coverableQualifyingObs, taskContext);
+  const maxRetention = maxCoverableRetentionPriority(current, remaining, remainingSlots, taskContext.root_retention_priority);
   return {
     scalarUb,
-    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, coverableQualifyingObs)
+    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, maxRetention, coverableQualifyingObs)
   };
+}
+
+function maxCoverableRetentionPriority(
+  current: readonly PackCandidatePassage[], remaining: readonly PackCandidatePassage[],
+  remainingSlots: number, priorityByRoot: ReadonlyMap<string, number> | undefined
+): number {
+  if (priorityByRoot === undefined || priorityByRoot.size === 0) return 0;
+  const used = new Set<string>(), extra = new Map<string, number>();
+  let total = 0;
+  for (const c of current) if (!used.has(c.root_id)) { used.add(c.root_id); total += priorityByRoot.get(c.root_id) ?? 0; }
+  for (const c of remaining) if (!used.has(c.root_id) && !extra.has(c.root_id)) {
+    const p = priorityByRoot.get(c.root_id) ?? 0;
+    if (p > 0) extra.set(c.root_id, p);
+  }
+  for (const p of [...extra.values()].sort((a, b) => b - a).slice(0, remainingSlots)) total += p;
+  return total;
 }
 
 function maxCoverableOrderKey(observations: PackTaskContext["observations"], taskContext: PackTaskContext): string {
@@ -444,7 +462,8 @@ function collectCoverableMentionObservations(
 
 function canReachBetterScore(
   taskContext: PackTaskContext, best: PackScore, scalarUb: number, maxPossibleMax: number,
-  maxObligations: number, minExtBytes: number, minExtAccess: number, maxOrderKey: string, coverableObs: PackTaskContext["observations"]
+  maxObligations: number, minExtBytes: number, minExtAccess: number, maxOrderKey: string,
+  maxRetention: number, coverableObs: PackTaskContext["observations"]
 ): boolean {
   const premiseCheck = checkPremiseGoalUpperBound(taskContext, best, coverableObs);
   if (premiseCheck !== "tie") return premiseCheck === "beat";
@@ -474,5 +493,6 @@ function canReachBetterScore(
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
   if (bestUtility === 0 && best.obligation_count === 0) return true;
   if (maxOrderKey !== best.latest_order_key) return maxOrderKey > best.latest_order_key;
+  if (maxRetention !== best.retention_priority_sum) return maxRetention > best.retention_priority_sum;
   return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
 }

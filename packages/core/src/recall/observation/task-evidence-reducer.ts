@@ -143,7 +143,7 @@ function reduceExactGuardModel(
     const worldConflicts: EvidenceConflictRecord[] = [];
     const activeEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard(e.guard, assignment));
     const activeDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard(d.guard, assignment));
-    const outcome = evaluateExactWorld(visible.observations, activeEq, activeDiff, contract, { kind: "exact", assignment }, worldConflicts, meter);
+    const outcome = evaluateExactWorld(visible.observations, activeEq, activeDiff, contract, { kind: "exact", assignment, exposures }, worldConflicts, meter);
     allConflicts.push(...worldConflicts);
     if (outcome !== null) outcomes.push(outcome);
   }
@@ -169,12 +169,12 @@ function reduceConservativeGuardModel(
   const mustEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard3(e.guard, guardModel.forcedLiterals) === "true");
   const mustDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard3(d.guard, guardModel.forcedLiterals) === "true");
   if (guardModel.constraintSatisfiability === "proven_satisfiable" && guardModel.forcedLiterals.size === guardModel.variables.length) {
-    const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals }, conflicts, meter);
+    const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals, exposures }, conflicts, meter);
     if (exact === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
     return assembleFinalReduction(contract, [exact], guardModel, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures, meter);
   }
 
-  const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
+  const ctx: WorldEvalContext = { kind: "conservative", forcedLiterals: guardModel.forcedLiterals, exposures };
   const sortEdges = sortEdgesForWorld(visible.observations, contract, ctx, mustEq);
   const effectiveMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
   const effectiveMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];

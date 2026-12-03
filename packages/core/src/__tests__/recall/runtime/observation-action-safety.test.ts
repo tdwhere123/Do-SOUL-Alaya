@@ -2563,4 +2563,97 @@ describe("observation action safety invariants", () => {
     expect(hydratedOrder[0]).toBe(witnessRow.root_id);
     expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual([witnessRow.root_id]);
   });
+
+  it("repacks a dense 64-obligation candidate without overflowing schema bounds and keeps real obligations ahead of retention priority", () => {
+    const denseParts = Array.from({ length: 64 }, (_, i) => `item-${String(i).padStart(2, "0")}`);
+    const denseText = `User: Catalog ${denseParts.join(" ")}.`;
+    const seedExp = {
+      workspace_id: "ws-safety", root_id: "root-dense-64", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(denseText, "utf8"), text: denseText
+    };
+    const denseCat = issueHostSpanCatalog(seedExp, {
+      requested_subspans: denseParts.map((part) => {
+        const relStart = Buffer.byteLength(denseText.slice(0, denseText.indexOf(part)), "utf8");
+        return { rel_start: relStart, rel_end: relStart + Buffer.byteLength(part, "utf8") };
+      })
+    });
+    const denseObs = denseParts.map((part, i) => {
+      const admitted = admitGroundedObservation(denseCat, {
+        observation_id: `obs-dense-${String(i).padStart(2, "0")}`,
+        task_revision: "rev-dense-64",
+        root_id: "root-dense-64",
+        source_version: "v1",
+        content_digest: DIG_U,
+        mention_span_id: requireHostSpan(denseCat, part).span_id,
+        canonical_key: part,
+        subject_match: "true",
+        category_match: "true",
+        realization_state: "realized_current",
+        temporal_reading: { kind: "undated" }
+      });
+      if (admitted.status !== "admitted") throw new Error(admitted.reason);
+      return admitted.observation;
+    });
+    const denseRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-dense-64",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: denseText, content_start: 0, content_end: Buffer.byteLength(denseText, "utf8"),
+      content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    };
+    const acquiredContent = "User: Auxiliary bridge note with no qualifying observations.";
+    const acquiredRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-acquired-0",
+      revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project",
+      content: acquiredContent,
+      content_start: 0, content_end: Buffer.byteLength(acquiredContent, "utf8"), content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    };
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-dense-64", query_digest: "q-dense-64",
+      query_tokens: ["catalog", "bridge"], objective: { kind: "open_qa" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "general", scope_kind: "open_corpus" },
+      premise_goals: [{ goal_id: "g-bridge", predicate: "find bridge note", focus_tokens: ["bridge"] }]
+    };
+    const baseInput = {
+      workspace_id: "ws-safety", query_text: "catalog bridge",
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      authorized_scopes: ["project"], enumeration_policy: "native_query",
+      result_kind_view: "source_only", response_view: "passage",
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 200_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 64, min_envelope: 8 },
+      delivery_budget: { max_total_tokens: 4_096, max_encoded_bytes: 65_536 },
+      readers: {
+        sourceRoots: () => ({ rows: [denseRow], nativeVisits: 1, nativeBytes: denseRow.content.length, rowsRead: 1, bytesRead: denseRow.content.length, truncated: false, unavailable: false }),
+        sourceRoot: (req: SourceRootRequest) => {
+          const found = req.rootId === denseRow.root_id ? denseRow : req.rootId === acquiredRow.root_id ? acquiredRow : null;
+          return found
+            ? { row: found, unavailable: false, rowsRead: 1, bytesRead: found.content.length }
+            : { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 };
+        }
+      },
+      task_evidence: { mode: "select", contract, observations: denseObs, max_observation_steps: 1 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const seedOnly = runConditionalFieldRecallWithReceipt({ ...baseInput, task_evidence: { ...baseInput.task_evidence!, max_observation_steps: 0 } });
+    const acquiredTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: acquiredRow.root_id,
+      source_version: "v1", content_digest: DIG_C, evidence_object_id: null
+    });
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        ...baseInput,
+        snapshot_id: seedOnly.index.snapshot_id,
+        readers: {
+          ...baseInput.readers,
+          nominateSources: () => ({ result: null, witness: [], admitted_roots: [acquiredTarget] })
+        }
+      },
+      initialIndex: seedOnly.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedOnly.execution_receipt,
+      deliveryId: "del-dense-64",
+      requestDigest: "req-dense-64"
+    });
+    // Must not throw ZodError on 64 real obligations, and 64 real obligations strictly outrank an acquired root with 0 obligations.
+    expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual([denseRow.root_id]);
+  });
 });

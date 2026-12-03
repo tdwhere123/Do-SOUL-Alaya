@@ -183,6 +183,7 @@ export function bindCallerTaskEvidence(
     questionTime?: QuestionTimePreference | CallerQueryCoordinates["question_time"];
     interpretationClock?: string;
     resolvedObservationAdmissions?: readonly ObservationAdmissionResult[];
+    hostExposures?: readonly SourceExposureDescriptor[];
     meter?: SourceSemanticResourceLedger;
   }>
 ): RecallTaskEvidenceContext {
@@ -216,7 +217,7 @@ export function bindCallerTaskEvidence(
   const attribution = {
     ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),
     ...(contract.premise_goals === undefined ? {} : { premise_goals: contract.premise_goals }),
-    objective_kind: contract.objective.kind
+    ...(options?.hostExposures === undefined ? {} : { exposures: options.hostExposures })
   };
   const direct = (caller.observations ?? []).map((obs) =>
     admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter, attribution));

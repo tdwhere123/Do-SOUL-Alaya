@@ -5,9 +5,9 @@ import type {
   IssuedSpanEntry,
   PremiseGoal,
   SourceExposureDescriptor,
-  TaskObjective,
   VariableBindings
 } from "@do-soul/alaya-protocol";
+import { versionedPinKey } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow, normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
 import { resolveSpanTurnAttribution } from "./span-catalog.js";
 
@@ -102,14 +102,35 @@ function textMentionsSubject(
   return false;
 }
 
+/** Finds a host exposure covering the observation's mention span on the exact same versioned pin. */
+export function findExposureForObservation(
+  obs: Pick<GroundedObservation, "workspace_id" | "root_id" | "source_version" | "content_digest" | "mention_span">,
+  exposures: readonly SourceExposureDescriptor[] | undefined
+): SourceExposureDescriptor | undefined {
+  if (exposures === undefined || exposures.length === 0) return undefined;
+  const obsPin = versionedPinKey(obs, obs.workspace_id);
+  const { abs_start, abs_end } = obs.mention_span;
+  let best: SourceExposureDescriptor | undefined;
+  for (const exp of exposures) {
+    if (versionedPinKey(exp, obs.workspace_id) !== obsPin) continue;
+    if (exp.start_byte <= abs_start && exp.end_byte >= abs_end) {
+      if (best === undefined || (exp.end_byte - exp.start_byte) > (best.end_byte - best.start_byte)) best = exp;
+    }
+  }
+  return best;
+}
+
 /** Resolves turn speaker from exposure metadata/headers, falling back to span-level turn headers when no exposure is available. */
 export function resolveObservationTurnSpeaker(
-  exposure: Pick<SourceExposureDescriptor, "text" | "turn_attribution"> | undefined,
+  exposure: Pick<SourceExposureDescriptor, "text" | "turn_attribution"> & Partial<Pick<SourceExposureDescriptor, "start_byte">> | undefined,
   mentionSpan: IssuedSpanEntry,
   supportingSpans: readonly IssuedSpanEntry[]
 ): string | undefined {
   if (exposure !== undefined) {
-    return resolveSpanTurnAttribution(exposure, mentionSpan)?.speaker;
+    const relStart = exposure.start_byte !== undefined
+      ? Math.max(0, mentionSpan.abs_start - exposure.start_byte)
+      : mentionSpan.rel_start;
+    return resolveSpanTurnAttribution(exposure, { rel_start: relStart, text: mentionSpan.text })?.speaker;
   }
   const direct = resolveSpanTurnAttribution({ text: mentionSpan.text }, { rel_start: 0, text: mentionSpan.text });
   if (direct?.speaker !== undefined) return direct.speaker;
@@ -119,6 +140,20 @@ export function resolveObservationTurnSpeaker(
     if (attr?.speaker !== undefined) supportSpeakers.add(attr.speaker);
   }
   return supportSpeakers.size === 1 ? [...supportSpeakers][0] : undefined;
+}
+
+/** Returns true when an observation has a concrete non-generic speaker, actor, or holder attribution. */
+export function hasConcretePersonAttribution(
+  obs: Pick<GroundedObservation, "mention_span" | "supporting_spans" | "bindings">,
+  exposure?: SourceExposureDescriptor
+): boolean {
+  const speaker = resolveObservationTurnSpeaker(exposure, obs.mention_span, obs.supporting_spans);
+  const candidates = [speaker, obs.bindings?.actor, obs.bindings?.holder];
+  return candidates.some((val) => {
+    if (val === undefined) return false;
+    const norm = normalizeBindingValue(val);
+    return norm.length > 0 && !isGenericSubjectRole(norm);
+  });
 }
 
 export type SubjectAttributionInput = Readonly<{
@@ -133,7 +168,6 @@ export type SubjectAttributionInput = Readonly<{
   temporal_reading?: GroundedObservation["temporal_reading"];
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
-  objective_kind?: TaskObjective["kind"];
 }>;
 
 /** Single semantic authority enforcing target_subject attribution, concrete speaker precedence, and scoped goal exemptions. */
@@ -164,8 +198,7 @@ export function resolveGroundedSubjectMatch(
     const targetsPerson = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
       .some((val) => val !== undefined && normalizeBindingValue(val) === person);
     if (!targetsPerson) return false;
-    const row = evaluatePremiseGoalRow(obsLike, goal, goals);
-    return row.targeted && row.missing_bindings.length === 0;
+    return evaluatePremiseGoalRow(obsLike, goal, goals).status === "witnessed";
   });
 
   if (input.target_subject !== undefined) {
@@ -187,31 +220,17 @@ export function resolveGroundedSubjectMatch(
         if (input.subject_match !== "true") return input.subject_match;
         return concreteHolder === normTarget ? "true" : "unknown";
       }
-      const satisfiesNonPersonJoinGoal =
-        concreteSpeaker === undefined &&
-        concreteActor === undefined &&
-        concreteHolder === undefined &&
-        goals.length >= 2 &&
-        goals.some((goal) => {
-          if (input.objective_kind !== "open_qa" && goal.support_role !== "prerequisite") return false;
-          const joinVars = goal.join_vars ?? [];
-          if (joinVars.length === 0) return false;
-          const hasPersonBinding = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
-            .some((val) => val !== undefined && normalizeBindingValue(val).length > 0);
-          if (hasPersonBinding) return false;
-          const sharesJoinVar = goals.some(
-            (other) => other.goal_id !== goal.goal_id && (other.join_vars ?? []).some((v) => joinVars.includes(v))
-          );
-          if (!sharesJoinVar) return false;
-          const row = evaluatePremiseGoalRow(obsLike, goal, goals);
-          return row.targeted && row.missing_bindings.length === 0 && row.missing_output_vars.length === 0;
-        });
-      const exemptedByGoal =
-        satisfiesNonPersonJoinGoal ||
-        (concreteSpeaker !== undefined && goalTargetsPerson(concreteSpeaker)) ||
-        (concreteActor !== undefined && goalTargetsPerson(concreteActor)) ||
-        (concreteHolder !== undefined && goalTargetsPerson(concreteHolder));
-      if (concreteSpeaker !== normTarget && !exemptedByGoal &&
+      // Only a genuinely grounded non-target person explicitly requested by a witnessed goal is exempt.
+      const groundedOtherGoalPerson = (person: string | undefined): boolean =>
+        person !== undefined &&
+        person !== normTarget &&
+        goalTargetsPerson(person) &&
+        (concreteSpeaker === person || textMentionsSubject(groundedText, person, []));
+      const exemptedByOtherGoal =
+        groundedOtherGoalPerson(concreteSpeaker) ||
+        groundedOtherGoalPerson(concreteActor) ||
+        groundedOtherGoalPerson(concreteHolder);
+      if (concreteSpeaker !== normTarget && !exemptedByOtherGoal &&
           input.subject_match === "true" && !textMentionsSubject(groundedText, normTarget, maskNames)) {
         return "unknown";
       }

@@ -4,7 +4,7 @@ import { AlayaError } from "@do-soul/alaya-protocol";
 import { parseNavigationPlan } from "../../../runs/qa/qa-contract-compiler.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import {
-  canonicalBridgeQuery, collectReceiptReads, createPublicQaPointerAcquisition, executeReceiptReads
+  canonicalBridgeQuery, collectReceiptReads, createPublicQaPointerAcquisition, executeReceiptReads, openTrackedPublicQaPointer
 } from "../../../runs/qa/qa-receipt-feedback.js";
 import { extractReaderFinalAnswer } from "../../../runs/qa/qa-reader-ledger.js";
 import { buildTaskEvidenceContractRequest } from "../../../runs/qa/qa-task-evidence-proposals.js";
@@ -259,5 +259,112 @@ describe("qa thin real-wiring fixes", () => {
       },
       must_abstain: false, final_answer: "Amazon"
     }), "When does Python training start in Paris?")).toBe("Amazon");
+  });
+
+  it("triggers Call-2b on open_qa when native Round-1 reads deliver a novel span despite empty next_actions, and skips when no novel span arrived", async () => {
+    const runCase = async (deliverNovelSpan: boolean) => {
+      let proposalCalls = 0;
+      let taskEvidenceRecalls = 0;
+      const initText = "User: Elena visited The Art Cube pottery studio.";
+      const novelText = "User: The Art Cube pottery studio fires kilns every Friday night.";
+      const nav = await runPublicQaNavigation({
+        question: QUESTION, questionDate: "2023-06-20T00:00:00.000Z",
+        chat: vi.fn(async (_sys, user) => {
+          if (user.includes("Directory lines:")) {
+            return JSON.stringify({
+              objective_kind: "open_qa",
+              premise_goals: [{ goal_id: "g1", predicate: "pottery studio kiln schedule", focus_tokens: ["pottery", "kiln"] }]
+            });
+          }
+          proposalCalls += 1;
+          return JSON.stringify({
+            observations: [{
+              ref: "C01", entity_slug: "art-cube",
+              subject_match: "true", category_match: "true", realization_state: "realized_current"
+            }]
+          });
+        }),
+        runRecall: vi.fn(async (args) => {
+          const te = args.task_evidence as { observation_proposals?: unknown[] } | undefined;
+          if (te === undefined) return passagePage("init-open", initText);
+          taskEvidenceRecalls += 1;
+          if (te.observation_proposals === undefined) {
+            return passagePage("init-open", initText, {
+              task_delivery_receipt: { semantic_status: "partial_with_bounds", scope_status: "open", next_actions: [] }
+            });
+          }
+          return passagePage(deliverNovelSpan ? "native-novel" : "init-open", deliverNovelSpan ? novelText : initText, {
+            task_delivery_receipt: {
+              semantic_status: "partial_with_bounds", scope_status: "open",
+              next_actions: [], unresolved_residuals: [],
+              resource_vector: { open_actions_taken: 1 }
+            }
+          });
+        }),
+        runOpenPointer: vi.fn(async () => ({}))
+      });
+      return { proposalCalls, taskEvidenceRecalls, nav };
+    };
+
+    const withNovel = await runCase(true);
+    expect(withNovel.proposalCalls).toBe(2);
+    expect(withNovel.taskEvidenceRecalls).toBe(3); // discovery + Round 1 + Round 2
+
+    const withoutNovel = await runCase(false);
+    expect(withoutNovel.proposalCalls).toBe(1);
+    expect(withoutNovel.taskEvidenceRecalls).toBe(2); // discovery + Round 1 only
+  });
+
+  it("deduplicates equivalent pointer reads across delivery slots, directory opens, and pinned_source targets while allowing distinct windows", async () => {
+    const pointers = createPublicQaPointerAcquisition();
+    const targetPin = {
+      workspace_id: "ws-pin", root_kind: "source_record" as const, root_id: "root-X",
+      source_version: "v1", content_digest: DIGEST
+    };
+    const delivery1 = {
+      response_view: "passage", delivery_id: "d1",
+      directory: [{ kind: "directory_statement", label: "R05", source_target: targetPin }]
+    };
+    const delivery2 = {
+      response_view: "passage", delivery_id: "d2",
+      directory: [{ kind: "directory_statement", label: "R07", source_target: targetPin }]
+    };
+    let opens = 0;
+    const fakeOpen = async (args: Record<string, unknown>) => {
+      opens += 1;
+      return {
+        object_kind: "source_evidence", target: targetPin,
+        content: {
+          content: "User: Full turn body.",
+          span: { content_start: typeof args.start_offset === "number" ? args.start_offset : 0, content_end: 21, content_complete: false }
+        }
+      };
+    };
+
+    // 1. Directory open on d1:R05 ({ adjacent_turns: 2 }) via openTrackedPublicQaPointer
+    await openTrackedPublicQaPointer(pointers, {
+      kind: "open_directory", args: { delivery_id: "d1", label: "R05", byte_budget: 24_576, adjacent_turns: 2 }
+    }, fakeOpen, "ws-pin");
+    expect(opens).toBe(1);
+
+    // 2. Receipt actions referencing d2:R07 (same root-X, adjacent_turns: 2) AND pinned_source(root-X, adjacent_turns: 2) are BOTH suppressed,
+    //    while open_at(root-X, byte_offset: 128) is a distinct window and executes once.
+    const batch = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [
+          { kind: "open_directory_entry", label: "R07", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d2", label: "R07" } },
+          { kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin } },
+          { kind: "open_at", root_id: "root-X", byte_offset: 128, target: { kind: "pinned_source", ...targetPin } }
+        ]
+      },
+      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1, delivery2],
+      pointers, pointerBudget: 12, recallBridge: async () => ({}), openPointer: fakeOpen
+    });
+    expect(opens).toBe(2);
+    expect(batch.pointerReads).toHaveLength(1);
+    expect(batch.pointerReads[0]?.read.kind).toBe("continue_incomplete");
   });
 });

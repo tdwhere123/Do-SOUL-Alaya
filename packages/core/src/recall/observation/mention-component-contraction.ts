@@ -1,20 +1,20 @@
 import {
   compareObservationInstants, observationInstantOrderKey,
   type EvidenceConflictRecord, type GroundedDifferenceEdge, type GroundedEqualityEdge, type GroundedObservation,
-  type PremiseGuardExpr, type TaskContract, type TaskTemporalRequirement, type TemporalReading
+  type PremiseGuardExpr, type SourceExposureDescriptor, type TaskContract, type TaskTemporalRequirement, type TemporalReading
 } from "@do-soul/alaya-protocol";
 import {
   evalGuard, evalGuard3, resolveTruthConservative, resolveTruthInWorld, type ThreeValuedTruth
 } from "./guard-model.js";
 import { evaluatePremiseGoalRow, hasConflictingPremiseBindings, normalizeBindingValue } from "./premise-bindings.js";
-import { resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
+import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
 type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
 
 export type WorldEvalContext =
-  | Readonly<{ kind: "exact"; assignment: ReadonlyMap<string, boolean> }>
-  | Readonly<{ kind: "conservative"; forcedLiterals: ReadonlyMap<string, boolean> }>;
+  | Readonly<{ kind: "exact"; assignment: ReadonlyMap<string, boolean>; exposures?: readonly SourceExposureDescriptor[] }>
+  | Readonly<{ kind: "conservative"; forcedLiterals: ReadonlyMap<string, boolean>; exposures?: readonly SourceExposureDescriptor[] }>;
 
 export type ComponentEvaluation = Readonly<{
   observation_ids: readonly string[];
@@ -435,15 +435,15 @@ export function evaluateSingleObservationDimensions(
     (subject === "unknown" || (subject === "false" && distinctGoalActors.size >= 2)) &&
     !hasConflictingPremiseBindings(obs, goals) && goals.some((goal) => {
       if (goal.required_bindings?.actor === undefined && goal.required_bindings?.possessor === undefined) return false;
-      const row = evaluatePremiseGoalRow(obs, goal, goals);
-      return row.targeted && row.missing_bindings.length === 0;
+      return evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed";
     })) {
     subject = "true";
   }
   if (contract.subject_requirement === "attributed_match" && contract.target_subject !== undefined && subject !== "false") {
+    const hostExposure = findExposureForObservation(obs, worldContext.exposures);
     const resolved = resolveGroundedSubjectMatch({
       subject_match: subject,
-      turn_speaker: resolveObservationTurnSpeaker(undefined, obs.mention_span, obs.supporting_spans),
+      turn_speaker: resolveObservationTurnSpeaker(hostExposure, obs.mention_span, obs.supporting_spans),
       mention_span: obs.mention_span,
       supporting_spans: obs.supporting_spans,
       bindings: obs.bindings,
@@ -452,8 +452,7 @@ export function evaluateSingleObservationDimensions(
       support_role: obs.support_role,
       temporal_reading: obs.temporal_reading,
       target_subject: contract.target_subject,
-      premise_goals: goals,
-      objective_kind: contract.objective.kind
+      premise_goals: goals
     });
     if (typeof resolved === "string") subject = resolved;
   }

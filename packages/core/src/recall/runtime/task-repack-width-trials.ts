@@ -14,7 +14,6 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import { sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
-import { resolveSlotObligationIds } from "./task-repack-candidates.js";
 import { slotIntervals, slotWindowKey, slotWithWindow } from "./task-witness-windows.js";
 
 type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
@@ -83,9 +82,7 @@ export function makeTrimmedSlotView(
   trimmedPreview: string,
   input: ConditionalFieldRecallRequest,
   baseTask: RecallTaskEvidenceContext,
-  trialAcquiredRootIds: ReadonlySet<string>,
-  manifestPins: readonly ScopeInventoryPin[] | undefined,
-  initialSeedRootIds: ReadonlySet<string> = new Set()
+  manifestPins: readonly ScopeInventoryPin[] | undefined
 ): Readonly<{ cand: PackCandidatePassage; slot: PoolSlot }> | undefined {
   const relBytes = Buffer.byteLength(trimmedPreview, "utf8");
   const encodedEnd = slot.start_byte + relBytes;
@@ -101,7 +98,7 @@ export function makeTrimmedSlotView(
   const cand: PackCandidatePassage = {
     candidate_id: `cand-loop-${pos}-${suffix}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
     intervals, unlocked_component_ids: [], access_position: pos * 4 + variantRank,
-    obligation_ids: resolveSlotObligationIds(t.root_id, obligations, baseTask, trialAcquiredRootIds, initialSeedRootIds)
+    obligation_ids: obligations
   };
   return { cand, slot: trimmedSlot };
 }
@@ -190,7 +187,7 @@ function buildIncrementalShareSlots(
     const { disclosure } = slotDisclosureAndExtras(rawSlot, baseIndex, isPassage);
     const sharePreview = fitSlotPrefixToAllowance(rawSlot, baseIndex, perRootAllowance, idx > 0 ? anchor : undefined, isPassage);
     anchor ??= disclosure;
-    const shareView = sharePreview === undefined ? undefined : makeTrimmedSlotView(rawSlot, idx, "inc-share", 2, sharePreview, input, baseTask, new Set(), undefined)?.slot;
+    const shareView = sharePreview === undefined ? undefined : makeTrimmedSlotView(rawSlot, idx, "inc-share", 2, sharePreview, input, baseTask, undefined)?.slot;
     const view = shareView ?? witnessSlotByRoot.get(r);
     if (view !== undefined) out.set(r, view);
   }
@@ -200,24 +197,19 @@ function buildIncrementalShareSlots(
 /** Classifies a pool root's task obligation tier across all variants: 2 = real task obligation, 1 = acquired-only, 0 = none/seed-only. */
 function rootObligationTier(
   rootId: string,
-  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>,
+  acquiredRootIds: ReadonlySet<string>
 ): 0 | 1 | 2 {
-  let best: 0 | 1 | 2 = 0;
   for (const cand of candsByRoot.get(rootId) ?? []) {
-    for (const id of cand.obligation_ids) {
-      if (!id.startsWith("acquired:") && !id.startsWith("seed:")) return 2;
-      if (id.startsWith("acquired:") && best < 1) best = 1;
-    }
+    if (cand.obligation_ids.length > 0) return 2;
   }
-  return best;
+  return acquiredRootIds.has(rootId) ? 1 : 0;
 }
 
 function rootRealObligations(rootId: string, candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>): Set<string> {
   const obs = new Set<string>();
   for (const cand of candsByRoot.get(rootId) ?? []) {
-    for (const id of cand.obligation_ids) {
-      if (!id.startsWith("acquired:") && !id.startsWith("seed:")) obs.add(id);
-    }
+    for (const id of cand.obligation_ids) obs.add(id);
   }
   return obs;
 }
@@ -245,10 +237,11 @@ export function buildFallbackIncrementalRoots(
   rawIncumbent: readonly string[],
   pendingAdditions: readonly string[],
   maxSourceSlots: number,
-  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
+  candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>,
+  acquiredRootIds: ReadonlySet<string>
 ): string[] {
   const roots = [...rawIncumbent];
-  const prioritized = [...pendingAdditions].sort((a, b) => rootObligationTier(b, candsByRoot) - rootObligationTier(a, candsByRoot));
+  const prioritized = [...pendingAdditions].sort((a, b) => rootObligationTier(b, candsByRoot, acquiredRootIds) - rootObligationTier(a, candsByRoot, acquiredRootIds));
   const displacedAdded = new Set<string>();
   for (const id of prioritized) {
     if (roots.length < maxSourceSlots) {
@@ -256,14 +249,14 @@ export function buildFallbackIncrementalRoots(
       displacedAdded.add(id);
       continue;
     }
-    const addTier = rootObligationTier(id, candsByRoot);
+    const addTier = rootObligationTier(id, candsByRoot, acquiredRootIds);
     if (addTier === 0) continue;
     let victimIdx = -1;
     let lowestTier: 0 | 1 | 2 = addTier;
     for (let idx = roots.length - 1; idx >= 0; idx -= 1) {
       const candId = roots[idx]!;
       if (displacedAdded.has(candId)) continue;
-      const tier = rootObligationTier(candId, candsByRoot);
+      const tier = rootObligationTier(candId, candsByRoot, acquiredRootIds);
       if (tier < lowestTier) {
         lowestTier = tier;
         victimIdx = idx;
@@ -298,6 +291,7 @@ export function buildFallbackIncrementalRoots(
 export function dropTrailingLowestTierRoot(
   trimmed: string[],
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>,
+  acquiredRootIds: ReadonlySet<string>,
   preferredRoots?: ReadonlySet<string>
 ): boolean {
   if (trimmed.length === 0) return false;
@@ -306,7 +300,7 @@ export function dropTrailingLowestTierRoot(
   let bestPriority = Infinity;
   for (let idx = trimmed.length - 1; idx >= 0; idx -= 1) {
     const id = trimmed[idx]!;
-    const tier = rootObligationTier(id, candsByRoot);
+    const tier = rootObligationTier(id, candsByRoot, acquiredRootIds);
     let priority: number;
     if (tier === 0) priority = 0;
     else if (tier === 1) priority = 1;
@@ -364,10 +358,12 @@ export function nextFittingWidthTrials(params: Readonly<{
   meter?: SourceSemanticResourceLedger; nonSourceCount: number; isPassage: boolean;
   selectedSlotByRoot: ReadonlyMap<string, PoolSlot>; singletonSlotByRoot: ReadonlyMap<string, PoolSlot>;
   witnessSlotByRoot: ReadonlyMap<string, PoolSlot>; candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>;
+  acquiredRootIds?: ReadonlySet<string>;
   preferredRoots?: ReadonlySet<string>;
 }>): RepackSlotTrial[] {
+  const acquired = params.acquiredRootIds ?? new Set<string>();
   let fitted = collectWidthTrials(params);
-  while (fitted.length === 0 && dropTrailingLowestTierRoot(params.trimmed, params.candsByRoot, params.preferredRoots)) {
+  while (fitted.length === 0 && dropTrailingLowestTierRoot(params.trimmed, params.candsByRoot, acquired, params.preferredRoots)) {
     fitted = collectWidthTrials(params);
   }
   return fitted;

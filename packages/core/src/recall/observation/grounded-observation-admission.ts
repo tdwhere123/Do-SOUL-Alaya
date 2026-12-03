@@ -13,8 +13,7 @@ import {
   type ObservationReadTarget,
   type PremiseGoal,
   type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger,
-  type TaskObjective
+  type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import {
@@ -27,7 +26,7 @@ import { admissionObservationId, reconcileObservationAdmission } from "./observa
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
-import { resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
+import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -36,7 +35,6 @@ export type ObservationAdmissionOptions = Readonly<{
   identity_sort?: ObservationIdentitySort;
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
-  objective_kind?: TaskObjective["kind"];
   temporal_requirement_kind?: "any" | "within_window";
   objective_as_of_iso?: string;
   meter?: SourceSemanticResourceLedger;
@@ -85,7 +83,7 @@ export function admitFullCallerObservation(
   taskRevision: string,
   identitySort?: ObservationIdentitySort,
   meter?: SourceSemanticResourceLedger,
-  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals" | "objective_kind">
+  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals"> & Readonly<{ exposures?: readonly SourceExposureDescriptor[] }>
 ): ObservationAdmissionResult {
   meter?.charge(1, 256, "full caller observation admission");
   const id = obs.observation_id;
@@ -100,10 +98,11 @@ export function admitFullCallerObservation(
   if (groundingFailure !== null) return groundingFailure;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
+  const hostExposure = findExposureForObservation(obs, attribution?.exposures);
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: obs.subject_match,
-        turn_speaker: resolveObservationTurnSpeaker(undefined, obs.mention_span, obs.supporting_spans),
+        turn_speaker: resolveObservationTurnSpeaker(hostExposure, obs.mention_span, obs.supporting_spans),
         mention_span: obs.mention_span,
         supporting_spans: obs.supporting_spans,
         bindings: binding.bindings,
@@ -112,8 +111,7 @@ export function admitFullCallerObservation(
         support_role: obs.support_role,
         temporal_reading: obs.temporal_reading,
         ...(attribution.target_subject === undefined ? {} : { target_subject: attribution.target_subject }),
-        ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals }),
-        ...(attribution.objective_kind === undefined ? {} : { objective_kind: attribution.objective_kind })
+        ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals })
       })
     : obs.subject_match;
   return {
@@ -164,8 +162,7 @@ function admitObservationWithVerifiedCatalog(
         support_role: candidate.support_role,
         temporal_reading: temporal.reading,
         ...(options.target_subject === undefined ? {} : { target_subject: options.target_subject }),
-        ...(options.premise_goals === undefined ? {} : { premise_goals: options.premise_goals }),
-        ...(options.objective_kind === undefined ? {} : { objective_kind: options.objective_kind })
+        ...(options.premise_goals === undefined ? {} : { premise_goals: options.premise_goals })
       })
     : candidate.subject_match;
 

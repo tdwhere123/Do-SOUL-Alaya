@@ -84,7 +84,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
       ? guardModel.worlds.some((world) => evalGuard(edge.guard!, world))
       : evalGuard3(edge.guard, guardModel.forcedLiterals) !== "false";
   });
-  const ctx = synthesisContext(guardModel);
+  const ctx = synthesisContext(guardModel, input.exposures);
   const defaultWorkspaceId = inferDefaultWorkspaceId(input.observations, input.exposures);
   const exposuresByPin = new Map<string, SourceExposureDescriptor[]>();
   for (const exposure of input.exposures) {
@@ -194,15 +194,15 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   };
 }
 
-function synthesisContext(guardModel: GuardWorldModel): WorldEvalContext {
+function synthesisContext(guardModel: GuardWorldModel, exposures: readonly SourceExposureDescriptor[]): WorldEvalContext {
   if (guardModel.mode === "sound_interval_only") {
-    return { kind: "conservative", forcedLiterals: guardModel.forcedLiterals };
+    return { kind: "conservative", forcedLiterals: guardModel.forcedLiterals, exposures };
   }
   const first = guardModel.worlds[0]!;
-  if (guardModel.worlds.length === 1) return { kind: "exact", assignment: first };
+  if (guardModel.worlds.length === 1) return { kind: "exact", assignment: first, exposures };
   return { kind: "conservative", forcedLiterals: new Map(
     [...first].filter(([key, value]) => guardModel.worlds.every((world) => world.get(key) === value))
-  ) };
+  ), exposures };
 }
 
 function summarizeComponents(

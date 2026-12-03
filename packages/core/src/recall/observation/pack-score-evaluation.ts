@@ -40,6 +40,7 @@ export type PackScore = Readonly<{
   latest_order_key: string;
   residual_count: number;
   obligation_count: number;
+  retention_priority_sum: number;
   slot_count: number;
   interval_union_bytes: number;
   access_position_sum: number;
@@ -77,7 +78,7 @@ export function emptyPackScore(hasTaskContext: boolean): PackScore {
     ambiguity_width: 0, scope_closed: false, temporal_grounded_count: 0,
     latest_support: 0, joined_binding_count: 0, endpoint_delta_resolved: 0, endpoint_evidence_tier: 0,
     endpoint_temporal_witness_count: 0, witnessed_goal_count: 0, latest_order_key: "",
-    residual_count: hasTaskContext ? 1 : 0, obligation_count: 0,
+    residual_count: hasTaskContext ? 1 : 0, obligation_count: 0, retention_priority_sum: 0,
     slot_count: 0, interval_union_bytes: 0, access_position_sum: 0, covered_obligations: [],
     has_tentative_conflict: false
   };
@@ -105,10 +106,16 @@ export function evaluatePack(
   meter?: SourceSemanticResourceLedger
 ): PackScore | null {
   const obligations = new Set<string>();
+  const seenRetentionRoots = new Set<string>();
+  let retentionPrioritySum = 0;
   let accessSum = 0;
   for (const item of selected) {
     accessSum += item.access_position;
     for (const ob of item.obligation_ids) obligations.add(ob);
+    if (taskContext?.root_retention_priority !== undefined && !seenRetentionRoots.has(item.root_id)) {
+      seenRetentionRoots.add(item.root_id);
+      retentionPrioritySum += taskContext.root_retention_priority.get(item.root_id) ?? 0;
+    }
   }
   const covered = [...obligations].sort();
   const intervalBytes = precomputedBytes ?? computeVersionedIntervalUnionBytes(selected);
@@ -164,6 +171,7 @@ export function evaluatePack(
     latest_order_key: computeLatestOrderKey(reduction.evidence_synthesis),
     residual_count: residualCount,
     obligation_count: covered.length,
+    retention_priority_sum: retentionPrioritySum,
     slot_count: selected.length,
     interval_union_bytes: intervalBytes,
     access_position_sum: accessSum,
@@ -300,6 +308,9 @@ function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean 
     return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
+    return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
 }
@@ -322,6 +333,9 @@ function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK:
     return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
+    return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
 }
@@ -345,6 +359,9 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
     return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
+    return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
 }
