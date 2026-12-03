@@ -1174,60 +1174,18 @@ describe("manifest-qa CLI", () => {
     }
   }, 45_000);
 
-  it("matches unspaced CJK sub-tokens and uses a bounded fallback when mapInvoked has zero overlap in mergeMemberIndex", () => {
-    const recall = {
-      member_index: [
-        { line: "2023-05-01: 今天天气晴朗，去公园散步。" },
-        { line: "2023-05-02: 他在社区中心学陶艺。" },
-        { line: "2023-05-03: 晚饭买了西红柿和鸡蛋。" },
-        { line: "2023-05-04: 周末打算去图书馆看书。" },
-        { line: "2023-05-05: 帮邻居照顾了一只猫。" }
-      ]
-    };
-    const cjkMatched = mergeMemberIndex([recall], "他在哪里学陶艺？", [], true);
-    expect(cjkMatched.length).toBeGreaterThanOrEqual(1);
+  it("ranks overflow member-index lines by CJK and candidate overlap", () => {
+    const fillers = Array.from({ length: 24 }, (_, i) => ({ line: `2023-04-${String(i + 1).padStart(2, "0")}: filler ${i}` }));
+    const cjkMatched = mergeMemberIndex(
+      [{ member_index: [...fillers, { line: "2023-05-02: 他在社区中心学陶艺。" }] }],
+      "他在哪里学陶艺？", []
+    );
     expect(cjkMatched[0]?.line).toBe("2023-05-02: 他在社区中心学陶艺。");
-
-    const englishFallback = mergeMemberIndex([recall], "What astronomy telescope did I buy?", [], true);
-    expect(englishFallback).toHaveLength(4);
-    expect(englishFallback.map((e) => e.line)).toEqual([
-      "2023-05-01: 今天天气晴朗，去公园散步。",
-      "2023-05-02: 他在社区中心学陶艺。",
-      "2023-05-03: 晚饭买了西红柿和鸡蛋。",
-      "2023-05-04: 周末打算去图书馆看书。"
-    ]);
-
-    const mixedScriptRecall = {
-      member_index: [
-        ...Array.from({ length: 9 }, (_, i) => ({ line: `2023-06-0${i + 1}: Routine errand was completed on schedule.` })),
-        { line: "2023-06-15: PyCon大会在东京举行。" }
-      ]
-    };
-    const mixedMatched = mergeMemberIndex([mixedScriptRecall], "Where was PyCon?", [], true);
-    expect(mixedMatched).toHaveLength(10);
-    expect(mixedMatched[0]?.line).toBe("2023-06-15: PyCon大会在东京举行。");
-
-    const scxRecall = {
-      member_index: [
-        ...Array.from({ length: 9 }, (_, i) => ({ line: `2023-07-0${i + 1}: 散歩コース、ヒーロー映画の話題。` })),
-        { line: "2023-07-15: 駅前の店でコーヒーを買いました。" }
-      ]
-    };
-    const scxMatched = mergeMemberIndex([scxRecall], "コーヒーはどこで買いましたか？", [], true);
-    expect(scxMatched.length).toBeGreaterThanOrEqual(1);
-    expect(scxMatched[0]?.line).toBe("2023-07-15: 駅前の店でコーヒーを買いました。");
-
-    const twoHopRecall = {
-      member_index: [
-        ...Array.from({ length: 12 }, (_, i) => ({ line: `2023-08-0${(i % 9) + 1}: Routine lunch break note ${i + 1}.` })),
-        { line: "2023-08-18: Submitted manuscript to Nordic Ecological Journal Symposium." }
-      ]
-    };
+    expect(mergeMemberIndex([{ member_index: [{ line: "a" }, { line: "b" }] }], "z", []).map((e) => e.line)).toEqual(["a", "b"]);
     const twoHopMatched = mergeMemberIndex(
-      [twoHopRecall],
+      [{ member_index: [...fillers, { line: "2023-08-18: Submitted manuscript to Nordic Ecological Journal Symposium." }] }],
       "What deadline applies to my recent paper?",
-      ["User: Finished revisions for the Nordic Ecological Journal draft."],
-      true
+      ["User: Finished revisions for the Nordic Ecological Journal draft."]
     );
     expect(twoHopMatched.some((e) => e.line.includes("Nordic Ecological Journal Symposium"))).toBe(true);
   });

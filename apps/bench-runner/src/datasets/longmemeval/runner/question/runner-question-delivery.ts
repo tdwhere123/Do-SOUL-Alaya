@@ -361,7 +361,7 @@ export async function scoreLongMemEvalQaIfRequested(input: {
     sidecar
   });
   const rawExtras = publicRecallReaderExtras(input.recallResponse);
-  const calculation = selectReaderCalculationDisclosure(input.recallResponse, { conservativeOpenScope: true });
+  const calculation = selectReaderCalculationDisclosure(input.recallResponse);
   const extras = {
     ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
     ...(calculation === undefined ? {} : { calculation })

@@ -5,15 +5,12 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate, QaVerbatimSourceSegment } from "./qa-harness.js";
 import { conditionalAlternativeCovered, readGuardWitnessPins, readReaderSynthesis, readReaderTaskReceipt } from "./qa-reader-source-proof.js";
-
 export { readReaderTaskReceipt };
-
 export interface QaObservedCountBounds { readonly min: number; readonly max: number; readonly bound_status?: string; readonly feasible_counts?: readonly number[] }
 export interface QaTaskAnswerBounds { readonly min: number; readonly max: number | "unbounded"; readonly singleton_answer?: unknown }
 export interface QaUnresolvedResiduals {
   readonly dropped_or_stale_observation_ids?: readonly string[]; readonly unopened_directory_labels?: readonly string[];
-  readonly recoverable_observation_ids?: readonly string[]; readonly operand_gaps?: readonly unknown[];
-  readonly rejected_observation_proposals?: readonly unknown[];
+  readonly recoverable_observation_ids?: readonly string[]; readonly operand_gaps?: readonly unknown[]; readonly rejected_observation_proposals?: readonly unknown[];
 }
 export interface QaPublicCalculationDisclosure {
   readonly scope_status?: string; readonly semantic_status?: string; readonly execution_status?: string;
@@ -32,7 +29,6 @@ export interface QaCalculationProofBundle {
   readonly guardWitnessPins: readonly (readonly PhysicalByteInterval[] | undefined)[];
   readonly scopeInventoryPins: readonly ScopeInventoryPin[];
 }
-
 const CALC_PROOF_BUNDLES = new WeakMap<QaPublicCalculationDisclosure, QaCalculationProofBundle>();
 const asRecord = (v: unknown): Record<string, unknown> | undefined => v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
 const optStr = (r: Record<string, unknown>, k: string): string | undefined => typeof r[k] === "string" ? (r[k] as string) : undefined;
@@ -40,7 +36,6 @@ const optBool = (r: Record<string, unknown>, k: string): boolean | undefined => 
 const optNum = (r: Record<string, unknown>, k: string): number | undefined => typeof r[k] === "number" && Number.isFinite(r[k]) ? (r[k] as number) : undefined;
 const optStrList = (v: unknown): readonly string[] | undefined => Array.isArray(v) && v.every((i) => typeof i === "string") ? v : undefined;
 const optNumList = (v: unknown): readonly number[] | undefined => Array.isArray(v) && v.every((i) => typeof i === "number" && Number.isFinite(i)) ? v : undefined;
-
 /** Adjusts a UTF-16 code-unit index so slicing never splits a surrogate pair. */
 export function clampHighSurrogateBoundary(text: string, index: number, direction: "floor" | "ceil"): number {
   if (index <= 0) return 0;
@@ -48,7 +43,6 @@ export function clampHighSurrogateBoundary(text: string, index: number, directio
   const prev = text.charCodeAt(index - 1), curr = text.charCodeAt(index);
   return prev >= 0xd800 && prev <= 0xdbff && curr >= 0xdc00 && curr <= 0xdfff ? (direction === "floor" ? index - 1 : index + 1) : index;
 }
-
 export function projectSegmentsThroughContentEdit(
   origContent: string, origSegments: readonly QaVerbatimSourceSegment[] | undefined, keptRanges: readonly QaContentKeptRange[]
 ): QaVerbatimSourceSegment[] | undefined {
@@ -71,14 +65,12 @@ export function projectSegmentsThroughContentEdit(
   }
   return out;
 }
-
 export function projectCandidateSlice(cand: QaDeliveredCandidate, start: number, end: number): QaDeliveredCandidate {
   const s = clampHighSurrogateBoundary(cand.content, start, "ceil"), e = clampHighSurrogateBoundary(cand.content, end, "floor");
   if (s === 0 && e === cand.content.length) return cand;
   const sourceSegments = projectSegmentsThroughContentEdit(cand.content, cand.sourceSegments, [{ origStart: s, origEnd: e, newStart: 0 }]);
   return { ...cand, content: cand.content.slice(s, e), ...(sourceSegments === undefined ? {} : { sourceSegments }) };
 }
-
 export function compactTextWithSegments(cand: QaDeliveredCandidate, headChars: number, tailChars: number, sep = "\n[...]\n"): QaDeliveredCandidate {
   const headEnd = clampHighSurrogateBoundary(cand.content, headChars, "floor");
   const tailStart = clampHighSurrogateBoundary(cand.content, Math.max(headEnd, cand.content.length - tailChars), "ceil");
@@ -89,13 +81,8 @@ export function compactTextWithSegments(cand: QaDeliveredCandidate, headChars: n
   ]);
   return { ...cand, content: `${cand.content.slice(0, headEnd)}${sep}${cand.content.slice(tailStart)}`, ...(sourceSegments === undefined ? {} : { sourceSegments }) };
 }
-
 export function areSourceSegmentsPhysicallySubsumed(
-  shorter: QaDeliveredCandidate,
-  longer: QaDeliveredCandidate,
-  shorterPinKey: string | undefined,
-  longerPinKey: string | undefined,
-  workspaceId = ""
+  shorter: QaDeliveredCandidate, longer: QaDeliveredCandidate, shorterPinKey: string | undefined, longerPinKey: string | undefined, workspaceId = ""
 ): boolean {
   if (!shorter.sourceSegments?.length) return true;
   if (shorterPinKey === undefined || shorterPinKey !== longerPinKey || !longer.sourceSegments?.length) return false;
@@ -114,7 +101,6 @@ export function areSourceSegmentsPhysicallySubsumed(
     isSpanPhysicallyCovered({ ...seg, abs_start: seg.start_byte, abs_end: seg.end_byte }, mergedLonger, workspaceId)
   );
 }
-
 function byteSpanToCharRange(content: string, seg: QaVerbatimSourceSegment, reqStart: number, reqEnd: number): { readonly start: number; readonly end: number } | undefined {
   const ovStart = Math.max(seg.start_byte, reqStart), ovEnd = Math.min(seg.end_byte, reqEnd);
   if (ovStart >= ovEnd) return undefined;
@@ -128,7 +114,6 @@ function byteSpanToCharRange(content: string, seg: QaVerbatimSourceSegment, reqS
   }
   return charStart !== undefined && charEnd !== undefined && charEnd > charStart ? { start: charStart, end: charEnd } : undefined;
 }
-
 export function extractProtectedProofCharRanges(
   cand: QaDeliveredCandidate, proofPins: readonly PhysicalByteInterval[], workspaceId = ""
 ): Array<{ readonly start: number; readonly end: number }> {
@@ -152,7 +137,6 @@ export function extractProtectedProofCharRanges(
   }
   return merged;
 }
-
 export function candidateCoversProofPin(
   cand: QaDeliveredCandidate, mergedProofPins: ReturnType<typeof mergeVersionedPhysicalIntervals>, workspaceId = ""
 ): boolean {
@@ -160,34 +144,6 @@ export function candidateCoversProofPin(
     mergedProofPins.get(versionedPinKey(seg, workspaceId))?.some((r: { readonly start_byte: number; readonly end_byte: number }) => seg.start_byte < r.end_byte && seg.end_byte > r.start_byte)
   ));
 }
-
-export function boundWitnessCandidatePreservingProofSpans(
-  cand: QaDeliveredCandidate, capForCand: number, proofPins: readonly PhysicalByteInterval[], workspaceId = ""
-): QaDeliveredCandidate {
-  const ranges = extractProtectedProofCharRanges(cand, proofPins, workspaceId);
-  if (cand.content.length <= capForCand) return cand;
-  if (ranges.length === 0 || ranges[ranges.length - 1]!.end <= capForCand) return projectCandidateSlice(cand, 0, capForCand);
-  const sep = "\n[...]\n", reqSum = ranges.reduce((s, r) => s + (r.end - r.start), 0);
-  const padEach = Math.floor(Math.max(0, capForCand - reqSum - (ranges.length - 1) * sep.length - ranges.length * 2) / (ranges.length * 2));
-  const kept: QaContentKeptRange[] = [];
-  let newPos = 0;
-  for (const r of ranges) {
-    const origStart = clampHighSurrogateBoundary(cand.content, Math.max(0, r.start - padEach), "floor");
-    const origEnd = clampHighSurrogateBoundary(cand.content, Math.min(cand.content.length, r.end + padEach), "ceil");
-    if (kept.length > 0 && origStart <= kept[kept.length - 1]!.origEnd + sep.length) {
-      const prev = kept[kept.length - 1]!, nextEnd = Math.max(prev.origEnd, origEnd);
-      kept[kept.length - 1] = { origStart: prev.origStart, origEnd: nextEnd, newStart: prev.newStart };
-      newPos = prev.newStart + (nextEnd - prev.origStart);
-    } else {
-      if (kept.length > 0) newPos += sep.length;
-      kept.push({ origStart, origEnd, newStart: newPos });
-      newPos += origEnd - origStart;
-    }
-  }
-  const sourceSegments = projectSegmentsThroughContentEdit(cand.content, cand.sourceSegments, kept);
-  return { ...cand, content: kept.map((k) => cand.content.slice(k.origStart, k.origEnd)).join(sep), ...(sourceSegments === undefined ? {} : { sourceSegments }) };
-}
-
 export function collectVisibleIntervalsFromExposures(
   nonEmpty: readonly QaDeliveredCandidate[], exposures: readonly { readonly includedContentChars: number }[]
 ): PhysicalByteInterval[] {
@@ -205,7 +161,6 @@ export function collectVisibleIntervalsFromExposures(
   }
   return intervals;
 }
-
 function buildProofBundleFromReceipt(receipt: Record<string, unknown>): QaCalculationProofBundle {
   const operandPins = new Map<string, PhysicalByteInterval[]>(), edgePins = new Map<string, EdgePinEntry[]>();
   const parseSpans = (raw: unknown): PhysicalByteInterval[] => {
@@ -244,7 +199,6 @@ function buildProofBundleFromReceipt(receipt: Record<string, unknown>): QaCalcul
     operandPins, edgePins, guardWitnessPins: readGuardWitnessPins(receipt.guard_conditions), scopeInventoryPins
   };
 }
-
 export const getCalculationProofBundle = (calc: QaPublicCalculationDisclosure | undefined): QaCalculationProofBundle | undefined =>
   calc === undefined ? undefined : CALC_PROOF_BUNDLES.get(calc);
 export function readCalculationProofBundle(raw: unknown): QaCalculationProofBundle | undefined {
@@ -267,20 +221,17 @@ export function calculationProofPins(bundle: QaCalculationProofBundle): Physical
 }
 const hasLegacyMissingPins = (b: QaCalculationProofBundle): boolean =>
   (b.recoverableObservationIds.length > 0 && !b.hasOperandPins) || (b.recoverableEdgeIds.length > 0 && !b.hasEdgePins);
-
 function readCountBounds(v: unknown): QaObservedCountBounds | undefined {
   const r = asRecord(v), min = r && optNum(r, "min"), max = r && optNum(r, "max");
   if (r === undefined || min === undefined || max === undefined) return undefined;
   const boundStatus = optStr(r, "bound_status"), feasible = optNumList(r.feasible_counts);
   return { min, max, ...(boundStatus === undefined ? {} : { bound_status: boundStatus }), ...(feasible === undefined ? {} : { feasible_counts: feasible }) };
 }
-
 function readAnswerBounds(v: unknown): QaTaskAnswerBounds | undefined {
   const r = asRecord(v), min = r && optNum(r, "min");
   const max = r === undefined ? undefined : r.max === "unbounded" ? "unbounded" : optNum(r, "max");
   return min === undefined || max === undefined ? undefined : { min, max, ...(r!.singleton_answer === undefined ? {} : { singleton_answer: r!.singleton_answer }) };
 }
-
 function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals | undefined {
   const dropped = optStrList(record.dropped_or_stale_observation_ids), unopened = optStrList(record.unopened_directory_labels), recoverable = optStrList(record.recoverable_observation_ids);
   const rejected = Array.isArray(record.rejected_observation_proposals) && record.rejected_observation_proposals.length > 0 ? record.rejected_observation_proposals : undefined;
@@ -288,7 +239,6 @@ function readUnresolved(record: Record<string, unknown>): QaUnresolvedResiduals 
   if (dropped === undefined && unopened === undefined && recoverable === undefined && gaps === undefined && rejected === undefined) return undefined;
   return { ...(dropped ? { dropped_or_stale_observation_ids: dropped } : {}), ...(unopened ? { unopened_directory_labels: unopened } : {}), ...(recoverable ? { recoverable_observation_ids: recoverable } : {}), ...(rejected ? { rejected_observation_proposals: rejected } : {}), ...(gaps ? { operand_gaps: gaps } : {}) };
 }
-
 /** Copy present public calculation/scope/residual fields; omit when none are attached. */
 export function readPublicCalculationDisclosure(value: unknown): QaPublicCalculationDisclosure | undefined {
   const record = asRecord(value);
@@ -311,7 +261,6 @@ export function readPublicCalculationDisclosure(value: unknown): QaPublicCalcula
   }
   return calculation;
 }
-
 export function attachReceiptProofBundle(calc: QaPublicCalculationDisclosure | undefined, rawReceipt: unknown): QaPublicCalculationDisclosure | undefined {
   const receipt = asRecord(rawReceipt);
   if (calc === undefined || receipt === undefined) return calc;
@@ -320,7 +269,6 @@ export function attachReceiptProofBundle(calc: QaPublicCalculationDisclosure | u
   CALC_PROOF_BUNDLES.set(calc, bundle);
   return calc;
 }
-
 function sanitizeOpenCalculation(base: QaPublicCalculationDisclosure, synRest: Record<string, unknown>): QaPublicCalculationDisclosure {
   // Core's open-scope positive threshold proof only depends on its checked operands.
   const openPositive = base.scope_status === "open" && base.semantic_status === "certified_complete" &&
@@ -344,11 +292,9 @@ function sanitizeOpenCalculation(base: QaPublicCalculationDisclosure, synRest: R
     ...(base.evidence_synthesis === undefined && Object.keys(nextSyn).length === 0 ? {} : { evidence_synthesis: nextSyn })
   };
 }
-
 /** Exposes Core's verified calculation under closed scope, or payload-relative grounded synthesis under open scope. */
 export function selectReaderCalculationDisclosure(
-  recallResult: unknown,
-  options?: Readonly<{ conservativeOpenScope?: boolean }>
+  recallResult: unknown
 ): QaPublicCalculationDisclosure | undefined {
   const receipt = readReaderTaskReceipt(recallResult);
   const base = attachReceiptProofBundle(readPublicCalculationDisclosure(receipt), receipt);
@@ -357,17 +303,8 @@ export function selectReaderCalculationDisclosure(
   if (base.scope_status === "exhausted_under_contract") return base;
   if (base.scope_status !== "open") return undefined;
   const syn = asRecord(base.evidence_synthesis);
-  if (options?.conservativeOpenScope === true) {
-    const rj = asRecord(syn?.relational_join), iq = asRecord(syn?.identity_quotient);
-    const openPositive = base.semantic_status === "certified_complete" && base.task_answer_bounds?.singleton_answer === "true";
-    const hasVerifiedJoinOrDelta = rj !== undefined && ((Array.isArray(rj.joined_bindings) && rj.joined_bindings.length > 0) || typeof rj.goal_pair_day_delta === "number");
-    const hasMultiWeekdayRecurrence = iq?.sort === "recurrence_slot" && Array.isArray(iq.witnessed) && (iq.witnessed.length >= 4 || (iq.witnessed.length >= 3 && iq.witnessed.every((w) => /^[1-7]$/u.test(String(asRecord(w)?.key ?? "")))));
-    const onlyDisqualified = syn?.confirmed_component_count === 0 && syn?.candidate_unknown_component_count === 0 &&
-      Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0;
-    const hasMultiTermSum = typeof syn?.numeric_component_sum === "number" || (Array.isArray(syn?.extensive_sums) && syn.extensive_sums.some((s) => Array.isArray(asRecord(s)?.terms) && (asRecord(s)!.terms as unknown[]).length >= 2));
-    const hasTemporalWindowDisqualification = syn?.confirmed_component_count === 0 && Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.some((d) => asRecord(d)?.reason === "outside_temporal_window");
-    if (!(openPositive || hasVerifiedJoinOrDelta || hasMultiWeekdayRecurrence || onlyDisqualified || hasMultiTermSum || hasTemporalWindowDisqualification)) return undefined;
-  } else if (!(syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0))) {
+  const openPositive = base.semantic_status === "certified_complete" && base.task_answer_bounds?.singleton_answer === "true";
+  if (!(openPositive || syn?.has_any_non_disqualified_evidence === true || (Array.isArray(syn?.disqualified_mentions) && syn.disqualified_mentions.length > 0))) {
     return undefined;
   }
   const { abstention_guard: _omittedGuard, ...synRest } = syn ?? {};
@@ -375,7 +312,6 @@ export function selectReaderCalculationDisclosure(
   if (bundle !== undefined) CALC_PROOF_BUNDLES.set(sanitized, bundle);
   return sanitized;
 }
-
 function hasSurvivingSynthesisOrBounds(calc: QaPublicCalculationDisclosure): boolean {
   if (calc.observed_count_bounds !== undefined || calc.task_answer_bounds !== undefined) return true;
   const syn = asRecord(calc.evidence_synthesis);
@@ -386,7 +322,6 @@ function hasSurvivingSynthesisOrBounds(calc: QaPublicCalculationDisclosure): boo
   const rj = asRecord(syn.relational_join);
   return rj !== undefined && (ne(rj.joined_bindings) || ne(rj.partial_bindings) || ne(rj.conditional_endpoint_alternatives) || rj.goal_pair_day_delta != null || rj.goal_pair_day_range != null);
 }
-
 function filterRelationalJoin(
   rj: Record<string, unknown>, syn: Record<string, unknown>, allRecoverableOk: boolean, obsCovered: (id: string) => boolean,
   coveredAlts: readonly unknown[]
@@ -416,7 +351,6 @@ function filterRelationalJoin(
   const { conditional_endpoint_alternatives: _droppedAlts, ...rjRest } = rj;
   return needsWitnessed || partial.length > 0 ? rjRest : undefined;
 }
-
 export function verifyAndFilterCalculationForVisibleBytes(
   calculation: QaPublicCalculationDisclosure, bundle: QaCalculationProofBundle, visibleIntervals: readonly PhysicalByteInterval[]
 ): QaPublicCalculationDisclosure | undefined {
@@ -452,7 +386,6 @@ export function verifyAndFilterCalculationForVisibleBytes(
     bundle.scopeInventoryPins.every((pin) => pin.byte_length === 0 || spanOk(scopeInventoryInterval(pin)))
   );
   const closedIntact = allGlobalOk && inventoryIntact && bundle.selectedRoots.every((id) => visibleRoots.has(id));
-
   let next: QaPublicCalculationDisclosure = calculation;
   if (!allGlobalOk) {
     const uncoveredEdgeObs = new Set<string>();

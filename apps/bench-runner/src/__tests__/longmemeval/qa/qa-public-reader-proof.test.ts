@@ -7,7 +7,6 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { mergeMemberIndex } from "../../../cli/manifest-qa/execute.js";
 import { buildQaAnswerContextReceipt, selectReaderCalculationDisclosure } from "../../../runs/qa/qa-answer-context.js";
-import { buildDistilledQaAnswerContext } from "../../../runs/qa/qa-chunked-reader.js";
 import { packDeliveredPassagesForReader } from "../../../runs/qa/qa-session-passage-pack.js";
 import { collectVisibleIntervalsFromExposures, projectCandidateSlice } from "../../../runs/qa/qa-visible-calculation.js";
 
@@ -350,7 +349,7 @@ it("deduplicates repeated directory slots and preserves equal summaries from dis
   const first = { delivery_id: "delivery-a", directory: [{ label: "R02", date: "2025-01-01", line }, { label: "R03", date: null, line }] };
   const second = { delivery_id: "delivery-b", directory: [{ label: "R02", date: "2025-01-04", line }] };
   const unaddressed = { member_index: [{ date: "2025-01-05", line }, { date: "2025-01-06", line }] };
-  const memberIndex = mergeMemberIndex([first, first, second, unaddressed, unaddressed], "When was ceramics class?", [], false);
+  const memberIndex = mergeMemberIndex([first, first, second, unaddressed, unaddressed], "When was ceramics class?", []);
   expect(memberIndex).toHaveLength(5);
   expect(memberIndex.map((entry) => entry.date)).toEqual(["2025-01-01", null, "2025-01-04", "2025-01-05", "2025-01-06"]);
   const reader = buildQaAnswerContextReceipt([], { memberIndex });
@@ -424,24 +423,5 @@ describe("public reader proof projection", () => {
     expect(output.context).not.toMatch(/unresolved\.dropped_or_stale_observation_ids=[^\n]*"orchid"/u);
     expect(output.context).not.toMatch(/has_informative_bound|task_answer_bounds|observed_count_bounds/);
     expect(output.context).not.toContain(FLOWER);
-  });
-
-  it("reserves an unquoted witness beyond the generic multi-Map budget and grounds the final calculation in its visible bytes", async () => {
-    const distractors = Array.from({ length: 18 }, (_, index) => source(`filler-${index}`, `Ordinary unrelated filler ${index}. ${"x".repeat(3000)}`));
-    const page = verifiedPage([...distractors, WITNESS], [admitted(WITNESS, "R19", FLOWER, "orchid", "true")]);
-    const { passages } = packDeliveredPassagesForReader({ finalRecall: page });
-    const ordered = [...passages.filter((passage) => !passage.content.includes(FLOWER)), ...passages.filter((passage) => passage.content.includes(FLOWER))];
-    expect(ordered.slice(0, -1).reduce((chars, item) => chars + item.content.length, 0)).toBeGreaterThan(42_000);
-    const chat = vi.fn(async (_system: string, prompt: string) => JSON.stringify({
-      hits: prompt.includes("Ordinary unrelated filler") ? [{ handle: "B1", quote: "Ordinary unrelated filler" }] : []
-    }));
-    const output = await buildDistilledQaAnswerContext({
-      delivered: ordered, extras: { calculation: selectReaderCalculationDisclosure(page)! },
-      chat, question: "Did Jun plant any flowers?", questionDate: "2025-05-01"
-    });
-    expect(chat.mock.calls.length).toBeGreaterThan(1);
-    expect(output.context).toContain("task_answer_bounds.singleton_answer=true");
-    expect(output.exposures.some((exposure) => exposure.objectId === `${DELIVERY}:R19` && exposure.includedContentChars > 0)).toBe(true);
-    expect(output.context).toContain(FLOWER);
   });
 });

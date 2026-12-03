@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { collectReceiptReads, executeReceiptReads, inspectTaskDeliveryReceipt, isRound1ReceiptSettled } from "../../../runs/qa/qa-receipt-feedback.js";
-import { createPublicQaPointerAcquisition } from "../../../runs/qa/qa-public-acquisition.js";
+import { createPublicQaPointerAcquisition } from "../../../runs/qa/qa-receipt-feedback.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { packDeliveredPassagesForReader } from "../../../runs/qa/qa-session-passage-pack.js";
 
@@ -75,7 +75,7 @@ describe("receipt-directed evidence routing", () => {
         return {};
       }
     });
-    expect(inspectTaskDeliveryReceipt(nav.finalRecall).unresolvedResiduals).toEqual(receipt.unresolved_residuals);
+    expect(inspectTaskDeliveryReceipt({ task_delivery_receipt: receipt }).unresolvedResiduals).toEqual(receipt.unresolved_residuals);
     expect(reads).toEqual(actionList === "issued" ? [
       expect.objectContaining({ delivery_id: "task", label: "R09" }),
       "Friday schedule",

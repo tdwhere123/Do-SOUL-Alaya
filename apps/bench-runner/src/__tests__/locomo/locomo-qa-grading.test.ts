@@ -117,7 +117,7 @@ describe("LoCoMo runner", () => {
     });
     const readerSystem =
       ((qaChat.mock.calls[0] as unknown as string[] | undefined)?.[0] ?? "");
-    expect(readerSystem).toContain("Reply in the same language as the question.");
+    expect(readerSystem).toContain("Reply in Question's language as ONE JSON object");
     expect(readerSystem).not.toContain("aggregate across the whole history");
   });
 });

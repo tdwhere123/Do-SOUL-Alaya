@@ -5,12 +5,10 @@ import { resolveDialogueSpeaker } from "./qa-answer-context.js";
 import { asPublicRecord, collectResponseRows, extractVerifiableRowFragments, sourceTargetOf, toQaPublicPassage, verifiableRowIntervals } from "./qa-public-recall.js";
 import { projectReaderSourceRow, receiptExposureDigests } from "./qa-reader-source-proof.js";
 import {
-  areSourceSegmentsPhysicallySubsumed, calculationProofPins, candidateCoversProofPin, clampHighSurrogateBoundary, compactTextWithSegments,
-  extractProtectedProofCharRanges, projectSegmentsThroughContentEdit, readCalculationProofBundle, readReaderTaskReceipt, type QaContentKeptRange
+  areSourceSegmentsPhysicallySubsumed, calculationProofPins, candidateCoversProofPin, compactTextWithSegments,
+  extractProtectedProofCharRanges, readCalculationProofBundle, readReaderTaskReceipt
 } from "./qa-visible-calculation.js";
-
 const UTC_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
-
 export function formatIsoWithUtcWeekday(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim();
@@ -21,15 +19,9 @@ export function formatIsoWithUtcWeekday(raw: string | undefined): string | undef
   const weekday = UTC_WEEKDAYS[new Date(Date.UTC(+d.slice(0, 4), +d.slice(5, 7) - 1, +d.slice(8, 10))).getUTCDay()];
   return weekday === undefined ? raw : `${raw} (${d} ${weekday})`;
 }
-
 const SESSION_TURN_RE = /^(.+):r(\d+)$/u;
-const SPEAKER_TURN_SPLIT_RE = /(?=\n(?:User|Assistant):\s)/u;
-const MAX_PASSAGE_PACK_CHARS = 46_000, MAX_PACKED_PASSAGES = 144, ASSISTANT_BOILERPLATE_CAP_CHARS = 22_000, TOP_TIER1_VERBATIM_COUNT = 4;
-const COMPACT_TRIGGER_CHARS = 1_300, COMPACT_HEAD_CHARS = 860, COMPACT_TAIL_CHARS = 300;
-const USER_TURN_VERBATIM_LIMIT = 1_600, USER_TURN_HEAD_CHARS = 1_050, USER_TURN_TAIL_CHARS = 380;
-const LOWER_ASST_LIMIT = 700, LOWER_ASST_HEAD = 460, LOWER_ASST_TAIL = 190;
-const PROTECTED_ASST_LIMIT = 2_600, PROTECTED_ASST_HEAD = 1_850, PROTECTED_ASST_TAIL = 550;
-
+const MAX_PACKED_PASSAGES = 24;
+const DEFAULT_PASSAGE_CHAR_BUDGET = 40_000;
 export interface QaPublicPassage extends QaDeliveredCandidate {
   readonly source_time?: { readonly kind: "known"; readonly at: string } | { readonly kind: "unknown"; readonly reason: string };
   readonly source_disclosure?: unknown;
@@ -57,7 +49,6 @@ interface StagedPassageEntry {
   readonly tier: 0 | 1 | 2; readonly discoveryOrder: number; readonly byteStart: number;
   readonly sessionPrefix: string | undefined; readonly turnIndex: number | undefined;
 }
-
 export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[]): QaDeliveredCandidate[] {
   const decodedDisclosures = decodePageDisclosures(delivered);
   return delivered.map((candidate, index) => {
@@ -74,7 +65,6 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
     };
   });
 }
-
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
   const hasRoundBreakdown = input.initialRecall !== undefined || (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const bundle = readCalculationProofBundle(readReaderTaskReceipt(input.finalRecall));
@@ -92,12 +82,11 @@ export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput
   const basePassages = ordered.map((entry, idx) =>
     hasRoundBreakdown ? { ...entry.candidate, sourceRank: entry.candidate.sourceRank ?? idx + 1 } : entry.candidate
   );
-  const passages = input.passageCharBudget === undefined
-    ? basePassages
-    : compactLowerTierDistractors(basePassages, tierByObjectId, input.passageCharBudget, proofPins, workspaceId);
+  const passages = boundPassageCharBudget(
+    basePassages, tierByObjectId, input.passageCharBudget ?? DEFAULT_PASSAGE_CHAR_BUDGET, proofPins, workspaceId
+  );
   return { passages, deliveredIntervals, tierByObjectId, pinnedObjectIds };
 }
-
 function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.rootId !== undefined && b.rootId === undefined) return false;
   if (a.rootId !== undefined && b.rootId !== undefined) return a.rootId === b.rootId && a.pinKey === b.pinKey;
@@ -153,7 +142,6 @@ function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: 
   for (const targetTier of [2, 1] as const) for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) if (ordered[i]!.tier === targetTier && !isProtected(ordered[i]!)) dropped.add(i);
   return ordered.filter((_, idx) => !dropped.has(idx));
 }
-
 function stagePassagesForPacking(
   input: PackDeliveredPassagesInput, hasRoundBreakdown: boolean, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
 ): { readonly staged: StagedPassageEntry[]; readonly deliveredIntervals: PhysicalByteInterval[] } {
@@ -168,7 +156,6 @@ function stagePassagesForPacking(
   const initialRows = input.initialRecall !== undefined ? normalize(input.initialRecall) : [];
   const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map(normalize) : [];
   assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
-
   const isAdmittedRow = (item: NormalizedResponseRow): boolean => {
     if (input.admittedRootIds?.has(item.candidate.objectId) || (item.rootId !== undefined && input.admittedRootIds?.has(item.rootId))) return true;
     return candidateCoversProofPin(item.candidate, operandRanges, workspaceId);
@@ -197,27 +184,15 @@ function stagePassagesForPacking(
     return true;
   };
   if (hasRoundBreakdown) {
-    const deferredUnpinned: NormalizedResponseRow[] = [], extraFinal: NormalizedResponseRow[] = [], remainingBridgeRows: NormalizedResponseRow[] = [];
+    const deferredUnpinned: NormalizedResponseRow[] = [];
     const take = (item: NormalizedResponseRow, tier: 1 | 2): boolean => {
       if (item.rootId === undefined) { deferredUnpinned.push(item); return false; }
       return acceptEntry(item, tier);
     };
-    let pinnedFinal = 0, initialTier2 = 0;
-    for (const item of finalRows) { if (item.rootId !== undefined && pinnedFinal < 12) { take(item, 1); pinnedFinal += 1; } else extraFinal.push(item); }
-    for (const rows of pointerGroups) {
-      if (rows[0] !== undefined) take(rows[0], 1);
-      for (const item of rows.slice(1)) take(item, isAdmittedRow(item) || staged.length < 40 ? 1 : 2);
-    }
-    for (const rows of bridgeGroups) {
-      let novelTier1 = 0, keptTail = 0;
-      for (const item of rows) {
-        if (isAdmittedRow(item)) take(item, 1);
-        else if (item.rootId !== undefined && novelTier1 < 3) { if (take(item, 1)) novelTier1 += 1; }
-        else if (keptTail < 10) { remainingBridgeRows.push(item); keptTail += 1; }
-      }
-    }
-    for (const item of [...extraFinal, ...remainingBridgeRows]) take(item, 2);
-    for (const item of initialRows) { if (isAdmittedRow(item)) take(item, 2); else if (initialTier2 < 18 && take(item, 2)) initialTier2 += 1; }
+    for (const item of finalRows) take(item, 1);
+    for (const rows of pointerGroups) for (const item of rows) take(item, 1);
+    for (const rows of bridgeGroups) for (const item of rows) take(item, isAdmittedRow(item) ? 1 : 2);
+    for (const item of initialRows) take(item, 2);
     for (const item of deferredUnpinned) acceptEntry(item, 2);
   } else {
     for (const item of finalRows) acceptEntry(item, 1);
@@ -225,91 +200,28 @@ function stagePassagesForPacking(
   }
   return { staged, deliveredIntervals };
 }
-
-function compactMultiTurnSegments(
-  cand: QaDeliveredCandidate, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number,
-  protectedRanges: readonly { readonly start: number; readonly end: number }[]
-): QaDeliveredCandidate | undefined {
-  const segments = cand.content.split(SPEAKER_TURN_SPLIT_RE);
-  if (segments.length < 2) return undefined;
-  const kept: QaContentKeptRange[] = [], parts: string[] = [], sep = "\n[...]\n";
-  let origPos = 0, newPos = 0, changed = false;
-  for (const rawSeg of segments) {
-    const prefixLen = rawSeg.startsWith("\n") ? 1 : 0, turn = rawSeg.slice(prefixLen), turnStart = origPos + prefixLen;
-    const rule = turn.startsWith("User:")
-      ? (compactLongUser && turn.length > USER_TURN_VERBATIM_LIMIT ? { head: USER_TURN_HEAD_CHARS, tail: USER_TURN_TAIL_CHARS } : undefined)
-      : (turn.length > asstLimit ? { head: asstHead, tail: asstTail } : undefined);
-    const headEnd = rule === undefined ? -1 : clampHighSurrogateBoundary(cand.content, turnStart + rule.head, "floor");
-    const tailStart = rule === undefined ? -1 : clampHighSurrogateBoundary(cand.content, origPos + rawSeg.length - rule.tail, "ceil");
-    const overlapsProof = rule !== undefined && protectedRanges.some((r) => headEnd < r.end && tailStart > r.start);
-    if (rule !== undefined && !overlapsProof && headEnd < tailStart) {
-      changed = true;
-      const headSlice = cand.content.slice(origPos, headEnd), tailSlice = cand.content.slice(tailStart, origPos + rawSeg.length);
-      kept.push({ origStart: origPos, origEnd: headEnd, newStart: newPos });
-      kept.push({ origStart: tailStart, origEnd: origPos + rawSeg.length, newStart: newPos + headSlice.length + sep.length });
-      parts.push(`${headSlice}${sep}${tailSlice}`);
-      newPos += headSlice.length + sep.length + tailSlice.length;
-    } else {
-      kept.push({ origStart: origPos, origEnd: origPos + rawSeg.length, newStart: newPos });
-      parts.push(rawSeg);
-      newPos += rawSeg.length;
-    }
-    origPos += rawSeg.length;
-  }
-  if (!changed) return cand;
-  const content = parts.join("");
-  const sourceSegments = projectSegmentsThroughContentEdit(cand.content, cand.sourceSegments, kept);
-  return { ...cand, content, ...(sourceSegments === undefined ? {} : { sourceSegments }) };
-}
-
-function compactCandidateContent(
-  cand: QaDeliveredCandidate, compactLongUser: boolean, asstLimit: number, asstHead: number, asstTail: number,
-  protectedRanges: readonly { readonly start: number; readonly end: number }[]
-): QaDeliveredCandidate {
-  const multi = compactMultiTurnSegments(cand, compactLongUser, asstLimit, asstHead, asstTail, protectedRanges);
-  if (multi !== undefined) return multi;
-  const rule = cand.content.startsWith("Assistant:") && cand.content.length > asstLimit ? { head: asstHead, tail: asstTail }
-    : compactLongUser && cand.content.length > COMPACT_TRIGGER_CHARS ? { head: COMPACT_HEAD_CHARS, tail: COMPACT_TAIL_CHARS } : undefined;
-  if (rule === undefined) return cand;
-  const headEnd = clampHighSurrogateBoundary(cand.content, rule.head, "floor");
-  const tailStart = clampHighSurrogateBoundary(cand.content, cand.content.length - rule.tail, "ceil");
-  if (headEnd >= tailStart || protectedRanges.some((r) => headEnd < r.end && tailStart > r.start)) return cand;
-  return compactTextWithSegments(cand, rule.head, rule.tail);
-}
-
-export function compactLowerTierDistractors(
+function boundPassageCharBudget(
   passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number,
-  proofPins?: readonly PhysicalByteInterval[], workspaceId?: string
+  proofPins: readonly PhysicalByteInterval[], workspaceId?: string
 ): QaDeliveredCandidate[] {
-  const effectiveCap = Math.min(passageCharBudget, MAX_PASSAGE_PACK_CHARS);
-  const assistantBoilerplateCap = Math.min(effectiveCap, ASSISTANT_BOILERPLATE_CAP_CHARS);
-  let totalChars = passages.reduce((sum, item) => sum + item.content.length, 0);
-  if (totalChars <= assistantBoilerplateCap) return [...passages];
-  let tier1KeptVerbatim = 0;
-  const topTier1Indices: number[] = [], tier0Indices: number[] = [], overEffectiveCap = totalChars > effectiveCap;
-  const protectedFor = (cand: QaDeliveredCandidate) =>
-    proofPins !== undefined && proofPins.length > 0 ? extractProtectedProofCharRanges(cand, proofPins, workspaceId) : [];
-  const result = passages.map((item, idx) => {
-    const tier = tierByObjectId.get(item.objectId) ?? 2;
-    if (tier === 0) { tier0Indices.push(idx); return item; }
-    if (tier === 1 && tier1KeptVerbatim < TOP_TIER1_VERBATIM_COUNT) { tier1KeptVerbatim += 1; topTier1Indices.push(idx); return item; }
-    const compacted = compactCandidateContent(item, overEffectiveCap, LOWER_ASST_LIMIT, LOWER_ASST_HEAD, LOWER_ASST_TAIL, protectedFor(item));
-    totalChars -= item.content.length - compacted.content.length;
-    return compacted;
-  });
-  for (const idx of [...topTier1Indices, ...tier0Indices]) {
-    if (totalChars <= effectiveCap) break;
-    const item = result[idx]!, compacted = compactCandidateContent(item, false, PROTECTED_ASST_LIMIT, PROTECTED_ASST_HEAD, PROTECTED_ASST_TAIL, protectedFor(item));
-    if (compacted.content.length < item.content.length) { totalChars -= item.content.length - compacted.content.length; result[idx] = compacted; }
-  }
-  for (let i = result.length - 1; i >= 0 && totalChars > effectiveCap; i -= 1) {
-    if ((tierByObjectId.get(result[i]!.objectId) ?? 2) === 0 || protectedFor(result[i]!).length > 0) continue;
-    totalChars -= result[i]!.content.length;
+  let total = passages.reduce((sum, item) => sum + item.content.length, 0);
+  if (total <= passageCharBudget) return [...passages];
+  const protectedFor = (cand: QaDeliveredCandidate) => extractProtectedProofCharRanges(cand, proofPins, workspaceId);
+  const result = [...passages];
+  for (let i = result.length - 1; i >= 0 && total > passageCharBudget; i -= 1) {
+    const cand = result[i]!, tier = tierByObjectId.get(cand.objectId) ?? 2;
+    if (tier === 0 || protectedFor(cand).length > 0) continue;
+    if (cand.content.length > 1_200) {
+      const compacted = compactTextWithSegments(cand, 720, 240);
+      total -= cand.content.length - compacted.content.length;
+      result[i] = compacted;
+      continue;
+    }
+    total -= cand.content.length;
     result.splice(i, 1);
   }
   return result;
 }
-
 function normalizeOneResponse(
   response: unknown, sessionByRootId: Map<string, string>, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
 ): NormalizedResponseRow[] {
@@ -331,7 +243,6 @@ function normalizeOneResponse(
   inferAdjacentRowSessions(rows, out, sessionByRootId);
   return out;
 }
-
 function assignPointerComponentSessions(pointerGroups: readonly (readonly NormalizedResponseRow[])[], sessionByRootId: Map<string, string>): void {
   const adjEdges = new Map<string, Array<{ to: string; delta: number }>>();
   const addEdge = (from: string, to: string, delta: number): void => { const list = adjEdges.get(from) ?? []; list.push({ to, delta }); adjEdges.set(from, list); };
@@ -369,7 +280,6 @@ function assignPointerComponentSessions(pointerGroups: readonly (readonly Normal
     }
   }
 }
-
 function inferAdjacentRowSessions(rows: readonly Record<string, unknown>[], normalizedRows: readonly NormalizedResponseRow[], sessionByRootId: Map<string, string>): void {
   const primaryTarget = rows[0] === undefined ? undefined : sourceTargetOf(rows[0]);
   const parsedPrimary = parseSessionTurn(typeof primaryTarget?.root_id === "string" ? sessionByRootId.get(primaryTarget.root_id) : undefined);
@@ -380,14 +290,12 @@ function inferAdjacentRowSessions(rows: readonly Record<string, unknown>[], norm
     if (delta !== undefined && parsedPrimary.turnIndex + delta >= 0) sessionByRootId.set(item.rootId, `${parsedPrimary.prefix}:r${parsedPrimary.turnIndex + delta}`);
   }
 }
-
 function enrichCandidateSession(candidate: QaDeliveredCandidate, rootId: string | undefined, sessionByRootId: ReadonlyMap<string, string>): QaDeliveredCandidate {
   if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) return candidate;
   const mapped = rootId === undefined ? undefined : sessionByRootId.get(rootId);
   if (mapped !== undefined) return { ...candidate, sessionId: mapped };
   return rootId !== undefined && SESSION_TURN_RE.test(rootId) ? { ...candidate, sessionId: rootId } : candidate;
 }
-
 function parseSessionTurn(value: string | null | undefined): { readonly prefix: string; readonly turnIndex: number } | undefined {
   if (typeof value !== "string") return undefined;
   const match = SESSION_TURN_RE.exec(value);
@@ -395,7 +303,6 @@ function parseSessionTurn(value: string | null | undefined): { readonly prefix: 
   const turnIndex = Number(match[2]);
   return Number.isSafeInteger(turnIndex) ? { prefix: match[1]!, turnIndex } : undefined;
 }
-
 function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPassageEntry[] {
   const groups = new Map<string, { bestTier: 0 | 1 | 2; bestOrder: number; items: StagedPassageEntry[]; isSession: boolean }>();
   for (const entry of entries) {
@@ -416,7 +323,6 @@ function orderBySessionGroups(entries: readonly StagedPassageEntry[]): StagedPas
   }
   return out;
 }
-
 function decodePageDisclosures(delivered: readonly QaPublicPassage[]): (SourceDisclosure | undefined)[] {
   let anchor: SourceDisclosure | undefined;
   return delivered.map((candidate) => {

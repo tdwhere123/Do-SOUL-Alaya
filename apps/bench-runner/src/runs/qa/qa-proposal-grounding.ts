@@ -1,4 +1,4 @@
-import { normalizeBindingValue, parsePinnedPublicSpanPin, sameStateRevisionDomain } from "@do-soul/alaya-core";
+import { findUnsplitQuoteText, normalizeBindingValue, parsePinnedPublicSpanPin, sameStateRevisionDomain } from "@do-soul/alaya-core";
 import {
   CallerDifferenceEdgeProposalSchema, CallerEqualityEdgeProposalSchema, CallerObservationProposalSchema, ObservationMeasureSchema,
   type CallerDifferenceEdgeProposal, type CallerEqualityEdgeProposal, type CallerObservationProposal,
@@ -6,29 +6,22 @@ import {
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord } from "./qa-public-recall.js";
 import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
-
 const OBS_REF_RE = /^C\d{1,4}$/u;
 const PRIOR_REF_RE = /^P(\d{1,4})$/u;
 const PREMISE_VAR_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/u;
 const MAX_DIFFERENCE_PROPOSALS = 24;
 const MAX_DIFFERENCE_CITATIONS = 4;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
-const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
-const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 const WEEKDAY_TO_ISO: Readonly<Record<string, string>> = {
   monday: "1", mon: "1", "1": "1", tuesday: "2", tue: "2", tues: "2", "2": "2",
   wednesday: "3", wed: "3", "3": "3", thursday: "4", thu: "4", thur: "4", thurs: "4", "4": "4",
   friday: "5", fri: "5", "5": "5", saturday: "6", sat: "6", "6": "6", sunday: "7", sun: "7", "7": "7"
 };
-
-export type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
-
 export interface StagedProposal {
   readonly proposal: CallerObservationProposal;
   readonly rawSupersedesRef: string;
   readonly rawSameAsRef: string;
 }
-
 export function parseJsonLenient(raw: string): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
   const start = trimmed.indexOf("{"), end = trimmed.lastIndexOf("}");
@@ -40,7 +33,6 @@ export function parseJsonLenient(raw: string): Record<string, unknown> | undefin
   }
   return undefined;
 }
-
 /** Language-agnostic normalization for canonical entity slugs, actors, and state keys (NFKC trim, lowercase, collapse separators to '-'). */
 export function normalizeCanonicalEntitySlug(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -55,13 +47,11 @@ export function normalizeCanonicalEntitySlug(raw: unknown): string | undefined {
   const capped = collapsed.length <= 128 ? collapsed : collapsed.slice(0, 128).replace(/-+$/gu, "");
   return capped.length > 0 && /[\p{L}\p{N}]/u.test(capped) ? capped : undefined;
 }
-
 export function normalizeIsoWeekday(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const key = raw.trim().toLowerCase();
   return Object.hasOwn(WEEKDAY_TO_ISO, key) ? WEEKDAY_TO_ISO[key] : undefined;
 }
-
 /** Validates an exact `YYYY-MM-DD` UTC calendar date. */
 export function parseValidIsoDate(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
@@ -71,92 +61,13 @@ export function parseValidIsoDate(raw: unknown): string | undefined {
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? trimmed : undefined;
 }
-
-export function exactNumericMatch(tokVal: number, targetVal: number): boolean {
-  if (targetVal === 0 || tokVal === 0) return tokVal === 0 && targetVal === 0;
-  if (Math.sign(tokVal) !== Math.sign(targetVal)) return false;
-  return Math.abs(tokVal - targetVal) <= 1e-12 * Math.max(Math.abs(tokVal), Math.abs(targetVal));
-}
-
-function isIdentifierLetter(ch: string): boolean {
-  return (ch === "_" || /\p{L}/u.test(ch)) && !UNSPACED_SCRIPT_RE.test(ch);
-}
-
-function hasTrailingIdentifierDigits(text: string, from: number): boolean {
-  let sawIdLetter = false;
-  for (let pos = from; pos < text.length; ) {
-    const cp = text.codePointAt(pos)!;
-    const ch = String.fromCodePoint(cp);
-    pos += cp > 0xffff ? 2 : 1;
-    if (isIdentifierLetter(ch)) {
-      sawIdLetter = true;
-      continue;
-    }
-    return sawIdLetter && /\p{Nd}/u.test(ch);
-  }
-  return false;
-}
-
-export function extractSpanNumericTokens(text: string): readonly NumericSpanToken[] {
-  const out: NumericSpanToken[] = [];
-  for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
-    if (match.index === undefined) continue;
-    let start = match.index;
-    const end = start + match[0].length;
-    const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if ((match[0][0] === "-" || match[0][0] === "+") && prevSign !== undefined && (/\p{Nd}/u.test(prevSign) || isIdentifierLetter(prevSign) || prevSign === ")")) start += 1;
-    const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
-    const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
-    if (next !== undefined && (/\p{Nd}/u.test(next) || next === "_" || (next === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
-    if (hasTrailingIdentifierDigits(text, end)) continue;
-    const parsed = Number(text.slice(start, end).replace(/,/gu, ""));
-    if (Number.isFinite(parsed)) out.push({ start, end, value: parsed });
-  }
-  return out;
-}
-
-function findUnSplitOccurrence(
-  text: string,
-  quote: string,
-  numericSpans: readonly NumericSpanToken[],
-  accept?: (pos: number, end: number) => boolean
-): string | undefined {
-  if (quote.length === 0) return undefined;
-  let leftIdx = 0, rightIdx = 0;
-  for (let pos = text.indexOf(quote); pos >= 0; pos = text.indexOf(quote, pos + 1)) {
-    const end = pos + quote.length;
-    while (leftIdx < numericSpans.length && numericSpans[leftIdx]!.end <= pos) leftIdx += 1;
-    while (rightIdx < numericSpans.length && numericSpans[rightIdx]!.end <= end) rightIdx += 1;
-    const splitsLeft = leftIdx < numericSpans.length && numericSpans[leftIdx]!.start < pos;
-    const splitsRight = rightIdx < numericSpans.length && numericSpans[rightIdx]!.start < end;
-    if (!splitsLeft && !splitsRight && (accept === undefined || accept(pos, end))) return quote;
-  }
-  return undefined;
-}
-
-export function findUnSplitSubstring(text: string, quote: string, numericSpans: readonly NumericSpanToken[]): string | undefined {
-  return findUnSplitOccurrence(text, quote, numericSpans);
-}
-
-export function findMatchingNumericQuote(
-  text: string,
-  quote: string,
-  numericSpans: readonly NumericSpanToken[],
-  targetValue: number
-): string | undefined {
-  return findUnSplitOccurrence(text, quote, numericSpans, (pos, end) =>
-    numericSpans.some((tok) => tok.start >= pos && tok.end <= end && exactNumericMatch(tok.value, targetValue))
-  );
-}
-
 export function resolveTemporalInSlice(
-  target: CandidateSpanMenuEntry, targetIdx: number, targetTokens: readonly NumericSpanToken[],
+  target: CandidateSpanMenuEntry, targetIdx: number,
   rawTimeQuote: string, menu: readonly CandidateSpanMenuEntry[]
 ): Readonly<{ timeSpanId: string; callerTimeQuote: string }> | undefined {
   if (rawTimeQuote.length === 0) return undefined;
   if (rawTimeQuote !== target.text.trim()) {
-    const direct = findUnSplitSubstring(target.text, rawTimeQuote, targetTokens);
+    const direct = findUnsplitQuoteText(target.text, rawTimeQuote);
     if (direct !== undefined) return { timeSpanId: target.spanId, callerTimeQuote: direct };
   }
   const pin = parsePinnedPublicSpanPin(target.spanId);
@@ -167,12 +78,11 @@ export function resolveTemporalInSlice(
     .sort((a, b) => a.dist - b.dist);
   for (const { entry } of sameSliceOthers) {
     if (rawTimeQuote === entry.text.trim()) continue;
-    const matched = findUnSplitSubstring(entry.text, rawTimeQuote, extractSpanNumericTokens(entry.text));
+    const matched = findUnsplitQuoteText(entry.text, rawTimeQuote);
     if (matched !== undefined) return { timeSpanId: entry.spanId, callerTimeQuote: matched };
   }
   return undefined;
 }
-
 export function parseObservationMeasure(raw: unknown): ObservationMeasure | undefined {
   const rec = asPublicRecord(raw);
   if (rec === undefined || rec.basis === "singular_instance") return undefined;
@@ -187,17 +97,11 @@ export function parseObservationMeasure(raw: unknown): ObservationMeasure | unde
   });
   return parsed.success ? parsed.data : undefined;
 }
-
-export function isProduciblePremiseVarKey(key: string): boolean {
-  return PREMISE_VAR_KEY_RE.test(key.trim().toLowerCase());
-}
-
 export function normalizePremiseVarKey(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const key = raw.trim().toLowerCase();
   return PREMISE_VAR_KEY_RE.test(key) ? key : undefined;
 }
-
 /** Normalizes a premise variable value using the typed producer for reserved keys (`weekday` -> ISO `"1".."7"`). */
 export function normalizeBindingValueForKey(key: string, rawVal: unknown): string | undefined {
   if (key === "weekday") return normalizeIsoWeekday(rawVal);
@@ -205,7 +109,6 @@ export function normalizeBindingValueForKey(key: string, rawVal: unknown): strin
   const value = normalizeBindingValue(rawVal);
   return value.length > 0 && value.length <= 256 ? value : undefined;
 }
-
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
   weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined,
@@ -234,7 +137,6 @@ export function buildSortAlignedBindings(
     if (value === undefined) continue;
     const first = values.get(key);
     if (first === undefined) {
-      // Keep up to 64 distinct keys visible to Core for per-row too_many_bindings (>16) and conflict reconciliation.
       if (values.size < 64) values.set(key, value);
     } else if (assertions.size < 64) {
       const previous = assertions.get(key);
@@ -248,9 +150,7 @@ export function buildSortAlignedBindings(
     ...(assertionEntries.length ? { binding_assertions: Object.fromEntries(assertionEntries) } : {})
   };
 }
-
 export const observationStateKey = (p: CallerObservationProposal): string | undefined => p.bindings?.state_key ?? p.measure?.state_key;
-
 export function resolveAcyclicSupersessions(
   staged: readonly StagedProposal[], refIndices: ReadonlyMap<string, readonly number[]>, priorProposals?: readonly CallerObservationProposal[]
 ): CallerObservationProposal[] {
@@ -287,7 +187,6 @@ export function resolveAcyclicSupersessions(
   }
   return proposals;
 }
-
 export function resolveWitnessedEqualityProposals(
   staged: readonly StagedProposal[], proposals: readonly CallerObservationProposal[],
   refIndices: ReadonlyMap<string, readonly number[]>, priorProposals?: readonly CallerObservationProposal[]
@@ -339,7 +238,6 @@ export function resolveWitnessedEqualityProposals(
   }
   return edges;
 }
-
 /** Resolves explicit source citations and leaves the distinction conditional for Core admission. */
 export function resolveWitnessedDifferenceProposals(
   rawList: unknown, proposals: readonly CallerObservationProposal[], refIndices: ReadonlyMap<string, readonly number[]>,
@@ -368,7 +266,7 @@ export function resolveWitnessedDifferenceProposals(
       const citation = asPublicRecord(rawCitation);
       const source = typeof citation?.ref === "string" ? menuByRef.get(citation.ref.trim().toUpperCase()) : undefined;
       if (source === undefined || parsePinnedPublicSpanPin(source.spanId) === undefined || typeof citation?.quote !== "string") return undefined;
-      const quote = findUnSplitSubstring(source.text, citation.quote.trim(), extractSpanNumericTokens(source.text));
+      const quote = findUnsplitQuoteText(source.text, citation.quote.trim());
       return quote === undefined ? undefined : source.spanId;
     });
     if (spans.some((span) => span === undefined)) continue;

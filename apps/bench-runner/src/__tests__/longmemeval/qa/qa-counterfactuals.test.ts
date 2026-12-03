@@ -1,7 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt, publicRecallReaderExtras } from "../../../runs/qa/qa-answer-context.js";
 import { extractExplicitAsOfDate, parseNavigationPlan, planPublicRecallNavigation } from "../../../runs/qa/qa-contract-compiler.js";
-import { planDeterministicOpenPointers } from "../../../runs/qa/qa-public-acquisition.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { collectReceiptReads } from "../../../runs/qa/qa-receipt-feedback.js";
 import { collectCandidateSpanMenu, collectUnopenedDirectoryMenu, surfaceTokenSet } from "../../../runs/qa/qa-span-menu.js";
@@ -94,10 +93,6 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
     expect(plannerPrompt).toContain("[R17 | date=2023-07-04] Undelivered in-pool Berlin venue clue.");
     expect(plannerPrompt.split("Directory lines:\n")[1]).not.toContain("[R01 |");
     expect(plan.directoryLabels).toEqual(["R17"]);
-
-    const deterministic = planDeterministicOpenPointers(initialRecall, "Which Berlin venue was chosen?", 4, [], 0);
-    expect(deterministic.some((p) => p.kind === "open_directory" && p.args.label === "R17")).toBe(true);
-    expect(deterministic.some((p) => p.kind === "open_directory" && p.args.label === "R01")).toBe(false);
 
     const dirMenu = collectUnopenedDirectoryMenu([initialRecall], new Set());
     expect(dirMenu.map((d) => `${d.ref}:${d.label}`)).toEqual(["D01:R17", "D02:R26"]);
@@ -228,7 +223,7 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
       menu: [{ ref: "C01", deliveryId: "del-1", label: "R01", startByte: 0, endByte: 22, spanId: "sp_1", text: "I saw those paintings." }],
       chat: async () => JSON.stringify({
         observations: [
-          { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "those_paintings" },
+          { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "those_paintings", referent_resolution: "collective_or_deictic" },
           { ref: "C01", subject_match: "true", category_match: "true", realization_state: "realized_historical", entity_slug: "those_paintings", referent_resolution: "concrete" }
         ]
       })
@@ -447,6 +442,6 @@ describe("qa counterfactuals (#1, #4.1, #4.2, #5.1)", () => {
         ]
       })
     });
-    expect(built.request.observation_proposals?.map((p) => p.subject_match)).toEqual(["false", "true"]);
+    expect(built.request.observation_proposals?.map((p) => p.subject_match)).toEqual(["true", "true"]);
   });
 });

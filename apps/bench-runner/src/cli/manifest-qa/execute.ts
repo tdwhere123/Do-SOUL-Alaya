@@ -283,7 +283,7 @@ async function evaluateItem(
     runRecall: async (args) => callMcpTool(daemon.mcpClient, "soul.recall", args),
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
-  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall, { conservativeOpenScope: true });
+  const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall);
   const receipt = asPublicRecord(nav.finalRecall);
   const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
@@ -309,7 +309,6 @@ async function evaluateItem(
     reader_calculation_disclosed: false,
     acquisitionStats: nav.stats,
     delivered_count: nav.distilledPassages.length,
-    pinned_excerpt_count: nav.pinnedExcerpts.length,
     exposed_pinned_count: 0,
     exposed_unpinned_count: 0,
     scored: false
@@ -318,14 +317,11 @@ async function evaluateItem(
   const mergedMemberIndex = mergeMemberIndex(
     [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses],
     item.question,
-    nav.distilledPassages.map((c) => c.content),
-    nav.mapInvoked
+    nav.distilledPassages.map((c) => c.content)
   );
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
-    ...(nav.pinnedExcerpts.length === 0 ? {} : { pinnedExcerpts: nav.pinnedExcerpts }),
-    alreadyConverged: true
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
@@ -349,7 +345,7 @@ const CJK_SCRIPT_RE = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}]/u;
 const HAN_CHAR_RE = /\p{scx=Han}/u;
 
 export function mergeMemberIndex(
-  recalls: readonly unknown[], question: string, candidateTexts: readonly string[], mapInvoked: boolean
+  recalls: readonly unknown[], question: string, candidateTexts: readonly string[]
 ): readonly QaMemberIndexLine[] {
   const seen = new Set<string>();
   const entries: QaMemberIndexLine[] = [];
@@ -361,7 +357,7 @@ export function mergeMemberIndex(
       if (!seen.has(key)) { seen.add(key); entries.push(entry); }
     }
   }
-  if (!mapInvoked && entries.length <= 24) return entries;
+  if (entries.length <= 24) return entries;
   const toks = (s: string): ReadonlySet<string> => {
     const out = new Set<string>();
     for (const tok of ftsSurfaceTokens(s.normalize("NFKC").toLowerCase())) {
@@ -379,21 +375,6 @@ export function mergeMemberIndex(
     return out;
   };
   const qToks = toks(question);
-  if (mapInvoked) {
-    const cToks = toks(candidateTexts.join(" "));
-    const entryToks = entries.map((e) => toks(e.line));
-    const df = new Map<string, number>();
-    for (const lToks of entryToks) for (const t of lToks) df.set(t, (df.get(t) ?? 0) + 1);
-    const matched = entries.map((entry, idx) => {
-      let score = 0;
-      for (const t of entryToks[idx]!) {
-        const w = qToks.has(t) ? 1 : cToks.has(t) ? 0.35 : 0;
-        if (w > 0) score += w / (df.get(t) ?? 1);
-      }
-      return { entry, idx, score };
-    }).filter((x) => x.score > 0).sort((a, b) => b.score - a.score || a.idx - b.idx).slice(0, 12).map((x) => x.entry);
-    return matched.length > 0 ? matched : entries.slice(0, Math.min(4, entries.length));
-  }
   const cToks = toks(candidateTexts.join(" "));
   return entries.map((entry, idx) => {
     const lToks = toks(entry.line);

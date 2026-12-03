@@ -20,10 +20,10 @@
 import type { QaChatFn } from "./qa-chat.js";
 import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import {
+  buildQaAnswerContextReceipt,
   type QaAnswerContextExtras,
   type QaContextExposure
 } from "./qa-answer-context.js";
-import { buildDistilledQaAnswerContext } from "./qa-chunked-reader.js";
 import { ANSWER_SYSTEM_UNIVERSAL, extractReaderFinalAnswer } from "./qa-reader-ledger.js";
 import { normalizePublicQaPassages } from "./qa-session-passage-pack.js";
 
@@ -99,8 +99,6 @@ export interface QaQuestionInput {
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly memberIndex?: QaAnswerContextExtras["memberIndex"];
   readonly calculation?: QaAnswerContextExtras["calculation"];
-  readonly pinnedExcerpts?: readonly string[];
-  readonly alreadyConverged?: boolean;
   readonly onReaderAnswered?: (info: { readonly calculationDisclosed: boolean }) => void;
 }
 
@@ -317,17 +315,9 @@ export async function scoreQaQuestion(
   const extras: QaAnswerContextExtras = {
     ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
     ...(input.calculation === undefined ? {} : { calculation: input.calculation }),
-    ...(input.pinnedExcerpts === undefined ? {} : { pinnedExcerpts: input.pinnedExcerpts }),
-    ...(input.alreadyConverged === undefined ? {} : { alreadyConverged: input.alreadyConverged }),
     questionDate: input.questionDate
   };
-  const { context, exposures, clipped, calculationDisclosed } = await buildDistilledQaAnswerContext({
-    delivered: normalizedPassages,
-    extras,
-    question: input.question,
-    questionDate: input.questionDate,
-    chat
-  });
+  const { context, exposures, clipped, calculationDisclosed } = buildQaAnswerContextReceipt(normalizedPassages, extras);
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,

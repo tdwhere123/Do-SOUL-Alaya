@@ -1,6 +1,6 @@
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
 import { PublicIssuedSpanSchema, ftsSurfaceTokens, type PublicIssuedSpan, type SourceOpenTarget } from "@do-soul/alaya-protocol";
-import { parseCleanSourceTarget } from "./qa-public-acquisition.js";
+import { parseCleanSourceTarget } from "./qa-receipt-feedback.js";
 import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows } from "./qa-public-recall.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;

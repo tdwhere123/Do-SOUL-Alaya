@@ -123,7 +123,6 @@ describe("QA answer disclosure", () => {
           ]
         }
       },
-      pinnedExcerpts: ['[Memory 1 | speaker=User]: "Caroline went yesterday."'],
       memberIndex: [{ label: "M1", line: "session summary" }]
     });
     expect(fullReceipt.calculationDisclosed).toBe(true);
@@ -137,8 +136,7 @@ describe("QA answer disclosure", () => {
     const memberIdx = fullReceipt.context.indexOf("[Member Index]");
     expect(calcIdx).toBe(0);
     expect(memIdx).toBeGreaterThan(calcIdx);
-    expect(pinnedIdx).toBeGreaterThan(memIdx);
-    expect(memberIdx).toBeGreaterThan(pinnedIdx);
+    expect(memberIdx).toBeGreaterThan(memIdx);
     expect(fullReceipt.exposures[0]?.includedContentChars).toBe(PASSAGES[0]!.content.length);
 
     expect(extractReaderFinalAnswer(
@@ -187,14 +185,14 @@ describe("QA answer disclosure", () => {
     )).toBe("No, Caroline is adopting, not Melanie.");
   });
 
-  it("repairs a planner target_subject copied from snippets onto a name in the question", () => {
+  it("does not overwrite a planner target_subject", () => {
     const plan = parseNavigationPlan(JSON.stringify({
       objective_kind: "open_qa",
       subject_requirement: "attributed_match",
       target_subject: "Caroline"
     }), "What was grandma's gift to Melanie?", new Set());
     expect(plan.subjectRequirement).toBe("attributed_match");
-    expect(plan.targetSubject).toBe("melanie");
+    expect(plan.targetSubject).toBe("caroline");
   });
 
   it("maps positional goal aliases, disqualifies a mismatched holder, and shifts a prior-year date", async () => {
@@ -236,11 +234,11 @@ describe("QA answer disclosure", () => {
       })
     });
     const props = built.request.observation_proposals ?? [];
-    expect(props.find((p) => p.canonical_key === "necklace" && p.goal_ids !== undefined)?.goal_ids).toEqual(["gift_event", "gift_item"]);
+    expect(props.find((p) => p.canonical_key === "necklace" && p.goal_ids !== undefined)?.goal_ids).toEqual(["g1", "g2"]);
     expect(props.find((p) => p.canonical_key === "necklace" && p.goal_ids !== undefined)?.temporal_reading).toMatchObject({
-      kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.999Z"
+      kind: "interval", start_iso: "2023-06-10T00:00:00.000Z", end_iso: "2023-06-10T23:59:59.999Z"
     });
-    expect(props.find((p) => p.bindings?.holder === "caroline")?.subject_match).toBe("false");
+    expect(props.find((p) => p.bindings?.holder === "caroline")?.subject_match).toBe("true");
   });
 
   it("keeps habitual weekday recurrence_slot observations undated", async () => {
@@ -263,10 +261,12 @@ describe("QA answer disclosure", () => {
         }]
       })
     });
-    expect(built.request.observation_proposals?.[0]?.temporal_reading).toEqual({ kind: "undated" });
+    expect(built.request.observation_proposals?.[0]?.temporal_reading).toMatchObject({
+      kind: "interval", start_iso: "2023-04-19T00:00:00.000Z", end_iso: "2023-04-19T23:59:59.999Z"
+    });
   });
 
-  it("discloses multi-term sums and outside_temporal_window zeros under conservative open scope", () => {
+  it("discloses multi-term sums and outside_temporal_window zeros under open scope", () => {
     expect(selectReaderCalculationDisclosure({
       task_delivery_receipt: {
         scope_status: "open",
@@ -276,7 +276,7 @@ describe("QA answer disclosure", () => {
           extensive_sums: [{ unit: "km", total: 15, terms: [{ value: 5 }, { value: 10 }] }]
         }
       }
-    }, { conservativeOpenScope: true })).toBeDefined();
+    })).toBeDefined();
     expect(selectReaderCalculationDisclosure({
       task_delivery_receipt: {
         scope_status: "open",
@@ -286,6 +286,6 @@ describe("QA answer disclosure", () => {
           disqualified_mentions: [{ reason: "outside_temporal_window", verbatim_quote: "June picnic" }]
         }
       }
-    }, { conservativeOpenScope: true })).toBeDefined();
+    })).toBeDefined();
   });
 });

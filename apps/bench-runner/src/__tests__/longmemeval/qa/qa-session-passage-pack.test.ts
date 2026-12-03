@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { collectOpenPointerRows, collectPublicRecallRows, toQaPublicPassage } from "../../../runs/qa/qa-public-recall.js";
 import {
-  compactLowerTierDistractors,
   formatIsoWithUtcWeekday,
   normalizePublicQaPassages,
   packDeliveredPassagesForReader
@@ -59,7 +58,6 @@ describe("source_time strict priority and UTC weekday formatting", () => {
     expect(formatIsoWithUtcWeekday("2023-05-09")).toBe("2023-05-09");
     expect(formatIsoWithUtcWeekday(undefined)).toBeUndefined();
   });
-
   it("prioritizes source_time and Codec v2 source_disclosure over batch recorded_at and never falls back on unknown", () => {
     const recall = {
       delivery_id: "del-time-prio",
@@ -103,7 +101,6 @@ describe("source_time strict priority and UTC weekday formatting", () => {
       "2023-05-04T09:00:00.000Z"
     ]);
   });
-
   it("preserves source_time and source_disclosure on open_pointer content and adjacent_context", () => {
     const rows = collectOpenPointerRows({
       object_kind: "source_evidence",
@@ -138,51 +135,6 @@ describe("source_time strict priority and UTC weekday formatting", () => {
     expect(rows[1]!.source_time).toEqual({ kind: "unknown", reason: "not_recorded" });
     expect(rows[1]!.recorded_at).toBeUndefined();
   });
-});
-
-describe("tiered session passage packing, compaction, and unclipped calculation rendering", () => {
-  it("groups host-session:<id>:r<turnIdx> turns chronologically by best (tier, order) and compacts lower tiers safely", () => {
-    const r6Text = "User: Any fun plans for the summer? " + "a".repeat(3_000);
-    const r7Text = "Assistant: Researching adoption agencies! " + "b".repeat(1_300);
-    const distractor = "Assistant: Generic essay. " + "d".repeat(3_000);
-    const tier1Items = Array.from({ length: 9 }, (_, i) =>
-      makePinnedRow(`other-${i + 1}`, distractor, { sourceId: `host-session:other-${i + 1}:r1`, digest: DIGEST_B })
-    );
-    const finalRecall = {
-      results: [
-        ...tier1Items,
-        makePinnedRow("host-session:s1:r7", r7Text, { sourceId: "host-session:s1:r7", digest: DIGEST_C })
-      ]
-    };
-    const initialRecall = {
-      results: [
-        makePinnedRow("host-session:s1:r6", r6Text, { sourceId: "host-session:s1:r6", digest: DIGEST_A })
-      ]
-    };
-    const packed = packDeliveredPassagesForReader({
-      finalRecall,
-      initialRecall,
-      pointerResponses: [],
-      bridgeResponses: [],
-      admittedRootIds: new Set(["host-session:s1:r7"]),
-      workspaceId: "ws-pack",
-      passageCharBudget: 31_000
-    });
-    expect(packed.passages.slice(0, 2).map((p) => p.objectId)).toEqual(["host-session:s1:r6", "host-session:s1:r7"]);
-    expect(packed.passages[1]!.content).toBe(r7Text);
-    expect(packed.passages[0]!.content).toContain("\n[...]\n");
-    expect(packed.passages[2]!.content).toBe(distractor);
-    expect(packed.passages[10]!.content).toContain("\n[...]\n");
-    expect(packed.deliveredIntervals.length).toBe(11);
-
-    const compacted = compactLowerTierDistractors(packed.passages, packed.tierByObjectId, 100_000);
-    expect(compacted[0]!.content).toBe(packed.passages[0]!.content);
-
-    const droppedToBudget = compactLowerTierDistractors(packed.passages, packed.tierByObjectId, 2_500);
-    expect(droppedToBudget.some((p) => p.objectId === "host-session:s1:r7")).toBe(true);
-    expect(droppedToBudget.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(2_500);
-  });
-
   it("groups sha256 root_id turns chronologically via transitive open_pointer prev/next adjacency without source_id", () => {
     const shaR6 = `sha256:${"6".repeat(64)}`;
     const shaR7 = `sha256:${"7".repeat(64)}`;
@@ -210,7 +162,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     });
     expect(packed.passages.map((p) => p.objectId)).toEqual([shaR6, shaR7, shaR8, shaR9]);
   });
-
   it("places [Public calculation] before passages so it is never clipped and renders structured synthesis + cumulative reduction", () => {
     vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "8200");
     const longFiller = "Filler paragraph. ".repeat(600);
@@ -257,131 +208,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(includedLen).toBeLessThan(longFiller.length);
     expect(receipt.context).toContain(longFiller.slice(0, includedLen));
   });
-
-  it("preserves middle User turns verbatim while compacting long Assistant essays across multi-turn sessions", () => {
-    const midUserTurn = "User: Also, I bought a vintage Leica M6 last Tuesday for 440 euros.";
-    const longAssistant1 = `Assistant: ${"Detailed camera history essay. ".repeat(100)}`;
-    const longAssistant2 = `Assistant: ${"Further lens recommendation treatise. ".repeat(100)}`;
-    const multiTurnSession = [
-      "User: Hi there!",
-      longAssistant1,
-      midUserTurn,
-      longAssistant2
-    ].join("\n");
-    const tier0MultiTurn = [
-      "User: I moved from my home country four years ago.",
-      `Assistant: ${"Welcoming essay about moving abroad. ".repeat(80)}`
-    ].join("\n");
-
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: {
-        results: [
-          makePinnedRow("tier0-session", tier0MultiTurn, { sourceId: "host-session:t0:r1", digest: DIGEST_A }),
-          makePinnedRow("tier2-session", multiTurnSession, { sourceId: "host-session:t2:r1", digest: DIGEST_B })
-        ]
-      },
-      initialRecall: { results: [] },
-      admittedRootIds: new Set(["tier0-session"]),
-      workspaceId: "ws-pack",
-      passageCharBudget: 8_000
-    });
-
-    const t0 = packed.passages.find((p) => p.objectId === "tier0-session")!;
-    const t2 = packed.passages.find((p) => p.objectId === "tier2-session")!;
-    expect(t2.content).toContain(midUserTurn);
-    expect(t2.content).toContain("\n[...]");
-    expect(t2.content.length).toBeLessThan(multiTurnSession.length);
-    expect(t0.content).toContain("User: I moved from my home country four years ago.");
-  });
-
-  it("bounds noisy bridge tail rows to <= 144 passages while preserving all Tier 0 witnesses and same-session siblings", () => {
-    const bridgeResponses = Array.from({ length: 16 }, (_, bIdx) => ({
-      results: Array.from({ length: 12 }, (__, rIdx) => {
-        const id = `bridge-${bIdx}-rank-${rIdx}`;
-        return makePinnedRow(id, `Bridge ${bIdx} rank ${rIdx} content.`, {
-          sourceId: bIdx === 15 && (rIdx === 10 || rIdx === 11) ? "host-session:witness-sess:r1" : `host-session:b${bIdx}-r${rIdx}:r1`,
-          digest: DIGEST_C
-        });
-      })
-    }));
-    const finalRecall = {
-      results: Array.from({ length: 24 }, (_, i) =>
-        makePinnedRow(`final-${i}`, `Final ${i} content.`, {
-          sourceId: i === 23 ? "host-session:witness-sess:r0" : `host-session:fin-${i}:r1`,
-          digest: DIGEST_A
-        })
-      )
-    };
-    const initialRecall = {
-      results: Array.from({ length: 20 }, (_, i) =>
-        makePinnedRow(`init-${i}`, `Init ${i} content.`, {
-          sourceId: `host-session:init-${i}:r1`,
-          digest: DIGEST_B
-        })
-      )
-    };
-    const admittedId = "bridge-15-rank-11";
-    const packed = packDeliveredPassagesForReader({
-      finalRecall,
-      initialRecall,
-      bridgeResponses,
-      admittedRootIds: new Set([admittedId]),
-      workspaceId: "ws-pack"
-    });
-    expect(packed.passages.length).toBeLessThanOrEqual(144);
-    expect(packed.passages.some((p) => p.objectId === admittedId)).toBe(true);
-    expect(packed.passages.some((p) => p.objectId === "final-23")).toBe(true);
-  });
-
-  it("stages pinned pointer groups ahead of pinned bridge hits and fits > 48 short turns within 46_000 chars", () => {
-    const pointerResponses = Array.from({ length: 5 }, (_, pIdx) => ({
-      object_kind: "source_evidence",
-      target: {
-        kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record",
-        root_id: `host-session:ptr-${pIdx}:r10`, source_version: "v1", content_digest: DIGEST_A
-      },
-      content: {
-        object_kind: "source_evidence",
-        content: `Speaker: Pointer anchor ${pIdx} short turn.`,
-        span: { content_start: 0, content_end: 38, retained_extent: "body", content_complete: true, original_complete: true }
-      },
-      adjacent_context: Array.from({ length: 12 }, (__, adjIdx) => ({
-        relation: "next_round_in_session",
-        step: adjIdx + 1,
-        target: {
-          kind: "source_evidence", workspace_id: "ws-pack", root_kind: "source_record",
-          root_id: `host-session:ptr-${pIdx}:r${11 + adjIdx}`, source_version: "v1", content_digest: DIGEST_B
-        },
-        content: `Speaker: Pointer ${pIdx} adjacent tail turn ${adjIdx}.`,
-        span: { content_start: 0, content_end: 45, retained_extent: "body", content_complete: true, original_complete: true }
-      }))
-    }));
-    const bridgeResponses = [{
-      results: [
-        makePinnedRow("bridge-hit-1", "Speaker: Met by the water at Muir Woods.", { sourceId: "host-session:locomo-b1:r1", digest: DIGEST_C }),
-        makePinnedRow("bridge-hit-2", "Speaker: Ordered chocolate and vanilla swirl.", { sourceId: "host-session:locomo-b2:r1", digest: DIGEST_C })
-      ]
-    }];
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: { results: [] },
-      initialRecall: { results: [] },
-      pointerResponses,
-      bridgeResponses,
-      workspaceId: "ws-pack",
-      passageCharBudget: 46_000
-    });
-    expect(packed.passages.length).toBeGreaterThan(48);
-    expect(packed.passages.length).toBeLessThanOrEqual(144);
-    expect(packed.passages.reduce((sum, p) => sum + p.content.length, 0)).toBeLessThanOrEqual(46_000);
-    expect(packed.tierByObjectId.get("bridge-hit-1")).toBe(1);
-    expect(packed.tierByObjectId.get("bridge-hit-2")).toBe(1);
-    const pointerIdx = packed.passages.findIndex((p) => p.objectId === "host-session:ptr-0:r10");
-    const bridgeIdx = packed.passages.findIndex((p) => p.objectId === "bridge-hit-1");
-    expect(pointerIdx).toBeGreaterThanOrEqual(0);
-    expect(bridgeIdx).toBeGreaterThan(pointerIdx);
-    expect(packed.passages.some((p) => p.objectId === "host-session:ptr-4:r22")).toBe(true);
-  });
-
   it("deduplicates substring-contained passages sharing the same date or turn while upgrading tier", () => {
     const subTurn = "User: I adopted a rescued greyhound named Pepper last weekend.";
     const fullTurn = `${subTurn}\nAssistant: Congratulations on adopting Pepper!`;
@@ -429,7 +255,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.some((p) => p.objectId === "mem-short")).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "src-short-full")).toBe(true);
   });
-
   it("keeps distinct turns sharing a session timestamp and preserves previews with short uncontained lines", () => {
     const sharedIso = "2023-05-25T13:14:00.000Z";
     const packed = packDeliveredPassagesForReader({
@@ -488,7 +313,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(packed.passages.some((p) => p.objectId === "sha256:turn-a")).toBe(true);
     expect(packed.passages.some((p) => p.objectId === "sha256:turn-b")).toBe(true);
   });
-
   it("suppresses opened unpinned slots, stages pinned turns first, matches calendar days, and keeps long assistant turns", () => {
     const deliveryId = "del-open";
     const label = "R03";
@@ -575,7 +399,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(dated.passages.some((p) => p.objectId === "mem-short-date")).toBe(false);
     expect(dated.passages.some((p) => p.objectId === pinnedId)).toBe(true);
   });
-
   it("preserves uncovered disjoint discovery fragments after a partial byte-zero open", () => {
     const covered = "c".repeat(240);
     const disjoint = "d".repeat(200);
@@ -601,7 +424,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     expect(row?.content).toBe(disjoint);
     expect(row?.content.includes(covered)).toBe(false);
   });
-
   it("does not calendar-day-deduplicate distinct speakers or session prefixes", () => {
     const shared = "I adopted a rescued greyhound named Pepper last weekend.";
     const longer = `${shared}\nWe also bought a new leash the same afternoon.`;
@@ -669,7 +491,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
     });
     expect(sessions.passages.map((p) => p.objectId).sort()).toEqual(["mem-a", "mem-b"]);
   });
-
   it("does not stack-overflow on cyclic directory attribution objects", () => {
     const attrB: Record<string, unknown> = {};
     const attrA: Record<string, unknown> = { attribution: attrB };
@@ -685,7 +506,6 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       }]
     })).not.toThrow();
   });
-
   it("keeps same-day passages with generic speaker 'user' and named dialogue speakers or continuity session aliases", () => {
     const shared = "We visited the museum together after lunch.";
     const longer = `${shared}\nThen we walked along the river.`;
@@ -732,114 +552,5 @@ describe("tiered session passage packing, compaction, and unclipped calculation 
       }
     });
     expect(continuityAliases.passages.map((p) => p.objectId).sort()).toEqual(["mem-s1", "mem-s2"]);
-  });
-
-  it("compacts rank > 4 Assistant boilerplate above 22000 chars while keeping Tier-0, top-4 Tier-1, and <=1600-char User turns verbatim", () => {
-    const longAsst = `Assistant: ${"Detailed explanation of unrelated background steps. ".repeat(45)}`;
-    const userQuestion = "User: I bought two ceramic mugs at the harbor market yesterday.";
-    const longUserWithin1600 = `User: ${"Specific user activity log entry. ".repeat(35)}`;
-    expect(longUserWithin1600.length).toBeLessThanOrEqual(1_600);
-
-    const results = [
-      makePinnedRow("tier0-long", `${userQuestion}\n${longAsst}`, { sourceId: "host-session:t0:r1", digest: DIGEST_A }),
-      ...Array.from({ length: 4 }, (_, i) =>
-        makePinnedRow(`top4-${i + 1}`, `User: Top anchor ${i + 1}.\n${longAsst}`, { sourceId: `host-session:top${i + 1}:r1`, digest: DIGEST_B })
-      ),
-      makePinnedRow("rank5-long-asst", `${longUserWithin1600}\n${longAsst}`, { sourceId: "host-session:rank5:r1", digest: DIGEST_C }),
-      ...Array.from({ length: 4 }, (_, i) =>
-        makePinnedRow(`tail-${i + 1}`, `User: Tail turn ${i + 1}.\n${longAsst}`, { sourceId: `host-session:tail${i + 1}:r1`, digest: DIGEST_B })
-      )
-    ];
-
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: { results },
-      admittedRootIds: new Set(["tier0-long"]),
-      workspaceId: "ws-pack",
-      passageCharBudget: 44_000
-    });
-
-    const tier0 = packed.passages.find((p) => p.objectId === "tier0-long")!;
-    const top4 = packed.passages.find((p) => p.objectId === "top4-4")!;
-    const rank5 = packed.passages.find((p) => p.objectId === "rank5-long-asst")!;
-    expect(tier0.content).toBe(`${userQuestion}\n${longAsst}`);
-    expect(top4.content).toBe(`User: Top anchor 4.\n${longAsst}`);
-    expect(rank5.content).toContain(longUserWithin1600);
-    expect(rank5.content).toContain("\n[...]\n");
-    expect(rank5.content.length).toBeLessThan(`${longUserWithin1600}\n${longAsst}`.length);
-  });
-
-  it("keeps <=700-char lower-rank Assistant turns unclipped and keeps 1800-char protected Assistant turns verbatim above effectiveCap", () => {
-    const asst650 = `Assistant: ${"Concise 650-char background turn. ".repeat(20)}`.slice(0, 650);
-    expect(asst650.length).toBe(650);
-    const asst1800 = `Assistant: ${"Important protected assistant evidence turn. ".repeat(40)}`.slice(0, 1_800);
-    expect(asst1800.length).toBe(1_800);
-    const distractorAsst = `Assistant: ${"Verbose lower-rank assistant essay. ".repeat(45)}`;
-    const results = [
-      makePinnedRow("tier0-asst-1800", asst1800, { sourceId: "host-session:p0:r1", digest: DIGEST_A }),
-      ...Array.from({ length: 4 }, (_, i) =>
-        makePinnedRow(`top4-asst-${i + 1}`, i === 0 ? `User: Ask\n${asst1800}` : `User: Top ${i + 1}`, {
-          sourceId: `host-session:ptop${i + 1}:r1`,
-          digest: DIGEST_B
-        })
-      ),
-      makePinnedRow("rank5-asst-650", `User: Quick question.\n${asst650}`, { sourceId: "host-session:r5:r1", digest: DIGEST_C }),
-      ...Array.from({ length: 12 }, (_, i) =>
-        makePinnedRow(`lower-distractor-${i + 1}`, `User: Filler ${i + 1}.\n${distractorAsst}`, {
-          sourceId: `host-session:ld${i + 1}:r1`,
-          digest: DIGEST_B
-        })
-      )
-    ];
-
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: { results },
-      admittedRootIds: new Set(["tier0-asst-1800"]),
-      workspaceId: "ws-pack",
-      passageCharBudget: 12_000
-    });
-
-    const tier0 = packed.passages.find((p) => p.objectId === "tier0-asst-1800")!;
-    const top1 = packed.passages.find((p) => p.objectId === "top4-asst-1")!;
-    const rank5 = packed.passages.find((p) => p.objectId === "rank5-asst-650")!;
-    const lowerDistractor = packed.passages.find((p) => p.objectId === "lower-distractor-1");
-    expect(tier0.content).toBe(asst1800);
-    expect(top1.content).toBe(`User: Ask\n${asst1800}`);
-    expect(rank5.content).toBe(`User: Quick question.\n${asst650}`);
-    if (lowerDistractor !== undefined) {
-      expect(lowerDistractor.content).toContain("\n[...]\n");
-    }
-  });
-
-  it("measures multi-turn Assistant segments without leading newline at exact 700 and 2600 boundaries", () => {
-    const asstExact700 = `Assistant: ${"Exact 700 lower-rank segment. ".repeat(30)}`.slice(0, 700);
-    expect(asstExact700.length).toBe(700);
-    const asstExact2600 = `Assistant: ${"Exact 2600 protected segment. ".repeat(90)}`.slice(0, 2_600);
-    expect(asstExact2600.length).toBe(2_600);
-    const distractorAsst = `Assistant: ${"Verbose lower-rank assistant essay. ".repeat(45)}`;
-    const results = [
-      makePinnedRow("tier0-exact-2600", `User: Prompt\n${asstExact2600}`, { sourceId: "host-session:ex0:r1", digest: DIGEST_A }),
-      ...Array.from({ length: 4 }, (_, i) =>
-        makePinnedRow(`top4-ex-${i + 1}`, `User: Top ${i + 1}`, { sourceId: `host-session:extop${i + 1}:r1`, digest: DIGEST_B })
-      ),
-      makePinnedRow("rank5-exact-700", `User: Quick question.\n${asstExact700}`, { sourceId: "host-session:exr5:r1", digest: DIGEST_C }),
-      ...Array.from({ length: 12 }, (_, i) =>
-        makePinnedRow(`ex-distractor-${i + 1}`, `User: Filler ${i + 1}.\n${distractorAsst}`, {
-          sourceId: `host-session:exld${i + 1}:r1`,
-          digest: DIGEST_B
-        })
-      )
-    ];
-
-    const packed = packDeliveredPassagesForReader({
-      finalRecall: { results },
-      admittedRootIds: new Set(["tier0-exact-2600"]),
-      workspaceId: "ws-pack",
-      passageCharBudget: 12_000
-    });
-
-    const tier0 = packed.passages.find((p) => p.objectId === "tier0-exact-2600")!;
-    const rank5 = packed.passages.find((p) => p.objectId === "rank5-exact-700")!;
-    expect(tier0.content).toBe(`User: Prompt\n${asstExact2600}`);
-    expect(rank5.content).toBe(`User: Quick question.\n${asstExact700}`);
   });
 });

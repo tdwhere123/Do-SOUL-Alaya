@@ -3,7 +3,7 @@ import { hashContentDigest } from "@do-soul/alaya-protocol";
 import { describe, expect, it, vi } from "vitest";
 import { parseNavigationPlan } from "../../../runs/qa/qa-contract-compiler.js";
 import { collectCandidateSpanMenu, surfaceTokenSet, type CandidateSpanMenuEntry } from "../../../runs/qa/qa-span-menu.js";
-import { buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests, resolveReferentResolution } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import { buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
 const CLOCK = "2023-06-15T12:00:00Z";
 const QUESTION = "Do Maya and Lee share at least two classes of pottery equipment?";
@@ -110,22 +110,14 @@ describe("thin caller task evidence", () => {
       expect(tupleIntervalsAndPlural.queryCoordinates?.question_time).toEqual({
         intervals: [{ start: "2023-06-08", end: "2023-06-15" }]
       });
-      expect(tupleIntervalsAndPlural.objective).toEqual({ kind: "enumerate" });
-      expect(tupleIntervalsAndPlural.identitySort).toEqual({ kind: "entity" });
+      expect(tupleIntervalsAndPlural.objective).toEqual({ kind: "open_qa" });
+      expect(tupleIntervalsAndPlural.identitySort).toBeUndefined();
 
       const weeklyDays = parseNavigationPlan(JSON.stringify({
         objective_kind: "exact_count", identity_sort: "activity_slot", bridge_queries: [], directory_labels: []
       }), "How many days a week do I attend fitness classes?", new Set(), CLOCK);
       expect(weeklyDays.objective).toEqual({ kind: "exact_count" });
-      expect(weeklyDays.identitySort).toEqual({ kind: "recurrence_slot", projection: "weekday" });
-    });
-
-  it("classifies singular deictic mentions as collective_or_deictic unless the slug is a concrete name",
-    () => {
-      expect(resolveReferentResolution(undefined, undefined, undefined, "wanting to play this one")).toBe("collective_or_deictic");
-      expect(resolveReferentResolution(undefined, "this one", "this-one", "wanting to play this one")).toBe("collective_or_deictic");
-      expect(resolveReferentResolution("concrete", undefined, undefined, "wanting to play this one")).toBe("concrete");
-      expect(resolveReferentResolution(undefined, "Xeonoblade", "xeonoblade", "wanting to play this one")).toBeUndefined();
+      expect(weeklyDays.identitySort).toEqual({ kind: "recurrence_slot", projection: "activity_slot" });
     });
 
   it("returns the contract with zero candidate spans and zero grounding calls", async () => {

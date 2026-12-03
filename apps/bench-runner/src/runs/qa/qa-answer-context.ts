@@ -7,26 +7,19 @@ import {
   verifyAndFilterCalculationForVisibleBytes, type QaObservedCountBounds, type QaPublicCalculationDisclosure,
   type QaTaskAnswerBounds, type QaUnresolvedResiduals
 } from "./qa-visible-calculation.js";
-
 export {
   readPublicCalculationDisclosure, selectReaderCalculationDisclosure,
   type QaObservedCountBounds, type QaPublicCalculationDisclosure, type QaTaskAnswerBounds, type QaUnresolvedResiduals
 };
-
 export interface QaContextExposure { readonly objectId: string; readonly objectKind: string; readonly contentChars: number; readonly includedContentChars: number }
 export interface QaMemberIndexLine { readonly label?: string; readonly deliveryId?: string; readonly date?: string | null; readonly line: string }
 export interface QaAnswerContextExtras {
   readonly memberIndex?: readonly QaMemberIndexLine[]; readonly calculation?: QaPublicCalculationDisclosure;
-  readonly pinnedExcerpts?: readonly string[]; readonly alreadyConverged?: boolean;
   readonly questionDate?: string; readonly maxChars?: number;
 }
-
-const MS_PER_DAY = 86_400_000, MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000;
-const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
+const MS_PER_DAY = 86_400_000, MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000, DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
 const asRecord = (v: unknown): Record<string, unknown> | undefined => v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-const assignedLine = (key: string, v: unknown): string[] =>
-  v === undefined ? [] : [`${key}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`];
-
+const assignedLine = (key: string, v: unknown): string[] => v === undefined ? [] : [`${key}=${typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v)}`];
 function boundSynthesisLines(lines: readonly string[], maxChars: number): string[] {
   const out: string[] = [];
   let used = 0;
@@ -37,7 +30,6 @@ function boundSynthesisLines(lines: readonly string[], maxChars: number): string
   }
   return out;
 }
-
 /** Parse an ISO-8601 instant or `YYYY-MM-DD` / `YYYY/MM/DD` prefix into UTC midnight milliseconds. */
 export function parseUtcCalendarDayMs(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
@@ -54,7 +46,6 @@ export function parseUtcCalendarDayMs(raw: string | undefined): number | undefin
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d ? dt.getTime() : undefined;
 }
-
 export function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string | undefined {
   const rawSpeaker = typeof candidate.speaker === "string" && candidate.speaker.trim().length > 0 ? candidate.speaker.trim() : undefined;
   if (rawSpeaker === undefined || rawSpeaker.toLowerCase() === "user") {
@@ -63,7 +54,6 @@ export function resolveDialogueSpeaker(candidate: QaDeliveredCandidate): string 
   }
   return rawSpeaker;
 }
-
 /** Format bracketed passage header parts (`Memory k` or custom handle, `recorded`, `delta_days`, `session`, `speaker`, `rank`). */
 export function formatPassageHeaderParts(
   candidate: QaDeliveredCandidate, memoryNum: number, questionDayMs?: number, handleLabel = `Memory ${memoryNum}`
@@ -81,12 +71,10 @@ export function formatPassageHeaderParts(
   parts.push(`rank=${candidate.sourceRank ?? memoryNum}`);
   return parts;
 }
-
 function contextCap(): number {
   const raw = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 60_000;
 }
-
 function stitchPassages(
   delivered: readonly QaDeliveredCandidate[], effectivePassageCap: number, questionDayMs?: number
 ): { readonly text: string; readonly exposures: QaContextExposure[]; readonly contentStarts: number[]; readonly clipped: boolean } {
@@ -103,7 +91,6 @@ function stitchPassages(
   }
   return { text, exposures, contentStarts, clipped };
 }
-
 function formatComponentLine(item: Record<string, unknown>, forceChat = false): string {
   const rawWhen = typeof item.effective_iso === "string" ? item.effective_iso : typeof item.recorded_at === "string" ? item.recorded_at : undefined;
   const when = formatIsoWithUtcWeekday(rawWhen) ?? "undated";
@@ -114,7 +101,6 @@ function formatComponentLine(item: Record<string, unknown>, forceChat = false): 
   const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
   return `  - [key=${String(item.canonical_key ?? item.component_id ?? "")} | ${!forceChat && asRecord(item.resolved_interval) !== undefined ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker}${measurePart}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`;
 }
-
 function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[]): void {
   const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [], partial = Array.isArray(rj.partial_bindings) ? rj.partial_bindings : [], sat = Array.isArray(rj.goal_satisfaction) ? rj.goal_satisfaction : [];
   const delta = typeof rj.goal_pair_day_delta === "number" && Number.isFinite(rj.goal_pair_day_delta) ? rj.goal_pair_day_delta : null;
@@ -129,7 +115,6 @@ function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[])
   if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
   if (alts.length > 0) lines.push(`evidence_synthesis.relational_join.conditional_endpoint_alternatives=${JSON.stringify(alts.slice(0, 6))}`);
 }
-
 function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): string[] {
   if (synthesis === undefined) return [];
   const rec = asRecord(synthesis);
@@ -242,7 +227,6 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
   }
   return boundSynthesisLines(lines, MAX_EVIDENCE_SYNTHESIS_CHARS);
 }
-
 function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
   if (calculation === undefined) return "";
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
@@ -264,7 +248,6 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
   ];
   return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
 }
-
 function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
   if (memberIndex.length === 0) return "";
   const deliveriesByLabel = new Map<string, Set<string | undefined>>();
@@ -281,46 +264,18 @@ function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
     return `[${item.label ?? `M${idx + 1}`}${source}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
   }).join("\n")}`;
 }
-
-function renderPinnedExcerpts(lines: readonly string[]): string {
-  if (lines.length === 0) return "";
-  const body = boundSynthesisLines(lines.slice(0, 48), 6_470).join("\n");
-  return body.length === 0 ? "" : `[Pinned Verbatim Excerpts]\n${body}`;
-}
-
 function appendSection(base: string, section: string): string {
   return section.length === 0 ? base : base.length > 0 ? `${base}\n\n${section}` : section;
 }
-
-function filterPinnedExcerptsForExposures(pinnedExcerpts: readonly string[], nonEmpty: readonly QaDeliveredCandidate[], exposures: readonly QaContextExposure[]): string[] {
-  return pinnedExcerpts.filter((line) => {
-    const m = /^(?:-\s*)?\[Memory\s+(\d+)\b/u.exec(line);
-    if (m === null) return true;
-    const idx = Number(m[1]) - 1;
-    if (idx < 0 || idx >= exposures.length) return false;
-    const exp = exposures[idx]!;
-    if (exp.includedContentChars <= 0) return false;
-    if (exp.includedContentChars < exp.contentChars) {
-      const openQ = line.indexOf('"', Math.max(0, line.indexOf("]"))), closeQ = line.lastIndexOf('"');
-      if (openQ >= 0 && closeQ > openQ) {
-        const snippet = line.slice(openQ + 1, closeQ).replace(/^\.{3}|(?:\.{3})$/gu, "").replace(/\s+/gu, " ").trim();
-        if (snippet.length > 0 && !nonEmpty[idx]!.content.slice(0, exp.includedContentChars).replace(/\s+/gu, " ").includes(snippet)) return false;
-      }
-    }
-    return true;
-  });
-}
-
 /** Record the exact selected content exposed after applying the prompt cap and proof-verified calculation filtering. */
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], extras: QaAnswerContextExtras = {}) {
   const cap = extras.maxChars !== undefined && extras.maxChars > 0 ? Math.min(contextCap(), Math.floor(extras.maxChars)) : contextCap();
   const questionDayMs = parseUtcCalendarDayMs(extras.questionDate);
   const nonEmpty = delivered.filter((item) => item.content.length > 0);
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
-  const baseSuffixLen = (() => { const s = appendSection(renderPinnedExcerpts(extras.pinnedExcerpts ?? []), memberSection); return s.length > 0 ? s.length + 2 : 0; })();
+  const baseSuffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
   const bundle = getCalculationProofBundle(extras.calculation);
   let activeCalc = extras.calculation;
-
   for (let pass = 0; ; pass += 1) {
     let prefixSection = renderCalculation(activeCalc);
     if (prefixSection.length > cap) { activeCalc = undefined; prefixSection = ""; }
@@ -332,9 +287,7 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
       const actualIncluded = clampHighSurrogateBoundary(nonEmpty[idx]!.content, Math.max(0, Math.min(exp.includedContentChars, bound - (offset + contentStarts[idx]!))), "floor");
       return actualIncluded === exp.includedContentChars ? exp : { ...exp, includedContentChars: actualIncluded };
     });
-    const validPinnedExcerpts = filterPinnedExcerptsForExposures(extras.pinnedExcerpts ?? [], nonEmpty, clampExposures(cap, prefixLen));
-    const pinnedSection = renderPinnedExcerpts(validPinnedExcerpts);
-    const suffixSection = appendSection(pinnedSection, memberSection);
+    const suffixSection = memberSection;
     const combined = appendSection(appendSection(prefixSection, text), suffixSection);
     const safeCap = clampHighSurrogateBoundary(combined, cap, "floor");
     const context = combined.slice(0, safeCap);
@@ -347,16 +300,13 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
     activeCalc = pass >= 3 ? undefined : nextCalc;
   }
 }
-
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {
   return buildQaAnswerContextReceipt(delivered).context;
 }
-
 export function formatPublicRecallContext(delivered: readonly QaPublicPassage[], extras: QaAnswerContextExtras = {}) {
   const receipt = buildQaAnswerContextReceipt(normalizePublicQaPassages(delivered), extras);
   return { context: receipt.context, contextChars: receipt.context.length, clipped: receipt.clipped };
 }
-
 function readMemberIndex(value: unknown, fallbackDeliveryId: unknown): QaMemberIndexLine[] | undefined {
   const lines = Array.isArray(value) ? value.flatMap((item) => {
     const r = asRecord(item);
@@ -368,7 +318,6 @@ function readMemberIndex(value: unknown, fallbackDeliveryId: unknown): QaMemberI
   }) : [];
   return lines.length === 0 ? undefined : lines;
 }
-
 /** Pull optional public member_index and task_delivery_receipt fields from a recall response. */
 export function publicRecallReaderExtras(recallResult: unknown): QaAnswerContextExtras {
   const record = asRecord(recallResult);

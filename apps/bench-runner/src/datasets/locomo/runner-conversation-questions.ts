@@ -234,7 +234,7 @@ async function recordQaOutcome(
   const delivered = buildPublicQaPassages(result.recallResult, result.pointers);
   const questionType = resolveLocomoQaQuestionType(context.qa);
   const rawExtras = publicRecallReaderExtras(result.recallResult);
-  const calculation = selectReaderCalculationDisclosure(result.recallResult, { conservativeOpenScope: true });
+  const calculation = selectReaderCalculationDisclosure(result.recallResult);
   const extras = {
     ...(rawExtras.memberIndex === undefined ? {} : { memberIndex: rawExtras.memberIndex }),
     ...(calculation === undefined ? {} : { calculation })
