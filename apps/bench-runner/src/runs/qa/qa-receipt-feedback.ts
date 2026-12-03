@@ -1,7 +1,7 @@
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
 import {
-  GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, SourceOpenTargetSchema, TaskObservationGapSchema,
-  bridgeRecallQuery, canonicalJson, type GapLegalAction, type PhysicalByteInterval, type PremiseGoal, type SourceOpenTarget
+  GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, SourceDisclosureSchema, SourceOpenTargetSchema, TaskObservationGapSchema,
+  bridgeRecallQuery, canonicalJson, sourceDisclosure, type GapLegalAction, type PhysicalByteInterval, type PremiseGoal, type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, extractRowFragments, sourceTargetOf } from "./qa-public-recall.js";
 import { coalesceIntervals } from "./qa-session-passage-pack.js";
@@ -68,6 +68,15 @@ function statementSetKey(raw: unknown): string | undefined {
   const ids = raw.filter((s): s is string => typeof s === "string" && s.length > 0);
   return ids.length === raw.length ? canonicalJson([...new Set(ids)].sort()) : undefined;
 }
+function decodeDisclosureClock(raw: unknown): string | undefined {
+  const parsed = SourceDisclosureSchema.safeParse(raw);
+  if (parsed.success) {
+    const asOf = sourceDisclosure(parsed.data).evaluated_as_of;
+    return asOf.length > 0 ? asOf : undefined;
+  }
+  const rec = asPublicRecord(raw);
+  return typeof rec?.evaluated_as_of === "string" && rec.evaluated_as_of.length > 0 ? rec.evaluated_as_of : undefined;
+}
 function responseClock(response: unknown): string | undefined {
   const rec = asPublicRecord(response);
   if (rec === undefined) return undefined;
@@ -75,10 +84,10 @@ function responseClock(response: unknown): string | undefined {
   if (direct !== undefined) return direct;
   const contClock = asPublicRecord(rec.continuation)?.interpretation_clock;
   if (typeof contClock === "string" && contClock.length > 0) return contClock;
-  const topDisc = asPublicRecord(rec.source_disclosure)?.evaluated_as_of;
-  if (typeof topDisc === "string" && topDisc.length > 0) return topDisc;
-  const contentDisc = asPublicRecord(asPublicRecord(rec.content)?.source_disclosure)?.evaluated_as_of;
-  return typeof contentDisc === "string" && contentDisc.length > 0 ? contentDisc : undefined;
+  return decodeDisclosureClock(rec.source_disclosure)
+    ?? decodeDisclosureClock(asPublicRecord(rec.content)?.source_disclosure)
+    ?? decodeDisclosureClock(asPublicRecord(rec.shared_qualifiers)?.source_disclosure)
+    ?? decodeDisclosureClock(collectOpenPointerRows(response)[0]?.source_disclosure);
 }
 function clockKeyForWindow(window: ReceiptPointerRead["window"], clock: string | undefined): string | null {
   return "adjacent_turns" in window ? (clock ?? "direct:live") : null;
@@ -238,8 +247,7 @@ function recordCompletedPointerFromArgs(
   if (resolved === undefined) return;
   const pinKey = versionedPinKey(resolved.clean, resolved.ws ?? "");
   state.openedPinTargets.set(pinKey, resolved);
-  state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, preClock));
-  if (postClock !== preClock) state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, postClock));
+  state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, postClock));
   if (deliveryId !== undefined && label !== undefined) {
     state.openedSlotPins.set(`${deliveryId}:${label}`, pinKey);
     recordStatementSetAlias(state, deliveryId, label, pinKey, responses);
@@ -449,15 +457,12 @@ export async function executeReceiptReads(input: Readonly<{
         seenResponses.push(response);
         const postClock = responseClock(response) ?? preClock;
         const postTarget = resolvedPointerTargetFromResponse(response, workspaceId) ?? preTarget;
-        for (const clk of postClock === preClock ? [preClock] : [preClock, postClock]) {
-          pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, clk));
-          if (postTarget !== undefined) {
-            pointers.completedPointerCallKeys.add(resolvedPointerCallKey(versionedPinKey(postTarget.clean, postTarget.ws ?? ""), read.window, clk));
-          }
-        }
+        pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, preClock));
+        if (postClock !== preClock) pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, postClock));
         if (postTarget !== undefined) {
           const postPin = versionedPinKey(postTarget.clean, postTarget.ws ?? "");
           pointers.openedPinTargets.set(postPin, postTarget);
+          pointers.completedPointerCallKeys.add(resolvedPointerCallKey(postPin, read.window, postClock));
           if (read.target.kind === "delivery_slot") {
             pointers.openedSlotPins.set(`${read.target.delivery_id}:${read.target.label}`, postPin);
             recordStatementSetAlias(pointers, read.target.delivery_id, read.target.label, postPin, seenResponses);

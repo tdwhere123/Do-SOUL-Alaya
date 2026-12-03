@@ -14,7 +14,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import { sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
-import { slotIntervals, slotWindowKey, slotWithWindow } from "./task-witness-windows.js";
+import { fitSlotToMaxIntervals, slotIntervals, slotWindowKey, slotWithWindow } from "./task-witness-windows.js";
 
 type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
 
@@ -92,15 +92,16 @@ export function makeTrimmedSlotView(
   if (t.kind !== "source_evidence") return undefined;
   // Extra fragments live outside the primary [start_byte, encodedEnd) window in passage view.
   const preservedExtra = slot.extra_fragments?.filter((f) => !(f.start_byte >= slot.start_byte && f.end_byte <= encodedEnd));
-  const trimmedSlot = slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: encodedEnd, text: trimmedPreview }, preservedExtra);
-  const intervals = slotIntervals(trimmedSlot, isPassage);
-  const obligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
+  const rawTrimmedSlot = slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: encodedEnd, text: trimmedPreview }, preservedExtra);
+  const fitted = fitSlotToMaxIntervals(rawTrimmedSlot, isPassage);
+  if (fitted === undefined) return undefined;
+  const obligations = collectCandidateObligationIds({ intervals: fitted.intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
   const cand: PackCandidatePassage = {
     candidate_id: `cand-loop-${pos}-${suffix}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-    intervals, unlocked_component_ids: [], access_position: pos * 4 + variantRank,
+    intervals: fitted.intervals, unlocked_component_ids: [], access_position: pos * 4 + variantRank,
     obligation_ids: obligations
   };
-  return { cand, slot: trimmedSlot };
+  return { cand, slot: fitted.slot };
 }
 
 /** Checks whether a set of root slot overrides satisfies both encoded token allowance and union bytes. */

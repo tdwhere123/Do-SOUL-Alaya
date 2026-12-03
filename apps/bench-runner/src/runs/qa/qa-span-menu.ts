@@ -330,6 +330,7 @@ export function filterResponseToUncoveredSourceBytes(
   const rec = asPublicRecord(response);
   if (rec === undefined) return undefined;
   const priorPinnedIntervals: PhysicalByteInterval[] = [];
+  const priorTargetsByPin = new Map<string, Readonly<{ clean: SourceOpenTarget; ws: string }>>();
   const priorSliceRanges = new Map<string, Array<readonly [number, number]>>();
   const priorTexts: string[] = [];
   for (const prior of priorResponses) {
@@ -337,6 +338,16 @@ export function filterResponseToUncoveredSourceBytes(
       const rawTarget = sourceTargetOf(row);
       const cleanTarget = parseCleanSourceTarget(rawTarget);
       const ws = typeof rawTarget?.workspace_id === "string" && rawTarget.workspace_id.length > 0 ? rawTarget.workspace_id : (workspaceId ?? "");
+      if (cleanTarget !== undefined) {
+        priorTargetsByPin.set(versionedPinKey(cleanTarget, ws), { clean: cleanTarget, ws });
+        const span = asPublicRecord(rawTarget?.span);
+        if (row.payload_available !== false && typeof span?.content_start === "number" && typeof span.content_end === "number" && span.content_end > span.content_start) {
+          priorPinnedIntervals.push({
+            workspace_id: ws, root_id: cleanTarget.root_id, source_version: cleanTarget.source_version,
+            content_digest: cleanTarget.content_digest, start_byte: span.content_start, end_byte: span.content_end
+          });
+        }
+      }
       for (const frag of extractRowFragments(row)) {
         if (frag.text.length > 0) priorTexts.push(frag.text);
         if (cleanTarget !== undefined && frag.endByte > frag.startByte) {
@@ -355,15 +366,28 @@ export function filterResponseToUncoveredSourceBytes(
     }
   }
   const mergedPrior = mergeVersionedPhysicalIntervals(priorPinnedIntervals, workspaceId ?? "");
+  const resolveSlicePinToPinKey = (slicePin: string, startByte: number, endByte: number): string | undefined => {
+    let matched: string | undefined;
+    for (const [pinKey, { clean, ws }] of priorTargetsByPin) {
+      if (ws.length === 0) continue;
+      if (computeExposureSlicePin({ ...clean, workspace_id: ws, start_byte: startByte, end_byte: endByte }) !== slicePin) continue;
+      if (matched !== undefined && matched !== pinKey) return undefined;
+      matched = pinKey;
+    }
+    return matched;
+  };
   const isFragmentCovered = (
     pinKey: string | undefined, startByte: number, endByte: number, text: string, issuedSpans: unknown
   ): boolean => {
-    if (pinKey !== undefined && endByte > startByte) {
-      const covered = mergedPrior.get(pinKey);
+    const slicePin = fragmentSlicePin(issuedSpans);
+    const effectivePinKey = pinKey ?? (slicePin !== undefined && endByte > startByte
+      ? resolveSlicePinToPinKey(slicePin, startByte, endByte)
+      : undefined);
+    if (effectivePinKey !== undefined && endByte > startByte) {
+      const covered = mergedPrior.get(effectivePinKey);
       if (covered !== undefined && covered.some((r) => r.start_byte <= startByte && r.end_byte >= endByte)) return true;
       return false;
     }
-    const slicePin = fragmentSlicePin(issuedSpans);
     if (slicePin !== undefined && endByte > startByte) {
       const ranges = priorSliceRanges.get(slicePin);
       if (ranges !== undefined && ranges.some(([a, b]) => a <= startByte && b >= endByte)) return true;

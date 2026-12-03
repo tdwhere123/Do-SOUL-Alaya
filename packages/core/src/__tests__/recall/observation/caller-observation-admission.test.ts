@@ -597,6 +597,57 @@ describe("caller observation admission", () => {
     expect(packScoreWithoutHost?.min_distinct).toBe(0);
     expect(packScoreWithHost?.min_distinct).toBe(1);
 
+    // High Finding 2 parity regression: a header-free witness interval [13, 36) cannot borrow the speaker header
+    // at [0, 13) from the wider pool exposure during pack scoring, matching delivered-fragment receipt reduction.
+    const aliceBodyOnlyCand = {
+      ...alicePackCand,
+      candidate_id: "cand-alice-body-only",
+      intervals: [{
+        workspace_id: aliceVisitExp.workspace_id, root_id: aliceVisitExp.root_id,
+        source_version: aliceVisitExp.source_version, content_digest: aliceVisitExp.content_digest,
+        start_byte: aliceVisitSpan.abs_start, end_byte: aliceVisitSpan.abs_end
+      }]
+    };
+    const packScoreHeaderFreeWitness = evaluatePack([aliceBodyOnlyCand], {
+      contract: alicePackContract,
+      observations: [aliceVisitAdmitted.admitted[0]!],
+      attribution_exposures: [aliceVisitExp]
+    });
+    expect(packScoreHeaderFreeWitness?.min_distinct).toBe(0);
+
+    // Blocker regression: in a mixed-attribution candidate equality component (both category_match="unknown"),
+    // an unattributed later-dated member must NEVER become representative for earliest/latest_active_component.
+    const attrMember = {
+      ...admitObs(aliceVisitCat, "eq-attr-member", "I visited The Art Cube.", "true"),
+      category_match: "unknown" as const,
+      effective_at_iso: "2024-05-01T00:00:00Z"
+    };
+    const unattrLaterMember = {
+      ...admitObs(unattrBodyCat, "eq-unattr-member", "I went hiking alone.", "unknown"),
+      category_match: "unknown" as const,
+      effective_at_iso: "2024-06-01T00:00:00Z"
+    };
+    const mixedEqRed = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "latest" }),
+        task_revision: "rev-plan",
+        subject_requirement: "attributed_match",
+        target_subject: "Alice"
+      },
+      observations: [attrMember, unattrLaterMember],
+      equality_edges: [{
+        edge_id: "eq-mixed-attr",
+        left_observation_id: attrMember.observation_id,
+        right_observation_id: unattrLaterMember.observation_id,
+        supporting_spans: [attrMember.mention_span, unattrLaterMember.mention_span],
+        epistemic_status: "structural_exact"
+      }],
+      exposures: [aliceVisitExp, unattrBodyExp]
+    });
+    expect(mixedEqRed.evidence_synthesis.latest_active_component?.representative_quote).toBe("I visited The Art Cube.");
+    expect(mixedEqRed.evidence_synthesis.earliest_active_component?.representative_quote).toBe("I visited The Art Cube.");
+    expect(mixedEqRed.evidence_synthesis.latest_active_component?.effective_iso).toBe("2024-05-01T00:00:00Z");
+
     const annAdmitted = admitGroundedObservations(cat, [
       { ...base, observation_id: "joann-not-ann", mention_span_id: joannSpan.span_id }
     ], { verify_proposal_operands: true, target_subject: "Ann" });

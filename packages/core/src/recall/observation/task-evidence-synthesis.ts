@@ -112,10 +112,10 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const candidates = summaries.filter((c) => c.qualification === "unknown");
   const attributedCandidateIds = new Set(
     components
-      .filter(({ summary, viable }) =>
+      .filter(({ summary, representative }) =>
         summary.qualification === "unknown" &&
         (contract.subject_requirement === "any" ||
-          viable.some((obs) => evaluateSingleObservationDimensions(obs, contract, ctx).subject === "true"))
+          evaluateSingleObservationDimensions(representative, contract, ctx).subject === "true")
       )
       .map(({ summary }) => summary.component_id)
   );
@@ -270,7 +270,10 @@ function summarizeComponents(
     const viable = group.filter((obs) => qualifications.get(obs) !== "false");
     if (viable.length === 0) return;
     const confirmed = viable.filter((obs) => qualifications.get(obs) === "true" && completedByLatestCutoff(obs));
-    const pool = confirmed.length > 0 ? confirmed : viable;
+    const attributedViable = contract.subject_requirement === "attributed_match"
+      ? viable.filter((obs) => evaluateSingleObservationDimensions(obs, contract, ctx).subject === "true")
+      : viable;
+    const pool = confirmed.length > 0 ? confirmed : attributedViable.length > 0 ? attributedViable : viable;
     const representative = selectRepresentative(pool, superseded, latestCutoffIso);
     surviving.push({ index, evaluation, viable, confirmed, representative });
   });

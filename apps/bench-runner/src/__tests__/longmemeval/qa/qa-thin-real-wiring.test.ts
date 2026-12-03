@@ -1,11 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { issuePublicSpansForSlice } from "@do-soul/alaya-core";
-import { AlayaError } from "@do-soul/alaya-protocol";
+import { AlayaError, encodeSourceDisclosure } from "@do-soul/alaya-protocol";
 import { parseNavigationPlan } from "../../../runs/qa/qa-contract-compiler.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import {
   canonicalBridgeQuery, collectReceiptReads, createPublicQaPointerAcquisition, executeReceiptReads, openTrackedPublicQaPointer
 } from "../../../runs/qa/qa-receipt-feedback.js";
+import { filterResponseToUncoveredSourceBytes } from "../../../runs/qa/qa-span-menu.js";
 import { extractReaderFinalAnswer } from "../../../runs/qa/qa-reader-ledger.js";
 import { buildTaskEvidenceContractRequest } from "../../../runs/qa/qa-task-evidence-proposals.js";
 
@@ -410,5 +411,94 @@ describe("qa thin real-wiring fixes", () => {
     });
     expect(opens).toBe(4);
     expect(diffClockBatch.pointerReads).toHaveLength(1);
+
+    // 4. High Finding 4 regression: direct source_target open decodes tuple source_disclosure.evaluated_as_of
+    //    and NEVER suppresses a delivery_slot open under a different clock.
+    const tuplePointers = createPublicQaPointerAcquisition();
+    const liveTupleClock = "2026-12-03T11:00:00.000Z";
+    const tupleDisclosure = (evaluatedAt: string) => encodeSourceDisclosure({
+      material_kind: "original_body",
+      source_binding: "checked_record",
+      evaluated_as_of: evaluatedAt,
+      validity: { kind: "open", from: "2023-01-01T00:00:00.000Z" },
+      temporal_state: "within_interval",
+      proof_use: { kind: "source_only", qualification: "not_current_proof" }
+    });
+    let tupleOpens = 0;
+    const directLiveBatch = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [{ kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin } }]
+      },
+      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1],
+      pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
+      openPointer: async () => {
+        tupleOpens += 1;
+        return {
+          object_kind: "source_evidence", target: targetPin,
+          content: {
+            content: "User: Full turn body.",
+            source_disclosure: tupleDisclosure(liveTupleClock),
+            span: { content_start: 0, content_end: 21, content_complete: true }
+          }
+        };
+      }
+    });
+    expect(directLiveBatch.pointerReads).toHaveLength(1);
+    expect(tupleOpens).toBe(1);
+    // Delivery d1 uses historical asOfDay1 !== liveTupleClock -> MUST NOT be suppressed!
+    const histDeliveryBatch = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [{ kind: "open_directory_entry", label: "R05", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d1", label: "R05" } }]
+      },
+      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1],
+      pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
+      openPointer: async () => {
+        tupleOpens += 1;
+        return {
+          object_kind: "source_evidence", target: targetPin,
+          content: {
+            content: "User: Full turn body.",
+            source_disclosure: tupleDisclosure(asOfDay1),
+            span: { content_start: 0, content_end: 21, content_complete: true }
+          }
+        };
+      }
+    });
+    expect(histDeliveryBatch.pointerReads).toHaveLength(1);
+    expect(tupleOpens).toBe(2);
+
+    // 5. Medium Finding 5 regression: two prior pinned pointer fragments [0, 20) and [20, 44) jointly cover
+    //    a live passage fragment spanning [0, 44) even though its combined slice pin and text differ from each part.
+    const partA = "User: Elena visited ";
+    const partB = "The Art Cube studio now.";
+    const fullCombined = partA + partB;
+    const priorPartA = {
+      object_kind: "source_evidence", target: targetPin,
+      content: { content: partA, span: { content_start: 0, content_end: partA.length, content_complete: false } }
+    };
+    const priorPartB = {
+      object_kind: "source_evidence", target: targetPin,
+      content: { content: partB, span: { content_start: partA.length, content_end: fullCombined.length, content_complete: true } }
+    };
+    const reslicedPassage = {
+      response_view: "passage", delivery_id: "d-combined",
+      items: [{
+        kind: "source_passage", rank: 1, label: "R01", payload_available: true,
+        fragments: [{
+          start_byte: 0, end_byte: fullCombined.length, text: fullCombined,
+          issued_spans: issuePublicSpansForSlice({
+            workspaceId: "ws-pin", rootId: targetPin.root_id, sourceVersion: targetPin.source_version, contentDigest: targetPin.content_digest,
+            startByte: 0, endByte: fullCombined.length, text: fullCombined
+          })
+        }]
+      }]
+    };
+    expect(filterResponseToUncoveredSourceBytes(reslicedPassage, [priorPartA, priorPartB], "ws-pin")).toBeUndefined();
   });
 });

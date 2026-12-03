@@ -2660,7 +2660,34 @@ describe("observation action safety invariants", () => {
       deliveryId: "del-dense-64",
       requestDigest: "req-dense-64"
     });
-    // Must not throw ZodError on 64 real obligations, and 64 real obligations strictly outrank an acquired root with 0 obligations.
+    // Must not throw ZodError on 66 real obligations + edge witness, and real obligations strictly outrank an acquired root with 0 obligations.
     expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual([denseRow.root_id]);
+
+    // High Finding 3 regression: a base PoolSlot with 65 non-contiguous extra_fragments (66 disjoint runs)
+    // must NOT throw ZodError in repackWithAcquiredCandidates; it degrades cleanly to representable variants.
+    const disjointPool = buildInitialPool(seedOnly.index, { ...baseInput, response_view: "passage" } as unknown as ConditionalFieldRecallRequest);
+    const disjointSlot = disjointPool.byRoot.get(denseRow.root_id)!;
+    const disjointExtras = Array.from({ length: 65 }, (_, i) => {
+      const start = 2000 + i * 20;
+      const text = `frag-${String(i).padStart(2, "0")}`;
+      return { start_byte: start, end_byte: start + text.length, text };
+    });
+    disjointPool.byRoot.set(denseRow.root_id, { ...disjointSlot, extra_fragments: disjointExtras });
+    expect(() => repackWithAcquiredCandidates({
+      input: { ...baseInput, response_view: "passage" } as unknown as ConditionalFieldRecallRequest,
+      baseTask: baseInput.task_evidence!,
+      originIndex: seedOnly.index,
+      baseIndex: seedOnly.index,
+      pool: disjointPool,
+      incumbentRoots: [denseRow.root_id],
+      budget: { max_total_tokens: 4_096, max_encoded_bytes: 65_536 },
+      nonSourceEntries: disjointPool.nonSourceEntries,
+      cost: new RequestCostLedger(),
+      finalizationReserve: 16,
+      addedRootIds: [],
+      newlyCoveredBytes: 100,
+      trialAcquiredRootIds: new Set(),
+      fitCandidate: () => true
+    })).not.toThrow();
   });
 });

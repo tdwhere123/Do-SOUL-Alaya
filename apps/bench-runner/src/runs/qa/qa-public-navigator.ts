@@ -179,7 +179,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     const reads = await executeReceiptReads({
       receipt: discoveryReceipt, workspaceId, priorQueries: [input.question],
       priorResponses: [discoveryRecall, initialRecall], pointers: pointerAcq, pointerBudget: DISCOVERY_POINTER_BUDGET,
-      maxBridgeQueries: 2, directAsOf: input.isoClock, recallBridge, openPointer: openFullPointer
+      maxBridgeQueries: 2, recallBridge, openPointer: openFullPointer
     });
     for (const { query, response } of reads.bridges) { executedBridgeQueries.push(query); bridgeResponses.push(response); }
     for (const { read, response } of reads.pointerReads) {
@@ -195,13 +195,13 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     const dirWindow = { adjacent_turns: 2 } as const;
     const dirArgs = { delivery_id: deliveryId, label, byte_budget: 24_576, ...dirWindow };
     const dirResponses = [discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses];
-    if (isCompletedPointerRead(pointerAcq, { kind: "open_directory", target: { kind: "delivery_slot", delivery_id: deliveryId, label }, window: dirWindow }, dirArgs, dirResponses, workspaceId, input.isoClock)) {
+    if (isCompletedPointerRead(pointerAcq, { kind: "open_directory", target: { kind: "delivery_slot", delivery_id: deliveryId, label }, window: dirWindow }, dirArgs, dirResponses, workspaceId)) {
       continue;
     }
     try {
       pointerAcq.pointerResponses.push(await openTrackedPublicQaPointer(pointerAcq, {
         kind: "open_directory", args: dirArgs
-      }, openFullPointer, workspaceId, dirResponses, input.isoClock));
+      }, openFullPointer, workspaceId, dirResponses));
       openedDirs += 1;
     } catch (error) { if (isCancellationError(error)) throw error; }
   }
@@ -266,7 +266,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       ? await executeReceiptReads({
         receipt: receipt1, workspaceId: round2WorkspaceId, priorQueries: [input.question, ...executedBridgeQueries],
         priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
-        pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, directAsOf: input.isoClock, recallBridge, openPointer: openFullPointer
+        pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
       })
       : { attemptedBridgeQueries: [], bridges: [], pointerReads: [], directoryRootIds: new Set<string>(), failures: [] };
     const round2PtrResponses: unknown[] = [];
@@ -276,9 +276,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       round2PtrResponses.push(response);
     }
     const extraFocus = new Map(reads.bridges.map((r2) => [r2.response, surfaceTokenSet(r2.query)]));
-    const round1MenuSource = novelRound1Response !== undefined && round1NativeSpans.length > 0
-      ? novelRound1Response
-      : needsReceiptReads && hasNewJoinFocus ? round1Run.response : undefined;
+    const round1MenuSource = needsReceiptReads && hasNewJoinFocus
+      ? round1Run.response
+      : novelRound1Response !== undefined && round1NativeSpans.length > 0 ? novelRound1Response : undefined;
     if (round1MenuSource !== undefined && round2FocusText.length > 0) {
       extraFocus.set(round1MenuSource, surfaceTokenSet(round2FocusText));
     }

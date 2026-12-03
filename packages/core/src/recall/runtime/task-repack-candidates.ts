@@ -14,7 +14,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
-import { slotIntervals, slotWindowKey, taskWitnessRanges, witnessSlotVariants } from "./task-witness-windows.js";
+import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants } from "./task-witness-windows.js";
 
 /** Builds deduplicated host exposures from pool/incumbent slots (including passage extra fragments) for attribution parity during pack scoring. */
 export function buildAttributionExposuresFromSlots(
@@ -99,17 +99,29 @@ export function buildRepackCandidates(
   for (const slot of pool.byRoot.values()) {
     const t = slot.entry.target;
     if (t.kind !== "source_evidence") continue;
-    const seenWindows = new Set([slotWindowKey(slot, isPassage)]);
-    const intervals = slotIntervals(slot, isPassage);
-    const baseObligations = collectCandidateObligationIds({ intervals, workspaceId: input.workspace_id, taskEvidence: baseTask, ...(manifestPins === undefined ? {} : { manifestPins }) });
-    const cand: PackCandidatePassage = {
-      candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-      intervals, unlocked_component_ids: [], access_position: pos * 4,
-      obligation_ids: baseObligations
-    };
-    const rootCands: PackCandidatePassage[] = [cand];
-    candidates.push(cand);
-    byCandId.set(cand.candidate_id, slot);
+    const seenWindows = new Set<string>();
+    const rootCands: PackCandidatePassage[] = [];
+    const baseAccessPos = pos * 4;
+    const fittedBase = fitSlotToMaxIntervals(slot, isPassage);
+    const primaryFallbackSlot = fittedBase === undefined && (slot.extra_fragments?.length ?? 0) > 0
+      ? slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: slot.end_byte, text: slot.preview, content_complete: slot.content_complete })
+      : undefined;
+    const baseRepresentable = fittedBase ?? (primaryFallbackSlot === undefined ? undefined : fitSlotToMaxIntervals(primaryFallbackSlot, isPassage));
+    if (baseRepresentable !== undefined) {
+      seenWindows.add(slotWindowKey(baseRepresentable.slot, isPassage));
+      const baseObligations = collectCandidateObligationIds({
+        intervals: baseRepresentable.intervals, workspaceId: input.workspace_id, taskEvidence: baseTask,
+        ...(manifestPins === undefined ? {} : { manifestPins })
+      });
+      const cand: PackCandidatePassage = {
+        candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
+        intervals: baseRepresentable.intervals, unlocked_component_ids: [], access_position: baseAccessPos,
+        obligation_ids: baseObligations
+      };
+      rootCands.push(cand);
+      candidates.push(cand);
+      byCandId.set(cand.candidate_id, baseRepresentable.slot);
+    }
     const addVariant = (suffix: string, rank: number, preview: string | undefined): PoolSlot | undefined => {
       if (preview === undefined) return undefined;
       const view = makeTrimmedSlotView(slot, pos, suffix, rank, preview, input, baseTask, manifestPins);
@@ -135,7 +147,7 @@ export function buildRepackCandidates(
       if (seenWindows.has(key)) continue;
       seenWindows.add(key);
       const witnessCandidate = buildSlotCandidate(
-        witness, `cand-loop-${pos}-wit-${i}`, cand.access_position + 3,
+        witness, `cand-loop-${pos}-wit-${i}`, baseAccessPos + 3,
         input.workspace_id, baseTask, isPassage, manifestPins
       );
       if (witnessCandidate === undefined) continue;
@@ -204,13 +216,14 @@ function buildSlotCandidate(
 ): PackCandidatePassage | undefined {
   const target = slot.entry.target;
   if (target.kind !== "source_evidence") return undefined;
-  const intervals = slotIntervals(slot, isPassage);
+  const fitted = fitSlotToMaxIntervals(slot, isPassage);
+  if (fitted === undefined) return undefined;
   const obligations = collectCandidateObligationIds({
-    intervals, workspaceId, taskEvidence: task, ...(manifestPins === undefined ? {} : { manifestPins })
+    intervals: fitted.intervals, workspaceId, taskEvidence: task, ...(manifestPins === undefined ? {} : { manifestPins })
   });
   return {
     candidate_id: candidateId, root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest,
-    intervals, unlocked_component_ids: [], access_position: accessPosition,
+    intervals: fitted.intervals, unlocked_component_ids: [], access_position: accessPosition,
     obligation_ids: obligations
   };
 }

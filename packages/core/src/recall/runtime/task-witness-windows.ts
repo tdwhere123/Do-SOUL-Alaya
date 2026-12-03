@@ -128,14 +128,15 @@ function extractWitness(run: ByteRun, range: WitnessRange, slot: PoolSlot, align
   };
 }
 
-const MAX_PASSAGE_EXTRA_FRAGMENTS = 63;
+const MAX_PACK_CANDIDATE_INTERVALS = 64;
+const MAX_PASSAGE_EXTRA_FRAGMENTS = MAX_PACK_CANDIDATE_INTERVALS - 1;
 
 function coalesceToMaxFragments(
   fragments: readonly ExtraFragment[],
   runs: readonly ByteRun[],
   slot: PoolSlot,
   maxCount: number
-): ExtraFragment[] {
+): ExtraFragment[] | undefined {
   if (fragments.length <= maxCount) return [...fragments];
   const out = [...fragments].sort((a, b) => a.start_byte - b.start_byte);
   while (out.length > maxCount) {
@@ -149,11 +150,27 @@ function coalesceToMaxFragments(
       const gap = right.start_byte - left.end_byte;
       if (gap < bestGap) { bestGap = gap; bestIdx = i; bestRun = run; }
     }
-    if (bestIdx === -1 || bestRun === undefined) return out.slice(0, maxCount);
+    if (bestIdx === -1 || bestRun === undefined) return undefined;
     const merged = extractWitness(bestRun, { start_byte: out[bestIdx]!.start_byte, end_byte: out[bestIdx + 1]!.end_byte }, slot, false);
     out.splice(bestIdx, 2, merged);
   }
   return out;
+}
+
+/** Ensures a slot's intervals fit PackCandidatePassageSchema (1..64) losslessly via same-run coalescing, or returns undefined if unrepresentable. */
+export function fitSlotToMaxIntervals(slot: PoolSlot, isPassage: boolean): Readonly<{ slot: PoolSlot; intervals: PhysicalByteInterval[] }> | undefined {
+  const intervals = slotIntervals(slot, isPassage);
+  if (intervals.length >= 1 && intervals.length <= MAX_PACK_CANDIDATE_INTERVALS) return { slot, intervals };
+  if (!isPassage || intervals.length === 0) return undefined;
+  const extras = passageSlotExtras(slot);
+  const primary = { start_byte: slot.start_byte, end_byte: slot.end_byte, text: slot.preview, content_complete: slot.content_complete };
+  const coalesced = coalesceToMaxFragments(extras, slotByteRuns(slot), slot, MAX_PASSAGE_EXTRA_FRAGMENTS);
+  if (coalesced === undefined) return undefined;
+  const fittedSlot = slotWithWindow(slot, primary, coalesced);
+  const fittedIntervals = slotIntervals(fittedSlot, isPassage);
+  return fittedIntervals.length >= 1 && fittedIntervals.length <= MAX_PACK_CANDIDATE_INTERVALS
+    ? { slot: fittedSlot, intervals: fittedIntervals }
+    : undefined;
 }
 
 /** Produces deliverable alternatives from observed bytes. Adjacent/overlapping storage chunks
@@ -184,7 +201,7 @@ export function witnessSlotVariants(slot: PoolSlot, required: readonly WitnessRa
       extraWindows.filter((w) => w.start_byte >= primary.end_byte || w.end_byte <= primary.start_byte),
       runs, slot, MAX_PASSAGE_EXTRA_FRAGMENTS
     );
-    if (outsidePrimary.length > 0) variants.push(slotWithWindow(slot, primary, outsidePrimary));
+    if (outsidePrimary !== undefined && outsidePrimary.length > 0) variants.push(slotWithWindow(slot, primary, outsidePrimary));
     const first = windows[0];
     if (first !== undefined) {
       const firstWindow = extractWitness(first.run, first.covered[0]!, slot, true);
@@ -192,7 +209,7 @@ export function witnessSlotVariants(slot: PoolSlot, required: readonly WitnessRa
         extraWindows.filter((w) => w.start_byte >= firstWindow.end_byte || w.end_byte <= firstWindow.start_byte),
         runs, slot, MAX_PASSAGE_EXTRA_FRAGMENTS
       );
-      variants.push(slotWithWindow(slot, firstWindow, restExtras));
+      if (restExtras !== undefined) variants.push(slotWithWindow(slot, firstWindow, restExtras));
     }
   }
   for (const { run, range, covered } of windows) {

@@ -33,6 +33,7 @@ import type { NavigationGainProof } from "../observation/task-navigation-settlem
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds, initializeTaskObservationSession } from "../observation/task-observation-loop.js";
 import { computeVersionedIntervalUnionBytes, selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
+import { sliceExposuresToDeliveredIntervals } from "../observation/pack-score-evaluation.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { preparedDeliveryId } from "./index-continuation.js";
 import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
@@ -153,6 +154,7 @@ function reconcileCommittedSelection(index: InformationIndex, cached: CachedTask
     ...diagnostics, selected_roots: committedRoots, ...(evaluatedPins === undefined ? {} : { evaluated_pins: evaluatedPins })
   };
   if (allIntact && committedRoots.length === diagnostics.selected_roots.length) return reconciledDiagnostics;
+  const committedExposures = sliceExposuresToDeliveredIntervals(cached.attribution_exposures, committedIntervals, committedIntervals[0]?.workspace_id ?? "");
   const reduction = reduceTaskEvidence({
     contract: task_evidence.contract,
     observations: task_evidence.observations,
@@ -160,7 +162,7 @@ function reconcileCommittedSelection(index: InformationIndex, cached: CachedTask
     difference_edges: task_evidence.difference_edges ?? [],
     guard_constraints: task_evidence.guard_constraints ?? [],
     ...(task_evidence.scope_certificate === undefined ? {} : { scope_certificate: task_evidence.scope_certificate }),
-    ...(cached.attribution_exposures === undefined ? {} : { exposures: cached.attribution_exposures }),
+    ...(committedExposures === undefined ? {} : { exposures: committedExposures }),
     delivered_intervals: committedIntervals
   });
   const rawMin = reduction.semantic_status === "model_conflict" ? 0 : reduction.observed_count_bounds.min;

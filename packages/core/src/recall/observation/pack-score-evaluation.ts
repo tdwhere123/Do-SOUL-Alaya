@@ -2,7 +2,9 @@ import {
   observationInstantOrderKey,
   type GroundedObservation,
   type PackCandidatePassage,
+  type PhysicalByteInterval,
   type PremiseGoal,
+  type SourceExposureDescriptor,
   type SourceSemanticResourceLedger,
   type TaskEvidenceReduction,
   type TaskObjective
@@ -17,6 +19,7 @@ import {
   observationOperandSpans,
   observationSpanMatchesPin,
   spanOverlapsMergedIntervals,
+  versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";
@@ -99,6 +102,47 @@ function computeLatestOrderKey(synthesis: TaskEvidenceReduction["evidence_synthe
   return maxKey;
 }
 
+/** Slices pool exposures down to the exact delivered byte intervals so scoring/reconciliation match receipt attribution byte-for-byte. */
+export function sliceExposuresToDeliveredIntervals(
+  exposures: readonly SourceExposureDescriptor[] | undefined,
+  intervals: readonly PhysicalByteInterval[],
+  defaultWorkspaceId = ""
+): readonly SourceExposureDescriptor[] | undefined {
+  if (exposures === undefined || exposures.length === 0) return undefined;
+  const byPin = new Map<string, SourceExposureDescriptor[]>();
+  for (const exp of exposures) {
+    const key = versionedPinKey(exp, defaultWorkspaceId);
+    const list = byPin.get(key) ?? [];
+    list.push(exp);
+    byPin.set(key, list);
+  }
+  const seen = new Set<string>();
+  const sliced: SourceExposureDescriptor[] = [];
+  for (const iv of intervals) {
+    if (iv.end_byte <= iv.start_byte) continue;
+    const pinKey = versionedPinKey(iv, defaultWorkspaceId);
+    const sliceKey = `${pinKey}:${iv.start_byte}:${iv.end_byte}`;
+    if (seen.has(sliceKey)) continue;
+    const source = byPin.get(pinKey)?.find((exp) => exp.start_byte <= iv.start_byte && exp.end_byte >= iv.end_byte);
+    if (source === undefined) continue;
+    seen.add(sliceKey);
+    const relStart = iv.start_byte - source.start_byte;
+    const relEnd = iv.end_byte - source.start_byte;
+    const text = relStart === 0 && iv.end_byte === source.end_byte
+      ? source.text
+      : Buffer.from(source.text, "utf8").subarray(relStart, relEnd).toString("utf8");
+    if (Buffer.byteLength(text, "utf8") !== iv.end_byte - iv.start_byte) continue;
+    sliced.push({
+      workspace_id: source.workspace_id, root_id: source.root_id,
+      source_version: source.source_version, content_digest: source.content_digest,
+      start_byte: iv.start_byte, end_byte: iv.end_byte, text,
+      ...(source.recorded_at === undefined ? {} : { recorded_at: source.recorded_at }),
+      ...(source.turn_attribution === undefined ? {} : { turn_attribution: source.turn_attribution })
+    });
+  }
+  return sliced;
+}
+
 export function evaluatePack(
   selected: readonly PackCandidatePassage[],
   taskContext: PackTaskContext | undefined,
@@ -131,7 +175,11 @@ export function evaluatePack(
     : new Set(selected.flatMap((item) => taskContext.candidate_observation_ids!.get(item.candidate_id) ?? []));
   const scopedObservations = allowedIds === null ? taskContext.observations
     : taskContext.observations.filter((o) => allowedIds.has(o.observation_id));
-  const scoringExposures = taskContext.attribution_exposures ?? taskContext.exposures;
+  const deliveredIntervals = selected.flatMap((item) => item.intervals);
+  const defaultWs = defaultWorkspaceForContext(taskContext);
+  const scoringExposures = sliceExposuresToDeliveredIntervals(
+    taskContext.attribution_exposures ?? taskContext.exposures, deliveredIntervals, defaultWs
+  );
   const { reduction, temporal_grounded_count } = reduceTaskEvidenceWithGrounding({
     contract: taskContext.contract,
     observations: scopedObservations,
@@ -139,7 +187,7 @@ export function evaluatePack(
     difference_edges: taskContext.difference_edges ?? [],
     guard_constraints: taskContext.guard_constraints ?? [],
     ...(taskContext.scope_certificate === undefined ? {} : { scope_certificate: taskContext.scope_certificate }),
-    delivered_intervals: selected.flatMap((item) => item.intervals),
+    delivered_intervals: deliveredIntervals,
     ...(scoringExposures === undefined ? {} : { exposures: scoringExposures }),
     ...(meter === undefined ? {} : { meter })
   });
