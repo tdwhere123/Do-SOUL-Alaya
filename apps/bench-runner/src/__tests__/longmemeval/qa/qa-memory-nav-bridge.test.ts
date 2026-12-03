@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import type { BoundSourceStatement } from "@do-soul/alaya-protocol";
 import { runGroundedMemoryNavigation } from "../../../runs/qa/qa-memory-nav-bridge.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { collectOpenedQaPassages } from "../../../runs/qa/qa-public-recall.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 
 const clock = "2025-07-02T00:00:00.000Z";
@@ -20,13 +21,18 @@ const bound: BoundSourceStatement = {
   source_target: { ...openTarget, kind: "source_evidence", workspace_id: "workspace", span }
 };
 const capsule = (gist: string) => ({ content: { object_kind: "evidence_capsule", gist } });
-const source = {
-  target: bound.source_target,
-  content: { object_kind: "source_evidence", content: text, span, issued_spans: [{
-    span_id: "sp_0123456789abcdef_S1", kind: "exposure", text,
-    abs_start: 0, abs_end: length, rel_start: 0, rel_end: length
-  }] }
-};
+function openedSource(content: string, start: number) {
+  const size = Buffer.byteLength(content);
+  const extent = { ...span, content_start: start, content_end: start + size };
+  return {
+    target: { ...bound.source_target, span: extent },
+    content: { object_kind: "source_evidence", content, span: extent, issued_spans: [{
+      span_id: "sp_0123456789abcdef_S1", kind: "exposure", text: content,
+      abs_start: start, abs_end: start + size, rel_start: 0, rel_end: size
+    }] }
+  };
+}
+const source = openedSource(text, 0);
 const memory = (pointers: string[]) => ({ kind: "memory_entry", text: "Governed navigation summary.", evidence_pointers: pointers });
 
 it("opens distinct memory evidence pointers and admits only a matching pinned source record", async () => {
@@ -37,7 +43,7 @@ it("opens distinct memory evidence pointers and admits only a matching pinned so
   ] });
   const runOpenPointer = vi.fn().mockResolvedValueOnce(capsule(JSON.stringify(bound)))
     .mockResolvedValueOnce(source).mockResolvedValueOnce(capsule(JSON.stringify(bound)));
-  const result = await runGroundedMemoryNavigation({ query, isoClock: clock, knownRootIds: new Set(), runRecall, runOpenPointer });
+  const result = await runGroundedMemoryNavigation({ query, isoClock: clock, knownCovered: [], runRecall, runOpenPointer });
   expect(runRecall).toHaveBeenCalledExactlyOnceWith({
     query, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "memory_only",
     max_results: 8, response_view: "passage", protocol_version: 1, supports_source_evidence: true, source_observed_at: clock
@@ -48,13 +54,13 @@ it("opens distinct memory evidence pointers and admits only a matching pinned so
     { object_id: "same-root", response_view: "full" }
   ]);
   expect(result).toMatchObject({ memoryHits: 3, capsuleOpens: 2, boundStatements: 2, sourceOpens: 1,
-    groundedCount: 1, failures: 0, openPointerFailures: 0, errors: [],
+    groundedCount: 1, fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, failures: 0, openPointerFailures: 0, errors: [],
     passages: [{ objectId: openTarget.root_id, rootId: openTarget.root_id, objectKind: "source_evidence", pinned: true, content: text }]
   });
   expect(result.passages[0]).toMatchObject({ label: undefined, deliveryId: undefined, continuity: undefined });
 });
 
-it("bounds attempts and distinguishes failed calls from rejected evidence and known roots", async () => {
+it("bounds attempts and skips a span already covered by a matching pinned passage", async () => {
   const runRecall = vi.fn().mockResolvedValue({ items: [memory(["invalid", "invalid", "non-source", "known", "refused", "too-late"])] });
   const runOpenPointer = vi.fn()
     .mockResolvedValueOnce(capsule("narrative gist"))
@@ -62,25 +68,58 @@ it("bounds attempts and distinguishes failed calls from rejected evidence and kn
     .mockResolvedValueOnce(capsule(JSON.stringify(bound)))
     .mockRejectedValueOnce(new Error("capsule read refused"));
   const result = await runGroundedMemoryNavigation({
-    query, knownRootIds: new Set([openTarget.root_id]), runRecall, runOpenPointer
+    query, knownCovered: [collectOpenedQaPassages(source).passage!], runRecall, runOpenPointer
   });
   expect(runOpenPointer.mock.calls.map(([args]) => args.object_id)).toEqual(["invalid", "non-source", "known", "refused"]);
   expect(result).toEqual({ passages: [], memoryHits: 1, capsuleOpens: 4, boundStatements: 1, sourceOpens: 0,
-    groundedCount: 0, failures: 3, openPointerFailures: 1,
+    groundedCount: 0, fullBoundCoverageCount: 0, partialBoundCoverageCount: 0, failures: 3, openPointerFailures: 1,
     errors: ["capsule invalid: invalid bound source statement", "capsule non-source: invalid bound source statement",
       "capsule refused: capsule read refused"]
   });
+});
+
+it("grounds the bound start, retries a rejected window and counts full and partial same-root reads", async () => {
+  const forSpan = (start: number, end: number) => capsule(JSON.stringify({ ...bound, source_span: [start, end] }));
+  const runOpenPointer = vi.fn()
+    .mockResolvedValueOnce(forSpan(5_000, 5_120)).mockResolvedValueOnce(openedSource("x".repeat(120), 5_001))
+    .mockResolvedValueOnce(forSpan(5_000, 5_120)).mockResolvedValueOnce(openedSource("a".repeat(120), 5_000))
+    .mockResolvedValueOnce(forSpan(8_000, 8_100)).mockResolvedValueOnce(openedSource("b".repeat(100), 8_000))
+    .mockResolvedValueOnce(forSpan(12_000, 22_000)).mockResolvedValueOnce(openedSource("c".repeat(8_192), 12_000));
+  const result = await runGroundedMemoryNavigation({
+    query, knownCovered: [collectOpenedQaPassages(openedSource("a", 5_000)).passage!], runOpenPointer,
+    runRecall: async () => ({ items: [memory(["first", "retry", "separate-window", "long-window"])] })
+  });
+  expect(runOpenPointer.mock.calls.flat().filter((args) => args.source_target)).toEqual([
+    [5_000, 4_096], [5_000, 4_096], [8_000, 4_096], [12_000, 8_192]
+  ].map(([start_offset, byte_budget]) => ({
+    source_target: openTarget, start_offset, byte_budget, adjacent_turns: 0, response_view: "full", include_issued_spans: true
+  })));
+  expect(result.passages.map(({ byteSpan }) => byteSpan)).toEqual([[5_000, 5_120], [8_000, 8_100], [12_000, 20_192]]);
+  expect(result).toMatchObject({ boundStatements: 4, sourceOpens: 4, groundedCount: 3, fullBoundCoverageCount: 2,
+    partialBoundCoverageCount: 1, failures: 1, openPointerFailures: 0 });
+});
+
+it("retries a bound interval after its source pointer call fails", async () => {
+  const statement = capsule(JSON.stringify(bound));
+  const runOpenPointer = vi.fn().mockResolvedValueOnce(statement).mockRejectedValueOnce(new Error("source unavailable"))
+    .mockResolvedValueOnce(statement).mockResolvedValueOnce(source);
+  const result = await runGroundedMemoryNavigation({
+    query, knownCovered: [], runOpenPointer, runRecall: async () => ({ items: [memory(["first", "retry"])] })
+  });
+  expect(result).toMatchObject({ sourceOpens: 2, groundedCount: 1, fullBoundCoverageCount: 1, failures: 1, openPointerFailures: 1 });
 });
 
 it.each([
   ["unpinned bytes", { ...source, content: { ...source.content, issued_spans: [] } }],
   ["wrong object kind", { ...source, content: { ...source.content, object_kind: "memory_entry" } }],
   ["wrong root", { ...source, target: { ...source.target, root_id: "other-record" } }],
+  ["wrong version", { ...source, target: { ...source.target, source_version: "2" } }],
+  ["wrong digest", { ...source, target: { ...source.target, content_digest: `sha256:${"a".repeat(64)}` } }],
   ["blank text", { ...source, content: { ...source.content, content: " " } }]
 ])("rejects a source open with %s", async (_case, response) => {
   const runOpenPointer = vi.fn().mockResolvedValueOnce(capsule(JSON.stringify(bound))).mockResolvedValueOnce(response);
   const result = await runGroundedMemoryNavigation({
-    query, knownRootIds: new Set(), runRecall: async () => ({ items: [memory(["statement"])] }), runOpenPointer
+    query, knownCovered: [], runRecall: async () => ({ items: [memory(["statement"])] }), runOpenPointer
   });
   expect(result).toMatchObject({ passages: [], sourceOpens: 1, groundedCount: 0, failures: 1, openPointerFailures: 0 });
 });
@@ -113,7 +152,8 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
   });
   expect(result.stats.timings.step2_memory_nav_ms).toBeGreaterThan(0);
   expect(result.stats.actionLog.filter(({ kind }) => kind === "memory_nav_probe")).toMatchObject([
-    { step: 2, status: "ok", novelCount: 1, detail: { query, memoryHits: 1, boundStatements: 1, groundedCount: 1, failures: 1 } }
+    { step: 2, status: "ok", novelCount: 1, detail: { query, memoryHits: 1, boundStatements: 1, groundedCount: 1,
+      fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, capsuleOpens: 2, sourceOpens: 1, openPointerFailures: 1, failures: 1 } }
   ]);
   expect(result.delivered).toMatchObject([{ content: text, pinned: true }]);
 });

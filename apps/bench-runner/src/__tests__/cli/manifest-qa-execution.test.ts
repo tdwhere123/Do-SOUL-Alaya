@@ -315,7 +315,7 @@ describe("manifest-qa execution", () => {
         const primaryStatus = receipt.delivered_count === 0 ? "empty" : "ok";
         expect(receipt).toMatchObject({
           task_delivery_receipt: false, scored: true, replay_verified: true,
-          execution_stop_reason: "sufficient_evidence", observation_steps_used: 1,
+          execution_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed", observation_steps_used: 1,
           acquisitionStats: { actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]) },
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
             pointer_ms: 0, followup_recall_ms: 0, curator_ms: 0, step2_recall_ms: 0,

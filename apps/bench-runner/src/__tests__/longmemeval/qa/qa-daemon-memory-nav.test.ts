@@ -52,7 +52,8 @@ async function publishStatement(daemon: BenchDaemonHandle) {
   expect(published.seeds).toHaveLength(1);
   const seed = published.seeds[0]!;
   if (seed.kind !== "memory_entry") throw new Error("Expected a published statement memory");
-  return { rootId: admitted.record.identity, memoryId: seed.memoryId, evidenceId: seed.evidenceId };
+  return { rootId: admitted.record.identity, memoryId: seed.memoryId, evidenceId: seed.evidenceId,
+    boundSpan: rendered.occurrences[0]!.utf8_span };
 }
 
 it("grounds a real SQLite statement memory through stdio and replays the pinned Reader exposure", async () => {
@@ -61,7 +62,8 @@ it("grounds a real SQLite statement memory through stdio and replays the pinned 
   try {
     daemon = await startBenchDaemon({ dataDirRoot: root, workspaceId: "qa-memory-stdio", runId: "qa-memory-stdio-run",
       embeddingMode: "disabled" });
-    const { rootId, memoryId, evidenceId } = await publishStatement(daemon);
+    const { rootId, memoryId, evidenceId, boundSpan } = await publishStatement(daemon);
+    expect(boundSpan[0]).toBeGreaterThan(0);
     const stdin = new PassThrough(), stdout = new PassThrough();
     const server = await runAlayaMcpStdioServer({
       memoryToolHandler: daemon.runtime.services.mcpMemoryToolHandler,
@@ -73,7 +75,7 @@ it("grounds a real SQLite statement memory through stdio and replays the pinned 
     try {
       await client.connect(new StdioServerTransport(stdout, stdin));
       const result = await runGroundedMemoryNavigation({
-        query: "brass astrolabe storage", isoClock: clock, knownRootIds: new Set(),
+        query: "brass astrolabe storage", isoClock: clock, knownCovered: [],
         runRecall: async (args) => {
           const page = SoulRecallPassageResponseSchema.parse(await callMcpTool(client, "soul.recall", args));
           expect(page.items).toContainEqual(expect.objectContaining({
@@ -85,7 +87,9 @@ it("grounds a real SQLite statement memory through stdio and replays the pinned 
       });
       expect(result.errors).toEqual([]);
       expect(result).toMatchObject({ memoryHits: 1, capsuleOpens: 1, boundStatements: 1, sourceOpens: 1, groundedCount: 1,
-        passages: [{ rootId, objectKind: "source_evidence", pinned: true, content: expect.stringContaining(text) }] });
+        fullBoundCoverageCount: 1, partialBoundCoverageCount: 0,
+        passages: [{ rootId, objectKind: "source_evidence", pinned: true, content: expect.stringContaining(text),
+          byteSpan: [boundSpan[0], expect.any(Number)] }] });
       const receipt = buildQaAnswerContextReceipt(result.passages);
       const exposed = receipt.exposures.filter((entry) => entry.includedContentChars > 0);
       const exposedPinnedCount = exposed.filter((entry) => entry.pinned).length;

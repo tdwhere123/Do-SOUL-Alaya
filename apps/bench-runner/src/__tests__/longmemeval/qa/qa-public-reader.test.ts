@@ -79,16 +79,21 @@ it("uses all physical intervals and keeps conflicting source versions and digest
   const prefix = { ...whole, objectId: "prefix", content: "abcdefgh", byteSpan: [0, 8] as const };
   const version = { ...whole, sourceVersion: "2" };
   const digest = { ...whole, contentDigest: "two" };
+  const wrongExtent = { ...whole, objectId: "wrong-extent", content: "abc" };
+  const rootOnly = { ...prefix, sourceVersion: undefined, contentDigest: undefined };
   expect(deduplicateQaPassages([partial, prefix])).toEqual([partial, prefix]);
   expect(deduplicateQaPassages([partial, whole, version, digest])).toEqual([whole, version, digest]);
   expect(deduplicateQaPassages([whole, partial])).toEqual([whole]);
+  expect(deduplicateQaPassages([partial, wrongExtent, rootOnly])).toEqual([partial, wrongExtent, rootOnly]);
+  expect(deduplicateQaPassages([whole, rootOnly])).toEqual([whole, rootOnly]);
 });
 
-it("uses exact same-address fallback if coordinates are unavailable", () => {
+it("requires exact legacy object identity when a repeated address has no coordinates", () => {
   const prior = { objectId: "a", deliveryId: "delivery_1", label: "R01", content: " one   clue " };
-  const duplicate = { ...prior, objectId: "b", content: "one clue" };
+  const duplicate = { ...prior, content: "one clue" };
+  const distinct = { ...duplicate, objectId: "b" };
   const extra = { ...prior, objectId: "c", content: "one clue and another" };
-  expect(deduplicateQaPassages([prior, duplicate, extra])).toEqual([prior, extra]);
+  expect(deduplicateQaPassages([prior, duplicate, distinct, extra])).toEqual([prior, distinct, extra]);
 });
 
 const pin = "0123456789abcdef";
@@ -122,9 +127,9 @@ it("preserves Unicode fragment coordinates, roles and slice pin containment acro
   expect(single?.byteSpan).toEqual([12, 22]);
   expect(deduplicateQaPassages([single!, whole!])).toEqual([whole]);
   expect(deduplicateQaPassages([whole!, single!])).toEqual([whole]);
-  const unfurnished = { ...whole!, pinned: false, rootId: "r", fragments: whole!.fragments!.map((fragment) =>
+  const pinned = { ...whole!, rootId: "r", sourceVersion: "1", contentDigest: "digest" };
+  const unfurnished = { ...pinned, pinned: false, fragments: pinned.fragments!.map((fragment) =>
     ({ ...fragment, slicePin: undefined, exposureSpanId: undefined, issuedSpanIds: [] })) };
-  const pinned = { ...whole!, rootId: "r" };
   expect(deduplicateQaPassages([unfurnished, pinned])).toEqual([pinned]);
   const ordered = { ...pinned, continuity: { turnOffset: 0, anchorDeliveryId: "delivery_open", anchorLabel: "R01" } };
   expect(deduplicateQaPassages([pinned, ordered])).toEqual([ordered]);

@@ -63,11 +63,11 @@ it("presents grounded witnesses to the final curator even when earlier acquisiti
     .toEqual([grounded]);
 });
 
-it("deduplicates a truncated cross-delivery passage prefix covered by an exact wider UTF-8 byte slice", () => {
+it("keeps distinct unrooted cross-delivery passages with the same speaker, date and opening bytes", () => {
   const fullText = "User: I worked on a research paper on sentiment analysis and submitted it to ACL.";
   const prefixText = "User: I worked on a research paper";
   const full: QaDeliveredCandidate = {
-    objectId: "sha256:root-acl", rootId: "sha256:root-acl", deliveryId: "d1", label: "R01",
+    objectId: "d1:R01", deliveryId: "d1", label: "R01",
     recordedAt: date, speaker: "user", content: fullText, isTruncated: false,
     fragments: [{ startByte: 0, endByte: Buffer.byteLength(fullText, "utf8"), text: fullText, issuedSpanIds: [] }]
   };
@@ -76,8 +76,8 @@ it("deduplicates a truncated cross-delivery passage prefix covered by an exact w
     recordedAt: date, speaker: "user", content: prefixText, isTruncated: true,
     fragments: [{ startByte: 0, endByte: Buffer.byteLength(prefixText, "utf8"), text: prefixText, issuedSpanIds: [] }]
   };
-  expect(deduplicateQaPassages([full, truncatedFollowup])).toEqual([full]);
-  expect(deduplicateQaPassages([truncatedFollowup, full])).toEqual([full]);
+  expect(deduplicateQaPassages([full, truncatedFollowup])).toEqual([full, truncatedFollowup]);
+  expect(deduplicateQaPassages([truncatedFollowup, full])).toEqual([truncatedFollowup, full]);
 });
 
 it.each(["unparseable", "[]", '{"keep":[]}', '{"keep":[99],"expand_adjacent":[1],"bridge_query":"another clue"}'])(

@@ -20,6 +20,18 @@ const page = {
   }))
 };
 
+it.each([
+  { items: [], reason: "empty_pool" },
+  { items: page.items.slice(6, 7), reason: "no_curation_needed" }
+])("reports $reason after one observation step", async ({ items, reason }) => {
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall: async () => ({ items }), runOpenPointer: vi.fn(),
+    selectorChat: async () => '{"relevant":[1]}'
+  });
+  expect(result.delivered.map(({ content }) => content)).toEqual(items.map(({ content }) => content));
+  expect(result.stats).toMatchObject({ executionStopReason: reason, observationStepsUsed: 1, curatorCalls: 0 });
+});
+
 it("falls back to the first twelve items when the selector cannot be parsed", async () => {
   const runRecall = vi.fn(async () => page);
   const runOpenPointer = vi.fn();
@@ -37,7 +49,8 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
     ...page,
     items: page.items.map((row, i) => {
       if (i === 19) return { ...row, content: "a".repeat(600) + "hidden tail" };
-      if (i === 3) return { ...row, root_id: "same-source", span: { content_start: 0, content_end: row.content.length } };
+      if (i === 3) return { ...row, source_target: { root_id: "same-source", source_version: "1", content_digest: "same-digest" },
+        span: { content_start: 0, content_end: row.content.length } };
       return row;
     })
   };
@@ -192,7 +205,7 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   const primary = { ...page, items: page.items.slice(6, 7) };
   const runRecall = vi.fn().mockResolvedValueOnce(primary).mockResolvedValueOnce({ items: [{ root_id: "bridge", content: bridge }] });
   const runOpenPointer = vi.fn(async ({ adjacent_turns }: Record<string, unknown>) => ({
-    content: { content: focal },
+    content: { content: focal, span: { content_start: 0, content_end: focal.length } },
     adjacent_context: adjacent_turns === 2 ? [{ relation: "next_round_in_session", step: 1, content: reply }] : []
   }));
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
@@ -212,6 +225,32 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   expect(result.delivered[1]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 1 });
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 1, step2ExpandCount: 1, step2BridgeQuery: "harbor office", step2NovelCount: 2 });
+});
+
+it("preserves a kept window outside the bounded adjacent expansion", async () => {
+  const first = { start_byte: 0, end_byte: 5, text: "First" };
+  const second = { start_byte: 5_000, end_byte: 5_006, text: "Second" };
+  const expanded = { ...first, end_byte: 4_096, text: first.text.padEnd(4_096, "x") };
+  const runOpenPointer = vi.fn(async () => ({
+    content: { fragments: [expanded] },
+    adjacent_context: [{ relation: "next_round_in_session", step: 1, content: "A new adjacent witness." }]
+  }));
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runOpenPointer,
+    runRecall: async ({ result_kind_view }) => result_kind_view === "memory_only" ? { items: [] } : {
+      ...page, items: [{ ...page.items[6], fragments: [first, second] }, page.items[7]]
+    },
+    selectorChat: async (system) => system === CURATOR_SYSTEM
+      ? '{"keep":[1],"expand_adjacent":[1]}' : '{"relevant":[1]}'
+  });
+  expect(runOpenPointer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    label: "R07", adjacent_turns: 2, byte_budget: 4_096
+  }));
+  expect(result.delivered).toMatchObject([
+    { content: "First\nSecond", fragments: [{ startByte: 0, endByte: 5 }, { startByte: 5_000, endByte: 5_006 }] },
+    { content: expanded.text, continuity: { turnOffset: 0 } },
+    { content: "A new adjacent witness.", continuity: { turnOffset: 1 } }
+  ]);
 });
 
 it.each([true, false])("makes one reasoned final selection for overflow and keeps novel evidence (valid=%s)", async (valid) => {
@@ -249,7 +288,8 @@ it("audits a failed follow-up and bridge and stops after a focal-only repeat", a
     .mockRejectedValueOnce(Object.assign(new Error("bridge refused"), { code: "VALIDATION" }));
   const result = await runPublicQaNavigation({
     question, questionDate: clock, runRecall,
-    runOpenPointer: async ({ adjacent_turns }) => ({ content: { content: body, ...(adjacent_turns === 2 ? { speaker: "user" } : {}) } }),
+    runOpenPointer: async ({ adjacent_turns }) => ({ content: { content: body,
+      span: { content_start: 0, content_end: body.length }, ...(adjacent_turns === 2 ? { speaker: "user" } : {}) } }),
     selectorChat: async (system) => system === CURATOR_SYSTEM
       ? JSON.stringify({ keep: [2], expand_adjacent: [2], bridge_query: "filed ledger" })
       : JSON.stringify({ relevant: [1], open_directory: ["R21"], followup_query: "harbor clerk" })

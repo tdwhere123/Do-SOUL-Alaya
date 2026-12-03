@@ -319,38 +319,19 @@ function normalized(text: string): string {
 function describeDelivery<T extends QaDeliveredCandidate>(passage: T) {
   const fragments = passage.fragments ?? [];
   const pins = new Set(fragments.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]));
+  const extent = passage.byteSpan;
   const extents = fragments.length > 0 ? fragments.map(({ startByte, endByte, text }) =>
     Buffer.byteLength(text, "utf8") === endByte - startByte ? byteSpan(startByte, endByte) : undefined)
-    : [byteSpan(passage.byteSpan?.[0], passage.byteSpan?.[1])];
+    : [extent !== undefined && Buffer.byteLength(passage.content, "utf8") === extent[1] - extent[0]
+      ? byteSpan(...extent) : undefined];
   const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
   return {
-    passage, text: normalized(content), contentChars: content.length, date: recordedKey(passage), pins,
+    passage, text: normalized(content), date: recordedKey(passage), pins,
     intervals: extents.every((extent) => extent !== undefined) ? extents : []
   };
 }
 
 type Delivery = ReturnType<typeof describeDelivery>;
-
-function coversTruncatedByteSlice(a: Delivery, b: Delivery): boolean {
-  const left = a.passage;
-  const right = b.passage;
-  if (left.rootId !== undefined || left.isTruncated !== true || a.date === undefined || a.date !== b.date ||
-      left.speaker !== right.speaker || a.intervals.length === 0 || b.intervals.length === 0) return false;
-  const leftFragments = left.fragments ?? [];
-  const rightFragments = right.fragments ?? [];
-  if (leftFragments.length !== a.intervals.length || rightFragments.length !== b.intervals.length) return false;
-  return leftFragments.every((frag) => {
-    const fragBytes = Buffer.from(frag.text, "utf8");
-    return rightFragments.some((outer) => {
-      if (outer.startByte > frag.startByte || outer.endByte < frag.endByte ||
-          (outer.startByte === frag.startByte && outer.endByte === frag.endByte)) return false;
-      const outerBytes = Buffer.from(outer.text, "utf8");
-      const relStart = frag.startByte - outer.startByte;
-      const relEnd = frag.endByte - outer.startByte;
-      return relEnd <= outerBytes.length && outerBytes.subarray(relStart, relEnd).equals(fragBytes);
-    });
-  });
-}
 
 function coversDelivery(a: Delivery, b: Delivery): boolean {
   const left = a.passage;
@@ -361,15 +342,15 @@ function coversDelivery(a: Delivery, b: Delivery): boolean {
   if (left.pinned === true && right.pinned === true && a.pins.size > 0 &&
       [...a.pins].every((pin) => b.pins.has(pin))) return true;
 
-  const sameRoot = left.rootId !== undefined && left.rootId === right.rootId;
+  const sameSource = left.rootId !== undefined && left.rootId === right.rootId &&
+    left.sourceVersion !== undefined && left.sourceVersion === right.sourceVersion &&
+    left.contentDigest !== undefined && left.contentDigest === right.contentDigest;
   const sameAddress = left.deliveryId !== undefined && left.label !== undefined &&
     left.deliveryId === right.deliveryId && left.label === right.label;
-  if ((sameRoot || sameAddress) && a.intervals.length > 0 && b.intervals.length > 0) {
+  if ((sameSource || sameAddress) && a.intervals.length > 0 && b.intervals.length > 0) {
     return a.intervals.every(([start, end]) => b.intervals.some(([from, to]) => from <= start && to >= end));
   }
-  if (coversTruncatedByteSlice(a, b)) return true;
-  if (sameAddress) return a.text === b.text && a.contentChars <= b.contentChars;
-  return a.pins.size === 0 && b.pins.size === 0 &&
+  return left.sourceVersion === undefined && right.sourceVersion === undefined && a.pins.size === 0 && b.pins.size === 0 &&
     !(left.rootId !== undefined && a.intervals.length > 0) &&
     !(right.rootId !== undefined && b.intervals.length > 0) &&
     left.objectId === right.objectId && left.speaker === right.speaker && a.date === b.date && a.text === b.text;

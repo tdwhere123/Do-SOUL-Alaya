@@ -55,6 +55,11 @@ interface QaNavigationAction {
     memoryHits?: number;
     boundStatements?: number;
     groundedCount?: number;
+    fullBoundCoverageCount?: number;
+    partialBoundCoverageCount?: number;
+    capsuleOpens?: number;
+    sourceOpens?: number;
+    openPointerFailures?: number;
     failures?: number;
     errors?: readonly string[];
   }>;
@@ -203,14 +208,13 @@ function createObserver(input: QaNavigationInput) {
       return collectPublicQaEvidence(response).passages;
     }, (passages) => passages);
 
-  const probeMemory = async (query: string, known: readonly QaDeliveredCandidate[]) => {
-    const knownRootIds = new Set(known.flatMap(({ rootId }) => rootId === undefined ? [] : [rootId]));
-    memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({ ...input, query, knownRootIds }));
-    const { passages, memoryHits, boundStatements, groundedCount, failures, errors } = memoryNav;
+  const probeMemory = async (query: string, knownCovered: readonly QaDeliveredCandidate[]) => {
+    memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({ ...input, query, knownCovered }));
+    const { passages, errors, ...counts } = memoryNav;
     actions.push({
-      step: 2, kind: "memory_nav_probe", status: groundedCount > 0 ? "ok" : failures > 0 ? "error" : "empty",
-      novelCount: novelQaPassages(known, passages).length,
-      detail: { query, memoryHits, boundStatements, groundedCount, failures, ...(errors.length > 0 ? { errors } : {}) }
+      step: 2, kind: "memory_nav_probe", status: counts.groundedCount > 0 ? "ok" : counts.failures > 0 ? "error" : "empty",
+      novelCount: novelQaPassages(knownCovered, passages).length,
+      detail: { query, ...counts, ...(errors.length > 0 ? { errors } : {}) }
     });
     return passages;
   };
@@ -281,7 +285,8 @@ async function curateObservation(
   const stepOne = {
     observationStepsUsed: 1 as const, step2BridgeQuery: null, step2ExpandCount: 0, step2NovelCount: 0
   };
-  if (!shouldCurate) return { delivered: incumbent, executionStopReason: "sufficient_evidence", ...stepOne };
+  if (pool.length === 0) return { delivered: incumbent, executionStopReason: "empty_pool", ...stepOne };
+  if (!shouldCurate) return { delivered: incumbent, executionStopReason: "no_curation_needed", ...stepOne };
 
   const witnessInput = { question: input.question, questionDate: input.questionDate, chat: input.selectorChat };
   const curated = await observer.timed("curator_ms", () => curateQaWitnesses({
@@ -316,10 +321,10 @@ async function curateObservation(
   };
   if (novel.length === 0) return { delivered: kept, executionStopReason: "no_novel_evidence", ...stepTwo };
 
-  const anchoredKept = kept.map((passage) => {
+  const anchoredKept = kept.flatMap((passage) => {
     const address = qaPointerAddress(passage);
     const expanded = address === undefined ? undefined : expandedAnchors.get(qaPointerKey(address));
-    return expanded === undefined ? passage : expandPassage(passage, expanded);
+    return expanded === undefined ? [passage] : deduplicateQaPassages([passage, expandPassage(passage, expanded)]);
   });
   const finalPool = deduplicateQaPassages([...anchoredKept, ...novel]);
   let delivered = finalPool;

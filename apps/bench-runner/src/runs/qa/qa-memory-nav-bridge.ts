@@ -6,7 +6,7 @@ const MAX_GROUND_ATTEMPTS = 4;
 interface QaMemoryNavigationInput {
   readonly query: string;
   readonly isoClock?: string;
-  readonly knownRootIds: ReadonlySet<string>;
+  readonly knownCovered: readonly QaDeliveredCandidate[];
   readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
@@ -19,11 +19,18 @@ interface QaMemoryNavigationResult {
   readonly sourceOpens: number;
   readonly openPointerFailures: number;
   readonly groundedCount: number;
+  readonly fullBoundCoverageCount: number;
+  readonly partialBoundCoverageCount: number;
   readonly failures: number;
   readonly errors: readonly string[];
 }
 
-function readBoundTarget(response: unknown): SourceOpenTarget | undefined {
+interface BoundTarget {
+  readonly target: SourceOpenTarget;
+  readonly boundSpan: readonly [number, number];
+}
+
+function readBoundTarget(response: unknown): BoundTarget | undefined {
   const content = asPublicRecord(asPublicRecord(response)?.content);
   if (content?.object_kind !== "evidence_capsule" || typeof content.gist !== "string") return undefined;
   let gist: unknown;
@@ -32,7 +39,22 @@ function readBoundTarget(response: unknown): SourceOpenTarget | undefined {
   const parsed = BoundSourceStatementSchema.safeParse(gist);
   if (!parsed.success) return undefined;
   const { root_kind, root_id, source_version, content_digest, evidence_object_id } = parsed.data.source_target;
-  return { root_kind, root_id, source_version, content_digest, evidence_object_id };
+  return { target: { root_kind, root_id, source_version, content_digest, evidence_object_id }, boundSpan: parsed.data.source_span };
+}
+
+function boundCoverage(passage: QaDeliveredCandidate | undefined, { target, boundSpan: [start, end] }: BoundTarget) {
+  if (passage?.objectKind !== "source_evidence" || passage.pinned !== true || passage.content.trim().length === 0 ||
+      passage.rootId !== target.root_id || passage.sourceVersion !== target.source_version ||
+      passage.contentDigest !== target.content_digest) return undefined;
+
+  let coverage: "partial" | undefined;
+  for (const fragment of passage.fragments ?? []) {
+    if (fragment.startByte <= start && fragment.endByte > start) {
+      if (fragment.endByte >= end) return "full";
+      coverage = "partial";
+    }
+  }
+  return coverage;
 }
 
 function collectMemoryPointers(response: unknown) {
@@ -56,7 +78,7 @@ export async function runGroundedMemoryNavigation(input: QaMemoryNavigationInput
   const passages: QaDeliveredCandidate[] = [];
   const errors: string[] = [];
   let capsuleOpens = 0, boundStatements = 0, sourceOpens = 0, openPointerFailures = 0;
-  const knownRootIds = new Set(input.knownRootIds);
+  let fullBoundCoverageCount = 0, partialBoundCoverageCount = 0;
   const openPointer = async (args: Record<string, unknown>, description: string) => {
     try { return { response: await input.runOpenPointer(args) }; }
     catch (error) {
@@ -82,32 +104,34 @@ export async function runGroundedMemoryNavigation(input: QaMemoryNavigationInput
     capsuleOpens += 1;
     const capsule = await openPointer({ object_id: pointer, response_view: "full" }, `capsule ${pointer}`);
     if (capsule === undefined) continue;
-    const target = readBoundTarget(capsule.response);
-    if (target?.root_kind !== "source_record") {
+    const bound = readBoundTarget(capsule.response);
+    if (bound === undefined) {
       errors.push(`capsule ${pointer}: invalid bound source statement`);
       continue;
     }
     boundStatements += 1;
-    if (knownRootIds.has(target.root_id)) continue;
-    knownRootIds.add(target.root_id);
+    const fullyCoversBound = (passage: QaDeliveredCandidate) => boundCoverage(passage, bound) === "full";
+    if (input.knownCovered.some(fullyCoversBound) || passages.some(fullyCoversBound)) continue;
 
+    const { target, boundSpan: [start, end] } = bound;
     sourceOpens += 1;
     const opened = await openPointer({
-      source_target: target, start_offset: 0, byte_budget: 4_096, adjacent_turns: 0,
+      source_target: target, start_offset: start, byte_budget: Math.min(8_192, Math.max(4_096, end - start)), adjacent_turns: 0,
       response_view: "full", include_issued_spans: true
     }, `source ${target.root_id}`);
     if (opened === undefined) continue;
     const { passage } = collectOpenedQaPassages(opened.response);
-    if (passage?.objectKind !== "source_evidence" || passage.pinned !== true || passage.content.trim().length === 0 ||
-        passage.rootId !== target.root_id || passage.sourceVersion !== target.source_version ||
-        passage.contentDigest !== target.content_digest) {
-      errors.push(`source ${target.root_id}: no matching pinned source passage`);
+    const coverage = boundCoverage(passage, bound);
+    if (passage === undefined || coverage === undefined) {
+      errors.push(`source ${target.root_id}: no matching pinned source passage covering bound start ${start}`);
       continue;
     }
+    if (coverage === "full") fullBoundCoverageCount += 1;
+    else partialBoundCoverageCount += 1;
     passages.push(passage);
   }
   return {
     passages, memoryHits, capsuleOpens, boundStatements, sourceOpens, openPointerFailures,
-    groundedCount: passages.length, failures: errors.length, errors
+    groundedCount: passages.length, fullBoundCoverageCount, partialBoundCoverageCount, failures: errors.length, errors
   };
 }
