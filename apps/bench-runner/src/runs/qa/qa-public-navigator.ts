@@ -118,22 +118,40 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   };
   const pointerAcq = createPublicQaPointerAcquisition();
   const bridgeResponses: unknown[] = [];
+  const executedBridgeQueries: string[] = [];
   let discoveryRecall: unknown = initialRecall;
   if (plan.status !== "fallback") {
     const discoveryReq = buildTaskEvidenceContractRequest(plan);
-    discoveryRecall = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, {
-      ...(finalCoords === undefined ? {} : { queryCoordinates: finalCoords }), taskEvidence: discoveryReq
-    });
+    const discoveryOpts = finalCoords === undefined ? {} : { queryCoordinates: finalCoords };
+    try {
+      discoveryRecall = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, {
+        ...discoveryOpts, taskEvidence: discoveryReq
+      });
+    } catch (error) {
+      const code = recoverableTaskCode(error);
+      if (code === undefined) throw error;
+      if (code === "RESOURCE_EXHAUSTED" && discoveryReq.max_delivery_bytes !== undefined) {
+        const { max_delivery_bytes: _dropped, ...withoutBytes } = discoveryReq;
+        try {
+          discoveryRecall = await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, {
+            ...discoveryOpts, taskEvidence: CallerTaskEvidenceRequestSchema.parse(withoutBytes)
+          });
+        } catch (err2) {
+          if (recoverableTaskCode(err2) === undefined) throw err2;
+        }
+      }
+    }
+    if (discoveryRecall !== initialRecall) bridgeResponses.push(discoveryRecall);
   }
   const discoveryReceipt = inspectTaskDeliveryReceipt(discoveryRecall);
   const workspaceId = input.workspaceId ?? discoveryReceipt.workspaceId;
   if (!discoveryReceipt.scopeExhaustedWithinBudget) {
     const reads = await executeReceiptReads({
-      receipt: discoveryReceipt, workspaceId, priorQueries: [input.question, ...plan.bridgeQueries],
+      receipt: discoveryReceipt, workspaceId, priorQueries: [input.question],
       priorResponses: [discoveryRecall, initialRecall], pointers: pointerAcq, pointerBudget: DISCOVERY_POINTER_BUDGET,
       maxBridgeQueries: 2, recallBridge, openPointer: openFullPointer
     });
-    for (const { query: _q, response } of reads.bridges) bridgeResponses.push(response);
+    for (const { query, response } of reads.bridges) { executedBridgeQueries.push(query); bridgeResponses.push(response); }
     for (const { read, response } of reads.pointerReads) {
       if (read.kind === "expand_short_turn") pointerAcq.shortTurnResponseIndices.push(pointerAcq.pointerResponses.length);
       pointerAcq.pointerResponses.push(response);
@@ -151,9 +169,10 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       openedDirs += 1;
     } catch (error) { if (isCancellationError(error)) throw error; }
   }
-  const focusTokens = surfaceTokenSet([input.question, ...plan.bridgeQueries].join(" "));
+  const focusTokens = surfaceTokenSet([input.question, ...plan.bridgeQueries, ...executedBridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu(
-    [discoveryRecall, initialRecall, ...bridgeResponses], pointerAcq.pointerResponses, focusTokens, undefined, undefined, adjacentPointerActions
+    [...(discoveryRecall === initialRecall ? [] : [discoveryRecall]), initialRecall, ...bridgeResponses.filter((r) => r !== discoveryRecall)],
+    pointerAcq.pointerResponses, focusTokens, undefined, undefined, adjacentPointerActions
   );
   const proposed = await buildTaskEvidenceProposals({
     question: input.question, questionDate: input.questionDate, ...plan, menu, chat: input.chat
@@ -166,7 +185,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   if (!isRound1ReceiptSettled(receipt1) && receipt1.nextActions.length > 0) {
     const ws = input.workspaceId ?? receipt1.workspaceId;
     const reads = await executeReceiptReads({
-      receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...plan.bridgeQueries],
+      receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...executedBridgeQueries],
       priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
       pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
     });

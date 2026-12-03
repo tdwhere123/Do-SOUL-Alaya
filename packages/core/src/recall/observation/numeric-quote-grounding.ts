@@ -1,7 +1,7 @@
 import type { IssuedSpanEntry, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 
-export const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
-export const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
+const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 export type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
 export type QuoteCodeRange = Readonly<{ relStart: number; relEnd: number; start: number; end: number; spanTokens: readonly NumericSpanToken[] }>;
@@ -57,7 +57,7 @@ export function extractCompleteNumericTokens(text: string, meter?: SourceSemanti
 }
 
 /** Linear-time UTF-8-boundary-verified KMP matcher for quote substrings inside a span. */
-export function findUtf8QuoteMatchesLinear(
+function findUtf8QuoteMatchesLinear(
   span: Pick<IssuedSpanEntry, "text" | "rel_start">,
   quote: string,
   meter?: SourceSemanticResourceLedger

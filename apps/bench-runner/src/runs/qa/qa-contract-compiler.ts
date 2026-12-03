@@ -306,12 +306,13 @@ export function parseNavigationPlan(
   const objective = rec.identity_sort === "holder_item_class" && rawIdentitySort === undefined ? compileObjective({ objective_kind: "open_qa" }, asOfIso) : compileObjective(rec, asOfIso, clockIso);
   const effectiveIdentitySort = objective.kind === "open_qa" || objective.kind === "latest" ? undefined : rawIdentitySort ?? ((objective.kind === "enumerate" || objective.kind === "exact_count") ? { kind: "entity" as const } : undefined);
   const subjectRequirement: "any" | "attributed_match" = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
+  const targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
   const { premiseGoals, premiseDescriptions } = compilePremiseGoals(rec, validConditions);
   return {
     status: "ok", ...(queryCoordinates === undefined ? {} : { queryCoordinates }),
     bridgeQueries, bridgeHints: compileBridgeHints(bridgeQueries), directoryLabels, objective, subjectRequirement,
     allowedRealizationStates: rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES,
-    ...(subjectRequirement === "attributed_match" ? { targetSubject: normalizeBindingValueForKey("actor", rec.target_subject) } : {}),
+    ...(targetSubject === undefined ? {} : { targetSubject }),
     ...(effectiveIdentitySort === undefined ? {} : { identitySort: effectiveIdentitySort }),
     temporalRequirement: (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" },
     ...(premiseGoals === undefined ? {} : { premiseGoals }), ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
