@@ -381,10 +381,16 @@ function collectBridgeCandidateTargets(
       const opening_span = openingByRoot.get(sourceGoldRootIdentity(r)) ?? openingByRoot.get(r.root_id);
       pushTarget(opening_span === undefined ? r : { ...r, opening_span });
     }
-    for (const r of nom.result?.nominations ?? []) {
-      if (r.source.target.kind === "source_evidence") {
-        const opening_span = openingByRoot.get(sourceIndexNativeRootKey(r.source)) ?? openingByRoot.get(r.source.target.root_id);
-        pushTarget(opening_span === undefined ? r.source.target : { ...r.source.target, opening_span });
+    const nominations = nom.result?.nominations ?? [];
+    // Prefer lexical-matching bridge targets ahead of vector-only candidates so exact
+    // bridge witnesses are neither crowded out of the hydration cap nor outranked by distractors.
+    for (const lexicalOnly of [true, false] as const) {
+      for (const r of nominations) {
+        if ((r.lexical.length > 0) !== lexicalOnly) continue;
+        if (r.source.target.kind === "source_evidence") {
+          const opening_span = openingByRoot.get(sourceIndexNativeRootKey(r.source)) ?? openingByRoot.get(r.source.target.root_id);
+          pushTarget(opening_span === undefined ? r.source.target : { ...r.source.target, opening_span });
+        }
       }
     }
     if (nom.result !== null) {

@@ -19,13 +19,13 @@ import { slotIntervals, slotWindowKey, taskWitnessRanges, witnessSlotVariants } 
 export function resolveSlotObligationIds(
   rootId: string,
   baseObligations: readonly string[],
-  task: RecallTaskEvidenceContext,
+  _task: RecallTaskEvidenceContext,
   trialAcquiredRootIds: ReadonlySet<string>,
   initialSeedRootIds: ReadonlySet<string>
 ): string[] {
-  if (baseObligations.length > 0) return [...baseObligations];
+  if (baseObligations.length > 0) return [...baseObligations, `acquired:${rootId}`, `seed:${rootId}`];
   if (trialAcquiredRootIds.has(rootId)) return [`acquired:${rootId}`, `seed:${rootId}`];
-  if (task.observations.length === 0 && initialSeedRootIds.has(rootId)) return [`seed:${rootId}`];
+  if (initialSeedRootIds.has(rootId)) return [`seed:${rootId}`];
   return [];
 }
 

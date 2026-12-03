@@ -2470,4 +2470,97 @@ describe("observation action safety invariants", () => {
     expect(deliveredRoots).toHaveLength(4);
     expect(deliveredRoots).toContain("root-seed-1");
   });
+
+  it("prioritizes lexical bridge nominations ahead of interleaved vector-only distractors", () => {
+    const makeRow = (id: string, body: string) => ({
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: id,
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: body, content_start: 0, content_end: body.length, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    });
+    const seedRow = makeRow("root-seed-lex", "User: Elena sketched pottery at The Art Cube venue.");
+    const distractorRow = makeRow("root-vec-distractor", "User: Routine studio note #18: weekday open log.");
+    const witnessRow = makeRow("root-lex-witness", "User: The Art Cube pottery facility bulletin: open every Friday.");
+    const rowsById = new Map([
+      [seedRow.root_id, seedRow],
+      [distractorRow.root_id, distractorRow],
+      [witnessRow.root_id, witnessRow]
+    ]);
+    const targetFor = (rootId: string) => ({
+      source_id: rootId,
+      target: sourceRecallTarget({
+        workspace_id: "ws-safety", root_kind: "source_record", root_id: rootId,
+        source_version: "v1", content_digest: DIG_U, evidence_object_id: null
+      })
+    });
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "lex-bridge-priority", query_digest: "q-lex",
+      query_tokens: ["pottery", "venue"], objective: { kind: "open_qa" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "general", scope_kind: "open_corpus" },
+      premise_goals: [{ goal_id: "place", predicate: "Elena's pottery venue", join_vars: ["venue"], focus_tokens: ["pottery", "venue"] }]
+    };
+    const baseInput = {
+      workspace_id: "ws-safety", query_text: "What weekday is Elena's pottery venue open?",
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      authorized_scopes: ["project"], enumeration_policy: "native_query",
+      result_kind_view: "source_only", response_view: "passage",
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 200_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 64, min_envelope: 8 },
+      delivery_budget: { max_total_tokens: 4_096, max_encoded_bytes: 65_536 },
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: 64, rowsRead: 1, bytesRead: 64, truncated: false, unavailable: false }),
+        sourceRoot: (req: SourceRootRequest) => {
+          const found = rowsById.get(req.rootId) ?? null;
+          return found
+            ? { row: found, unavailable: false, rowsRead: 1, bytesRead: found.content.length }
+            : { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 };
+        }
+      },
+      task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 1 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const seedOnly = runConditionalFieldRecallWithReceipt({ ...baseInput, task_evidence: { ...baseInput.task_evidence!, max_observation_steps: 0 } });
+    const hydratedOrder: string[] = [];
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        ...baseInput,
+        snapshot_id: seedOnly.index.snapshot_id,
+        readers: {
+          ...baseInput.readers,
+          sourceRoot: (req: SourceRootRequest) => {
+            hydratedOrder.push(req.rootId);
+            const found = rowsById.get(req.rootId) ?? null;
+            return found
+              ? { row: found, unavailable: false, rowsRead: 1, bytesRead: found.content.length }
+              : { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 };
+          },
+          nominateSources: () => ({
+            result: {
+              policy: "source-index-interleaved-prefix.v1",
+              navigation_digest: null,
+              completion: "complete",
+              nominations: [
+                { source: targetFor(seedRow.root_id), lexical: [{ rank: 0, lane: "unicode61", lane_rank: 0, bm25: 1.5 }], vector: null },
+                { source: targetFor(distractorRow.root_id), lexical: [], vector: { rank: 0, cosine: 0.99, window: { window_id: "w-1", start_byte: 0, end_byte: 48, token_count: 8 } } },
+                { source: targetFor(witnessRow.root_id), lexical: [{ rank: 1, lane: "unicode61", lane_rank: 1, bm25: 1.1 }], vector: null }
+              ],
+              accounting: { attempted: 3, admitted: 3, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0 },
+              resources: { work: 10, memory_bytes: 2_048, native_bytes: 2_048, sql_internal_work: "unknown" },
+              resource_refusals: [],
+              lexical: { completion: "complete", index_coverage: "complete", reason: null, limitations: [], tokenization: null },
+              vector: { completion: "complete", state: null, reason: null, inspected_windows: 3, invalid_windows: 0, validation: "complete", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "not_requested" } },
+              limitations: []
+            },
+            witness: []
+          })
+        }
+      },
+      initialIndex: seedOnly.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedOnly.execution_receipt,
+      deliveryId: "del-lex-prio",
+      requestDigest: "req-lex-prio"
+    });
+    expect(hydratedOrder[0]).toBe(witnessRow.root_id);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual([witnessRow.root_id]);
+  });
 });

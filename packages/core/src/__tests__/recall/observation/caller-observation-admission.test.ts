@@ -386,14 +386,40 @@ describe("caller observation admission", () => {
     const aliceAdmitted = admitGroundedObservations(cat, [
       { ...base, observation_id: "generic-user-bob-speaker", mention_span_id: bobSpan.span_id, bindings: { actor: "user" } },
       { ...base, observation_id: "unattributed-user", mention_span_id: unattrSpan.span_id, bindings: { actor: "user" } },
+      { ...base, observation_id: "unattributed-claimed-actor", mention_span_id: unattrSpan.span_id, bindings: { actor: "Alice" } },
+      { ...base, observation_id: "unattributed-claimed-holder", mention_span_id: unattrSpan.span_id, bindings: { holder: "Alice" } },
       { ...base, observation_id: "unrelated-goal-bob", mention_span_id: bobSpan.span_id, bindings: { actor: "bob" }, goal_ids: ["other_goal"] },
       { ...base, observation_id: "bob-mentions-alice", mention_span_id: bobAboutAliceSpan.span_id }
     ], { verify_proposal_operands: true, target_subject: "Alice", premise_goals: goals });
     const byAlice = new Map(aliceAdmitted.admitted.map((o) => [o.observation_id, o.subject_match]));
     expect(byAlice.get("generic-user-bob-speaker")).toBe("false");
     expect(byAlice.get("unattributed-user")).toBe("unknown");
+    expect(byAlice.get("unattributed-claimed-actor")).toBe("unknown");
+    expect(byAlice.get("unattributed-claimed-holder")).toBe("unknown");
     expect(byAlice.get("unrelated-goal-bob")).toBe("false");
     expect(byAlice.get("bob-mentions-alice")).toBe("unknown");
+
+    const joinGoals = [
+      { goal_id: "g1", join_vars: ["venue"], required_bindings: { actor: "alice" }, predicate: "Alice visited venue" },
+      { goal_id: "g2", join_vars: ["venue"], output_vars: ["weekday"], predicate: "venue operating hours" }
+    ];
+    const venueNoticeExp = makeExp("venue-notice", "The Art Cube operates every Friday.");
+    const venueNoticeCat = catWith(venueNoticeExp, ["The Art Cube operates every Friday."]);
+    const venueSpan = venueNoticeCat.spans[0]!;
+    const venueProposal = {
+      ...base, root_id: venueNoticeExp.root_id, source_version: venueNoticeExp.source_version,
+      content_digest: venueNoticeExp.content_digest, canonical_key: "art-cube",
+      observation_id: "venue-hours", mention_span_id: venueSpan.span_id,
+      bindings: { venue: "Art Cube", weekday: "Friday" }, goal_ids: ["g2"]
+    };
+    const openQaVenue = admitGroundedObservations(venueNoticeCat, [venueProposal], {
+      verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals, objective_kind: "open_qa"
+    });
+    const thresholdVenue = admitGroundedObservations(venueNoticeCat, [venueProposal], {
+      verify_proposal_operands: true, target_subject: "Alice", premise_goals: joinGoals, objective_kind: "at_least_k"
+    });
+    expect(openQaVenue.admitted[0]?.subject_match).toBe("true");
+    expect(thresholdVenue.admitted[0]?.subject_match).toBe("unknown");
 
     const annAdmitted = admitGroundedObservations(cat, [
       { ...base, observation_id: "joann-not-ann", mention_span_id: joannSpan.span_id }

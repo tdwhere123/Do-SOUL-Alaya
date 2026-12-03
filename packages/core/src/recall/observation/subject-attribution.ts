@@ -5,6 +5,7 @@ import type {
   IssuedSpanEntry,
   PremiseGoal,
   SourceExposureDescriptor,
+  TaskObjective,
   VariableBindings
 } from "@do-soul/alaya-protocol";
 import { evaluatePremiseGoalRow, normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
@@ -132,6 +133,7 @@ export type SubjectAttributionInput = Readonly<{
   temporal_reading?: GroundedObservation["temporal_reading"];
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
+  objective_kind?: TaskObjective["kind"];
 }>;
 
 /** Single semantic authority enforcing target_subject attribution, concrete speaker precedence, and scoped goal exemptions. */
@@ -185,7 +187,31 @@ export function resolveGroundedSubjectMatch(
         if (input.subject_match !== "true") return input.subject_match;
         return concreteHolder === normTarget ? "true" : "unknown";
       }
-      if (concreteSpeaker === undefined && concreteActor === undefined && concreteHolder === undefined &&
+      const satisfiesNonPersonJoinGoal =
+        concreteSpeaker === undefined &&
+        concreteActor === undefined &&
+        concreteHolder === undefined &&
+        goals.length >= 2 &&
+        goals.some((goal) => {
+          if (input.objective_kind !== "open_qa" && goal.support_role !== "prerequisite") return false;
+          const joinVars = goal.join_vars ?? [];
+          if (joinVars.length === 0) return false;
+          const hasPersonBinding = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
+            .some((val) => val !== undefined && normalizeBindingValue(val).length > 0);
+          if (hasPersonBinding) return false;
+          const sharesJoinVar = goals.some(
+            (other) => other.goal_id !== goal.goal_id && (other.join_vars ?? []).some((v) => joinVars.includes(v))
+          );
+          if (!sharesJoinVar) return false;
+          const row = evaluatePremiseGoalRow(obsLike, goal, goals);
+          return row.targeted && row.missing_bindings.length === 0 && row.missing_output_vars.length === 0;
+        });
+      const exemptedByGoal =
+        satisfiesNonPersonJoinGoal ||
+        (concreteSpeaker !== undefined && goalTargetsPerson(concreteSpeaker)) ||
+        (concreteActor !== undefined && goalTargetsPerson(concreteActor)) ||
+        (concreteHolder !== undefined && goalTargetsPerson(concreteHolder));
+      if (concreteSpeaker !== normTarget && !exemptedByGoal &&
           input.subject_match === "true" && !textMentionsSubject(groundedText, normTarget, maskNames)) {
         return "unknown";
       }

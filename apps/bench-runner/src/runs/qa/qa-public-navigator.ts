@@ -229,22 +229,34 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   let recovery = round1Run.recovery;
   let round2PartialRecoveryCode: RecoverableTaskCode | undefined;
   const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
-  if (!isRound1ReceiptSettled(receipt1) && receipt1.nextActions.length > 0) {
+  const round1AcquiredNatively = (receipt1.openActionsTaken ?? 0) > 0;
+  if (!isRound1ReceiptSettled(receipt1) && (receipt1.nextActions.length > 0 || round1AcquiredNatively)) {
     const ws = input.workspaceId ?? receipt1.workspaceId;
-    const reads = await executeReceiptReads({
-      receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...executedBridgeQueries],
-      priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
-      pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
-    });
+    const reads = receipt1.nextActions.length > 0
+      ? await executeReceiptReads({
+        receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...executedBridgeQueries],
+        priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
+        pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
+      })
+      : { attemptedBridgeQueries: [], bridges: [], pointerReads: [], directoryRootIds: new Set<string>(), failures: [] };
     const round2PtrResponses: unknown[] = [];
     for (const { query, response } of reads.bridges) { executedBridgeQueries.push(query); bridgeResponses.push(response); }
     for (const { response } of reads.pointerReads) {
       pointerAcq.pointerResponses.push(response);
       round2PtrResponses.push(response);
     }
+    const round2FocusText = [
+      ...receipt1.partialBindings.flatMap((pb) => Object.values(asPublicRecord(pb.bindings) ?? {}).filter((v): v is string => typeof v === "string")),
+      ...receipt1.unresolvedResiduals.map((r) => r.bound_value).filter((v): v is string => typeof v === "string"),
+      ...(plan.premiseGoals ?? []).flatMap((g) => [...(g.focus_tokens ?? []), g.predicate])
+    ].join(" ");
+    const round2Focus = round2FocusText.length > 0 ? new Set([...focusTokens, ...surfaceTokenSet(round2FocusText)]) : focusTokens;
+    const extraFocus = new Map(reads.bridges.map((r2) => [r2.response, surfaceTokenSet(r2.query)]));
+    if (round1AcquiredNatively && round2FocusText.length > 0) extraFocus.set(round1Run.response, surfaceTokenSet(round2FocusText));
     const newMenu = collectCandidateSpanMenu(
-      reads.bridges.map(({ response }) => response), round2PtrResponses, focusTokens,
-      new Set(menu.map((m) => m.spanId)), new Map(reads.bridges.map((r2) => [r2.response, surfaceTokenSet(r2.query)])), adjacentPointerActions
+      [...(round1AcquiredNatively ? [round1Run.response] : []), ...reads.bridges.map(({ response }) => response)],
+      round2PtrResponses, round2Focus,
+      new Set(menu.map((m) => m.spanId)), extraFocus, adjacentPointerActions
     );
     if (newMenu.length > 0) {
       offeredSpanCount += newMenu.length;

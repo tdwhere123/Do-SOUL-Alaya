@@ -452,7 +452,8 @@ export function evaluateSingleObservationDimensions(
       support_role: obs.support_role,
       temporal_reading: obs.temporal_reading,
       target_subject: contract.target_subject,
-      premise_goals: goals
+      premise_goals: goals,
+      objective_kind: contract.objective.kind
     });
     if (typeof resolved === "string") subject = resolved;
   }

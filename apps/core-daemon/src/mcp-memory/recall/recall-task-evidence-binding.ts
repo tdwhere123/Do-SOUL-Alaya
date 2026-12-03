@@ -241,6 +241,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
         ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort }),
         ...(caller.contract.target_subject === undefined ? {} : { target_subject: caller.contract.target_subject }),
         ...(caller.contract.premise_goals === undefined ? {} : { premise_goals: caller.contract.premise_goals }),
+        objective_kind: caller.contract.objective.kind,
         ...(objectiveAsOfIso === undefined ? {} : { objective_as_of_iso: objectiveAsOfIso }),
         temporal_requirement_kind: effectiveTempKind
       });

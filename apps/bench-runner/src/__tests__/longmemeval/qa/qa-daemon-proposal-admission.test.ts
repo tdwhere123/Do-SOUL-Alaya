@@ -537,7 +537,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
   it("executes live-Daemon Round-1 receipt next_actions through runPublicQaNavigation into Round-2 recall, open_pointer, Call-2b grounding, and joined Round-2 receipt", async () => {
     const fillerDocs = Array.from({ length: 24 }, (_, idx) => `Routine studio note #${idx + 1}: weekday open log.`);
     const doc0 = "On June 5, Elena sketched pottery at The Art Cube venue.";
-    const doc1 = "The Art Cube pottery facility bulletin. " + "Routine pottery room schedule detail. ".repeat(60) + "The Art Cube is open every Friday for electric kiln work.";
+    const doc1 = "The Art Cube facility notice. " + "Routine annex detail. ".repeat(60) + "The Art Cube operates every Friday for electric kiln work.";
     const allDocs = [doc0, ...fillerDocs, doc1];
     const liveSnap = await ordinaryIndexedSnapshot(allDocs, {
       dates: allDocs.map((_, idx) => (idx === allDocs.length - 1 ? "2023/06/09 (Fri) 14:00" : "2023/06/05 (Mon) 10:00")),
@@ -548,7 +548,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         const call2Prompts: string[] = [];
         const earlyTaskReceipts: Array<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]> = [];
         const round1TaskReceipts: Array<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]> = [];
-        const round2RecallQueries: unknown[] = [];
+        const round1Responses: unknown[] = [];
         const round2RecallResponses: unknown[] = [];
         const round2OpenCalls: Array<{ args: Record<string, unknown>; response: unknown }> = [];
         let sawRound1Receipt = false;
@@ -562,7 +562,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
               return JSON.stringify({
                 question_time_intervals: [],
                 evidence_conditions: [],
-                bridge_queries: ["Art Cube kiln"],
+                bridge_queries: ["Elena pottery"],
                 directory_labels: [],
                 objective_kind: "open_qa",
                 identity_sort: "entity",
@@ -579,8 +579,8 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
                     goal_id: "g2",
                     join_vars: ["venue"],
                     output_vars: ["weekday"],
-                    focus_tokens: ["kiln"],
-                    predicate: "venue is open for kiln work"
+                    focus_tokens: ["hours"],
+                    predicate: "venue operating hours"
                   }
                 ]
               });
@@ -642,9 +642,9 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
               } else if (!sawRound1Receipt) {
                 sawRound1Receipt = true;
                 round1TaskReceipts.push(parsed.task_delivery_receipt);
+                round1Responses.push(resp);
               }
             } else if (sawRound1Receipt) {
-              round2RecallQueries.push(args.query);
               round2RecallResponses.push(resp);
             }
             return resp;
@@ -663,23 +663,30 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         expect(r1Receipt).toBeDefined();
         expect(r1Receipt.semantic_status).toBe("partial_with_bounds");
         expect(r1Receipt.recoverable_observation_ids).toEqual(["prop-1"]);
-        expect(r1Receipt.next_actions?.some((a) => a.legal_action.kind === "bridge_recall")).toBe(true);
-        expect(inspectTaskDeliveryReceipt({ task_delivery_receipt: r1Receipt }).nextActions.some((a) => a.kind === "bridge_recall")).toBe(true);
-
-        expect(round2RecallQueries.length).toBeGreaterThanOrEqual(1);
-        expect(round2OpenCalls.length).toBeGreaterThanOrEqual(1);
-        expect([...round2RecallResponses, ...round2OpenCalls.map((c) => c.response)].some((r) => JSON.stringify(r).includes("electric kiln work"))).toBe(true);
+        // Core's native Round-1 observation loop either settles the join-counterpart bridge directly
+        // (delivering the anti-correlated notice inside Round 1) or emits a bridge_recall next_action.
+        const r1DeliveredNotice = JSON.stringify(round1Responses).includes("electric kiln work");
+        const r1EmittedBridge = inspectTaskDeliveryReceipt({ task_delivery_receipt: r1Receipt }).nextActions.some((a) => a.kind === "bridge_recall");
+        expect(r1DeliveredNotice || r1EmittedBridge).toBe(true);
+        expect(r1Receipt.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
+        expect([...round1Responses, ...round2RecallResponses, ...round2OpenCalls.map((c) => c.response)]
+          .some((r) => JSON.stringify(r).includes("electric kiln work"))).toBe(true);
 
         expect(call2Prompts).toHaveLength(2);
+        expect(call2Prompts[0]).not.toContain("electric kiln work");
         expect(call2Prompts[1]).toContain("[Receipt gaps]");
-        expect(call2Prompts[1]).toContain("next_actions=");
         expect(call2Prompts[1]).toContain("missing_premise_goals=g2(unwitnessed)");
+        expect(call2Prompts[1]).toContain("electric kiln work");
 
         const finalParsed = SoulRecallPassageResponseSchema.parse(nav.finalRecall);
-        expect(finalParsed.task_delivery_receipt?.recoverable_observation_ids).toEqual(expect.arrayContaining(["prop-1"]));
-        expect(finalParsed.task_delivery_receipt?.evidence_synthesis?.relational_join?.goal_satisfaction).toEqual(
-          expect.arrayContaining([expect.objectContaining({ goal_id: "g1", status: "witnessed" })])
-        );
+        expect(finalParsed.task_delivery_receipt?.recoverable_observation_ids).toEqual(["prop-1", "prop-2"]);
+        expect(finalParsed.task_delivery_receipt?.evidence_synthesis?.relational_join?.goal_satisfaction).toEqual([
+          expect.objectContaining({ goal_id: "g1", status: "witnessed" }),
+          expect.objectContaining({ goal_id: "g2", status: "witnessed" })
+        ]);
+        expect(finalParsed.task_delivery_receipt?.evidence_synthesis?.relational_join?.joined_bindings).toEqual([
+          { venue: "art-cube" }
+        ]);
 
         const reader = await scoreQaQuestion({
           questionId: "pottery-hours", questionType: "multi-session", isAbstention: false,
@@ -689,6 +696,8 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         }, async (_system, prompt) => {
           expect(prompt).toContain("[Public calculation]");
           expect(prompt).toContain(doc0);
+          expect(prompt).toContain("The Art Cube operates every Friday for electric kiln work.");
+          expect(prompt).toContain('relational_join.joined_bindings=[{"venue":"art-cube"}]');
           return "Friday";
         }, async () => "yes");
         expect(reader.calculationDisclosed).toBe(true);

@@ -111,3 +111,66 @@ it("holds the verified task delivery alongside the service result and carries it
     for (const db of databases) db.close();
   }
 });
+
+it("keeps ordinary default recall allowance unchanged while expanding only task_evidence requests without an explicit budget", async () => {
+  const databases: StorageDatabase[] = [];
+  try {
+    const fixture = await createSourceBoundRecallFixture(database => databases.push(database));
+    await fixture.writeSource({ objectId: "1b57e278-1d7b-4f88-90b5-5bc8b2f211ea", content: "Allowance check record." });
+    const captured: Array<{ hasTask: boolean; work: number; memory: number; maxEncoded: number }> = [];
+    const service = new RecallService({
+      ...fixture.dependencies,
+      conditionalFieldPort: {
+        recall: async input => {
+          const requested = input.requested_budget ?? input.budget;
+          captured.push({
+            hasTask: input.task_evidence !== undefined,
+            work: requested.work_units,
+            memory: requested.memory_bytes,
+            maxEncoded: input.delivery_budget.max_encoded_bytes
+          });
+          const prepared = runConditionalFieldRecallWithReceipt({ ...input, task_evidence: undefined,
+            readers: fixture.dependencies.observerReaders! }, { issue: "defer" });
+          return {
+            index: prepared.index, previews: Object.fromEntries(captureIndexPreviews(prepared.index, {}, WS)),
+            source_metadata: captureIndexSourceMetadata(prepared.index),
+            issued_delivery_id: prepared.delivery_id, preparation_id: "pending-allowance-check",
+            execution_receipt: prepared.execution_receipt
+          };
+        },
+        acknowledge: async () => {},
+        discard: async () => {}
+      }
+    });
+    const base = {
+      workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "Allowance check" },
+      strategy: "chat" as const, queryText: "Allowance check", pageBudget: 1, response_view: "full" as const,
+      policyOverride: service.buildDefaultPolicy("chat", "allowance-check", NOW),
+      ...capableRecallConsumerDeclaration(), defer_delivery: true
+    };
+    const task: RecallTaskEvidenceContext = {
+      mode: "select",
+      contract: {
+        contract_version: 1, task_revision: "allowance-check", query_digest: "allowance",
+        query_tokens: ["allowance"], objective: { kind: "open_qa" },
+        subject_requirement: "any", temporal_requirement: { kind: "any" },
+        allowed_realization_states: ["realized_current"],
+        declared_scope: { domain_id: "allowance", scope_kind: "open_corpus" }
+      },
+      observations: []
+    };
+    await (await service.recall(base)).discard_delivery?.();
+    await (await service.recall({ ...base, task_evidence: task })).discard_delivery?.();
+    await (await service.recall({
+      ...base, task_evidence: task,
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 80_000, memory_bytes: 512_000, page_budget: 1, finalization_reserve: 50, min_envelope: 5 }
+    })).discard_delivery?.();
+    expect(captured).toEqual([
+      { hasTask: false, work: 200_000, memory: 1_000_000, maxEncoded: 1_000_000 },
+      { hasTask: true, work: 400_000, memory: 2_097_152, maxEncoded: 1_000_000 },
+      { hasTask: true, work: 80_000, memory: 512_000, maxEncoded: 512_000 }
+    ]);
+  } finally {
+    for (const db of databases) db.close();
+  }
+});

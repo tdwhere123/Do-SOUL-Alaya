@@ -470,16 +470,16 @@ function computeBridgeMaxVectorWindows(
     const firstAvail = evidence?.find((entry) => entry.vector.status === "available")?.vector;
     if (firstAvail?.status === "available") dims = firstAvail.profile.dimensions;
   }
-  const reserveMemory = Math.min(224_000, Math.floor(budget.memory_bytes * 0.5));
-  const reserveWork = Math.min(28_000, Math.floor(budget.work_units * 0.35));
+  const reserveMemory = Math.min(288_000, Math.floor(budget.memory_bytes * 0.5));
+  const reserveWork = Math.min(40_000, Math.floor(budget.work_units * 0.4));
   let usableMemory = Math.max(0, budget.memory_bytes - reserveMemory);
   let usableWork = Math.max(0, budget.work_units - reserveWork);
   if (hasReadyConditions) {
     usableMemory = Math.floor(usableMemory / 3);
     usableWork = Math.floor(usableWork / 3);
   }
-  const perWindowMemory = Math.max(2_048, 1_536 + dims * 8);
-  const perWindowWork = Math.max(512, 384 + dims * 2);
+  const perWindowMemory = Math.max(4_096, 3_072 + dims * 12);
+  const perWindowWork = Math.max(1_024, 1_280 + dims * 4);
   return Math.max(1, Math.min(1024, Math.floor(usableMemory / perWindowMemory), Math.floor(usableWork / perWindowWork)));
 }
 

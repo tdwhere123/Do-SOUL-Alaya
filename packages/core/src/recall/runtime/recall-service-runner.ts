@@ -87,6 +87,9 @@ export type {
 } from "./recall-service-runner-types.js";
 
 export const DEFAULT_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 200_000, memory_bytes: 1_000_000 });
+// Task-evidence requests fund observation-loop acquisition, repack, receipt retention,
+// and issued spans on top of the initial conditional field without altering ordinary recall.
+const TASK_EVIDENCE_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 400_000, memory_bytes: 2_097_152 });
 const DEFAULT_RESERVE = 100;
 const DEFAULT_MIN_ENVELOPE = 10;
 const CONTINUATION_MS = 5 * 60_000;
@@ -579,6 +582,9 @@ function buildRecallRequest(
     ?? params.referenceTime
     ?? continued?.interpretation_clock
     ?? now, context.now);
+  const defaultAllowance = extra.task_evidence !== undefined
+    ? TASK_EVIDENCE_RECALL_REQUEST_ALLOWANCE
+    : DEFAULT_RECALL_REQUEST_ALLOWANCE;
   return {
     workspace_id: params.workspaceId,
     query_text: queryText,
@@ -586,7 +592,7 @@ function buildRecallRequest(
       max_encoded_bytes: extra.budget?.memory_bytes ?? DEFAULT_RECALL_REQUEST_ALLOWANCE.memory_bytes },
     budget: extra.budget ?? {
       schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION,
-      ...DEFAULT_RECALL_REQUEST_ALLOWANCE,
+      ...defaultAllowance,
       page_budget: pageBudget,
       finalization_reserve: DEFAULT_RESERVE,
       min_envelope: DEFAULT_MIN_ENVELOPE

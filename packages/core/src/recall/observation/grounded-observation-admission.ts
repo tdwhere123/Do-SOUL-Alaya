@@ -13,7 +13,8 @@ import {
   type ObservationReadTarget,
   type PremiseGoal,
   type SourceExposureDescriptor,
-  type SourceSemanticResourceLedger
+  type SourceSemanticResourceLedger,
+  type TaskObjective
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
 import {
@@ -35,6 +36,7 @@ export type ObservationAdmissionOptions = Readonly<{
   identity_sort?: ObservationIdentitySort;
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
+  objective_kind?: TaskObjective["kind"];
   temporal_requirement_kind?: "any" | "within_window";
   objective_as_of_iso?: string;
   meter?: SourceSemanticResourceLedger;
@@ -83,7 +85,7 @@ export function admitFullCallerObservation(
   taskRevision: string,
   identitySort?: ObservationIdentitySort,
   meter?: SourceSemanticResourceLedger,
-  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals">
+  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals" | "objective_kind">
 ): ObservationAdmissionResult {
   meter?.charge(1, 256, "full caller observation admission");
   const id = obs.observation_id;
@@ -110,7 +112,8 @@ export function admitFullCallerObservation(
         support_role: obs.support_role,
         temporal_reading: obs.temporal_reading,
         ...(attribution.target_subject === undefined ? {} : { target_subject: attribution.target_subject }),
-        ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals })
+        ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals }),
+        ...(attribution.objective_kind === undefined ? {} : { objective_kind: attribution.objective_kind })
       })
     : obs.subject_match;
   return {
@@ -161,7 +164,8 @@ function admitObservationWithVerifiedCatalog(
         support_role: candidate.support_role,
         temporal_reading: temporal.reading,
         ...(options.target_subject === undefined ? {} : { target_subject: options.target_subject }),
-        ...(options.premise_goals === undefined ? {} : { premise_goals: options.premise_goals })
+        ...(options.premise_goals === undefined ? {} : { premise_goals: options.premise_goals }),
+        ...(options.objective_kind === undefined ? {} : { objective_kind: options.objective_kind })
       })
     : candidate.subject_match;
 
