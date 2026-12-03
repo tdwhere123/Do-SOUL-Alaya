@@ -34,11 +34,7 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
   }) + '\n```');
   expect(await curateQaWitnesses(input(chat))).toEqual({
     kept: [pool[6], pool[0]], usedFallback: false, bridgeQuery: "Willow room",
-    expandAdjacent: [
-      { deliveryId: "primary", label: "R01" },
-      { deliveryId: "followup", label: "R01" },
-      { deliveryId: "primary", label: "R07" }
-    ]
+    expandAdjacent: [{ deliveryId: "primary", label: "R01" }, { deliveryId: "followup", label: "R01" }]
   });
   expect(chat).toHaveBeenCalledExactlyOnceWith(CURATOR_SYSTEM, expect.stringContaining(
     `[#1 | recorded=${date} | speaker=user | adj=-1 | can_expand] first line `

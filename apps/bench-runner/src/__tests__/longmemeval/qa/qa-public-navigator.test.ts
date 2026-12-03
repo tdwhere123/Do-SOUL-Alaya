@@ -207,9 +207,9 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   ]);
   expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
   expect(selectorChat).toHaveBeenCalledTimes(2);
-  expect(result.delivered.map((p) => p.content)).toEqual([focal, "Initial memory number 7.", reply, bridge]);
+  expect(result.delivered.map((p) => p.content)).toEqual([focal, reply, bridge]);
   expect(result.delivered[0]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 0 });
-  expect(result.delivered[2]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 1 });
+  expect(result.delivered[1]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 1 });
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 1, step2ExpandCount: 1, step2BridgeQuery: "harbor office", step2NovelCount: 2 });
 });
@@ -234,7 +234,7 @@ it.each([true, false])("makes one final ID-only selection for overflow and keeps
   expect(selectorChat).toHaveBeenNthCalledWith(3, FINAL_CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 180 });
   expect(runRecall).toHaveBeenCalledTimes(2);
   expect(runOpenPointer).not.toHaveBeenCalled();
-  expect(result.delivered.map((p) => p.content)).toEqual([bridged[0]!.content, ...items.slice(0, 15).map((p) => p.content)]);
+  expect(result.delivered.map((p) => p.content)).toEqual([bridged[0]!.content, ...items.slice(0, valid ? 1 : 15).map((p) => p.content)]);
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 2, step2NovelCount: 1 });
 });
@@ -251,7 +251,7 @@ it("audits a failed follow-up and bridge and stops after a focal-only repeat", a
       ? JSON.stringify({ keep: [2], expand_adjacent: [2], bridge_query: "filed ledger" })
       : JSON.stringify({ relevant: [1], open_directory: ["R21"], followup_query: "harbor clerk" })
   });
-  expect(result.delivered.map((p) => p.content)).toEqual([body, "Initial memory number 7."]);
+  expect(result.delivered.map((p) => p.content)).toEqual([body]);
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "no_novel_evidence", step2NovelCount: 0 });
   expect(result.stats.actionLog).toEqual(expect.arrayContaining([
     { step: 1, kind: "followup_recall", status: "error", novelCount: 0,

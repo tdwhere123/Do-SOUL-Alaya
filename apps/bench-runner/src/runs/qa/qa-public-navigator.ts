@@ -267,7 +267,7 @@ async function curateObservation(
     previousQueries: [input.question, followupQuery]
   }));
   observer.actions.push({ step: 2, kind: "curator", status: curated.usedFallback ? "empty" : "ok", novelCount: 0 });
-  const kept = curated.usedFallback ? incumbent : deduplicateQaPassages([...curated.kept, ...incumbent]).slice(0, MAX_READER_PASSAGES);
+  const kept = curated.usedFallback ? incumbent : curated.kept;
   if (curated.expandAdjacent.length === 0 && curated.bridgeQuery.length === 0) {
     return { delivered: kept, executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne };
   }
@@ -301,9 +301,7 @@ async function curateObservation(
   if (finalPool.length > MAX_READER_PASSAGES) {
     const final = await observer.timed("curator_ms", () => curateFinalQaWitnesses({ ...witnessInput, pool: finalPool }));
     observer.actions.push({ step: 2, kind: "final_curator", status: final.length > 0 ? "ok" : "empty", novelCount: 0 });
-    delivered = final.length > 0
-      ? deduplicateQaPassages([...final, ...novel, ...anchoredKept]).slice(0, MAX_READER_PASSAGES)
-      : deduplicateQaPassages([...novel.slice(0, 6), ...anchoredKept]).slice(0, MAX_READER_PASSAGES);
+    delivered = final.length > 0 ? final : deduplicateQaPassages([...novel.slice(0, 6), ...anchoredKept]).slice(0, MAX_READER_PASSAGES);
   }
   return { delivered, executionStopReason: "step_budget_exhausted", ...stepTwo };
 }
