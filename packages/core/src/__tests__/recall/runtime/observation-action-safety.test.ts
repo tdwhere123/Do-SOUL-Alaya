@@ -2564,8 +2564,8 @@ describe("observation action safety invariants", () => {
     expect(loopRes.execution_receipt.task_delivery_receipt?.selected_roots).toEqual([witnessRow.root_id]);
   });
 
-  it("repacks a dense 64-obligation candidate without overflowing schema bounds and keeps real obligations ahead of retention priority", () => {
-    const denseParts = Array.from({ length: 64 }, (_, i) => `item-${String(i).padStart(2, "0")}`);
+  it("repacks a dense 66-obligation + edge witness candidate without overflowing schema bounds and keeps real obligations ahead of retention priority", () => {
+    const denseParts = Array.from({ length: 66 }, (_, i) => `item-${String(i).padStart(2, "0")}`);
     const denseText = `User: Catalog ${denseParts.join(" ")}.`;
     const seedExp = {
       workspace_id: "ws-safety", root_id: "root-dense-64", source_version: "v1",
@@ -2594,6 +2594,13 @@ describe("observation action safety invariants", () => {
       if (admitted.status !== "admitted") throw new Error(admitted.reason);
       return admitted.observation;
     });
+    const denseEdge = {
+      edge_id: "eq-dense-01",
+      left_observation_id: denseObs[0]!.observation_id,
+      right_observation_id: denseObs[1]!.observation_id,
+      supporting_spans: [denseObs[0]!.mention_span, denseObs[1]!.mention_span],
+      epistemic_status: "conditional_hypothesis" as const
+    };
     const denseRow = {
       kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-dense-64",
       revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
@@ -2631,7 +2638,7 @@ describe("observation action safety invariants", () => {
             : { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 };
         }
       },
-      task_evidence: { mode: "select", contract, observations: denseObs, max_observation_steps: 1 }
+      task_evidence: { mode: "select", contract, observations: denseObs, equality_edges: [denseEdge], max_observation_steps: 1 }
     } as unknown as ConditionalFieldRecallRequest;
     const seedOnly = runConditionalFieldRecallWithReceipt({ ...baseInput, task_evidence: { ...baseInput.task_evidence!, max_observation_steps: 0 } });
     const acquiredTarget = sourceRecallTarget({

@@ -9,9 +9,9 @@ import {
 } from "./mention-component-contraction.js";
 import type { BindingCanonicalizer } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { evaluatePremiseGoalRow, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
+import { evaluatePremiseGoalRow, hasConflictingPremiseBindings, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import type { RelationalBindingAlias, RelationalProofDependencies, RelationalProofWitness } from "./relational-proof-dependencies.js";
-import { findExposureForObservation, hasConcretePersonAttribution } from "./subject-attribution.js";
+import { findExposureForObservation, hasConcretePersonAttribution, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 type Bindings = Readonly<VariableBindings>;
 type DayWindow = readonly [string, string];
@@ -78,10 +78,12 @@ export function summarizePremiseJoin(
   for (const goal of goals) {
     for (const key of new Set(goal.join_vars)) counts.set(key, (counts.get(key) ?? 0) + 1);
   }
+  const distinctGoalActorCount = new Set(goals.map((goal) => goal.required_bindings?.actor)
+    .filter((actor): actor is string => actor !== undefined && normalizeBindingValue(actor) !== "caller")).size;
   const relations = goals.map((goal) => {
     const vars = [...new Set(goal.join_vars)].filter((key) => (counts.get(key) ?? 0) > 1).sort();
-    return buildGoalRelation(goal, vars, contract, components, canonicalize, ctx, endpoints !== null, endpoints?.includes(goal) ?? false,
-      attributeProof !== undefined, meter);
+    return buildGoalRelation(goal, vars, goals, distinctGoalActorCount, contract, components, canonicalize, ctx,
+      endpoints !== null, endpoints?.includes(goal) ?? false, attributeProof !== undefined, meter);
   });
   const hasSharedVariables = relations.some((relation) => relation.join_vars.length > 0);
   const matched = hasSharedVariables ? joinWitnessedRelations(relations, meter) : [];
@@ -314,14 +316,23 @@ export function observationDayWindow(obs: GroundedObservation): DayWindow | null
 }
 
 function buildGoalRelation(
-  goal: PremiseGoal, joinVars: readonly string[], contract: TaskContract, components: readonly RelationalComponent[],
+  goal: PremiseGoal, joinVars: readonly string[], allGoals: readonly PremiseGoal[], distinctGoalActorCount: number,
+  contract: TaskContract, components: readonly RelationalComponent[],
   canonicalize: BindingCanonicalizer, ctx: WorldEvalContext, computeEndpointSupport: boolean, endpoint: boolean, traceProof: boolean,
   meter?: SourceSemanticResourceLedger
 ): GoalRelation {
   const operands = [...new Set([...joinVars, ...(goal.output_vars ?? [])])];
-  const hasPersonRequiredBinding = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
-    .some((val) => val !== undefined && normalizeBindingValue(val).length > 0);
+  const requiredPersons = [goal.required_bindings?.actor, goal.required_bindings?.holder, goal.required_bindings?.possessor]
+    .map((val) => (val === undefined ? "" : normalizeBindingValue(val)))
+    .filter((val) => val.length > 0);
+  const hasPersonRequiredBinding = requiredPersons.length > 0;
   const isNonPersonJoinGoal = joinVars.length > 0 && !hasPersonRequiredBinding;
+  const isOpenMultiActorJoinGoal =
+    contract.target_subject === undefined &&
+    contract.objective.kind === "open_qa" &&
+    distinctGoalActorCount >= 2 &&
+    joinVars.length > 0 &&
+    hasPersonRequiredBinding;
   const deduped = new Map<string, {
     component_id: string; status: "witnessed" | "candidate"; bindings: Bindings;
     observation_ids: string[]; windows: DayWindow[]; missing_vars?: readonly string[]; support: GoalSupport[];
@@ -329,28 +340,36 @@ function buildGoalRelation(
   for (const { summary, viable, confirmed } of components) {
     for (const obs of viable) {
       meter?.charge(1, 0, "goal relation row");
-      const match = evaluatePremiseGoalRow(obs, goal, contract.premise_goals ?? []);
+      const match = evaluatePremiseGoalRow(obs, goal, allGoals);
       if (match.status === "unwitnessed") continue;
       const isConfirmed = summary.qualification === "true" && confirmed.includes(obs);
       const obsBindings = canonicalizeObsBindings(obs, canonicalize);
       const bindings = projectBindings(obsBindings, operands);
       const missing = operands.filter((key) => readJoinDomainValue(bindings, key) === undefined);
-      // Keep subject qualification strictly separate from non-person join-operand eligibility:
-      // an unattributed entity-property fact may witness a shared non-person join goal without
-      // ever entering confirmed_components or certifying count/threshold/latest/sum bounds.
-      let nonPersonJoinWitness = false;
-      if (!isConfirmed && isNonPersonJoinGoal && match.status === "witnessed" && missing.length === 0) {
+      // Keep subject qualification strictly separate from relational-join operand eligibility:
+      // unconfirmed rows may only witness shared non-person or open_qa multi-actor join goals
+      // and never enter confirmed_components or certify count/threshold/latest/sum/delta bounds.
+      let joinOnlyWitness = false;
+      if (!isConfirmed && (isNonPersonJoinGoal || isOpenMultiActorJoinGoal) && match.status === "witnessed" && missing.length === 0) {
         const hostExposure = findExposureForObservation(obs, ctx.exposures);
-        if (!hasConcretePersonAttribution(obs, hostExposure)) {
-          const dims = evaluateSingleObservationDimensions(obs, contract, ctx);
-          nonPersonJoinWitness =
-            dims.subject === "unknown" &&
-            dims.category === "true" &&
-            dims.realization === "true" &&
-            dims.temporal === "true";
+        const dims = evaluateSingleObservationDimensions(obs, contract, ctx);
+        const baseDimsOk =
+          dims.subject === "unknown" &&
+          dims.category === "true" &&
+          dims.realization === "true" &&
+          dims.temporal === "true";
+        if (baseDimsOk && isNonPersonJoinGoal && !hasConcretePersonAttribution(obs, hostExposure)) {
+          joinOnlyWitness = true;
+        } else if (baseDimsOk && isOpenMultiActorJoinGoal && !hasConflictingPremiseBindings(obs, allGoals)) {
+          const speaker = resolveObservationTurnSpeaker(hostExposure, obs.mention_span, obs.supporting_spans);
+          const normSpeaker = speaker === undefined ? "" : normalizeBindingValue(speaker);
+          const speakerConflicts = normSpeaker.length > 0 &&
+            normSpeaker !== "caller" && normSpeaker !== "user" && normSpeaker !== "assistant" && normSpeaker !== "system" &&
+            !requiredPersons.includes(normSpeaker);
+          joinOnlyWitness = !speakerConflicts;
         }
       }
-      const status: "witnessed" | "candidate" = (isConfirmed || nonPersonJoinWitness) && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
+      const status: "witnessed" | "candidate" = (isConfirmed || joinOnlyWitness) && match.status === "witnessed" && missing.length === 0 ? "witnessed" : "candidate";
       const days = isConfirmed ? observationDayWindow(obs) : null;
       const anchored = !endpoint || joinVars.length > 0 ||
         readJoinDomainValue(obsBindings, "actor") !== undefined || readJoinDomainValue(obsBindings, "referent") !== undefined;

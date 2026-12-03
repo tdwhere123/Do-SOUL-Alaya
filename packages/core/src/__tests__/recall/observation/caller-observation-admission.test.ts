@@ -8,6 +8,7 @@ import {
 } from "../../../index.js";
 import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/delivery-receipt-verifier.js";
 import type { GuardWorldModel } from "../../../recall/observation/guard-model.js";
+import { evaluatePack } from "../../../recall/observation/interval-union-pack-selector.js";
 import { resolveSpanTurnAttribution } from "../../../recall/observation/span-catalog.js";
 import { assembleEvidenceSynthesis } from "../../../recall/observation/task-evidence-synthesis.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
@@ -527,6 +528,74 @@ describe("caller observation admission", () => {
     expect(byUnattrId.get("unattr-alice-goal")).toBe("unknown");
     expect(byUnattrId.get("unattr-bob-goal")).toBe("unknown");
     expect(byUnattrId.get("grounded-bob-goal")).toBe("true");
+
+    // Blocker regression: with target_subject UNSET, an unattributed row with caller-supplied actor binding
+    // must NEVER promote into confirmed_components, certify at_least_k, contribute to sums, or surface as latest_active_component.
+    const unattrClaimObs = {
+      ...admitObs(unattrBodyCat, "unattr-claim-no-target", "I went hiking alone.", "unknown"),
+      bindings: { actor: "alice" },
+      goal_ids: ["alice-hike"],
+      effective_at_iso: "2024-05-01T00:00:00Z",
+      measure: measure(50)
+    };
+    const noTargetThreshold = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "at_least_k", threshold_k: 1 }),
+        task_revision: "rev-plan",
+        subject_requirement: "attributed_match",
+        premise_goals: [{ goal_id: "alice-hike", required_bindings: { actor: "alice" }, predicate: "hiking" }]
+      },
+      observations: [unattrClaimObs],
+      exposures: [unattrBodyExp]
+    });
+    expect(noTargetThreshold.observed_count_bounds.min).toBe(0);
+    expect(noTargetThreshold.semantic_status).not.toBe("certified_complete");
+    expect(noTargetThreshold.evidence_synthesis.confirmed_components).toEqual([]);
+    expect(noTargetThreshold.evidence_synthesis.extensive_sums).toEqual([]);
+    expect(noTargetThreshold.evidence_synthesis.latest_active_component).toBeNull();
+
+    const noTargetLatest = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "latest" }),
+        task_revision: "rev-plan",
+        subject_requirement: "attributed_match"
+      },
+      observations: [unattrClaimObs],
+      exposures: [unattrBodyExp]
+    });
+    expect(noTargetLatest.evidence_synthesis.confirmed_components).toEqual([]);
+    expect(noTargetLatest.evidence_synthesis.latest_active_component).toBeNull();
+
+    // High Finding 2 regression: evaluatePack must honor host attribution_exposures for body-only quotes.
+    const alicePackCand = {
+      candidate_id: "cand-alice-pack",
+      root_id: aliceVisitExp.root_id,
+      source_version: aliceVisitExp.source_version,
+      content_digest: aliceVisitExp.content_digest,
+      intervals: [{
+        workspace_id: aliceVisitExp.workspace_id, root_id: aliceVisitExp.root_id,
+        source_version: aliceVisitExp.source_version, content_digest: aliceVisitExp.content_digest,
+        start_byte: 0, end_byte: aliceVisitExp.end_byte
+      }],
+      unlocked_component_ids: [], obligation_ids: [], access_position: 0
+    };
+    const alicePackContract = {
+      ...contractFor({ kind: "enumerate" }),
+      task_revision: "rev-sound",
+      subject_requirement: "attributed_match" as const,
+      target_subject: "Alice"
+    };
+    const packScoreWithoutHost = evaluatePack([alicePackCand], {
+      contract: alicePackContract,
+      observations: [aliceVisitAdmitted.admitted[0]!]
+    });
+    const packScoreWithHost = evaluatePack([alicePackCand], {
+      contract: alicePackContract,
+      observations: [aliceVisitAdmitted.admitted[0]!],
+      attribution_exposures: [aliceVisitExp]
+    });
+    expect(packScoreWithoutHost?.min_distinct).toBe(0);
+    expect(packScoreWithHost?.min_distinct).toBe(1);
 
     const annAdmitted = admitGroundedObservations(cat, [
       { ...base, observation_id: "joann-not-ann", mention_span_id: joannSpan.span_id }

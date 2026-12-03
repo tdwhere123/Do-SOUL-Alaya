@@ -131,6 +131,7 @@ export function evaluatePack(
     : new Set(selected.flatMap((item) => taskContext.candidate_observation_ids!.get(item.candidate_id) ?? []));
   const scopedObservations = allowedIds === null ? taskContext.observations
     : taskContext.observations.filter((o) => allowedIds.has(o.observation_id));
+  const scoringExposures = taskContext.attribution_exposures ?? taskContext.exposures;
   const { reduction, temporal_grounded_count } = reduceTaskEvidenceWithGrounding({
     contract: taskContext.contract,
     observations: scopedObservations,
@@ -139,6 +140,7 @@ export function evaluatePack(
     guard_constraints: taskContext.guard_constraints ?? [],
     ...(taskContext.scope_certificate === undefined ? {} : { scope_certificate: taskContext.scope_certificate }),
     delivered_intervals: selected.flatMap((item) => item.intervals),
+    ...(scoringExposures === undefined ? {} : { exposures: scoringExposures }),
     ...(meter === undefined ? {} : { meter })
   });
   if (reduction.semantic_status === "model_conflict") return null;

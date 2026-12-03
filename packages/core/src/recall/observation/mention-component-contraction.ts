@@ -432,12 +432,14 @@ export function evaluateSingleObservationDimensions(
   const distinctGoalActors = new Set(goals.map((goal) => goal.required_bindings?.actor)
     .filter((actor): actor is string => actor !== undefined && normalizeBindingValue(actor) !== "caller"));
   if (contract.subject_requirement === "attributed_match" && revisionMatches &&
-    (subject === "unknown" || (subject === "false" && distinctGoalActors.size >= 2)) &&
+    subject === "false" && distinctGoalActors.size >= 2 && contract.objective.kind === "open_qa" &&
     !hasConflictingPremiseBindings(obs, goals) && goals.some((goal) => {
       if (goal.required_bindings?.actor === undefined && goal.required_bindings?.possessor === undefined) return false;
       return evaluatePremiseGoalRow(obs, goal, goals).status !== "unwitnessed";
     })) {
-    subject = "true";
+    // Keep non-primary actor rows from disqualifying in multi-actor open_qa joins,
+    // without ever promoting unattributed/false rows into subject === "true" or confirmed_components.
+    subject = "unknown";
   }
   if (contract.subject_requirement === "attributed_match" && contract.target_subject !== undefined && subject !== "false") {
     const hostExposure = findExposureForObservation(obs, worldContext.exposures);

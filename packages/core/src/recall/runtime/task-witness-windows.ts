@@ -128,6 +128,34 @@ function extractWitness(run: ByteRun, range: WitnessRange, slot: PoolSlot, align
   };
 }
 
+const MAX_PASSAGE_EXTRA_FRAGMENTS = 63;
+
+function coalesceToMaxFragments(
+  fragments: readonly ExtraFragment[],
+  runs: readonly ByteRun[],
+  slot: PoolSlot,
+  maxCount: number
+): ExtraFragment[] {
+  if (fragments.length <= maxCount) return [...fragments];
+  const out = [...fragments].sort((a, b) => a.start_byte - b.start_byte);
+  while (out.length > maxCount) {
+    let bestIdx = -1;
+    let bestGap = Infinity;
+    let bestRun: ByteRun | undefined;
+    for (let i = 0; i + 1 < out.length; i += 1) {
+      const left = out[i]!, right = out[i + 1]!;
+      const run = runs.find((r) => r.start_byte <= left.start_byte && right.end_byte <= r.end_byte);
+      if (run === undefined) continue;
+      const gap = right.start_byte - left.end_byte;
+      if (gap < bestGap) { bestGap = gap; bestIdx = i; bestRun = run; }
+    }
+    if (bestIdx === -1 || bestRun === undefined) return out.slice(0, maxCount);
+    const merged = extractWitness(bestRun, { start_byte: out[bestIdx]!.start_byte, end_byte: out[bestIdx + 1]!.end_byte }, slot, false);
+    out.splice(bestIdx, 2, merged);
+  }
+  return out;
+}
+
 /** Produces deliverable alternatives from observed bytes. Adjacent/overlapping storage chunks
  * can form one contiguous window. Passage can also carry disjoint signed windows. */
 export function witnessSlotVariants(slot: PoolSlot, required: readonly WitnessRange[], isPassage: boolean): PoolSlot[] {
@@ -152,13 +180,19 @@ export function witnessSlotVariants(slot: PoolSlot, required: readonly WitnessRa
       }
       return merged.map((r) => extractWitness(run, r, slot, false));
     });
-    const outsidePrimary = extraWindows.filter((w) => w.start_byte >= primary.end_byte || w.end_byte <= primary.start_byte);
+    const outsidePrimary = coalesceToMaxFragments(
+      extraWindows.filter((w) => w.start_byte >= primary.end_byte || w.end_byte <= primary.start_byte),
+      runs, slot, MAX_PASSAGE_EXTRA_FRAGMENTS
+    );
     if (outsidePrimary.length > 0) variants.push(slotWithWindow(slot, primary, outsidePrimary));
     const first = windows[0];
     if (first !== undefined) {
       const firstWindow = extractWitness(first.run, first.covered[0]!, slot, true);
-      variants.push(slotWithWindow(slot, firstWindow, extraWindows.filter((w) =>
-        w.start_byte >= firstWindow.end_byte || w.end_byte <= firstWindow.start_byte)));
+      const restExtras = coalesceToMaxFragments(
+        extraWindows.filter((w) => w.start_byte >= firstWindow.end_byte || w.end_byte <= firstWindow.start_byte),
+        runs, slot, MAX_PASSAGE_EXTRA_FRAGMENTS
+      );
+      variants.push(slotWithWindow(slot, firstWindow, restExtras));
     }
   }
   for (const { run, range, covered } of windows) {

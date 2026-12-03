@@ -12,7 +12,7 @@ import {
   type PublicQaAcquisitionStats, type RecoverableTaskCode
 } from "./qa-receipt-feedback.js";
 import { packDeliveredPassagesForReader } from "./qa-session-passage-pack.js";
-import { collectCandidateSpanMenu, surfaceTokenSet } from "./qa-span-menu.js";
+import { collectCandidateSpanMenu, filterResponseToUncoveredSourceBytes, surfaceTokenSet } from "./qa-span-menu.js";
 import {
   TASK_EVIDENCE_MAX_DELIVERY_BYTES, buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests
 } from "./qa-task-evidence-proposals.js";
@@ -179,7 +179,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     const reads = await executeReceiptReads({
       receipt: discoveryReceipt, workspaceId, priorQueries: [input.question],
       priorResponses: [discoveryRecall, initialRecall], pointers: pointerAcq, pointerBudget: DISCOVERY_POINTER_BUDGET,
-      maxBridgeQueries: 2, recallBridge, openPointer: openFullPointer
+      maxBridgeQueries: 2, directAsOf: input.isoClock, recallBridge, openPointer: openFullPointer
     });
     for (const { query, response } of reads.bridges) { executedBridgeQueries.push(query); bridgeResponses.push(response); }
     for (const { read, response } of reads.pointerReads) {
@@ -192,17 +192,16 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   let openedDirs = 0;
   if (deliveryId !== undefined) for (const label of plan.directoryLabels) {
     if (openedDirs >= 2 || pointerAcq.stats.openPointerAttempts >= DISCOVERY_POINTER_BUDGET) break;
-    if (pointerAcq.openedSlotKeys.has(`${deliveryId}:${label}`)) continue;
     const dirWindow = { adjacent_turns: 2 } as const;
     const dirArgs = { delivery_id: deliveryId, label, byte_budget: 24_576, ...dirWindow };
     const dirResponses = [discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses];
-    if (isCompletedPointerRead(pointerAcq, { kind: "open_directory", target: { kind: "delivery_slot", delivery_id: deliveryId, label }, window: dirWindow }, dirArgs, dirResponses, workspaceId)) {
+    if (isCompletedPointerRead(pointerAcq, { kind: "open_directory", target: { kind: "delivery_slot", delivery_id: deliveryId, label }, window: dirWindow }, dirArgs, dirResponses, workspaceId, input.isoClock)) {
       continue;
     }
     try {
       pointerAcq.pointerResponses.push(await openTrackedPublicQaPointer(pointerAcq, {
         kind: "open_directory", args: dirArgs
-      }, openFullPointer, workspaceId));
+      }, openFullPointer, workspaceId, dirResponses, input.isoClock));
       openedDirs += 1;
     } catch (error) { if (isCancellationError(error)) throw error; }
   }
@@ -236,27 +235,38 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   let recovery = round1Run.recovery;
   let round2PartialRecoveryCode: RecoverableTaskCode | undefined;
   const receipt1 = inspectTaskDeliveryReceipt(round1Run.response);
-  const round2FocusText = [
+  const joinFocusText = [
     ...receipt1.partialBindings.flatMap((pb) => Object.values(asPublicRecord(pb.bindings) ?? {}).filter((v): v is string => typeof v === "string")),
-    ...receipt1.unresolvedResiduals.map((r) => r.bound_value).filter((v): v is string => typeof v === "string"),
-    ...(plan.premiseGoals ?? []).flatMap((g) => [...(g.focus_tokens ?? []), g.predicate])
+    ...receipt1.unresolvedResiduals.map((r) => r.bound_value).filter((v): v is string => typeof v === "string")
   ].join(" ");
+  const round2FocusText = [
+    joinFocusText,
+    ...(plan.premiseGoals ?? []).flatMap((g) => [...(g.focus_tokens ?? []), g.predicate])
+  ].filter((part): part is string => typeof part === "string" && part.length > 0).join(" ");
+  const hasNewJoinFocus = [...surfaceTokenSet(joinFocusText)].some((tok) => !focusTokens.has(tok));
   const round2Focus = round2FocusText.length > 0 ? new Set([...focusTokens, ...surfaceTokenSet(round2FocusText)]) : focusTokens;
   const seenMenuSpanIds = new Set(menu.map((m) => m.spanId));
-  const round1NativeSpans = receipt1.semanticStatus !== "certified_complete" && (receipt1.openActionsTaken ?? 0) > 0
-    ? collectCandidateSpanMenu(
-      [round1Run.response], [], round2Focus, seenMenuSpanIds,
-      round2FocusText.length > 0 ? new Map([[round1Run.response, surfaceTokenSet(round2FocusText)]]) : undefined
-    )
-    : [];
+  const preRound1Responses = [
+    initialRecall,
+    ...(discoveryRecall === initialRecall ? [] : [discoveryRecall]),
+    ...bridgeResponses.filter((r) => r !== discoveryRecall),
+    ...pointerAcq.pointerResponses
+  ];
+  const round2WorkspaceId = input.workspaceId ?? receipt1.workspaceId;
+  const novelRound1Response = receipt1.semanticStatus !== "certified_complete" && (receipt1.openActionsTaken ?? 0) > 0
+    ? filterResponseToUncoveredSourceBytes(round1Run.response, preRound1Responses, round2WorkspaceId)
+    : undefined;
+  const round1NativeSpans = novelRound1Response === undefined ? [] : collectCandidateSpanMenu(
+    [novelRound1Response], [], round2Focus, seenMenuSpanIds,
+    round2FocusText.length > 0 ? new Map([[novelRound1Response, surfaceTokenSet(round2FocusText)]]) : undefined
+  );
   const needsReceiptReads = !isRound1ReceiptSettled(receipt1) && receipt1.nextActions.length > 0;
   if (needsReceiptReads || round1NativeSpans.length > 0) {
-    const ws = input.workspaceId ?? receipt1.workspaceId;
     const reads = needsReceiptReads
       ? await executeReceiptReads({
-        receipt: receipt1, workspaceId: ws, priorQueries: [input.question, ...executedBridgeQueries],
+        receipt: receipt1, workspaceId: round2WorkspaceId, priorQueries: [input.question, ...executedBridgeQueries],
         priorResponses: [round1Run.response, discoveryRecall, initialRecall, ...bridgeResponses, ...pointerAcq.pointerResponses],
-        pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
+        pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, directAsOf: input.isoClock, recallBridge, openPointer: openFullPointer
       })
       : { attemptedBridgeQueries: [], bridges: [], pointerReads: [], directoryRootIds: new Set<string>(), failures: [] };
     const round2PtrResponses: unknown[] = [];
@@ -266,9 +276,14 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       round2PtrResponses.push(response);
     }
     const extraFocus = new Map(reads.bridges.map((r2) => [r2.response, surfaceTokenSet(r2.query)]));
-    if (round1NativeSpans.length > 0 && round2FocusText.length > 0) extraFocus.set(round1Run.response, surfaceTokenSet(round2FocusText));
+    const round1MenuSource = novelRound1Response !== undefined && round1NativeSpans.length > 0
+      ? novelRound1Response
+      : needsReceiptReads && hasNewJoinFocus ? round1Run.response : undefined;
+    if (round1MenuSource !== undefined && round2FocusText.length > 0) {
+      extraFocus.set(round1MenuSource, surfaceTokenSet(round2FocusText));
+    }
     const newMenu = collectCandidateSpanMenu(
-      [...(round1NativeSpans.length > 0 ? [round1Run.response] : []), ...reads.bridges.map(({ response }) => response)],
+      [...(round1MenuSource === undefined ? [] : [round1MenuSource]), ...reads.bridges.map(({ response }) => response)],
       round2PtrResponses, round2Focus, seenMenuSpanIds, extraFocus, adjacentPointerActions
     );
     if (newMenu.length > 0) {

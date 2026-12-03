@@ -110,11 +110,21 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const summaries = components.map(({ summary }) => summary);
   const confirmed = summaries.filter((c) => c.qualification === "true");
   const candidates = summaries.filter((c) => c.qualification === "unknown");
+  const attributedCandidateIds = new Set(
+    components
+      .filter(({ summary, viable }) =>
+        summary.qualification === "unknown" &&
+        (contract.subject_requirement === "any" ||
+          viable.some((obs) => evaluateSingleObservationDimensions(obs, contract, ctx).subject === "true"))
+      )
+      .map(({ summary }) => summary.component_id)
+  );
   const goals = contract.premise_goals ?? [];
   const allGoalsRequireScope = goals.length > 0 && goals.every((goal) => goal.required_bindings?.domain_scope !== undefined);
-  const eligibleCandidates = allGoalsRequireScope
-    ? candidates.filter((c) => readJoinDomainValue(c.bindings, "domain_scope") !== undefined)
-    : candidates;
+  const eligibleCandidates = candidates.filter((c) =>
+    attributedCandidateIds.has(c.component_id) &&
+    (!allGoalsRequireScope || readJoinDomainValue(c.bindings, "domain_scope") !== undefined)
+  );
   const activePool = confirmed.length > 0 ? confirmed : eligibleCandidates;
   const nonSuperseded = activePool.filter((c) => !c.superseded);
   const timeline = activePool.filter((c) => c.effective_iso !== null)

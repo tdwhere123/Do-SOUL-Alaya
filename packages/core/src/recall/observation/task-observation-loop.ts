@@ -310,7 +310,9 @@ export function buildVerifiedContainerScopeCertificate(params: Readonly<{
   return built;
 }
 
-/** Collects stable obligation identifiers for candidate intervals covering observations, edge witnesses, or manifest pins. */
+const MAX_CANDIDATE_OBLIGATION_IDS = 64;
+
+/** Collects bounded stable obligation identifiers (<= 64, prioritized obs > edge > guard > pin) for candidate intervals. */
 export function collectCandidateObligationIds(params: Readonly<{
   intervals: readonly PhysicalByteInterval[];
   workspaceId: string;
@@ -319,34 +321,46 @@ export function collectCandidateObligationIds(params: Readonly<{
   manifestPins?: readonly ScopeInventoryPin[];
 }>): string[] {
   const merged = mergeVersionedPhysicalIntervals(params.intervals, params.workspaceId);
-  const obligations = new Set<string>();
+  const obsObs = new Set<string>();
+  const edgeObs = new Set<string>();
+  const guardObs = new Set<string>();
+  const pinObs = new Set<string>();
   const coversSpan = (span: Pick<IssuedSpanEntry, "workspace_id" | "root_id" | "source_version" | "content_digest" | "abs_start" | "abs_end">): boolean =>
     isSpanPhysicallyCovered(span, merged, params.workspaceId);
   const contract = params.taskEvidence.contract;
   for (const obs of params.taskEvidence.observations) {
     if (contract !== undefined && !canIndependentlyQualify(obs, contract)) continue;
     if (isObservationPhysicallyCovered(obs, merged, params.workspaceId)) {
-      obligations.add(`obs:${obs.observation_id}`);
+      obsObs.add(`obs:${obs.observation_id}`);
     }
   }
   for (const edge of [...(params.taskEvidence.equality_edges ?? []), ...(params.taskEvidence.difference_edges ?? [])]) {
     for (const span of edge.supporting_spans) {
-      if (coversSpan(span)) obligations.add(`edge:${edge.edge_id}:${span.root_id}:${span.abs_start}:${span.abs_end}`);
+      if (coversSpan(span)) edgeObs.add(`edge:${edge.edge_id}:${span.root_id}:${span.abs_start}:${span.abs_end}`);
     }
   }
   for (const [gi, guard] of (params.taskEvidence.guard_constraints ?? []).entries()) {
     if (guard.provenance.kind !== "source_witness") continue;
     for (const span of guard.provenance.supporting_spans) {
-      if (coversSpan(span)) obligations.add(`guard:${gi}:${span.root_id}:${span.abs_start}:${span.abs_end}`);
+      if (coversSpan(span)) guardObs.add(`guard:${gi}:${span.root_id}:${span.abs_start}:${span.abs_end}`);
     }
   }
   for (const pin of params.manifestPins ?? []) {
     const key = versionedPinKey(pin);
     if (isSpanPhysicallyCovered({ ...pin, abs_start: 0, abs_end: pin.byte_length }, merged, params.workspaceId)) {
-      obligations.add(`pin:${key}`);
+      pinObs.add(`pin:${key}`);
     }
   }
-  return [...obligations].sort();
+  const bounded: string[] = [];
+  for (const bucket of [obsObs, edgeObs, guardObs, pinObs]) {
+    if (bounded.length >= MAX_CANDIDATE_OBLIGATION_IDS) break;
+    const sorted = [...bucket].sort();
+    for (const id of sorted) {
+      bounded.push(id);
+      if (bounded.length >= MAX_CANDIDATE_OBLIGATION_IDS) break;
+    }
+  }
+  return bounded.sort();
 }
 
 /** Picks the highest-priority unsettled, non-failed executable gap action. */

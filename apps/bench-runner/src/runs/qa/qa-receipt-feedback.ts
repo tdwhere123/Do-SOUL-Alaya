@@ -1,9 +1,9 @@
-import { versionedPinKey } from "@do-soul/alaya-core";
+import { computeExposureSlicePin, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
 import {
   GapLegalActionSchema, RecallLabelSchema, SemanticStatusSchema, SourceOpenTargetSchema, TaskObservationGapSchema,
-  bridgeRecallQuery, type GapLegalAction, type PhysicalByteInterval, type PremiseGoal, type SourceOpenTarget
+  bridgeRecallQuery, canonicalJson, type GapLegalAction, type PhysicalByteInterval, type PremiseGoal, type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
-import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, sourceTargetOf } from "./qa-public-recall.js";
+import { asPublicRecord, collectDirectoryRows, collectOpenPointerRows, collectPublicRecallRows, extractRowFragments, sourceTargetOf } from "./qa-public-recall.js";
 import { coalesceIntervals } from "./qa-session-passage-pack.js";
 import { calculationProofPins, operandProofPins, readCalculationProofBundle, readReaderTaskReceipt } from "./qa-visible-calculation.js";
 const MAX_RECEIPT_BRIDGE_QUERIES = 4;
@@ -23,10 +23,13 @@ export interface PublicQaAcquisitionStats {
   readonly incompleteContinuations: number; readonly directoryOpens: number; readonly shortTurnExpansions: number;
 }
 export type OpenedSlotCoverage = Readonly<{ completeFromZero: boolean; intervals: readonly { start: number; end: number }[] }>;
+export type OpenedPinTarget = Readonly<{ clean: SourceOpenTarget; ws: string | undefined }>;
 export interface PublicQaPointerAcquisition {
   readonly pointerResponses: unknown[]; readonly shortTurnResponseIndices: number[];
   readonly openedSlotKeys: Set<string>; readonly openedSlotRootIds: Map<string, string>;
   readonly openedSlotPins: Map<string, string>;
+  readonly openedPinTargets: Map<string, OpenedPinTarget>;
+  readonly openedStatementSetPins: Map<string, string>;
   readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
   readonly completedPointerCallKeys: Set<string>; readonly completedBridgeQueries: Set<string>;
   readonly stats: { -readonly [Key in keyof PublicQaAcquisitionStats]: PublicQaAcquisitionStats[Key] };
@@ -51,7 +54,8 @@ export function openedPointerRootId(response: unknown): string | undefined {
 export function createPublicQaPointerAcquisition(): PublicQaPointerAcquisition {
   return {
     pointerResponses: [], shortTurnResponseIndices: [], openedSlotKeys: new Set(),
-    openedSlotRootIds: new Map(), openedSlotPins: new Map(), openedSlotCoverage: new Map(),
+    openedSlotRootIds: new Map(), openedSlotPins: new Map(),
+    openedPinTargets: new Map(), openedStatementSetPins: new Map(), openedSlotCoverage: new Map(),
     completedPointerCallKeys: new Set(), completedBridgeQueries: new Set(),
     stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 }
   };
@@ -59,11 +63,47 @@ export function createPublicQaPointerAcquisition(): PublicQaPointerAcquisition {
 export function canonicalBridgeQuery(query: string): string {
   return query.trim().toLowerCase().replace(/\s+/gu, " ");
 }
-function pointerCallKey(target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string): string {
+function statementSetKey(raw: unknown): string | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const ids = raw.filter((s): s is string => typeof s === "string" && s.length > 0);
+  return ids.length === raw.length ? canonicalJson([...new Set(ids)].sort()) : undefined;
+}
+function responseClock(response: unknown): string | undefined {
+  const rec = asPublicRecord(response);
+  if (rec === undefined) return undefined;
+  const direct = typeof rec.as_of === "string" && rec.as_of.length > 0 ? rec.as_of : undefined;
+  if (direct !== undefined) return direct;
+  const contClock = asPublicRecord(rec.continuation)?.interpretation_clock;
+  if (typeof contClock === "string" && contClock.length > 0) return contClock;
+  const topDisc = asPublicRecord(rec.source_disclosure)?.evaluated_as_of;
+  if (typeof topDisc === "string" && topDisc.length > 0) return topDisc;
+  const contentDisc = asPublicRecord(asPublicRecord(rec.content)?.source_disclosure)?.evaluated_as_of;
+  return typeof contentDisc === "string" && contentDisc.length > 0 ? contentDisc : undefined;
+}
+function clockKeyForWindow(window: ReceiptPointerRead["window"], clock: string | undefined): string | null {
+  return "adjacent_turns" in window ? (clock ?? "direct:live") : null;
+}
+function effectiveReadClock(
+  args: Record<string, unknown>, responses: readonly unknown[], directAsOf?: string
+): string | undefined {
+  const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+  if (deliveryId !== undefined) {
+    for (const response of responses) {
+      if (asPublicRecord(response)?.delivery_id !== deliveryId) continue;
+      const clk = responseClock(response);
+      if (clk !== undefined) return clk;
+    }
+    return directAsOf ?? `delivery:${deliveryId}`;
+  }
+  return directAsOf;
+}
+function pointerCallKey(
+  target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string, clock?: string
+): string {
   const address = target.kind === "delivery_slot"
     ? ["slot", target.delivery_id, target.label]
     : ["pin", versionedPinKey(target, workspaceId ?? target.workspace_id)];
-  return JSON.stringify([address, window]);
+  return JSON.stringify([address, window, clockKeyForWindow(window, clock)]);
 }
 function pointerWindowFromArgs(args: Record<string, unknown>): ReceiptPointerRead["window"] | undefined {
   if (typeof args.start_offset === "number" && Number.isSafeInteger(args.start_offset) && args.start_offset >= 0) {
@@ -74,18 +114,45 @@ function pointerWindowFromArgs(args: Record<string, unknown>): ReceiptPointerRea
   }
   return undefined;
 }
-function resolvedPointerTargetFromResponse(
-  response: unknown, workspaceId?: string
-): Readonly<{ clean: SourceOpenTarget; ws: string | undefined }> | undefined {
+function resolvedPointerTargetFromResponse(response: unknown, workspaceId?: string): OpenedPinTarget | undefined {
   const raw = asPublicRecord(asPublicRecord(response)?.target) ?? asPublicRecord(collectOpenPointerRows(response)[0]?.target);
   const clean = parseCleanSourceTarget(raw);
   if (clean === undefined) return undefined;
   const ws = typeof raw?.workspace_id === "string" && raw.workspace_id.length > 0 ? raw.workspace_id : workspaceId;
   return { clean, ws };
 }
+function matchRowByIssuedSlicePin(
+  row: Record<string, unknown>, openedPinTargets: ReadonlyMap<string, OpenedPinTarget>, workspaceId?: string
+): OpenedPinTarget | undefined {
+  if (openedPinTargets.size === 0) return undefined;
+  for (const frag of extractRowFragments(row)) {
+    const rawSpans = frag.exactSlice?.issuedSpans;
+    if (!Array.isArray(rawSpans) || frag.endByte <= frag.startByte) continue;
+    let slicePin: string | undefined;
+    for (const raw of rawSpans) {
+      const id = asPublicRecord(raw)?.span_id;
+      const parsed = typeof id === "string" ? parsePinnedPublicSpanPin(id) : undefined;
+      if (parsed !== undefined) { slicePin = parsed; break; }
+    }
+    if (slicePin === undefined) continue;
+    let matched: OpenedPinTarget | undefined;
+    for (const candidate of openedPinTargets.values()) {
+      const ws = candidate.ws ?? workspaceId;
+      if (ws === undefined || ws.length === 0) continue;
+      if (computeExposureSlicePin({ ...candidate.clean, workspace_id: ws, start_byte: frag.startByte, end_byte: frag.endByte }) !== slicePin) continue;
+      if (matched !== undefined && versionedPinKey(matched.clean, matched.ws ?? "") !== versionedPinKey(candidate.clean, candidate.ws ?? "")) {
+        return undefined;
+      }
+      matched = candidate;
+    }
+    if (matched !== undefined) return matched;
+  }
+  return undefined;
+}
 function resolvedTargetForRead(
-  read: ReceiptPointerRead, args: Record<string, unknown>, responses: readonly unknown[], workspaceId?: string
-): Readonly<{ clean: SourceOpenTarget; ws: string | undefined }> | undefined {
+  read: ReceiptPointerRead, args: Record<string, unknown>, responses: readonly unknown[],
+  pointers: Pick<PublicQaPointerAcquisition, "openedPinTargets" | "openedStatementSetPins">, workspaceId?: string
+): OpenedPinTarget | undefined {
   if (read.target.kind === "pinned_source") {
     const clean = parseCleanSourceTarget(read.target);
     return clean === undefined ? undefined : { clean, ws: workspaceId ?? read.target.workspace_id };
@@ -103,48 +170,80 @@ function resolvedTargetForRead(
         const ws = typeof raw?.workspace_id === "string" && raw.workspace_id.length > 0 ? raw.workspace_id : workspaceId;
         return { clean, ws };
       }
+      const stmtKey = statementSetKey(row.statement_ids);
+      if (stmtKey !== undefined) {
+        const pinKey = pointers.openedStatementSetPins.get(stmtKey);
+        const found = pinKey === undefined ? undefined : pointers.openedPinTargets.get(pinKey);
+        if (found !== undefined) return found;
+      }
+      const bySlice = matchRowByIssuedSlicePin(row, pointers.openedPinTargets, workspaceId);
+      if (bySlice !== undefined) return bySlice;
     }
   }
   return undefined;
 }
-function resolvedPointerCallKey(pinKey: string, window: ReceiptPointerRead["window"]): string {
-  return JSON.stringify([["pin", pinKey], window]);
+function resolvedPointerCallKey(pinKey: string, window: ReceiptPointerRead["window"], clock?: string): string {
+  return JSON.stringify([["pin", pinKey], window, clockKeyForWindow(window, clock)]);
 }
 export function isCompletedPointerRead(
   pointers: PublicQaPointerAcquisition, read: ReceiptPointerRead, args: Record<string, unknown>,
-  responses: readonly unknown[], workspaceId?: string
+  responses: readonly unknown[], workspaceId?: string, directAsOf?: string
 ): boolean {
-  if (pointers.completedPointerCallKeys.has(pointerCallKey(read.target, read.window, workspaceId))) return true;
+  const clock = effectiveReadClock(args, responses, directAsOf);
+  if (pointers.completedPointerCallKeys.has(pointerCallKey(read.target, read.window, workspaceId, clock))) return true;
   if (read.target.kind === "delivery_slot") {
     const cachedPin = pointers.openedSlotPins.get(`${read.target.delivery_id}:${read.target.label}`);
-    if (cachedPin !== undefined && pointers.completedPointerCallKeys.has(resolvedPointerCallKey(cachedPin, read.window))) return true;
+    if (cachedPin !== undefined && pointers.completedPointerCallKeys.has(resolvedPointerCallKey(cachedPin, read.window, clock))) return true;
   }
-  const resolved = resolvedTargetForRead(read, args, responses, workspaceId);
+  const resolved = resolvedTargetForRead(read, args, responses, pointers, workspaceId);
   if (resolved === undefined) return false;
-  const scopedKey = resolvedPointerCallKey(versionedPinKey(resolved.clean, resolved.ws ?? ""), read.window);
+  const scopedKey = resolvedPointerCallKey(versionedPinKey(resolved.clean, resolved.ws ?? ""), read.window, clock);
   if (pointers.completedPointerCallKeys.has(scopedKey)) return true;
   if (resolved.ws !== undefined && resolved.ws.length > 0) {
-    return pointers.completedPointerCallKeys.has(resolvedPointerCallKey(versionedPinKey(resolved.clean, ""), read.window));
+    return pointers.completedPointerCallKeys.has(resolvedPointerCallKey(versionedPinKey(resolved.clean, ""), read.window, clock));
   }
   return false;
 }
+function recordStatementSetAlias(
+  state: PublicQaPointerAcquisition, deliveryId: string, label: string, pinKey: string, responses: readonly unknown[]
+): void {
+  for (const response of responses) {
+    if (asPublicRecord(response)?.delivery_id !== deliveryId) continue;
+    for (const row of collectDirectoryRows(response)) {
+      if (row.label !== label) continue;
+      const stmtKey = statementSetKey(row.statement_ids);
+      if (stmtKey !== undefined) state.openedStatementSetPins.set(stmtKey, pinKey);
+    }
+  }
+}
 function recordCompletedPointerFromArgs(
-  state: PublicQaPointerAcquisition, args: Record<string, unknown>, response: unknown, workspaceId?: string
+  state: PublicQaPointerAcquisition, args: Record<string, unknown>, response: unknown,
+  workspaceId?: string, responses: readonly unknown[] = [], directAsOf?: string
 ): void {
   const window = pointerWindowFromArgs(args);
   if (window === undefined) return;
+  const preClock = effectiveReadClock(args, responses, directAsOf);
+  const postClock = responseClock(response) ?? preClock;
   const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
   const label = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
   if (deliveryId !== undefined && label !== undefined) {
-    state.completedPointerCallKeys.add(pointerCallKey({ kind: "delivery_slot", delivery_id: deliveryId, label }, window, workspaceId));
+    state.completedPointerCallKeys.add(pointerCallKey({ kind: "delivery_slot", delivery_id: deliveryId, label }, window, workspaceId, preClock));
+    if (postClock !== preClock) {
+      state.completedPointerCallKeys.add(pointerCallKey({ kind: "delivery_slot", delivery_id: deliveryId, label }, window, workspaceId, postClock));
+    }
   }
   const argTarget = parseCleanSourceTarget(args.source_target);
   const resolved = resolvedPointerTargetFromResponse(response, workspaceId) ??
     (argTarget === undefined ? undefined : { clean: argTarget, ws: workspaceId });
   if (resolved === undefined) return;
   const pinKey = versionedPinKey(resolved.clean, resolved.ws ?? "");
-  state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window));
-  if (deliveryId !== undefined && label !== undefined) state.openedSlotPins.set(`${deliveryId}:${label}`, pinKey);
+  state.openedPinTargets.set(pinKey, resolved);
+  state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, preClock));
+  if (postClock !== preClock) state.completedPointerCallKeys.add(resolvedPointerCallKey(pinKey, window, postClock));
+  if (deliveryId !== undefined && label !== undefined) {
+    state.openedSlotPins.set(`${deliveryId}:${label}`, pinKey);
+    recordStatementSetAlias(state, deliveryId, label, pinKey, responses);
+  }
 }
 function recordOpenedPointerSlot(
   args: Record<string, unknown>, response: unknown, openedSlotKeys: Set<string>,
@@ -170,13 +269,14 @@ function recordOpenedPointerSlot(
 }
 export async function openTrackedPublicQaPointer(
   state: PublicQaPointerAcquisition, { kind, args }: PlannedOpenPointerCall,
-  runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>, workspaceId?: string
+  runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>, workspaceId?: string,
+  responses?: readonly unknown[], directAsOf?: string
 ): Promise<unknown> {
   state.stats.openPointerAttempts += 1;
   try {
     const response = await runOpenPointer(args);
     recordOpenedPointerSlot(args, response, state.openedSlotKeys, state.openedSlotRootIds, state.openedSlotCoverage);
-    recordCompletedPointerFromArgs(state, args, response, workspaceId);
+    recordCompletedPointerFromArgs(state, args, response, workspaceId, responses, directAsOf);
     state.stats.openPointerCalls += 1;
     if (kind === "continue_incomplete") state.stats.incompleteContinuations += 1;
     else if (kind === "open_directory") state.stats.directoryOpens += 1;
@@ -281,7 +381,7 @@ export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly
 }
 export function collectReceiptReads(input: Readonly<{
   actions: readonly GapLegalAction[]; priorQueries: readonly string[]; workspaceId?: string | undefined;
-  openedSlotKeys: ReadonlySet<string>; maxBridgeQueries?: number;
+  openedSlotKeys: ReadonlySet<string>; maxBridgeQueries?: number; directAsOf?: string | undefined;
   completedPointerCallKeys?: ReadonlySet<string>; completedBridgeQueries?: ReadonlySet<string>;
 }>): readonly ReceiptRead[] {
   const plans: ReceiptRead[] = [], seenCallKeys = new Set<string>();
@@ -299,9 +399,7 @@ export function collectReceiptReads(input: Readonly<{
   const pushPlan = (kind: ReceiptPointerRead["kind"], target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"]): void => {
     if (input.workspaceId !== undefined && target.workspace_id !== undefined && target.workspace_id !== input.workspaceId) return;
     if (target.kind === "delivery_slot" && !RecallLabelSchema.safeParse(target.label).success) return;
-    const slotKey = kind === "open_directory" && target.kind === "delivery_slot" ? `${target.delivery_id}:${target.label}` : undefined;
-    if (slotKey !== undefined && input.openedSlotKeys.has(slotKey)) return;
-    const key = pointerCallKey(target, window, input.workspaceId);
+    const key = pointerCallKey(target, window, input.workspaceId, input.directAsOf);
     if (seenCallKeys.has(key) || input.completedPointerCallKeys?.has(key) === true) return;
     seenCallKeys.add(key);
     plans.push({ kind, target, window });
@@ -316,10 +414,10 @@ export function collectReceiptReads(input: Readonly<{
 }
 export async function executeReceiptReads(input: Readonly<{
   receipt: ParsedTaskDeliveryReceipt; workspaceId: string | undefined; priorQueries: readonly string[]; priorResponses: readonly unknown[];
-  pointers: PublicQaPointerAcquisition; pointerBudget: number; maxBridgeQueries?: number;
+  pointers: PublicQaPointerAcquisition; pointerBudget: number; maxBridgeQueries?: number; directAsOf?: string | undefined;
   recallBridge: (query: string) => Promise<unknown>; openPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }>) {
-  const { receipt, workspaceId, priorQueries, priorResponses, pointers, pointerBudget, recallBridge, openPointer } = input;
+  const { receipt, workspaceId, priorQueries, priorResponses, pointers, pointerBudget, directAsOf, recallBridge, openPointer } = input;
   const attemptedBridgeQueries: string[] = [];
   const bridges: Array<{ query: string; response: unknown }> = [];
   const pointerReads: Array<{ read: ReceiptPointerRead; args: Record<string, unknown>; response: unknown }> = [];
@@ -327,7 +425,7 @@ export async function executeReceiptReads(input: Readonly<{
   const failures: Array<{ read: ReceiptRead; code: RecoverableTaskCode | "NOT_FOUND" }> = [];
   const seenResponses = [...priorResponses];
   for (const read of collectReceiptReads({
-    actions: receipt.nextActions, workspaceId, openedSlotKeys: pointers.openedSlotKeys, priorQueries,
+    actions: receipt.nextActions, workspaceId, openedSlotKeys: pointers.openedSlotKeys, priorQueries, directAsOf,
     completedPointerCallKeys: pointers.completedPointerCallKeys, completedBridgeQueries: pointers.completedBridgeQueries,
     ...(input.maxBridgeQueries === undefined ? {} : { maxBridgeQueries: input.maxBridgeQueries })
   })) {
@@ -342,18 +440,28 @@ export async function executeReceiptReads(input: Readonly<{
         if (pointers.stats.openPointerAttempts >= pointerBudget) continue;
         const args = receiptPointerArgs(read, seenResponses, workspaceId);
         if (args === undefined) continue;
-        if (isCompletedPointerRead(pointers, read, args, seenResponses, workspaceId)) continue;
-        const preTarget = resolvedTargetForRead(read, args, seenResponses, workspaceId);
-        const response = await openTrackedPublicQaPointer(pointers, { kind: read.kind, args }, openPointer, workspaceId);
+        if (isCompletedPointerRead(pointers, read, args, seenResponses, workspaceId, directAsOf)) continue;
+        const preTarget = resolvedTargetForRead(read, args, seenResponses, pointers, workspaceId);
+        const preClock = effectiveReadClock(args, seenResponses, directAsOf);
+        const response = await openTrackedPublicQaPointer(pointers, { kind: read.kind, args }, openPointer, workspaceId, seenResponses, directAsOf);
         if (response === undefined) continue;
         pointerReads.push({ read, args, response });
         seenResponses.push(response);
-        pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId));
+        const postClock = responseClock(response) ?? preClock;
         const postTarget = resolvedPointerTargetFromResponse(response, workspaceId) ?? preTarget;
+        for (const clk of postClock === preClock ? [preClock] : [preClock, postClock]) {
+          pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, clk));
+          if (postTarget !== undefined) {
+            pointers.completedPointerCallKeys.add(resolvedPointerCallKey(versionedPinKey(postTarget.clean, postTarget.ws ?? ""), read.window, clk));
+          }
+        }
         if (postTarget !== undefined) {
           const postPin = versionedPinKey(postTarget.clean, postTarget.ws ?? "");
-          pointers.completedPointerCallKeys.add(resolvedPointerCallKey(postPin, read.window));
-          if (read.target.kind === "delivery_slot") pointers.openedSlotPins.set(`${read.target.delivery_id}:${read.target.label}`, postPin);
+          pointers.openedPinTargets.set(postPin, postTarget);
+          if (read.target.kind === "delivery_slot") {
+            pointers.openedSlotPins.set(`${read.target.delivery_id}:${read.target.label}`, postPin);
+            recordStatementSetAlias(pointers, read.target.delivery_id, read.target.label, postPin, seenResponses);
+          }
         }
         if (read.kind === "open_directory") {
           const rootId = openedPointerRootId(response);

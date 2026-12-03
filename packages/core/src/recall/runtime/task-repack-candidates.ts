@@ -3,7 +3,8 @@ import {
   type InformationIndex,
   type PackCandidatePassage,
   type RecallTaskEvidenceContext,
-  type ScopeInventoryPin
+  type ScopeInventoryPin,
+  type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
@@ -14,6 +15,60 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import type { PoolSlot } from "./task-pinned-hydration.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
 import { slotIntervals, slotWindowKey, taskWitnessRanges, witnessSlotVariants } from "./task-witness-windows.js";
+
+/** Builds deduplicated host exposures from pool/incumbent slots (including passage extra fragments) for attribution parity during pack scoring. */
+export function buildAttributionExposuresFromSlots(
+  slotGroups: readonly Iterable<PoolSlot>[],
+  workspaceId: string
+): readonly SourceExposureDescriptor[] {
+  const seen = new Set<string>();
+  const out: SourceExposureDescriptor[] = [];
+  const push = (target: Extract<PoolSlot["entry"]["target"], { kind: "source_evidence" }>, start: number, end: number, text: string) => {
+    if (end <= start || Buffer.byteLength(text, "utf8") !== end - start) return;
+    const key = `${versionedPinKey(target, workspaceId)}:${start}:${end}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      workspace_id: target.workspace_id || workspaceId,
+      root_id: target.root_id, source_version: target.source_version, content_digest: target.content_digest,
+      start_byte: start, end_byte: end, text
+    });
+  };
+  for (const group of slotGroups) {
+    for (const slot of group) {
+      const target = slot.entry.target;
+      if (target.kind !== "source_evidence") continue;
+      push(target, slot.start_byte, slot.end_byte, slot.preview);
+      for (const extra of slot.extra_fragments ?? []) push(target, extra.start_byte, extra.end_byte, extra.text);
+    }
+  }
+  return out;
+}
+
+/** Builds deduplicated host exposures from page-selection candidate payload infos for attribution parity during Page-1 selection. */
+export function buildAttributionExposuresFromInfos(
+  infos: readonly Readonly<{
+    candidate: Pick<PackCandidatePassage, "root_id" | "source_version" | "content_digest">;
+    preview: string; start_byte: number; end_byte: number;
+  }>[],
+  workspaceId: string
+): readonly SourceExposureDescriptor[] {
+  const seen = new Set<string>();
+  const out: SourceExposureDescriptor[] = [];
+  for (const info of infos) {
+    const { candidate, start_byte, end_byte, preview } = info;
+    if (end_byte <= start_byte || Buffer.byteLength(preview, "utf8") !== end_byte - start_byte) continue;
+    const key = `${versionedPinKey(candidate, workspaceId)}:${start_byte}:${end_byte}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      workspace_id: workspaceId, root_id: candidate.root_id,
+      source_version: candidate.source_version, content_digest: candidate.content_digest,
+      start_byte, end_byte, text: preview
+    });
+  }
+  return out;
+}
 
 /** Builds non-evidence retention priority weights (acquired=2 > initial seed=1) outside the bounded obligation_ids list. */
 export function buildRootRetentionPriority(

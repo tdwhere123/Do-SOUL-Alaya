@@ -21,6 +21,7 @@ import {
   type RecallMemberIndexLine,
   type RecallTaskEvidenceContext,
   type SoulMemorySearchResponseWire,
+  type SourceExposureDescriptor,
   type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
@@ -45,6 +46,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import { spentRecallRequestWork, type RequestActualCost, type RequestCostLedger } from "./request-cost-ledger.js";
 import { sumPreparedProviderCalls } from "./task-evidence-loop-repack.js";
+import { buildAttributionExposuresFromInfos } from "./task-repack-candidates.js";
 import { createRecallVerificationMeter, finalRecallDeliveryVerification, withRecallVerificationMeter,
   type FinalRecallDeliveryVerification, type RecallTaskDeliveryPrior } from "./task-evidence-loop-verify.js";
 import { slotWindowKey, taskWitnessRanges, witnessSlotVariants, type SelectedTaskWitnessWindow } from "./task-witness-windows.js";
@@ -86,6 +88,7 @@ type CachedTaskSelection = Readonly<{
   selected_candidate_ids: readonly string[];
   committed_spans: ReadonlyMap<string, CommittedSpan>;
   witness_windows?: ReadonlyMap<string, SelectedTaskWitnessWindow>;
+  attribution_exposures?: readonly SourceExposureDescriptor[];
   task_evidence: RecallTaskEvidenceContext;
   is_passage?: boolean;
 }>;
@@ -157,6 +160,7 @@ function reconcileCommittedSelection(index: InformationIndex, cached: CachedTask
     difference_edges: task_evidence.difference_edges ?? [],
     guard_constraints: task_evidence.guard_constraints ?? [],
     ...(task_evidence.scope_certificate === undefined ? {} : { scope_certificate: task_evidence.scope_certificate }),
+    ...(cached.attribution_exposures === undefined ? {} : { exposures: cached.attribution_exposures }),
     delivered_intervals: committedIntervals
   });
   const rawMin = reduction.semantic_status === "model_conflict" ? 0 : reduction.observed_count_bounds.min;
@@ -249,6 +253,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       work_units: Math.min(childMeter.work, 24_000),
       memory_bytes: remainingCandidateBytes
     });
+    const attributionExposures = buildAttributionExposuresFromInfos(infos, input.workspace_id);
     const selection = selectJointIntervalUnionPack({
       candidates: infos.map((i) => i.candidate),
       max_slots: maxSlots,
@@ -260,7 +265,8 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
         ...(task.equality_edges === undefined ? {} : { equality_edges: task.equality_edges }),
         ...(task.difference_edges === undefined ? {} : { difference_edges: task.difference_edges }),
         ...(task.guard_constraints === undefined ? {} : { guard_constraints: task.guard_constraints }),
-        ...(task.scope_certificate === undefined ? {} : { scope_certificate: task.scope_certificate })
+        ...(task.scope_certificate === undefined ? {} : { scope_certificate: task.scope_certificate }),
+        ...(attributionExposures.length === 0 ? {} : { attribution_exposures: attributionExposures })
       },
       fit_pack: fitPack,
       meter: selectorMeter,
@@ -317,6 +323,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     const outcome: CachedTaskSelection = {
       ordered_values: arrayAccessor(reordered), diagnostics,
       selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: task,
+      ...(attributionExposures.length === 0 ? {} : { attribution_exposures: attributionExposures }),
       ...(witnessWindows.size === 0 ? {} : { witness_windows: witnessWindows }), is_passage: input.response_view === "passage"
     };
     SELECTION_BY_ORIGIN.set(originState, outcome);

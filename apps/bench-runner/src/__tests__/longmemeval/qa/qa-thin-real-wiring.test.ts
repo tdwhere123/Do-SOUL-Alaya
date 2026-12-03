@@ -261,11 +261,12 @@ describe("qa thin real-wiring fixes", () => {
     }), "When does Python training start in Paris?")).toBe("Amazon");
   });
 
-  it("triggers Call-2b on open_qa when native Round-1 reads deliver a novel span despite empty next_actions, and skips when no novel span arrived", async () => {
-    const runCase = async (deliverNovelSpan: boolean) => {
+  it("triggers Call-2b on open_qa only when native Round-1 reads deliver genuinely new source bytes, skipping re-sliced or already-delivered text", async () => {
+    const runCase = async (mode: "novel" | "same" | "resliced") => {
       let proposalCalls = 0;
       let taskEvidenceRecalls = 0;
-      const initText = "User: Elena visited The Art Cube pottery studio.";
+      const initText = "User: Elena visited The Art Cube pottery studio. Extra filler note about glazing.";
+      const reslicedText = "Elena visited The Art Cube pottery studio.";
       const novelText = "User: The Art Cube pottery studio fires kilns every Friday night.";
       const nav = await runPublicQaNavigation({
         question: QUESTION, questionDate: "2023-06-20T00:00:00.000Z",
@@ -273,7 +274,7 @@ describe("qa thin real-wiring fixes", () => {
           if (user.includes("Directory lines:")) {
             return JSON.stringify({
               objective_kind: "open_qa",
-              premise_goals: [{ goal_id: "g1", predicate: "pottery studio kiln schedule", focus_tokens: ["pottery", "kiln"] }]
+              premise_goals: [{ goal_id: "g1", predicate: "pottery studio kiln schedule", focus_tokens: ["pottery", "kiln", "glazing"] }]
             });
           }
           proposalCalls += 1;
@@ -293,7 +294,9 @@ describe("qa thin real-wiring fixes", () => {
               task_delivery_receipt: { semantic_status: "partial_with_bounds", scope_status: "open", next_actions: [] }
             });
           }
-          return passagePage(deliverNovelSpan ? "native-novel" : "init-open", deliverNovelSpan ? novelText : initText, {
+          const round1Id = mode === "novel" ? "native-novel" : mode === "resliced" ? "init-resliced" : "init-open";
+          const round1Text = mode === "novel" ? novelText : mode === "resliced" ? reslicedText : initText;
+          return passagePage(round1Id, round1Text, {
             task_delivery_receipt: {
               semantic_status: "partial_with_bounds", scope_status: "open",
               next_actions: [], unresolved_residuals: [],
@@ -306,50 +309,75 @@ describe("qa thin real-wiring fixes", () => {
       return { proposalCalls, taskEvidenceRecalls, nav };
     };
 
-    const withNovel = await runCase(true);
+    const withNovel = await runCase("novel");
     expect(withNovel.proposalCalls).toBe(2);
-    expect(withNovel.taskEvidenceRecalls).toBe(3); // discovery + Round 1 + Round 2
+    expect(withNovel.taskEvidenceRecalls).toBe(3);
 
-    const withoutNovel = await runCase(false);
+    const withoutNovel = await runCase("same");
     expect(withoutNovel.proposalCalls).toBe(1);
-    expect(withoutNovel.taskEvidenceRecalls).toBe(2); // discovery + Round 1 only
+    expect(withoutNovel.taskEvidenceRecalls).toBe(2);
+
+    const withResliced = await runCase("resliced");
+    expect(withResliced.proposalCalls).toBe(1);
+    expect(withResliced.taskEvidenceRecalls).toBe(2);
   });
 
-  it("deduplicates equivalent pointer reads across delivery slots, directory opens, and pinned_source targets while allowing distinct windows", async () => {
+  it("deduplicates live passage directory aliases by statement_ids and clock, without letting byte-0 continuations skip adjacency reads", async () => {
     const pointers = createPublicQaPointerAcquisition();
     const targetPin = {
       workspace_id: "ws-pin", root_kind: "source_record" as const, root_id: "root-X",
       source_version: "v1", content_digest: DIGEST
     };
+    const asOfDay1 = "2023-06-20T00:00:00.000Z";
+    const asOfDay2 = "2023-06-21T00:00:00.000Z";
+    // Live passage projection omits source_target on directory rows; statement_ids links aliases across deliveries.
     const delivery1 = {
-      response_view: "passage", delivery_id: "d1",
-      directory: [{ kind: "directory_statement", label: "R05", source_target: targetPin }]
+      response_view: "passage", delivery_id: "d1", as_of: asOfDay1,
+      directory: [{ kind: "directory_statement", label: "R05", date: "2023-06-01", line: "Art Cube note", producer: "source-statements-v1", in_pool: false, statement_ids: ["stmt-art-1"] }]
     };
     const delivery2 = {
-      response_view: "passage", delivery_id: "d2",
-      directory: [{ kind: "directory_statement", label: "R07", source_target: targetPin }]
+      response_view: "passage", delivery_id: "d2", as_of: asOfDay1,
+      directory: [{ kind: "directory_statement", label: "R07", date: "2023-06-01", line: "Art Cube note", producer: "source-statements-v1", in_pool: false, statement_ids: ["stmt-art-1"] }]
     };
     let opens = 0;
     const fakeOpen = async (args: Record<string, unknown>) => {
       opens += 1;
+      const start = typeof args.start_offset === "number" ? args.start_offset : 0;
       return {
         object_kind: "source_evidence", target: targetPin,
         content: {
           content: "User: Full turn body.",
-          span: { content_start: typeof args.start_offset === "number" ? args.start_offset : 0, content_end: 21, content_complete: false }
+          span: { content_start: start, content_end: start + 21, content_complete: start === 0 }
         }
       };
     };
 
-    // 1. Directory open on d1:R05 ({ adjacent_turns: 2 }) via openTrackedPublicQaPointer
+    // 1. A complete byte-0 continuation ({ start_offset: 0 }) populates openedSlotKeys,
+    //    but MUST NOT suppress a subsequent { adjacent_turns: 2 } directory read on the same slot.
     await openTrackedPublicQaPointer(pointers, {
-      kind: "open_directory", args: { delivery_id: "d1", label: "R05", byte_budget: 24_576, adjacent_turns: 2 }
-    }, fakeOpen, "ws-pin");
+      kind: "continue_incomplete", args: { delivery_id: "d1", label: "R05", byte_budget: 24_576, start_offset: 0 }
+    }, fakeOpen, "ws-pin", [delivery1], asOfDay1);
+    expect(pointers.openedSlotKeys.has("d1:R05")).toBe(true);
     expect(opens).toBe(1);
 
-    // 2. Receipt actions referencing d2:R07 (same root-X, adjacent_turns: 2) AND pinned_source(root-X, adjacent_turns: 2) are BOTH suppressed,
-    //    while open_at(root-X, byte_offset: 128) is a distinct window and executes once.
-    const batch = await executeReceiptReads({
+    const firstAdj = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [
+          { kind: "open_directory_entry", label: "R05", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d1", label: "R05" } }
+        ]
+      },
+      workspaceId: "ws-pin", directAsOf: asOfDay1, priorQueries: [], priorResponses: [delivery1, delivery2],
+      pointers, pointerBudget: 12, recallBridge: async () => ({}), openPointer: fakeOpen
+    });
+    expect(firstAdj.pointerReads).toHaveLength(1);
+    expect(opens).toBe(2);
+
+    // 2. Under the SAME as_of clock, d2:R07 (live directory alias via statement_ids, no source_target) AND pinned_source(root-X) are BOTH suppressed,
+    //    while open_at(byte_offset: 128) executes as a distinct window.
+    const sameClockBatch = await executeReceiptReads({
       receipt: {
         scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
         droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
@@ -360,11 +388,27 @@ describe("qa thin real-wiring fixes", () => {
           { kind: "open_at", root_id: "root-X", byte_offset: 128, target: { kind: "pinned_source", ...targetPin } }
         ]
       },
-      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1, delivery2],
+      workspaceId: "ws-pin", directAsOf: asOfDay1, priorQueries: [], priorResponses: [delivery1, delivery2],
       pointers, pointerBudget: 12, recallBridge: async () => ({}), openPointer: fakeOpen
     });
-    expect(opens).toBe(2);
-    expect(batch.pointerReads).toHaveLength(1);
-    expect(batch.pointerReads[0]?.read.kind).toBe("continue_incomplete");
+    expect(opens).toBe(3);
+    expect(sameClockBatch.pointerReads).toHaveLength(1);
+    expect(sameClockBatch.pointerReads[0]?.read.kind).toBe("continue_incomplete");
+
+    // 3. Under a DIFFERENT interpretation clock, pinned_source adjacency is NOT suppressed because neighbors depend on as_of.
+    const diffClockBatch = await executeReceiptReads({
+      receipt: {
+        scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
+        droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
+        partialBindings: [], goalSatisfaction: [],
+        nextActions: [
+          { kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin } }
+        ]
+      },
+      workspaceId: "ws-pin", directAsOf: asOfDay2, priorQueries: [], priorResponses: [delivery1, delivery2],
+      pointers, pointerBudget: 12, recallBridge: async () => ({}), openPointer: fakeOpen
+    });
+    expect(opens).toBe(4);
+    expect(diffClockBatch.pointerReads).toHaveLength(1);
   });
 });

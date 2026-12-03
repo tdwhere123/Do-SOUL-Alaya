@@ -1,7 +1,7 @@
-import { computeExposureSlicePin, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
-import { PublicIssuedSpanSchema, ftsSurfaceTokens, type PublicIssuedSpan, type SourceOpenTarget } from "@do-soul/alaya-protocol";
+import { computeExposureSlicePin, mergeVersionedPhysicalIntervals, parsePinnedPublicSpanPin, versionedPinKey } from "@do-soul/alaya-core";
+import { PublicIssuedSpanSchema, ftsSurfaceTokens, type PhysicalByteInterval, type PublicIssuedSpan, type SourceOpenTarget } from "@do-soul/alaya-protocol";
 import { parseCleanSourceTarget } from "./qa-receipt-feedback.js";
-import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows } from "./qa-public-recall.js";
+import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows, collectResponseRows, extractRowFragments, sourceTargetOf } from "./qa-public-recall.js";
 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
@@ -309,6 +309,111 @@ export function collectCandidateSpanMenu(
   return [...topScored.map(({ score: _score, ...entry }) => entry), ...adjacentCandidates.values()].map((entry, idx) => ({
     ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
   }));
+}
+
+function fragmentSlicePin(issuedSpans: unknown): string | undefined {
+  if (!Array.isArray(issuedSpans)) return undefined;
+  for (const raw of issuedSpans) {
+    const id = asPublicRecord(raw)?.span_id;
+    const pin = typeof id === "string" ? parsePinnedPublicSpanPin(id) : undefined;
+    if (pin !== undefined) return pin;
+  }
+  return undefined;
+}
+
+/** Filters a recall response down to only items/fragments carrying source bytes not already covered by `priorResponses`. */
+export function filterResponseToUncoveredSourceBytes(
+  response: unknown,
+  priorResponses: readonly unknown[],
+  workspaceId?: string
+): unknown | undefined {
+  const rec = asPublicRecord(response);
+  if (rec === undefined) return undefined;
+  const priorPinnedIntervals: PhysicalByteInterval[] = [];
+  const priorSliceRanges = new Map<string, Array<readonly [number, number]>>();
+  const priorTexts: string[] = [];
+  for (const prior of priorResponses) {
+    for (const row of collectResponseRows(prior)) {
+      const rawTarget = sourceTargetOf(row);
+      const cleanTarget = parseCleanSourceTarget(rawTarget);
+      const ws = typeof rawTarget?.workspace_id === "string" && rawTarget.workspace_id.length > 0 ? rawTarget.workspace_id : (workspaceId ?? "");
+      for (const frag of extractRowFragments(row)) {
+        if (frag.text.length > 0) priorTexts.push(frag.text);
+        if (cleanTarget !== undefined && frag.endByte > frag.startByte) {
+          priorPinnedIntervals.push({
+            workspace_id: ws, root_id: cleanTarget.root_id, source_version: cleanTarget.source_version,
+            content_digest: cleanTarget.content_digest, start_byte: frag.startByte, end_byte: frag.endByte
+          });
+        }
+        const slicePin = fragmentSlicePin(frag.exactSlice?.issuedSpans);
+        if (slicePin !== undefined && frag.endByte > frag.startByte) {
+          const list = priorSliceRanges.get(slicePin) ?? [];
+          list.push([frag.startByte, frag.endByte]);
+          priorSliceRanges.set(slicePin, list);
+        }
+      }
+    }
+  }
+  const mergedPrior = mergeVersionedPhysicalIntervals(priorPinnedIntervals, workspaceId ?? "");
+  const isFragmentCovered = (
+    pinKey: string | undefined, startByte: number, endByte: number, text: string, issuedSpans: unknown
+  ): boolean => {
+    if (pinKey !== undefined && endByte > startByte) {
+      const covered = mergedPrior.get(pinKey);
+      if (covered !== undefined && covered.some((r) => r.start_byte <= startByte && r.end_byte >= endByte)) return true;
+      return false;
+    }
+    const slicePin = fragmentSlicePin(issuedSpans);
+    if (slicePin !== undefined && endByte > startByte) {
+      const ranges = priorSliceRanges.get(slicePin);
+      if (ranges !== undefined && ranges.some(([a, b]) => a <= startByte && b >= endByte)) return true;
+    }
+    return text.length > 0 && priorTexts.some((priorText) => priorText.includes(text));
+  };
+
+  const rawItems = Array.isArray(rec.items) ? rec.items : Array.isArray(rec.passage) ? rec.passage : undefined;
+  if (rawItems !== undefined) {
+    const keptItems: unknown[] = [];
+    for (const rawItem of rawItems) {
+      const item = asPublicRecord(rawItem);
+      if (item === undefined || item.payload_available === false) continue;
+      const rawTarget = sourceTargetOf(item);
+      const cleanTarget = parseCleanSourceTarget(rawTarget);
+      const ws = typeof rawTarget?.workspace_id === "string" && rawTarget.workspace_id.length > 0 ? rawTarget.workspace_id : (workspaceId ?? "");
+      const pinKey = cleanTarget === undefined ? undefined : versionedPinKey(cleanTarget, ws);
+      const rawFrags = Array.isArray(item.fragments) ? item.fragments : undefined;
+      if (rawFrags !== undefined) {
+        const keptFrags = rawFrags.filter((rawFrag) => {
+          const f = asPublicRecord(rawFrag);
+          if (f === undefined || typeof f.text !== "string" || f.text.length === 0) return false;
+          const start = typeof f.start_byte === "number" ? f.start_byte : 0;
+          const end = typeof f.end_byte === "number" ? f.end_byte : start + Buffer.byteLength(f.text, "utf8");
+          return !isFragmentCovered(pinKey, start, end, f.text, f.issued_spans);
+        });
+        if (keptFrags.length > 0) keptItems.push({ ...item, fragments: keptFrags });
+      } else {
+        const frags = extractRowFragments(item);
+        if (frags.some((f) => !isFragmentCovered(pinKey, f.startByte, f.endByte, f.text, f.exactSlice?.issuedSpans))) {
+          keptItems.push(item);
+        }
+      }
+    }
+    if (keptItems.length === 0) return undefined;
+    return Array.isArray(rec.items) ? { ...rec, items: keptItems } : { ...rec, passage: keptItems };
+  }
+  if (Array.isArray(rec.results)) {
+    const keptResults = rec.results.filter((rawRow) => {
+      const row = asPublicRecord(rawRow);
+      if (row === undefined || row.payload_available === false) return false;
+      const rawTarget = sourceTargetOf(row);
+      const cleanTarget = parseCleanSourceTarget(rawTarget);
+      const ws = typeof rawTarget?.workspace_id === "string" && rawTarget.workspace_id.length > 0 ? rawTarget.workspace_id : (workspaceId ?? "");
+      const pinKey = cleanTarget === undefined ? undefined : versionedPinKey(cleanTarget, ws);
+      return extractRowFragments(row).some((f) => !isFragmentCovered(pinKey, f.startByte, f.endByte, f.text, f.exactSlice?.issuedSpans));
+    });
+    return keptResults.length === 0 ? undefined : { ...rec, results: keptResults };
+  }
+  return undefined;
 }
 
 /** Collects up to 24 unique unopened undelivered directory lines round-robin across recall pages (`D01..D24`). */
