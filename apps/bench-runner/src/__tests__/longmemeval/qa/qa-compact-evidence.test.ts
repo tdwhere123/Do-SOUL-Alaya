@@ -16,7 +16,7 @@ it("uses the same grounding call to collect exact excerpts and preserves source 
   const chat = vi.fn(async () => JSON.stringify({
     evidence_notes: [
       { ref: "C01", quote, stance: "uncertain", speaker: "Incorrect", note: "Approximate amount" },
-      { ref: "C01", quote, stance: "hypothetical", speaker: "", note: "" },
+      { ref: "C01", quote, stance: "hypothetical" },
       { ref: "C01", quote: "about 1,200", stance: "supports", speaker: "", note: "" },
       { ref: "C01", quote: "120", stance: "supports", speaker: "", note: "" },
       { ref: "C01", quote: "\ud83e", stance: "supports", speaker: "", note: "" },

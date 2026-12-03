@@ -57,11 +57,12 @@ export function collectVerifiedExcerpts(
   const excerpts: QaVerifiedExcerpt[] = [];
   for (const rawNote of Array.isArray(rawNotes) ? rawNotes.slice(0, 12) : []) {
     const note = asPublicRecord(rawNote);
-    if (typeof note?.ref !== "string" || typeof note.quote !== "string" || typeof note.speaker !== "string" || typeof note.note !== "string") continue;
+    if (typeof note?.ref !== "string" || typeof note.quote !== "string") continue;
     const stance = EVIDENCE_STANCES.find((value) => value === note.stance);
     const span = byRef.get(note.ref.trim().toUpperCase());
     if (span === undefined || stance === undefined) continue;
-    const excerpt = spanExcerpt(span, note.quote, stance, note.speaker.trim().slice(0, 128));
+    const callerSpeaker = typeof note.speaker === "string" ? note.speaker.trim().slice(0, 128) : undefined;
+    const excerpt = spanExcerpt(span, note.quote, stance, callerSpeaker);
     if (excerpt !== undefined) excerpts.push(excerpt);
   }
   for (const [ref, indices] of refIndices) {
