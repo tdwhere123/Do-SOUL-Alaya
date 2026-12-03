@@ -208,6 +208,8 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
   expect(selectorChat).toHaveBeenCalledTimes(2);
   expect(result.delivered.map((p) => p.content)).toEqual([focal, reply, bridge]);
+  expect(result.delivered[0]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 0 });
+  expect(result.delivered[1]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 1 });
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 1, step2ExpandCount: 1, step2BridgeQuery: "harbor office", step2NovelCount: 2 });
 });

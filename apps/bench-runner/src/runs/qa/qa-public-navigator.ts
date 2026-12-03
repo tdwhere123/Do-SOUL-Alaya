@@ -272,10 +272,13 @@ async function curateObservation(
     return { delivered: kept, executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne };
   }
 
+  const expandedAnchors = new Map<string, QaDeliveredCandidate>();
   const candidates: QaDeliveredCandidate[] = [];
   for (const target of curated.expandAdjacent) {
     const opened = await observer.open(target, 2, "expand_adjacent", [...pool, ...candidates]);
-    if (opened !== undefined) candidates.push(...orderedOpen(opened));
+    if (opened === undefined) continue;
+    if (opened.passage !== undefined) expandedAnchors.set(qaPointerKey(target), opened.passage);
+    candidates.push(...orderedOpen(opened));
   }
   if (curated.bridgeQuery.length > 0) {
     const bridged = await observer.recall(2, curated.bridgeQuery, [...pool, ...candidates]);
@@ -288,12 +291,17 @@ async function curateObservation(
   };
   if (novel.length === 0) return { delivered: kept, executionStopReason: "no_novel_evidence", ...stepTwo };
 
-  const finalPool = deduplicateQaPassages([...kept, ...novel]);
+  const anchoredKept = kept.map((passage) => {
+    const address = qaPointerAddress(passage);
+    const expanded = address === undefined ? undefined : expandedAnchors.get(qaPointerKey(address));
+    return expanded === undefined ? passage : expandPassage(passage, expanded);
+  });
+  const finalPool = deduplicateQaPassages([...anchoredKept, ...novel]);
   let delivered = finalPool;
   if (finalPool.length > MAX_READER_PASSAGES) {
     const final = await observer.timed("curator_ms", () => curateFinalQaWitnesses({ ...witnessInput, pool: finalPool }));
     observer.actions.push({ step: 2, kind: "final_curator", status: final.length > 0 ? "ok" : "empty", novelCount: 0 });
-    delivered = final.length > 0 ? final : deduplicateQaPassages([...novel.slice(0, 6), ...kept]).slice(0, MAX_READER_PASSAGES);
+    delivered = final.length > 0 ? final : deduplicateQaPassages([...novel.slice(0, 6), ...anchoredKept]).slice(0, MAX_READER_PASSAGES);
   }
   return { delivered, executionStopReason: "step_budget_exhausted", ...stepTwo };
 }
