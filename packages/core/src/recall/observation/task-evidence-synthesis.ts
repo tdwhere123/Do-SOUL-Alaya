@@ -14,7 +14,7 @@ import {
 import {
   buildComponentAliasCanonicalizer, buildMayCoalesceChecker, projectIdentityQuotient, sortedIdentityKey, sortStructuralEdges, type BindingCanonicalizer
 } from "./observation-identity-quotient.js";
-import { inferDefaultWorkspaceId, mergePinnedByteRuns, versionedPinKey } from "./physical-interval-coverage.js";
+import { inferDefaultWorkspaceId, verifiedDeliveredQuote, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { attributeRelationalProof } from "./relational-proof-dependencies.js";
 import { resolveSpanTurnAttribution } from "./span-catalog.js";
@@ -41,6 +41,7 @@ type SynthesisEvidence = Readonly<{
   observedCountBounds?: Readonly<{ min: number; max: number }>;
   meter?: SourceSemanticResourceLedger;
 }>;
+type SpeakerAttribution = Pick<SynthesizedComponentSummary, "speaker" | "speaker_basis">;
 
 export function emptyConflictSynthesis(taskRevision: string): AuthoritativeEvidenceSynthesis {
   return {
@@ -93,15 +94,17 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     group.push(exposure);
     exposuresByPin.set(key, group);
   }
-  const speakerFor = (obs: GroundedObservation): string | null => {
+  const speakerFor = (obs: GroundedObservation): SpeakerAttribution => {
     const exposures = exposuresByPin.get(versionedPinKey(obs, defaultWorkspaceId)) ?? [];
     const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start &&
       exp.end_byte >= obs.mention_span.abs_end) ?? exposures[0];
-    const resolved = exposure === undefined ? undefined : resolveSpanTurnAttribution(exposure, obs.mention_span);
-    if (resolved?.speaker !== undefined) return resolved.speaker;
+    const attribution = exposure === undefined ? undefined : resolveSpanTurnAttribution(exposure, obs.mention_span);
+    if (attribution?.speaker !== undefined) return { speaker: attribution.speaker };
     const actor = obs.bindings?.actor;
-    if (actor !== undefined && normalizeBindingValue(actor) === "assistant") return "assistant";
-    return resolved?.host_role ?? null;
+    if (actor !== undefined && normalizeBindingValue(actor) === "assistant") {
+      return { speaker: "assistant", speaker_basis: "caller_actor_fallback" };
+    }
+    return { speaker: attribution?.host_role ?? null };
   };
   const quoteFor = (obs: GroundedObservation): string => verifiedDeliveredQuote(obs, exposuresByPin, defaultWorkspaceId);
   const { components, disqualified, canonicalize, superseded, aliasEvidence } = summarizeComponents(
@@ -182,6 +185,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
   const confirmedCanonicalKeys = confirmedCanonicalKeysForSynthesis(contract, components, confirmed);
   const evidence_synthesis: AuthoritativeEvidenceSynthesis = {
     task_revision: contract.task_revision, semantic_status: semanticStatus,
+    ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),
+    ...(scopeStatus === "open" && summaries.length + disqualified.length > 0 ? { qualification_basis: "conditional_on_extraction" } : {}),
     confirmed_component_count: confirmed.length, candidate_unknown_component_count: candidates.length,
     confirmed_canonical_keys: confirmedCanonicalKeys, confirmed_components: confirmed,
     candidate_components: candidates, disqualified_mentions: disqualified, chronological_timeline: timeline,
@@ -218,7 +223,7 @@ function synthesisContext(guardModel: GuardWorldModel, exposures: readonly Sourc
 function summarizeComponents(
   contract: TaskContract, observations: readonly GroundedObservation[], postCutoffObservations: readonly GroundedObservation[],
   eqEdges: readonly GroundedEqualityEdge[], diffEdges: readonly GroundedDifferenceEdge[], ctx: WorldEvalContext,
-  speakerFor: (obs: GroundedObservation) => string | null,
+  speakerFor: (obs: GroundedObservation) => SpeakerAttribution,
   quoteFor: (obs: GroundedObservation) => string
 ) {
   const qualifications = new Map(observations.map((obs) => [obs, evaluateSingleObservationQualification(obs, contract, ctx)]));
@@ -239,7 +244,7 @@ function summarizeComponents(
     const verifiedQuote = quoteFor(obs);
     return {
       observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
-      speaker: speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
+      ...speakerFor(obs), reason: "outside_temporal_window", verbatim_quote: verifiedQuote.slice(0, 180)
     };
   });
   const aliasSortEdges = (contract.identity_sort?.kind === "entity" || contract.identity_sort?.kind === "event_instance")
@@ -261,7 +266,7 @@ function summarizeComponents(
       const verifiedQuote = quoteFor(obs);
       disqualified.push({
         observation_id: obs.observation_id, canonical_key: obs.canonical_key ?? verifiedQuote.slice(0, 64),
-        speaker: speakerFor(obs),
+        ...speakerFor(obs),
         reason: classifyDisqualification(obs, contract, ctx),
         verbatim_quote: verifiedQuote.slice(0, 180)
       });
@@ -455,35 +460,10 @@ function selectRepresentative(
   return ranked[0]!.obs;
 }
 
-/** Slices verified quote bytes from delivered exposures when covered, never raw untrusted verbatim_text. */
-function verifiedDeliveredQuote(
-  obs: GroundedObservation,
-  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
-  defaultWorkspaceId: string
-): string {
-  const span = obs.mention_span;
-  const exps = exposuresByPin.get(versionedPinKey(span, obs.workspace_id || defaultWorkspaceId)) ?? [];
-  if (exps.length > 0 && span.abs_end > span.abs_start) {
-    const overlaps = exps.flatMap((exp) => {
-      const start_byte = Math.max(span.abs_start, exp.start_byte);
-      const end_byte = Math.min(span.abs_end, exp.end_byte);
-      if (end_byte <= start_byte) return [];
-      const buf = Buffer.from(exp.text, "utf8");
-      if (buf.length !== exp.end_byte - exp.start_byte) return [];
-      return [{ start_byte, end_byte, bytes: buf.subarray(start_byte - exp.start_byte, end_byte - exp.start_byte) }];
-    });
-    const runs = mergePinnedByteRuns(overlaps);
-    if (runs?.length === 1 && runs[0]!.start_byte === span.abs_start && runs[0]!.end_byte === span.abs_end) {
-      return runs[0]!.bytes.toString("utf8");
-    }
-  }
-  return span.text;
-}
-
-function representativeFields(repObs: GroundedObservation, speaker: string | null, verifiedQuote: string) {
+function representativeFields(repObs: GroundedObservation, attribution: SpeakerAttribution, verifiedQuote: string) {
   const reading = repObs.temporal_reading, state = repObs.state_value?.trim();
   return {
-    representative_quote: verifiedQuote.slice(0, 200), speaker, state_values: state ? [state] : [],
+    representative_quote: verifiedQuote.slice(0, 200), ...attribution, state_values: state ? [state] : [],
     numeric_value: repObs.measure?.value ?? parsePureCardinalState(state),
     measure: repObs.measure ?? null, effective_iso: resolveEffectiveObservationInstant(repObs) ?? null, recorded_at: repObs.recorded_at ?? null,
     resolved_interval: reading.kind === "interval"

@@ -27,6 +27,7 @@ import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesOb
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
+import { hasTemporalExpressionCue } from "./temporal-quote-grounding.js";
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -303,6 +304,7 @@ function resolveTemporalReading(
     if (quote !== undefined) {
       const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter);
       if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) return { reading: { kind: "undated" } };
+      if (options?.verify_proposal_operands === true && !hasTemporalExpressionCue(quote)) return { reading: { kind: "undated" } };
     }
   }
   if (options?.verify_proposal_operands === true && options.identity_sort?.kind === "recurrence_slot" &&

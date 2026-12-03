@@ -5,7 +5,8 @@ import {
   type GroundedObservation,
   type IssuedSpanEntry,
   type PackCandidatePassage,
-  type PhysicalByteInterval
+  type PhysicalByteInterval,
+  type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 
@@ -247,6 +248,31 @@ export function mergePinnedByteRuns(fragments: readonly ByteFragment[]): ByteFra
   return runs;
 }
 
+
+/** Slices verified quote bytes from delivered exposures when covered, never raw untrusted verbatim_text. */
+export function verifiedDeliveredQuote(
+  obs: GroundedObservation,
+  exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
+  defaultWorkspaceId: string
+): string {
+  const span = obs.mention_span;
+  const exps = exposuresByPin.get(versionedPinKey(span, obs.workspace_id || defaultWorkspaceId)) ?? [];
+  if (exps.length > 0 && span.abs_end > span.abs_start) {
+    const overlaps = exps.flatMap((exp) => {
+      const start_byte = Math.max(span.abs_start, exp.start_byte);
+      const end_byte = Math.min(span.abs_end, exp.end_byte);
+      if (end_byte <= start_byte) return [];
+      const buf = Buffer.from(exp.text, "utf8");
+      if (buf.length !== exp.end_byte - exp.start_byte) return [];
+      return [{ start_byte, end_byte, bytes: buf.subarray(start_byte - exp.start_byte, end_byte - exp.start_byte) }];
+    });
+    const runs = mergePinnedByteRuns(overlaps);
+    if (runs?.length === 1 && runs[0]!.start_byte === span.abs_start && runs[0]!.end_byte === span.abs_end) {
+      return runs[0]!.bytes.toString("utf8");
+    }
+  }
+  return span.text;
+}
 
 export function observationOperandPins(obs: GroundedObservation, workspaceId: string): PhysicalByteInterval[] {
   return observationOperandSpans(obs).map((span) => ({

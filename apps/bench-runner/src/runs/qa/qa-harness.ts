@@ -99,6 +99,9 @@ export interface QaQuestionInput {
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly memberIndex?: QaAnswerContextExtras["memberIndex"];
   readonly calculation?: QaAnswerContextExtras["calculation"];
+  readonly verifiedExcerpts?: QaAnswerContextExtras["verifiedExcerpts"];
+  readonly targetSubject?: string;
+  readonly subjectMismatchOnly?: boolean;
   readonly onReaderAnswered?: (info: { readonly calculationDisclosed: boolean }) => void;
 }
 
@@ -315,16 +318,23 @@ export async function scoreQaQuestion(
   const extras: QaAnswerContextExtras = {
     ...(input.memberIndex === undefined ? {} : { memberIndex: input.memberIndex }),
     ...(input.calculation === undefined ? {} : { calculation: input.calculation }),
+    ...(input.targetSubject === undefined ? {} : { targetSubject: input.targetSubject }),
+    ...(input.verifiedExcerpts === undefined ? {} : { verifiedExcerpts: input.verifiedExcerpts }),
     questionDate: input.questionDate
   };
-  const { context, exposures, clipped, calculationDisclosed } = buildQaAnswerContextReceipt(normalizedPassages, extras);
+  const { context, exposures, clipped, calculationDisclosed, deliveredTexts } = buildQaAnswerContextReceipt(normalizedPassages, extras);
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,
     question: input.question
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user);
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.question);
+  const targetSubject = input.targetSubject ?? input.calculation?.target_subject;
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.question, {
+    ...(targetSubject === undefined ? {} : { targetSubject }),
+    ...(input.subjectMismatchOnly === undefined ? {} : { subjectMismatchOnly: input.subjectMismatchOnly }),
+    deliveredTexts
+  });
   input.onReaderAnswered?.({ calculationDisclosed });
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,

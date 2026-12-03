@@ -14,6 +14,7 @@ import {
 import { asPublicRecord } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
 import type { CandidateSpanMenuEntry } from "./qa-span-menu.js";
+import { collectVerifiedExcerpts, type QaVerifiedExcerpt } from "./qa-verbatim-excerpts.js";
 export { normalizeCanonicalEntitySlug, parseJsonLenient, parseValidIsoDate };
 export const MAX_TASK_EVIDENCE_OBSERVATION_STEPS = 9;
 export const TASK_EVIDENCE_MAX_DELIVERY_BYTES = 36_864;
@@ -23,14 +24,17 @@ const PROPOSAL_GROUNDING_SYSTEM = [
   "Ground candidate span observations over [C01..Ck] for Question.",
   "Return ONE JSON object only:",
   '{"observations":[{"ref":"C01","subject_match":"true"|"false"|"unknown","category_match":"true"|"false"|"unknown","realization_state":"realized_current"|"realized_historical"|"planned_or_hypothetical"|"unknown","actor":string,"holder":string,"item_class":string,"entity_slug":string,"state_key":string,"bindings":{string:string},"event_start_date":"YYYY-MM-DD","event_end_date":"YYYY-MM-DD","time_quote":string,"weekday":string,"weekdays":[string],"recurrence_slot":string,"measure":{"value":number,"unit":string,"kind":"extensive"|"intensive","state_key":string}|null,"value_quote":string,"state_value":string,"referent_resolution":"concrete"|"collective_or_deictic","goal_ids":[string],"supersedes_ref":string,"same_as_ref":string}],"differences":[{"left_ref":"C01","right_ref":"C02","support":[{"ref":"C03","quote":string}]}]}',
-  "1. observations: Up to 24 entries (emit separate entries for the same ref if it states multiple items/people/weekdays, or use weekdays). Set subject_match='false' when the fact belongs to someone outside the person or holder set asked about; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for who explicitly holds the item or mutable state, ALWAYS populate item_class with a concise domain noun phrase grounded in the span/question, entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' when individual referents are not named.",
+  'The object may also include "evidence_notes":[{"ref":"C01","quote":string,"stance":"supports"|"contradicts"|"hypothetical"|"other_person"|"uncertain","speaker":string,"note":string}].',
+  "1. observations: Up to 24 entries. For lists, sets, and counts, inspect every candidate span and capture ALL distinct qualifying items, including later or less salient items. Emit separate entries when one span states multiple items or people, and include every stated weekday. Mark unstarted suggestions, intentions, and possibilities as planned_or_hypothetical and cite them with stance=hypothetical. Set subject_match='false' when the fact belongs to someone outside the person or holder set asked about; set category_match='true' when the span attests a qualifying item, state, or Premise goal endpoint ('false' if unrelated, 'unknown' if ambiguous). Use actor for the acting person, holder for who explicitly holds the item or mutable state, ALWAYS populate item_class with a concise domain noun phrase grounded in the span/question, entity_slug for the referenced object/place/event, state_key for intensive attributes, bindings for named Premise goal variables, and referent_resolution='collective_or_deictic' when individual referents are not named.",
   "2. Temporal, numeric, & relation grounding: Emit event_start_date, event_end_date, and verbatim proper-substring time_quote ONLY when the span (or an adjacent span in the same slice) states a date or relative period (omit all three when undated). Emit measure + verbatim value_quote ONLY for explicit numeric literals. Cite applicable goal_ids. For each named role in join_vars, output_vars or required_bindings (including referent/holder), give its value only when the source supports that role; leave unknown roles absent. An adjacent turn label is navigation context and cannot serve as a quote or supply a missing premise. Set supersedes_ref 'C<j>'/'P<k>' when updating an earlier value for the same holder & state_key, and same_as_ref 'C<j>'/'P<k>' when two spans refer to the same entity/event.",
-  "3. differences: For two observations with distinct referents explicitly attested by the sources, give their unambiguous C or prior P refs and 1..4 supporting C refs with verbatim quotes that attest the distinction. Different handles or names and missing same_as_ref alone do not attest distinctness. Otherwise return []."
+  "3. differences: For two observations with distinct referents explicitly attested by the sources, give their unambiguous C or prior P refs and 1..4 supporting C refs with verbatim quotes that attest the distinction. Different handles or names and missing same_as_ref alone do not attest distinctness. Otherwise return [].",
+  "4. evidence_notes: Up to 12 short exact quotes. Cover distinct answer items, contradictions, and important qualifications, including approximations. Copy each quote verbatim from its referenced span and keep uncertainty and hypothetical language intact. Use an empty string for unknown speaker or unnecessary note."
 ].join("\n");
 export interface BuiltTaskEvidenceProposals {
   readonly request: CallerTaskEvidenceRequest;
   readonly status: "ok" | "empty" | "fallback";
   readonly count: number;
+  readonly verifiedExcerpts: readonly QaVerifiedExcerpt[];
 }
 function parseObservationProposals(
   rawList: unknown, menu: readonly CandidateSpanMenuEntry[], byRef: ReadonlyMap<string, CandidateSpanMenuEntry>,
@@ -242,7 +246,7 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
 }>): Promise<BuiltTaskEvidenceProposals> {
   const baseRequest = buildTaskEvidenceContractRequest(input);
   const fallback = (status: "empty" | "fallback"): BuiltTaskEvidenceProposals => ({
-    request: baseRequest, status, count: 0
+    request: baseRequest, status, count: 0, verifiedExcerpts: []
   });
   if (input.menu.length === 0) return fallback("empty");
   const byRef = new Map(input.menu.map((m) => [m.ref, m]));
@@ -250,7 +254,7 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
     const rec = m.recordedAt ? ` | recorded=${formatIsoWithUtcWeekday(m.recordedAt) ?? m.recordedAt}` : "";
     const sp = m.speaker ? ` | speaker=${m.speaker}` : "";
     const adjacent = m.adjacentContext === undefined ? "" : ` | ${m.adjacentContext.relation} relative to ${JSON.stringify(m.adjacentContext.anchorText.replace(/\s+/gu, " "))}`;
-    return `[${m.ref}${rec}${sp}] "${m.text.replace(/\s+/gu, " ").trim()}"${adjacent}`;
+    return `[${m.ref}${rec}${sp}] ${JSON.stringify(m.text)}${adjacent}`;
   }).join("\n");
   const holdersSection = input.identitySort?.kind === "holder_item_class"
     ? `\n\nRequired holders: ${JSON.stringify(input.identitySort.holders)}` : "";
@@ -264,9 +268,9 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
     }).join("\n")}` : "";
   const gapsSection = input.receiptGaps !== undefined && input.receiptGaps.length > 0 ? `\n\n${input.receiptGaps}` : "";
   try {
-    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}${holdersSection}\n\nCandidate spans:\n${menuText}${goalsSection}${priorSection}${gapsSection}`);
+    const raw = await input.chat(PROPOSAL_GROUNDING_SYSTEM, `Current date: ${input.questionDate}\nQuestion: ${input.question}${holdersSection}\n\nCandidate spans:\n${menuText}${goalsSection}${priorSection}${gapsSection}\n\nObjective: ${input.objective.kind}`);
     const parsed = parseJsonLenient(raw);
-    if (parsed === undefined || (!Array.isArray(parsed.observations) && !Array.isArray(parsed.differences))) {
+    if (parsed === undefined || ![parsed.observations, parsed.differences, parsed.evidence_notes].some(Array.isArray)) {
       return fallback("fallback");
     }
     const { proposals, equalityProposals, refIndices } = parseObservationProposals(parsed.observations, input.menu, byRef, input.identitySort, input.premiseGoals, input.priorProposals);
@@ -278,7 +282,8 @@ export async function buildTaskEvidenceProposals(input: TaskEvidenceContractOpti
         ...(equalityProposals.length === 0 ? {} : { equality_proposals: equalityProposals }),
         ...(differenceProposals.length === 0 ? {} : { difference_proposals: differenceProposals })
       }),
-      status: proposals.length > 0 || differenceProposals.length > 0 ? "ok" : "empty", count: proposals.length
+      status: proposals.length > 0 || differenceProposals.length > 0 ? "ok" : "empty", count: proposals.length,
+      verifiedExcerpts: collectVerifiedExcerpts(parsed.evidence_notes, byRef, proposals, refIndices)
     };
   } catch { return fallback("fallback"); }
 }

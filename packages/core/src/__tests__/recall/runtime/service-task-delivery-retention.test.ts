@@ -117,7 +117,7 @@ it("keeps ordinary default recall allowance unchanged while expanding only task_
   try {
     const fixture = await createSourceBoundRecallFixture(database => databases.push(database));
     await fixture.writeSource({ objectId: "1b57e278-1d7b-4f88-90b5-5bc8b2f211ea", content: "Allowance check record." });
-    const captured: Array<{ hasTask: boolean; work: number; memory: number; maxEncoded: number }> = [];
+    const captured: Array<{ hasTask: boolean; work: number; memory: number; maxEncoded: number | undefined }> = [];
     const service = new RecallService({
       ...fixture.dependencies,
       conditionalFieldPort: {
@@ -127,7 +127,7 @@ it("keeps ordinary default recall allowance unchanged while expanding only task_
             hasTask: input.task_evidence !== undefined,
             work: requested.work_units,
             memory: requested.memory_bytes,
-            maxEncoded: input.delivery_budget.max_encoded_bytes
+            maxEncoded: input.delivery_budget?.max_encoded_bytes
           });
           const prepared = runConditionalFieldRecallWithReceipt({ ...input, task_evidence: undefined,
             readers: fixture.dependencies.observerReaders! }, { issue: "defer" });
@@ -159,7 +159,9 @@ it("keeps ordinary default recall allowance unchanged while expanding only task_
       },
       observations: []
     };
-    await (await service.recall(base)).discard_delivery?.();
+    const ordinary = await service.recall(base);
+    expect(ordinary.execution_receipt?.task_delivery_receipt).toBeUndefined();
+    await ordinary.discard_delivery?.();
     await (await service.recall({ ...base, task_evidence: task })).discard_delivery?.();
     await (await service.recall({
       ...base, task_evidence: task,

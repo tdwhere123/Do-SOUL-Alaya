@@ -38,7 +38,7 @@ const WEEKDAY_TOKENS: Readonly<Record<string, string>> = {
   "7": "7", sunday: "7", sun: "7"
 };
 
-function parseWeekdayToken(raw: string): string | undefined {
+export function parseWeekdayToken(raw: string): string | undefined {
   return WEEKDAY_TOKENS[toDisplaySlug(raw)];
 }
 

@@ -7,6 +7,7 @@ import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
+import { hasSubjectMismatchOnly } from "../../runs/qa/qa-visible-calculation.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -321,7 +322,10 @@ async function evaluateItem(
   );
   const extras = {
     ...(mergedMemberIndex.length === 0 ? {} : { memberIndex: mergedMemberIndex }),
-    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation })
+    ...(readerCalculation === undefined ? {} : { calculation: readerCalculation }),
+    ...(nav.taskEvidence.contract.target_subject === undefined ? {} : { targetSubject: nav.taskEvidence.contract.target_subject }),
+    subjectMismatchOnly: hasSubjectMismatchOnly(taskReceipt),
+    verifiedExcerpts: nav.verifiedExcerpts
   };
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,

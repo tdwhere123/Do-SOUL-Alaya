@@ -17,6 +17,7 @@ export interface QaPublicCalculationDisclosure {
   readonly execution_stop_reason?: string | null; readonly conditional_on_extraction?: boolean;
   readonly has_informative_bound?: boolean; readonly observed_count_bounds?: QaObservedCountBounds;
   readonly task_answer_bounds?: QaTaskAnswerBounds; readonly evidence_synthesis?: unknown; readonly unresolved?: QaUnresolvedResiduals;
+  readonly target_subject?: string;
 }
 export interface QaContentKeptRange { readonly origStart: number; readonly origEnd: number; readonly newStart: number }
 interface EdgePinEntry { readonly spans: readonly PhysicalByteInterval[]; readonly leftObservationId?: string; readonly rightObservationId?: string }
@@ -245,21 +246,33 @@ export function readPublicCalculationDisclosure(value: unknown): QaPublicCalcula
   if (record === undefined) return undefined;
   const scopeStatus = optStr(record, "scope_status"), semanticStatus = optStr(record, "semantic_status"), executionStatus = optStr(record, "execution_status");
   const stopReason = record.execution_stop_reason === null ? null : optStr(record, "execution_stop_reason");
-  const conditionalOnExtraction = optBool(record, "conditional_on_extraction"), informative = optBool(record, "has_informative_bound");
+  const informative = optBool(record, "has_informative_bound");
   const observed = readCountBounds(record.observed_count_bounds), answers = readAnswerBounds(record.task_answer_bounds);
   const synthesis = readReaderSynthesis(record.evidence_synthesis), unresolved = readUnresolved(record);
+  const conditionalOnExtraction = synthesis?.qualification_basis === "conditional_on_extraction" ? true : optBool(record, "conditional_on_extraction");
+  const targetSubject = optStr(record, "target_subject") ?? (synthesis === undefined ? undefined : optStr(synthesis, "target_subject"));
   const calculation: QaPublicCalculationDisclosure = {
     ...(scopeStatus === undefined ? {} : { scope_status: scopeStatus }), ...(semanticStatus === undefined ? {} : { semantic_status: semanticStatus }),
     ...(executionStatus === undefined ? {} : { execution_status: executionStatus }), ...(stopReason === undefined ? {} : { execution_stop_reason: stopReason }),
     ...(conditionalOnExtraction === undefined ? {} : { conditional_on_extraction: conditionalOnExtraction }), ...(informative === undefined ? {} : { has_informative_bound: informative }),
     ...(observed === undefined ? {} : { observed_count_bounds: observed }), ...(answers === undefined ? {} : { task_answer_bounds: answers }),
-    ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }), ...(unresolved === undefined ? {} : { unresolved })
+    ...(synthesis === undefined ? {} : { evidence_synthesis: synthesis }), ...(unresolved === undefined ? {} : { unresolved }),
+    ...(targetSubject === undefined ? {} : { target_subject: targetSubject })
   };
   if (Object.keys(calculation).length === 0) return undefined;
   if (Array.isArray(record.operand_pins) || Array.isArray(record.edge_pins) || Array.isArray(record.guard_conditions) || Array.isArray(record.scope_inventory_pins) || typeof record.schema_version === "number") {
     CALC_PROOF_BUNDLES.set(calculation, buildProofBundleFromReceipt(record));
   }
   return calculation;
+}
+
+/** Any remaining candidate can still qualify for the requested subject. */
+export function hasSubjectMismatchOnly(rawReceipt: unknown): boolean {
+  const synthesis = asRecord(asRecord(rawReceipt)?.evidence_synthesis);
+  return synthesis?.confirmed_component_count === 0 &&
+    Array.isArray(synthesis.candidate_components) && synthesis.candidate_components.length === 0 &&
+    Array.isArray(synthesis.disqualified_mentions) &&
+    synthesis.disqualified_mentions.some((item) => asRecord(item)?.reason === "subject_mismatch");
 }
 export function attachReceiptProofBundle(calc: QaPublicCalculationDisclosure | undefined, rawReceipt: unknown): QaPublicCalculationDisclosure | undefined {
   const receipt = asRecord(rawReceipt);

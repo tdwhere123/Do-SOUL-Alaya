@@ -1,6 +1,7 @@
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { formatIsoWithUtcWeekday, normalizePublicQaPassages, type QaPublicPassage } from "./qa-session-passage-pack.js";
+import { renderVerifiedExcerpts, type QaVerifiedExcerpt } from "./qa-verbatim-excerpts.js";
 import {
   attachReceiptProofBundle, clampHighSurrogateBoundary, collectVisibleIntervalsFromExposures,
   getCalculationProofBundle, readPublicCalculationDisclosure, readReaderTaskReceipt, selectReaderCalculationDisclosure,
@@ -15,6 +16,7 @@ export interface QaContextExposure { readonly objectId: string; readonly objectK
 export interface QaMemberIndexLine { readonly label?: string; readonly deliveryId?: string; readonly date?: string | null; readonly line: string }
 export interface QaAnswerContextExtras {
   readonly memberIndex?: readonly QaMemberIndexLine[]; readonly calculation?: QaPublicCalculationDisclosure;
+  readonly targetSubject?: string; readonly verifiedExcerpts?: readonly QaVerifiedExcerpt[];
   readonly questionDate?: string; readonly maxChars?: number;
 }
 const MS_PER_DAY = 86_400_000, MAX_EVIDENCE_SYNTHESIS_CHARS = 4_000, DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
@@ -91,15 +93,24 @@ function stitchPassages(
   }
   return { text, exposures, contentStarts, clipped };
 }
-function formatComponentLine(item: Record<string, unknown>, forceChat = false): string {
-  const rawWhen = typeof item.effective_iso === "string" ? item.effective_iso : typeof item.recorded_at === "string" ? item.recorded_at : undefined;
-  const when = formatIsoWithUtcWeekday(rawWhen) ?? "undated";
+function formatSpeaker(item: Record<string, unknown>): string {
   const speaker = typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown";
+  return `${item.speaker_basis === "caller_actor_fallback" ? "caller_speaker" : "speaker"}=${speaker}`;
+}
+function formatComponentTime(item: Record<string, unknown>, forceChat: boolean, conditional: boolean): string {
+  const hasInterval = !forceChat && asRecord(item.resolved_interval) !== undefined;
+  const rawWhen = (hasInterval || (!conditional && typeof item.recorded_at !== "string")) && typeof item.effective_iso === "string"
+    ? item.effective_iso : typeof item.recorded_at === "string" ? item.recorded_at : undefined;
+  const when = formatIsoWithUtcWeekday(rawWhen) ?? "undated";
+  const timeLabel = hasInterval ? (conditional ? "proposed_event_date" : "event_date") : "chat_recorded";
+  return `${timeLabel}=${when}`;
+}
+function formatComponentLine(item: Record<string, unknown>, forceChat: boolean, conditional: boolean): string {
   const m = asRecord(item.measure);
   const measurePart = m && typeof m.value === "number" && Number.isFinite(m.value) && typeof m.unit === "string" && m.unit.length > 0 ? ` | measure=${m.value} ${m.unit}` : "";
   const bEntries = Object.entries(asRecord(item.bindings) ?? {}).filter(([, v]) => typeof v === "string" && v.length > 0);
   const bindingsPart = bEntries.length > 0 ? ` | bindings=${bEntries.map(([k, v]) => `${k}=${String(v)}`).join(",")}` : "";
-  return `  - [key=${String(item.canonical_key ?? item.component_id ?? "")} | ${!forceChat && asRecord(item.resolved_interval) !== undefined ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${speaker}${measurePart}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`;
+  return `  - [key=${String(item.canonical_key ?? item.component_id ?? "")} | ${formatComponentTime(item, forceChat, conditional)} | ${formatSpeaker(item)}${measurePart}${bindingsPart}]: "${String(item.representative_quote ?? "")}"`;
 }
 function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[]): void {
   const joined = Array.isArray(rj.joined_bindings) ? rj.joined_bindings : [], partial = Array.isArray(rj.partial_bindings) ? rj.partial_bindings : [], sat = Array.isArray(rj.goal_satisfaction) ? rj.goal_satisfaction : [];
@@ -115,7 +126,7 @@ function appendRelationalJoinLines(rj: Record<string, unknown>, lines: string[])
   if (range !== null) lines.push(`evidence_synthesis.relational_join.goal_pair_day_range=${JSON.stringify(range)}`);
   if (alts.length > 0) lines.push(`evidence_synthesis.relational_join.conditional_endpoint_alternatives=${JSON.stringify(alts.slice(0, 6))}`);
 }
-function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): string[] {
+function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial: boolean, conditional: boolean): string[] {
   if (synthesis === undefined) return [];
   const rec = asRecord(synthesis);
   if (rec === undefined) return assignedLine("evidence_synthesis", synthesis);
@@ -127,7 +138,7 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
     const weekdayRecurrence = iq.sort === "recurrence_slot" && keys.some((k) => /^[1-7]$/u.test(k) || k.includes("weekday:"));
     const distinctPart = weekdayRecurrence && range[0] !== undefined ? ` distinct_count=${String(range[0])}` : "";
     const rangePart = isOpenPartial
-      ? `verified_min=${String(range[0] ?? "")} (open_subset)`
+      ? `${conditional ? "conditional_min" : "verified_min"}=${String(range[0] ?? "")} (open_subset)`
       : `range=[${String(range[0] ?? "")}, ${String(range[1] ?? "")}]`;
     const weekdayNums = iq.sort === "recurrence_slot"
       ? [...new Set(keys.flatMap((k) => {
@@ -136,8 +147,9 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
       }))].sort()
       : [];
     const weekdayNames = weekdayNums.map((n) => ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"][Number(n) - 1]!).join(", ");
-    const weekdaysPart = weekdayNums.length > 0 ? ` distinct_weekdays=[${weekdayNames}] (verified_weekday_min=${String(weekdayNums.length)})` : "";
-    if (weekdayNums.length > 0) lines.push(`evidence_synthesis.distinct_weekdays=[${weekdayNames}] (verified_weekday_count=${String(weekdayNums.length)})`);
+    const weekdayBasis = conditional ? "conditional" : "verified";
+    const weekdaysPart = weekdayNums.length > 0 ? ` distinct_weekdays=[${weekdayNames}] (${weekdayBasis}_weekday_min=${String(weekdayNums.length)})` : "";
+    if (weekdayNums.length > 0) lines.push(`evidence_synthesis.distinct_weekdays=[${weekdayNames}] (${weekdayBasis}_weekday_count=${String(weekdayNums.length)})`);
     lines.push(`evidence_synthesis.identity_quotient: sort=${String(iq.sort ?? "")} ${rangePart}${distinctPart} witnessed=[${keys.join(", ")}]${weekdaysPart}`);
   }
   const isRecurrenceSlot = iq?.sort === "recurrence_slot";
@@ -155,10 +167,10 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
         : `${keyStr}\u0000${String(r.representative_quote ?? "").trim()}`;
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
-      uniqueLines.push(formatComponentLine(r, forceChat || isRecurrenceSlot));
+      uniqueLines.push(formatComponentLine(r, forceChat || isRecurrenceSlot, conditional));
       if (uniqueLines.length >= (forceChat ? 12 : 20)) break;
     }
-    if (uniqueLines.length > 0) lines.push(`evidence_synthesis.${label}:`, ...uniqueLines);
+    if (uniqueLines.length > 0) lines.push(`evidence_synthesis.${label}${conditional ? " (caller-proposed candidates)" : ""}:`, ...uniqueLines);
   }
   const rj = asRecord(rec.relational_join);
   if (rj !== undefined) appendRelationalJoinLines(rj, lines);
@@ -182,8 +194,7 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
       lines.push("evidence_synthesis.chronological_timeline:");
       for (const rawItem of rec.chronological_timeline.slice(0, 24)) {
         const item = asRecord(rawItem); if (!item) continue;
-        const when = formatIsoWithUtcWeekday(typeof item.effective_iso === "string" ? item.effective_iso : undefined) ?? "undated";
-        lines.push(`  - [${asRecord(item.resolved_interval) ? `event_date=${when}` : `chat_recorded=${when}`} | speaker=${typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown"} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
+        lines.push(`  - [${formatComponentTime(item, false, conditional)} | ${formatSpeaker(item)} | key=${String(item.canonical_key ?? item.component_id ?? "")} | qual=${String(item.qualification ?? "unknown")}]: "${String(item.representative_quote ?? "")}"`);
       }
     }
   }
@@ -211,14 +222,15 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
   }
   const latest = asRecord(rec.latest_active_component);
   if (!isRecurrenceSlot && latest !== undefined) {
-    const when = formatIsoWithUtcWeekday(typeof latest.effective_iso === "string" ? latest.effective_iso : undefined) ?? "undated";
-    lines.push(`evidence_synthesis.latest_active_component=[${when} | speaker=${typeof latest.speaker === "string" && latest.speaker.length > 0 ? latest.speaker : "unknown"} | key=${String(latest.canonical_key ?? latest.component_id ?? "")}]: "${String(latest.representative_quote ?? "")}"`);
+    const when = conditional ? formatComponentTime(latest, false, true)
+      : formatIsoWithUtcWeekday(typeof latest.effective_iso === "string" ? latest.effective_iso : undefined) ?? "undated";
+    lines.push(`evidence_synthesis.latest_active_component=[${when} | ${formatSpeaker(latest)} | key=${String(latest.canonical_key ?? latest.component_id ?? "")}]: "${String(latest.representative_quote ?? "")}"`);
   }
   if (Array.isArray(rec.disqualified_mentions) && rec.disqualified_mentions.length > 0) {
     lines.push("evidence_synthesis.disqualified_mentions:");
     for (const rawItem of rec.disqualified_mentions.slice(0, 10)) {
       const item = asRecord(rawItem); if (!item) continue;
-      lines.push(`  - [disqualified: ${String(item.reason ?? "")} | speaker=${typeof item.speaker === "string" && item.speaker.length > 0 ? item.speaker : "unknown"}]: "${String(item.verbatim_quote ?? "")}"`);
+      lines.push(`  - [disqualified: ${String(item.reason ?? "")} | ${formatSpeaker(item)}]: "${String(item.verbatim_quote ?? "")}"`);
     }
   }
   if (lines.length === 0) {
@@ -227,23 +239,31 @@ function renderEvidenceSynthesis(synthesis: unknown, isOpenPartial = false): str
   }
   return boundSynthesisLines(lines, MAX_EVIDENCE_SYNTHESIS_CHARS);
 }
-function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined): string {
-  if (calculation === undefined) return "";
+function renderCalculation(calculation: QaPublicCalculationDisclosure | undefined, targetSubject?: string): string {
+  const subject = targetSubject ?? calculation?.target_subject;
+  if (calculation === undefined) return subject === undefined ? "" : `[Public calculation]\ntarget_subject=${subject}`;
   const u = calculation.unresolved, ob = calculation.observed_count_bounds, ab = calculation.task_answer_bounds;
   const isOpenPartial = calculation.scope_status === "open" && calculation.semantic_status !== "certified_complete";
   const syn = asRecord(calculation.evidence_synthesis);
+  const conditional = calculation.conditional_on_extraction === true || syn?.qualification_basis === "conditional_on_extraction";
   const zeroQualifying = syn?.confirmed_component_count === 0 && Array.isArray(syn.disqualified_mentions) && syn.disqualified_mentions.length > 0;
   const lines = [
-    ...(isOpenPartial
+    ...assignedLine("target_subject", subject),
+    ...(conditional
+      ? [`${isOpenPartial ? "scope=open_partial | " : ""}caller-proposed candidates (quotes byte-verified in source; category/realization/date and entity binding interpretations unverified). Verify each quote against full Memories and include ALL other qualifying facts from Memories.`]
+      : isOpenPartial
       ? [zeroQualifying
         ? "scope=open_partial: zero qualifying components in verified subset (disqualified mentions below failed subject/scope checks — verify speaker/holder strictly)"
         : "scope=open_partial: verified subset — combine with any additional qualifying facts directly attested in Memories below"] : []),
+    ...(!conditional || (ob === undefined && syn === undefined) ? [] : [
+      "Host calculation: deterministic arithmetic over the cited quotes and proposed operands. Recheck each quote's qualification and count every valid cited day or item. Preserve approximate wording and uncertainty from each quote."
+    ]),
     ...assignedLine("scope_status", calculation.scope_status), ...assignedLine("semantic_status", calculation.semantic_status),
     ...assignedLine("execution_status", calculation.execution_status), ...assignedLine("execution_stop_reason", calculation.execution_stop_reason),
     ...assignedLine("conditional_on_extraction", calculation.conditional_on_extraction), ...assignedLine("has_informative_bound", calculation.has_informative_bound),
     ...(ob === undefined ? [] : [...assignedLine("observed_count_bounds.min", ob.min), ...(isOpenPartial ? [] : [...assignedLine("observed_count_bounds.max", ob.max), ...assignedLine("observed_count_bounds.bound_status", ob.bound_status), ...assignedLine("observed_count_bounds.feasible_counts", ob.feasible_counts)])]),
     ...(ab === undefined ? [] : [...assignedLine("task_answer_bounds.min", ab.min), ...assignedLine("task_answer_bounds.max", ab.max), ...assignedLine("task_answer_bounds.singleton_answer", ab.singleton_answer)]),
-    ...renderEvidenceSynthesis(calculation.evidence_synthesis, isOpenPartial),
+    ...renderEvidenceSynthesis(calculation.evidence_synthesis, isOpenPartial, conditional),
     ...(u === undefined ? [] : [...assignedLine("unresolved.dropped_or_stale_observation_ids", u.dropped_or_stale_observation_ids), ...assignedLine("unresolved.unopened_directory_labels", u.unopened_directory_labels), ...assignedLine("unresolved.recoverable_observation_ids", u.recoverable_observation_ids), ...assignedLine("unresolved.rejected_observation_proposals", u.rejected_observation_proposals), ...(Array.isArray(u.operand_gaps) && u.operand_gaps.length > 0 ? [`unresolved.operand_gap_count=${u.operand_gaps.length}`] : [])])
   ];
   return lines.length === 0 ? "" : `[Public calculation]\n${lines.join("\n")}`;
@@ -266,10 +286,18 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   const memberSection = renderMemberIndex(extras.memberIndex ?? []);
   const baseSuffixLen = memberSection.length > 0 ? memberSection.length + 2 : 0;
   const bundle = getCalculationProofBundle(extras.calculation);
+  const target = extras.targetSubject ?? extras.calculation?.target_subject;
   let activeCalc = extras.calculation;
   for (let pass = 0; ; pass += 1) {
-    let prefixSection = renderCalculation(activeCalc);
-    if (prefixSection.length > cap) { activeCalc = undefined; prefixSection = ""; }
+    let calculationSection = renderCalculation(activeCalc, target);
+    if (calculationSection.length > cap) {
+      activeCalc = undefined;
+      calculationSection = renderCalculation(undefined, target);
+      if (calculationSection.length > cap) calculationSection = "";
+    }
+    const excerptBudget = cap - calculationSection.length - (calculationSection.length > 0 ? 2 : 0);
+    const excerpts = renderVerifiedExcerpts(extras.verifiedExcerpts ?? [], excerptBudget);
+    const prefixSection = appendSection(calculationSection, excerpts.text);
     const prefixLen = prefixSection.length > 0 ? prefixSection.length + 2 : 0;
     const reservedOverhead = prefixLen + (bundle !== undefined && activeCalc !== undefined ? 0 : baseSuffixLen);
     const passageBudget = cap >= 8_000 ? Math.max(2_000, cap - reservedOverhead) : Math.max(0, cap - reservedOverhead);
@@ -284,10 +312,16 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
     const context = combined.slice(0, safeCap);
     const actualExposures = clampExposures(safeCap, prefixLen);
     const clipped = passagesClipped || combined.length > safeCap || actualExposures.some((e) => e.includedContentChars < e.contentChars);
-    const calculationDisclosed = prefixSection.length > 0 && context.length >= prefixSection.length && context.startsWith("[Public calculation]");
-    if (bundle === undefined || activeCalc === undefined) return { context, exposures: actualExposures, clipped, calculationDisclosed };
-    const nextCalc = verifyAndFilterCalculationForVisibleBytes(activeCalc, bundle, collectVisibleIntervalsFromExposures(nonEmpty, actualExposures));
-    if (renderCalculation(nextCalc) === prefixSection) return { context, exposures: actualExposures, clipped, calculationDisclosed };
+    const calculationDisclosed = activeCalc !== undefined && calculationSection.length > 0 && context.length >= calculationSection.length;
+    const nextCalc = bundle === undefined || activeCalc === undefined ? activeCalc
+      : verifyAndFilterCalculationForVisibleBytes(activeCalc, bundle, collectVisibleIntervalsFromExposures(nonEmpty, actualExposures));
+    if (activeCalc === nextCalc || renderCalculation(nextCalc, target) === calculationSection) {
+      const deliveredTexts = [...excerpts.quotes];
+      for (const [index, exposure] of actualExposures.entries()) {
+        if (exposure.includedContentChars > 0) deliveredTexts.push(nonEmpty[index]!.content.slice(0, exposure.includedContentChars));
+      }
+      return { context, exposures: actualExposures, clipped, calculationDisclosed, deliveredTexts };
+    }
     activeCalc = pass >= 3 ? undefined : nextCalc;
   }
 }

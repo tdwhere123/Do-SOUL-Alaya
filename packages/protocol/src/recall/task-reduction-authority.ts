@@ -55,6 +55,7 @@ export type DisqualificationReason = z.infer<typeof DisqualificationReasonSchema
 export const SynthesizedComponentSummarySchema = z.object({
   component_id: BoundedIdSchema, canonical_key: z.string(), qualification, observation_ids: ids,
   representative_quote: z.string(), speaker: z.string().nullable(), state_values: strings,
+  speaker_basis: z.literal("caller_actor_fallback").optional(),
   numeric_value: numeric.nullable(), bindings, measure: ObservationMeasureSchema.readonly().nullable(),
   effective_iso: z.string().nullable(), recorded_at: z.string().nullable(),
   resolved_interval: z.object({ start_iso: z.string(), end_iso: z.string(), verbatim_anchor: z.string() }).strict().readonly().nullable(),
@@ -66,6 +67,7 @@ export type SynthesizedComponentSummary = z.infer<typeof SynthesizedComponentSum
 
 export const DisqualifiedMentionSummarySchema = z.object({
   observation_id: BoundedIdSchema, canonical_key: z.string(), speaker: z.string().nullable(),
+  speaker_basis: z.literal("caller_actor_fallback").optional(),
   reason: DisqualificationReasonSchema, verbatim_quote: z.string()
 }).strict().readonly();
 export type DisqualifiedMentionSummary = z.infer<typeof DisqualifiedMentionSummarySchema>;
@@ -178,6 +180,9 @@ export type ConsecutiveDateDelta = z.infer<typeof consecutiveDateDelta>;
 
 export const AuthoritativeEvidenceSynthesisSchema = z.object({
   task_revision: BoundedIdSchema, semantic_status: SemanticStatusSchema,
+  target_subject: NonEmptyStringSchema.max(128).optional(),
+  // Qualification and arithmetic can depend on extraction's category, realization, date, and binding interpretations.
+  qualification_basis: z.literal("conditional_on_extraction").optional(),
   confirmed_component_count: NonNegativeIntSchema, candidate_unknown_component_count: NonNegativeIntSchema,
   confirmed_canonical_keys: strings,
   confirmed_components: z.array(SynthesizedComponentSummarySchema).readonly(),

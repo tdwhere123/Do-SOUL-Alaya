@@ -124,7 +124,7 @@ describe("thin caller task evidence", () => {
     const chat = vi.fn(async () => "{}");
     const plan = { objective: { kind: "at_least_k", threshold_k: 2 } } as const;
     const built = await buildTaskEvidenceProposals({ ...plan, question: QUESTION, questionDate: CLOCK, menu: [], chat });
-    expect(built).toEqual({ request: buildTaskEvidenceContractRequest(plan), count: 0, status: "empty" });
+    expect(built).toEqual({ request: buildTaskEvidenceContractRequest(plan), count: 0, status: "empty", verifiedExcerpts: [] });
     expect(chat).not.toHaveBeenCalled();
   });
 

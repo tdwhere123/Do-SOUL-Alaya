@@ -16,6 +16,7 @@ import { collectCandidateSpanMenu, filterResponseToUncoveredSourceBytes, surface
 import {
   TASK_EVIDENCE_MAX_DELIVERY_BYTES, buildTaskEvidenceContractRequest, buildTaskEvidenceProposals, mergeTaskEvidenceRequests
 } from "./qa-task-evidence-proposals.js";
+import { mergeVerifiedExcerpts, type QaVerifiedExcerpt } from "./qa-verbatim-excerpts.js";
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
 const MAX_OPEN_POINTER_TOTAL = 12, DISCOVERY_POINTER_BUDGET = 6;
 const ROUND1_OBSERVATION_STEPS = 4, ROUND2_OBSERVATION_STEPS = 2;
@@ -45,6 +46,7 @@ export interface PublicQaNavigationResult {
   readonly priorEvidenceRecalls?: readonly unknown[];
   readonly finalRecall: unknown; readonly taskEvidence: CallerTaskEvidenceRequest; readonly distilledPassages: readonly QaDeliveredCandidate[];
   readonly pinnedObjectIds: ReadonlySet<string>; readonly stats: PublicQaNavigationStats;
+  readonly verifiedExcerpts: readonly QaVerifiedExcerpt[];
 }
 export interface RunPublicQaNavigationInput {
   readonly question: string; readonly questionDate: string; readonly isoClock?: string; readonly workspaceId?: string;
@@ -260,6 +262,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     menu, chat: input.chat
   });
   const round1Run = await runTaskEvidenceRecallWithContractFallback(input, proposed.request, finalCoords);
+  const verifiedExcerpts = [...proposed.verifiedExcerpts];
   let effectiveTaskEvidence = round1Run.effective, finalRecall = round1Run.response, offeredSpanCount = menu.length;
   let recovery = round1Run.recovery;
   let round2PartialRecoveryCode: RecoverableTaskCode | undefined;
@@ -324,6 +327,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
         ...(receiptGaps.length === 0 ? {} : { receiptGaps }),
         menu: newMenu, chat: input.chat
       });
+      verifiedExcerpts.push(...incremental.verifiedExcerpts);
       if (incremental.count > 0 || incremental.request.equality_proposals?.length || incremental.request.difference_proposals?.length) {
         const merged = withoutStaleDiscoveryBridges(
           mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request), ROUND2_OBSERVATION_STEPS
@@ -350,6 +354,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,
     ...(priorEvidenceRecalls.length > 0 ? { priorEvidenceRecalls } : {}),
     taskEvidence: effectiveTaskEvidence, distilledPassages: packed.passages, pinnedObjectIds: packed.pinnedObjectIds,
+    verifiedExcerpts: mergeVerifiedExcerpts(verifiedExcerpts),
     stats: {
       ...pointerAcq.stats, plannerStatus: plan.status, bridgeRecallCalls: bridgeResponses.length, issuedSpansOffered: offeredSpanCount,
       admittedProposalsSent: effectiveTaskEvidence.observation_proposals?.length ?? 0, proposalStatus: proposed.status, ...recovery,
