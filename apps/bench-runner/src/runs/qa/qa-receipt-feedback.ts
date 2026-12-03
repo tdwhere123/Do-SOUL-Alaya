@@ -106,13 +106,27 @@ function effectiveReadClock(
   }
   return directAsOf;
 }
-function pointerCallKey(
-  target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string, clock?: string
+function actionBatchDedupKey(
+  target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"], workspaceId?: string
 ): string {
   const address = target.kind === "delivery_slot"
-    ? ["addr", "slot", target.delivery_id, target.label]
-    : ["addr", "pin", versionedPinKey(target, workspaceId ?? target.workspace_id)];
-  return JSON.stringify([address, window, clockKeyForWindow(window, clock)]);
+    ? ["slot", target.delivery_id, target.label]
+    : ["pin", versionedPinKey(target, workspaceId ?? target.workspace_id), target.delivery_id ?? null, target.label ?? null];
+  return JSON.stringify([address, window]);
+}
+function routedPointerCallKey(
+  args: Record<string, unknown>, window: ReceiptPointerRead["window"], workspaceId?: string, clock?: string
+): string | undefined {
+  const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+  const label = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
+  if (deliveryId !== undefined && label !== undefined) {
+    return JSON.stringify([["addr", "slot", deliveryId, label], window, clockKeyForWindow(window, clock)]);
+  }
+  const clean = parseCleanSourceTarget(args.source_target);
+  if (clean !== undefined) {
+    return JSON.stringify([["addr", "pin", versionedPinKey(clean, workspaceId ?? "")], window, clockKeyForWindow(window, clock)]);
+  }
+  return undefined;
 }
 function pointerWindowFromArgs(args: Record<string, unknown>): ReceiptPointerRead["window"] | undefined {
   if (typeof args.start_offset === "number" && Number.isSafeInteger(args.start_offset) && args.start_offset >= 0) {
@@ -199,9 +213,12 @@ export function isCompletedPointerRead(
   responses: readonly unknown[], workspaceId?: string, directAsOf?: string
 ): boolean {
   const clock = effectiveReadClock(args, responses, directAsOf);
-  if (pointers.completedPointerCallKeys.has(pointerCallKey(read.target, read.window, workspaceId, clock))) return true;
-  if (read.target.kind === "delivery_slot") {
-    const cachedPin = pointers.openedSlotPins.get(`${read.target.delivery_id}:${read.target.label}`);
+  const routedKey = routedPointerCallKey(args, read.window, workspaceId, clock);
+  if (routedKey !== undefined && pointers.completedPointerCallKeys.has(routedKey)) return true;
+  const argDeliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+  const argLabel = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
+  if (argDeliveryId !== undefined && argLabel !== undefined) {
+    const cachedPin = pointers.openedSlotPins.get(`${argDeliveryId}:${argLabel}`);
     if (cachedPin !== undefined && pointers.completedPointerCallKeys.has(resolvedPointerCallKey(cachedPin, read.window, clock))) return true;
   }
   const resolved = resolvedTargetForRead(read, args, responses, pointers, workspaceId);
@@ -233,14 +250,14 @@ function recordCompletedPointerFromArgs(
   if (window === undefined) return;
   const preClock = effectiveReadClock(args, responses, directAsOf);
   const postClock = responseClock(response) ?? preClock;
+  const preRoutedKey = routedPointerCallKey(args, window, workspaceId, preClock);
+  if (preRoutedKey !== undefined) state.completedPointerCallKeys.add(preRoutedKey);
+  if (postClock !== preClock) {
+    const postRoutedKey = routedPointerCallKey(args, window, workspaceId, postClock);
+    if (postRoutedKey !== undefined) state.completedPointerCallKeys.add(postRoutedKey);
+  }
   const deliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
   const label = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
-  if (deliveryId !== undefined && label !== undefined) {
-    state.completedPointerCallKeys.add(pointerCallKey({ kind: "delivery_slot", delivery_id: deliveryId, label }, window, workspaceId, preClock));
-    if (postClock !== preClock) {
-      state.completedPointerCallKeys.add(pointerCallKey({ kind: "delivery_slot", delivery_id: deliveryId, label }, window, workspaceId, postClock));
-    }
-  }
   const argTarget = parseCleanSourceTarget(args.source_target);
   const resolved = resolvedPointerTargetFromResponse(response, workspaceId) ??
     (argTarget === undefined ? undefined : { clean: argTarget, ws: workspaceId });
@@ -370,6 +387,10 @@ export function isRound1ReceiptSettled(receipt: ParsedTaskDeliveryReceipt): bool
 export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly unknown[], workspaceId?: string): Record<string, unknown> | undefined {
   const { target } = read, window = { ...read.window, byte_budget: CONTINUATION_BYTE_BUDGET };
   if (target.kind === "delivery_slot") return { delivery_id: target.delivery_id, label: target.label, ...window };
+  // Preserve historical delivery clock on delivery-anchored adjacency reads even when an open_pointer handle exists in responses.
+  if ("adjacent_turns" in read.window && target.delivery_id !== undefined && RecallLabelSchema.safeParse(target.label).success) {
+    return { delivery_id: target.delivery_id, label: target.label, ...window };
+  }
   const key = versionedPinKey(target);
   for (const response of responses) {
     const recallRows = [...collectPublicRecallRows(response), ...collectDirectoryRows(response)];
@@ -407,8 +428,8 @@ export function collectReceiptReads(input: Readonly<{
   const pushPlan = (kind: ReceiptPointerRead["kind"], target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"]): void => {
     if (input.workspaceId !== undefined && target.workspace_id !== undefined && target.workspace_id !== input.workspaceId) return;
     if (target.kind === "delivery_slot" && !RecallLabelSchema.safeParse(target.label).success) return;
-    const key = pointerCallKey(target, window, input.workspaceId, input.directAsOf);
-    if (seenCallKeys.has(key) || input.completedPointerCallKeys?.has(key) === true) return;
+    const key = actionBatchDedupKey(target, window, input.workspaceId);
+    if (seenCallKeys.has(key)) return;
     seenCallKeys.add(key);
     plans.push({ kind, target, window });
   };
@@ -457,15 +478,21 @@ export async function executeReceiptReads(input: Readonly<{
         seenResponses.push(response);
         const postClock = responseClock(response) ?? preClock;
         const postTarget = resolvedPointerTargetFromResponse(response, workspaceId) ?? preTarget;
-        pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, preClock));
-        if (postClock !== preClock) pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window, workspaceId, postClock));
+        const preRoutedKey = routedPointerCallKey(args, read.window, workspaceId, preClock);
+        if (preRoutedKey !== undefined) pointers.completedPointerCallKeys.add(preRoutedKey);
+        if (postClock !== preClock) {
+          const postRoutedKey = routedPointerCallKey(args, read.window, workspaceId, postClock);
+          if (postRoutedKey !== undefined) pointers.completedPointerCallKeys.add(postRoutedKey);
+        }
         if (postTarget !== undefined) {
           const postPin = versionedPinKey(postTarget.clean, postTarget.ws ?? "");
           pointers.openedPinTargets.set(postPin, postTarget);
           pointers.completedPointerCallKeys.add(resolvedPointerCallKey(postPin, read.window, postClock));
-          if (read.target.kind === "delivery_slot") {
-            pointers.openedSlotPins.set(`${read.target.delivery_id}:${read.target.label}`, postPin);
-            recordStatementSetAlias(pointers, read.target.delivery_id, read.target.label, postPin, seenResponses);
+          const argDeliveryId = typeof args.delivery_id === "string" && args.delivery_id.length > 0 ? args.delivery_id : undefined;
+          const argLabel = typeof args.label === "string" && args.label.length > 0 ? args.label : undefined;
+          if (argDeliveryId !== undefined && argLabel !== undefined) {
+            pointers.openedSlotPins.set(`${argDeliveryId}:${argLabel}`, postPin);
+            recordStatementSetAlias(pointers, argDeliveryId, argLabel, postPin, seenResponses);
           }
         }
         if (read.kind === "open_directory") {

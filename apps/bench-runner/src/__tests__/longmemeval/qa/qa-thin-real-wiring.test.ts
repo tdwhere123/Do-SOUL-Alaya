@@ -449,17 +449,20 @@ describe("qa thin real-wiring fixes", () => {
     });
     expect(directLiveBatch.pointerReads).toHaveLength(1);
     expect(tupleOpens).toBe(1);
-    // Delivery d1 uses historical asOfDay1 !== liveTupleClock -> MUST NOT be suppressed even though directAsOf was asOfDay1!
-    const histDeliveryBatch = await executeReceiptReads({
+    // Historical follow-up as pinned_source carrying delivery_id + label (d1:R05, as_of=asOfDay1 !== liveTupleClock)
+    // MUST NOT be discarded early by the direct pin-address key; it routes to { delivery_id: "d1", label: "R05" }!
+    let routedHistoricalArgs: Record<string, unknown> | undefined;
+    const histPinnedSlotBatch = await executeReceiptReads({
       receipt: {
         scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
         droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
         partialBindings: [], goalSatisfaction: [],
-        nextActions: [{ kind: "open_directory_entry", label: "R05", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d1", label: "R05" } }]
+        nextActions: [{ kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin, delivery_id: "d1", label: "R05" } }]
       },
-      workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1],
+      workspaceId: "ws-pin", directAsOf: asOfDay1, priorQueries: [], priorResponses: [delivery1, directLiveBatch.pointerReads[0]!.response],
       pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
-      openPointer: async () => {
+      openPointer: async (args) => {
+        routedHistoricalArgs = args;
         tupleOpens += 1;
         return {
           object_kind: "source_evidence", target: targetPin,
@@ -471,15 +474,21 @@ describe("qa thin real-wiring fixes", () => {
         };
       }
     });
-    expect(histDeliveryBatch.pointerReads).toHaveLength(1);
+    expect(histPinnedSlotBatch.pointerReads).toHaveLength(1);
+    expect(routedHistoricalArgs?.delivery_id).toBe("d1");
+    expect(routedHistoricalArgs?.label).toBe("R05");
     expect(tupleOpens).toBe(2);
-    // Same-clock cross-address reuse: now that asOfDay1 is decoded in canonical_pin, d2:R07 (as_of=asOfDay1) IS suppressed!
+    // Same-clock cross-address reuse: now that asOfDay1 is decoded in canonical_pin, BOTH delivery_slot d2:R07
+    // AND pinned_source(d2, R07) at as_of=asOfDay1 are suppressed!
     const sameDecodedClockReuse = await executeReceiptReads({
       receipt: {
         scopeExhaustedWithinBudget: false, rejectedProposals: [], recoverableObservationIds: [],
         droppedOrStaleObservationIds: [], unopenedDirectoryLabels: [], unresolvedResiduals: [],
         partialBindings: [], goalSatisfaction: [],
-        nextActions: [{ kind: "open_directory_entry", label: "R07", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d2", label: "R07" } }]
+        nextActions: [
+          { kind: "open_directory_entry", label: "R07", target: { kind: "delivery_slot", workspace_id: "ws-pin", delivery_id: "d2", label: "R07" } },
+          { kind: "adjacent_turns", root_id: "root-X", adjacent_turns: 2, target: { kind: "pinned_source", ...targetPin, delivery_id: "d2", label: "R07" } }
+        ]
       },
       workspaceId: "ws-pin", priorQueries: [], priorResponses: [delivery1, delivery2],
       pointers: tuplePointers, pointerBudget: 12, recallBridge: async () => ({}),
