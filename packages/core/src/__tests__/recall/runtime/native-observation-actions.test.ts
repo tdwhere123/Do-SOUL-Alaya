@@ -37,6 +37,39 @@ function sourceRow(rootId: string, content: string, offset = 0): SourceRootObser
 }
 
 describe("bounded native observation actions", () => {
+  it("hydrates one root per matching host session before filling bridge slots", () => {
+    const sessionA = "host-session:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sessionB = "host-session:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const sourceIds = [...[0, 1, 2, 3].map((i) => `${sessionA}:r${i}`), `${sessionB}:r0`];
+    const targets = sourceIds.map((_, i) => sourceTarget(`record-${i}`));
+    const read = vi.fn(({ rootId }: { rootId: string }) => ({
+      row: sourceRow(rootId, "bridge witness"), unavailable: false, rowsRead: 1, bytesRead: 14
+    }));
+    const input = request({
+      nominateSources: () => ({
+        witness: [], admitted_roots: targets,
+        result: {
+          policy: "source-index-interleaved-prefix.v1", navigation_digest: DIGEST, completion: "complete",
+          nominations: targets.map((target, rank) => ({
+            source: { target, root_key: sourceGoldRootIdentity(target), source_id: sourceIds[rank]!, body_bytes: 14 },
+            lexical: [{ rank, lane: "unicode61", lane_rank: rank, bm25: rank }], vector: null
+          })),
+          resources: { work: 5, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" },
+          resource_refusals: [], limitations: [],
+          accounting: { attempted: 5, admitted: 5, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0,
+            resource_refused: 0, stale: 0, nomination_limit: 0 },
+          lexical: { completion: "complete", index_coverage: "complete", reason: null, limitations: [], tokenization: null },
+          vector: { completion: "not_run", state: null, reason: null, inspected_windows: 0, invalid_windows: 0,
+            validation: "not_run", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "test" } }
+        }
+      }),
+      sourceRoot: read
+    });
+    const outcome = executeGapAction({ input, gap: BRIDGE, pool: { byRoot: new Map() },
+      budgetMaxTokens: 3_000, cost: new RequestCostLedger() });
+    expect(outcome.addedRootIds).toEqual(["record-0", "record-4", "record-1", "record-2"]);
+  });
+
   it.each(["ordinary", "request"] as const)("spends bridge work only when the prior %s acquisition leaves funds", (funding) => {
     const root = sourceTarget("bridge-target");
     const resources = { work: 200, memory_bytes: 0, native_bytes: 400, sql_internal_work: "unknown" } as const;

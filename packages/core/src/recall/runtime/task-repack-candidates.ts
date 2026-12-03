@@ -14,7 +14,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
-import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants } from "./task-witness-windows.js";
+import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants, type WitnessRange } from "./task-witness-windows.js";
 
 /** Builds deduplicated host exposures from pool/incumbent slots (including passage extra fragments) for attribution parity during pack scoring. */
 export function buildAttributionExposuresFromSlots(
@@ -70,14 +70,16 @@ export function buildAttributionExposuresFromInfos(
   return out;
 }
 
-/** Builds non-evidence retention priority weights (acquired=2 > initial seed=1) outside the bounded obligation_ids list. */
+/** Keeps acquired continuity above other navigation sources after semantic obligations. */
 export function buildRootRetentionPriority(
   trialAcquiredRootIds: ReadonlySet<string>,
-  initialSeedRootIds: ReadonlySet<string>
+  initialSeedRootIds: ReadonlySet<string>,
+  continuityRoots: ReadonlySet<string> = new Set()
 ): ReadonlyMap<string, number> {
   const priority = new Map<string, number>();
   for (const rootId of initialSeedRootIds) priority.set(rootId, 1);
   for (const rootId of trialAcquiredRootIds) priority.set(rootId, 2);
+  for (const rootId of continuityRoots) priority.set(rootId, 3);
   return priority;
 }
 
@@ -85,7 +87,7 @@ export function buildRootRetentionPriority(
 export function buildRepackCandidates(
   input: ConditionalFieldRecallRequest, baseTask: RecallTaskEvidenceContext, baseIndex: InformationIndex,
   pool: Readonly<{ byRoot: Map<string, PoolSlot> }>, maxTotalTokens: number, maxSourceSlots: number,
-  manifestPins: readonly ScopeInventoryPin[] | undefined
+  manifestPins: readonly ScopeInventoryPin[] | undefined, cache: RepackCandidateCache
 ) {
   const isPassage = input.response_view === "passage";
   const byCandId = new Map<string, PoolSlot>();
@@ -99,74 +101,103 @@ export function buildRepackCandidates(
   for (const slot of pool.byRoot.values()) {
     const t = slot.entry.target;
     if (t.kind !== "source_evidence") continue;
-    const seenWindows = new Set<string>();
-    const rootCands: PackCandidatePassage[] = [];
-    const baseAccessPos = pos * 4;
-    const fittedBase = fitSlotToMaxIntervals(slot, isPassage);
-    const primaryFallbackSlot = fittedBase === undefined && (slot.extra_fragments?.length ?? 0) > 0
-      ? slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: slot.end_byte, text: slot.preview, content_complete: slot.content_complete })
-      : undefined;
-    const baseRepresentable = fittedBase ?? (primaryFallbackSlot === undefined ? undefined : fitSlotToMaxIntervals(primaryFallbackSlot, isPassage));
-    if (baseRepresentable !== undefined) {
-      seenWindows.add(slotWindowKey(baseRepresentable.slot, isPassage));
-      const baseObligations = collectCandidateObligationIds({
-        intervals: baseRepresentable.intervals, workspaceId: input.workspace_id, taskEvidence: baseTask,
-        ...(manifestPins === undefined ? {} : { manifestPins })
-      });
-      const cand: PackCandidatePassage = {
-        candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
-        intervals: baseRepresentable.intervals, unlocked_component_ids: [], access_position: baseAccessPos,
-        obligation_ids: baseObligations
-      };
-      rootCands.push(cand);
-      candidates.push(cand);
-      byCandId.set(cand.candidate_id, baseRepresentable.slot);
-    }
-    const addVariant = (suffix: string, rank: number, preview: string | undefined): PoolSlot | undefined => {
-      if (preview === undefined) return undefined;
-      const view = makeTrimmedSlotView(slot, pos, suffix, rank, preview, input, baseTask, manifestPins);
-      if (view === undefined) return undefined;
-      const key = slotWindowKey(view.slot, isPassage);
-      if (seenWindows.has(key)) return view.slot;
-      seenWindows.add(key);
-      candidates.push(view.cand);
-      rootCands.push(view.cand);
-      byCandId.set(view.cand.candidate_id, view.slot);
-      return view.slot;
-    };
-    const singleSlot = addVariant("fit", 1, fitSlotPrefixToAllowance(slot, baseIndex, maxTotalTokens, undefined, isPassage));
-    if (singleSlot !== undefined) singletonSlotByRoot.set(t.root_id, singleSlot);
-    if (multiCount >= 2) {
-      addVariant("pair", 2, fitSlotPrefixToAllowance(slot, baseIndex, Math.floor(maxTotalTokens / 2), undefined, isPassage));
-      if (multiCount > 2) addVariant("share", 2, fitSlotPrefixToAllowance(slot, baseIndex, Math.floor(maxTotalTokens / multiCount), undefined, isPassage));
-    }
-    const witnesses = witnessSlotVariants(slot, operands.get(versionedPinKey(t)) ?? [], isPassage);
-    let bestWitness: PackCandidatePassage | undefined;
-    for (const [i, witness] of witnesses.entries()) {
-      const key = slotWindowKey(witness, isPassage);
-      if (seenWindows.has(key)) continue;
-      seenWindows.add(key);
-      const built = buildFittedSlotCandidate(
-        witness, `cand-loop-${pos}-wit-${i}`, baseAccessPos + 3,
-        input.workspace_id, baseTask, isPassage, manifestPins
-      );
-      if (built === undefined) continue;
-      const { cand: witnessCandidate, slot: fittedWitness } = built;
-      candidates.push(witnessCandidate);
-      rootCands.push(witnessCandidate);
-      byCandId.set(witnessCandidate.candidate_id, fittedWitness);
-      // Witness-only windows are cheapest to encode when a fallback has just one fit left.
-      if (bestWitness === undefined || witnessCandidate.obligation_ids.length > bestWitness.obligation_ids.length ||
-        (witnessCandidate.obligation_ids.length === bestWitness.obligation_ids.length &&
-          computeVersionedIntervalUnionBytes([witnessCandidate]) < computeVersionedIntervalUnionBytes([bestWitness]))) {
-        bestWitness = witnessCandidate;
-        witnessSlotByRoot.set(t.root_id, fittedWitness);
-      }
-    }
-    candsByRoot.set(t.root_id, rootCands);
+    const signature = `${pos}:${multiCount}:${repackSlotCacheKey(slot, isPassage)}`;
+    const cached = cache.get(t.root_id);
+    const root = cached?.signature === signature ? cached.root : buildRootCandidates(
+      slot, pos, multiCount, input, baseTask, baseIndex, maxTotalTokens, manifestPins, operands.get(versionedPinKey(t)) ?? []
+    );
+    cache.set(t.root_id, { signature, root });
+    candidates.push(...root.rootCands);
+    for (const [id, fitted] of root.slots) byCandId.set(id, fitted);
+    if (root.singleSlot !== undefined) singletonSlotByRoot.set(t.root_id, root.singleSlot);
+    if (root.witnessSlot !== undefined) witnessSlotByRoot.set(t.root_id, root.witnessSlot);
+    candsByRoot.set(t.root_id, root.rootCands);
     pos += 1;
   }
   return { candidates, byCandId, candsByRoot, singletonSlotByRoot, witnessSlotByRoot };
+}
+
+/** Cache is owned by one request; task qualification and inventory do not cross requests. */
+export type RepackCandidateCache = Map<string, { signature: string; root: ReturnType<typeof buildRootCandidates> }>;
+
+export function repackSlotCacheKey(slot: PoolSlot, isPassage: boolean): string {
+  return JSON.stringify([slot.entry.target, slot.start_byte, slot.end_byte, slot.content_complete,
+    isPassage ? slot.extra_fragments?.map((f) => [f.start_byte, f.end_byte, f.content_complete, f.recorded_role]) : undefined]);
+}
+
+function buildRootCandidates(
+  rawSlot: PoolSlot, pos: number, multiCount: number, input: ConditionalFieldRecallRequest,
+  baseTask: RecallTaskEvidenceContext, baseIndex: InformationIndex, maxTotalTokens: number,
+  manifestPins: readonly ScopeInventoryPin[] | undefined, required: readonly WitnessRange[]
+) {
+  // Candidate windows outlive the mutable pool slot used by the action reader.
+  const slot = { ...rawSlot };
+  const t = slot.entry.target;
+  const slots = new Map<string, PoolSlot>();
+  if (t.kind !== "source_evidence") return { rootCands: [], slots, singleSlot: undefined, witnessSlot: undefined };
+  const isPassage = input.response_view === "passage";
+  const seenWindows = new Set<string>();
+  const rootCands: PackCandidatePassage[] = [];
+  const baseAccessPos = pos * 4;
+  const fittedBase = fitSlotToMaxIntervals(slot, isPassage);
+  const primaryFallbackSlot = fittedBase === undefined && (slot.extra_fragments?.length ?? 0) > 0
+    ? slotWithWindow(slot, { start_byte: slot.start_byte, end_byte: slot.end_byte, text: slot.preview, content_complete: slot.content_complete })
+    : undefined;
+  const baseRepresentable = fittedBase ?? (primaryFallbackSlot === undefined ? undefined : fitSlotToMaxIntervals(primaryFallbackSlot, isPassage));
+  if (baseRepresentable !== undefined) {
+    seenWindows.add(slotWindowKey(baseRepresentable.slot, isPassage));
+    const baseObligations = collectCandidateObligationIds({
+      intervals: baseRepresentable.intervals, workspaceId: input.workspace_id, taskEvidence: baseTask,
+      ...(manifestPins === undefined ? {} : { manifestPins })
+    });
+    const cand: PackCandidatePassage = {
+      candidate_id: `cand-loop-${pos}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
+      intervals: baseRepresentable.intervals, unlocked_component_ids: [], access_position: baseAccessPos,
+      obligation_ids: baseObligations
+    };
+    rootCands.push(cand);
+    slots.set(cand.candidate_id, baseRepresentable.slot);
+  }
+  const addVariant = (suffix: string, rank: number, preview: string | undefined): PoolSlot | undefined => {
+    if (preview === undefined) return undefined;
+    const view = makeTrimmedSlotView(slot, pos, suffix, rank, preview, input, baseTask, manifestPins);
+    if (view === undefined) return undefined;
+    const key = slotWindowKey(view.slot, isPassage);
+    if (seenWindows.has(key)) return view.slot;
+    seenWindows.add(key);
+    rootCands.push(view.cand);
+    slots.set(view.cand.candidate_id, view.slot);
+    return view.slot;
+  };
+  const singleSlot = addVariant("fit", 1, fitSlotPrefixToAllowance(slot, baseIndex, maxTotalTokens, undefined, isPassage));
+  if (multiCount >= 2) {
+    addVariant("pair", 2, fitSlotPrefixToAllowance(slot, baseIndex, Math.floor(maxTotalTokens / 2), undefined, isPassage));
+    if (multiCount > 2) addVariant("share", 2, fitSlotPrefixToAllowance(slot, baseIndex, Math.floor(maxTotalTokens / multiCount), undefined, isPassage));
+  }
+  const witnesses = witnessSlotVariants(slot, required, isPassage);
+  let bestWitness: PackCandidatePassage | undefined;
+  let witnessSlot: PoolSlot | undefined;
+  for (const [i, witness] of witnesses.entries()) {
+    const key = slotWindowKey(witness, isPassage);
+    if (seenWindows.has(key)) continue;
+    seenWindows.add(key);
+    const built = buildFittedSlotCandidate(
+      witness, `cand-loop-${pos}-wit-${i}`, baseAccessPos + 3,
+      input.workspace_id, baseTask, isPassage, manifestPins
+    );
+    if (built === undefined) continue;
+    const { cand: witnessCandidate, slot: fittedWitness } = built;
+    rootCands.push(witnessCandidate);
+    slots.set(witnessCandidate.candidate_id, fittedWitness);
+    // Witness-only windows are cheapest to encode when a fallback has just one fit left.
+    if (bestWitness === undefined || witnessCandidate.obligation_ids.length > bestWitness.obligation_ids.length ||
+      (witnessCandidate.obligation_ids.length === bestWitness.obligation_ids.length &&
+        computeVersionedIntervalUnionBytes([witnessCandidate]) < computeVersionedIntervalUnionBytes([bestWitness]))) {
+      bestWitness = witnessCandidate;
+      witnessSlot = fittedWitness;
+    }
+  }
+  return { rootCands, slots, singleSlot, witnessSlot };
 }
 
 /** Materializes the committed page from its own source bytes and envelope. */

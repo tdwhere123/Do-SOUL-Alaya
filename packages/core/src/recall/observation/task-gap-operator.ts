@@ -2,7 +2,7 @@ import {
   GapLegalActionSchema, QuestionTimeIntervalSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema,
   canonicalJson, normalizeObservationInstantToUtc,
   type GapLegalAction, type GroundedEqualityEdge, type GroundedObservation, type MissingDistinction,
-  type ObservationReadTarget,
+  type ObservationReadTarget, type QuestionTimePreference,
   type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger, type TaskContract,
   type TaskEvidenceReduction, type TaskExecutionStatus, type TaskExecutionStopReason, type TaskObservationGap,
   type TaskObservationSession, type TaskTemporalRequirement
@@ -40,6 +40,8 @@ export type PlanTaskObservationsInput = Readonly<{
   action_cost_estimate?: number; meter?: SourceSemanticResourceLedger;
   equality_edges?: readonly GroundedEqualityEdge[];
   bridge_hints?: readonly BridgeRecallHint[];
+  question_time?: QuestionTimePreference;
+  acquired_roots?: ReadonlySet<string>;
 }>;
 export type TaskObservationPlan = Readonly<{
   semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
@@ -82,7 +84,7 @@ function evaluateDirectoryTemporalMatch(
 /** Single authoritative discovery helper shared by reducer and planner for unopened matching directory clues. */
 export function findUnopenedMatchingDirectoryClues(
   contract: TaskContract, exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueEntry[],
-  defaultWorkspaceId = "", bridgeHints?: readonly BridgeRecallHint[]
+  defaultWorkspaceId = "", bridgeHints?: readonly BridgeRecallHint[], questionTime?: QuestionTimePreference
 ): Readonly<{
   routable: readonly RoutableDirectoryClue[];
   unaddressable: readonly UnaddressableClue[];
@@ -90,7 +92,7 @@ export function findUnopenedMatchingDirectoryClues(
   const hasTemporalWindow = contract.temporal_requirement.kind === "within_window";
   const hintQuery = hintDirectoryTokens(bridgeHints);
   const rawQuery = directoryQueryTokens(contract, bridgeHints);
-  if (directoryEntries.length === 0 || (rawQuery.length === 0 && !hasTemporalWindow)) return { routable: [], unaddressable: [] };
+  if (directoryEntries.length === 0 || (rawQuery.length === 0 && !hasTemporalWindow && questionTime === undefined)) return { routable: [], unaddressable: [] };
   const effWs = defaultWorkspaceId || inferDefaultWorkspaceId([], exposures);
   const stats = buildCorpusTokenStats(exposures, directoryEntries), exposedSlots = buildExposedSlotKeySet(exposures, effWs);
   const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id ?? effWs).filter((w): w is string => typeof w === "string" && w.length > 0))];
@@ -104,7 +106,10 @@ export function findUnopenedMatchingDirectoryClues(
     const temporalStatus = hasTemporalWindow && entry.recorded_at !== undefined
       ? evaluateDirectoryTemporalMatch(entry.recorded_at, contract.temporal_requirement)
       : "undated";
-    const temporalHit = temporalStatus === "within_window" || temporalStatus === "ambiguous_overlap";
+    const day = entry.recorded_at === undefined ? undefined
+      : normalizeObservationInstantToUtc(entry.recorded_at)?.slice(0, 10) ?? entry.recorded_at;
+    const recordingHit = day !== undefined && questionTime?.intervals.some((iv) => iv.start <= day && day <= iv.end) === true;
+    const temporalHit = recordingHit || temporalStatus === "within_window" || temporalStatus === "ambiguous_overlap";
     if (m.matched.length === 0 && !temporalHit) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
     if ("reason" in resolved) { unaddressable.push(resolved); return; }
@@ -113,7 +118,7 @@ export function findUnopenedMatchingDirectoryClues(
     const matchedTokens = temporalHit
       ? [...new Set([...m.matched, entry.recorded_at!])].slice(0, 64)
       : m.matched;
-    const temporalBonus = temporalStatus === "within_window" ? 2.0 : temporalStatus === "ambiguous_overlap" ? 1.0 : 0;
+    const temporalBonus = recordingHit || temporalStatus === "within_window" ? 2 : temporalStatus === "ambiguous_overlap" ? 1 : 0;
     const matchedViaHint = hintMatch !== undefined && hintMatch.matched.length > 0 && hintMatch.hasDistinctive;
     scored.push({
       entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id,
@@ -331,7 +336,7 @@ function collectScoredUnreadAndDirectoryGaps(
 ): readonly NavigationMatch[] {
   const obsByPin = groupBy(input.observations, (o) => versionedPinKey(o, route.defaultWorkspaceId));
   const candidates: NavigationMatch[] = [];
-  const query = directoryQueryTokens(contract);
+  const query = directoryQueryTokens(contract, input.bridge_hints);
   const representativesByRoot = groupBy([...route.exposuresByPin.values()].map((exposures) => exposures[0]!), (e) => e.root_id);
   for (const unread of input.unread_spans ?? []) {
     const targetWithPin = buildUnreadTarget(unread, undefined, route.defaultWorkspaceId);
@@ -354,19 +359,23 @@ function collectScoredUnreadAndDirectoryGaps(
       if ((unread.has_prev_turn === true || unread.has_next_turn === true) &&
         (obsOnPin.length === 0 || obsOnPin.some((obs) => obs.subject_match !== "false" && obs.category_match !== "false"))) {
         const promptBonus = match.hasDistinctive && exposureHasInterrogativePrompt(exposures) ? 0.25 : 0;
+        const acquiredShortTurn = input.acquired_roots?.has(unread.root_id) === true && match.hasDistinctive &&
+          exposures.some((exposure) => exposure.start_byte === 0 && exposure.more_after !== true && exposure.text.length <= 240);
         const action = GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target });
-        candidates.push({ action, incidence, tieScore: match.score + promptBonus });
+        candidates.push({ action, incidence: acquiredShortTurn ? 0.97 : incidence, tieScore: match.score + promptBonus });
       }
     }
   }
-  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? [], route.defaultWorkspaceId, input.bridge_hints);
+  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? [],
+    route.defaultWorkspaceId, input.bridge_hints, input.question_time);
   route.unaddressableClues.push(...unopened.unaddressable);
   for (const item of unopened.routable) {
     const action = GapLegalActionSchema.parse({
       kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
       target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
     });
-    const incidence = !hasTargetedProbe && item.has_distinctive ? 0.95
+    const incidence = item.matched_via_temporal && item.matched_tokens.length > 1 ? 0.98
+      : !hasTargetedProbe && item.has_distinctive ? 0.95
       : item.matched_via_temporal ? 0.86
         : item.matched_via_hint && item.has_distinctive ? 0.84
           : 0.35;

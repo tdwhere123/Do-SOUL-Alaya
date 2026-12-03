@@ -1,0 +1,103 @@
+import { expect, it, vi } from "vitest";
+import { QUESTION_TIME_PROPOSAL_PRODUCER_ID, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import type { SourceRootObserverRow } from "../../../recall/conditional-field/observers/observe-ports.js";
+import { digestOriginalQuery } from "../../../recall/conditional-field/query/compile-query.js";
+import { deliveryExposureDigest } from "../../../recall/observation/delivery-receipt-verifier.js";
+import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
+import * as deliveryEvaluation from "../../../recall/runtime/task-observation-delivery-evaluation.js";
+import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
+
+const WORKSPACE = "acquisition-continuity";
+const DIGEST = `sha256:${"a".repeat(64)}`;
+const contract: TaskContract = {
+  contract_version: 1, task_revision: "fixture", query_digest: "fixture", query_tokens: ["glaze"],
+  objective: { kind: "open_qa" }, subject_requirement: "any", temporal_requirement: { kind: "any" },
+  allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "fixture", scope_kind: "open_corpus" }
+};
+
+function row(rootId: string, content: string): SourceRootObserverRow {
+  return {
+    kind: "source_record", workspace_id: WORKSPACE, root_id: rootId, revision: "v1", digest: DIGEST,
+    evidence_object_id: null, scope_class: "project", event_time: INTERPRETATION_CLOCK, content,
+    content_start: 0, content_end: Buffer.byteLength(content), content_complete: true, original_complete: true
+  };
+}
+
+it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent source and reuses accepted packet evaluations", (acquisition) => {
+  const seed = row("seed", "Glaze schedule and studio hours.");
+  const anchor = { ...row("anchor", "Do you remember the porcelain glaze?"), event_time: "2026-09-05T00:00:00.000Z" };
+  const neighbor = row("neighbor", "We used the kiln on Saturday.");
+  const target = sourceRecallTarget({
+    workspace_id: WORKSPACE, root_kind: "source_record", root_id: anchor.root_id,
+    source_version: anchor.revision, content_digest: anchor.digest, evidence_object_id: null
+  });
+  const base: ConditionalFieldRecallRequest = {
+    workspace_id: WORKSPACE, query_text: "glaze", authorized_scopes: ["project"], response_view: "passage",
+    result_kind_view: "source_only", enumeration_policy: "native_query", supports_source_evidence: true,
+    snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK,
+    expires_at: FAR_FUTURE_EXPIRY, budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 2 }),
+    delivery_budget: { max_total_tokens: 12_000, max_encoded_bytes: 36_864 },
+    readers: {
+      sourceRoots: () => ({ rows: [seed], rowsRead: 1, nativeVisits: 1, bytesRead: 40, nativeBytes: 40, truncated: false, unavailable: false }),
+      sourceRoot: ({ rootId }) => ({ row: rootId === seed.root_id ? seed : anchor, rowsRead: 1, bytesRead: 40, unavailable: false })
+    }
+  };
+  const evaluate = vi.spyOn(deliveryEvaluation, "evaluateCandidateDelivery");
+  try {
+    const initial = runConditionalFieldRecallWithReceipt(base);
+    expect(evaluate).not.toHaveBeenCalled();
+    expect(initial.execution_receipt.task_delivery_receipt).toBeUndefined();
+    const adjacentSourceRoots = vi.fn(() => ({
+      rows: [{ row: neighbor, relation: "next_round_in_session" as const, step: 1 }], rowsRead: 1, bytesRead: 40, unavailable: false
+    }));
+    const nominateSources = vi.fn(() => ({ result: null, admitted_roots: [target], witness: [] }));
+    const result = runTaskEvidenceObservationLoop({
+      input: {
+        ...base, snapshot_id: initial.index.snapshot_id,
+        ...(acquisition === "directory" ? { interpretation_proposal: {
+          schema_version: 1, producer_id: QUESTION_TIME_PROPOSAL_PRODUCER_ID, original_query_digest: digestOriginalQuery(base.query_text),
+          question_time: { interpretation_clock: INTERPRETATION_CLOCK, intervals: [{ start: "2026-09-05", end: "2026-09-05" }] }
+        } } : {}),
+        task_evidence: { mode: "select", contract, observations: [], max_observation_steps: 2,
+          bridge_hints: [{ query_hint: "porcelain glaze", bridge_tokens: ["porcelain", "glaze"] }] },
+        readers: {
+          ...base.readers, nominateSources, adjacentSourceRoots,
+          renderMemberIndex: ({ deliveredSourceEntries }) => {
+            const shown = deliveredSourceEntries?.find(({ rootId }) => rootId === anchor.root_id);
+            return {
+              member_index: acquisition === "directory" && shown === undefined
+                ? [{ label: "R32", date: "2026-09-05", line: "Porcelain glaze", root_id: anchor.root_id,
+                  producer: "first-message", in_pool: false, source_target: {
+                    root_kind: target.root_kind, root_id: target.root_id,
+                    source_version: target.source_version, content_digest: target.content_digest
+                  } }] : [],
+              ...(shown === undefined ? {} : { continuity_by_label: {
+                [shown.label]: { has_prev_turn: "unknown", has_next_turn: true }
+              } })
+            };
+          }
+        }
+      },
+      initialIndex: initial.index, executionReceipt: initial.execution_receipt, cost: new RequestCostLedger(),
+      requestDigest: "continuity-request", deliveryId: "delivery_continuity"
+    });
+    expect(nominateSources).toHaveBeenCalledTimes(acquisition === "bridge" ? 1 : 0);
+    expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id, steps: 2 }));
+    expect(result.execution_receipt.task_delivery_receipt).toMatchObject({
+      within_wire_budget: true, anytime_bounds: { encoder_fit_verified: true },
+      resource_vector: { open_actions_taken: 2 }, selected_roots: expect.arrayContaining(["anchor", "neighbor"])
+    });
+    const expectedDigests = [anchor, neighbor].map((source) => deliveryExposureDigest({
+      workspace_id: WORKSPACE, root_id: source.root_id, source_version: source.revision, content_digest: source.digest,
+      start_byte: 0, end_byte: source.content_end!, text: source.content!
+    }));
+    expect(result.execution_receipt.task_delivery_receipt?.exposure_digests.toSorted()).toEqual(expectedDigests.toSorted());
+    expect(evaluate.mock.calls.filter(([evaluation]) => evaluation.trialMeter !== undefined)).toHaveLength(2);
+    expect(evaluate.mock.calls.filter(([evaluation]) => evaluation.trialMeter === undefined)).toHaveLength(2);
+  } finally {
+    evaluate.mockRestore();
+  }
+});

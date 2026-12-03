@@ -239,10 +239,13 @@ export function buildFallbackIncrementalRoots(
   pendingAdditions: readonly string[],
   maxSourceSlots: number,
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>,
-  acquiredRootIds: ReadonlySet<string>
+  acquiredRootIds: ReadonlySet<string>,
+  rootRetentionPriority?: ReadonlyMap<string, number>
 ): string[] {
   const roots = [...rawIncumbent];
-  const prioritized = [...pendingAdditions].sort((a, b) => rootObligationTier(b, candsByRoot, acquiredRootIds) - rootObligationTier(a, candsByRoot, acquiredRootIds));
+  const priority = (rootId: string) => rootRetentionPriority?.get(rootId) ?? 0;
+  const prioritized = [...pendingAdditions].sort((a, b) =>
+    rootObligationTier(b, candsByRoot, acquiredRootIds) - rootObligationTier(a, candsByRoot, acquiredRootIds) || priority(b) - priority(a));
   const displacedAdded = new Set<string>();
   for (const id of prioritized) {
     if (roots.length < maxSourceSlots) {
@@ -254,14 +257,16 @@ export function buildFallbackIncrementalRoots(
     if (addTier === 0) continue;
     let victimIdx = -1;
     let lowestTier: 0 | 1 | 2 = addTier;
+    let lowestPriority = priority(id);
     for (let idx = roots.length - 1; idx >= 0; idx -= 1) {
       const candId = roots[idx]!;
       if (displacedAdded.has(candId)) continue;
       const tier = rootObligationTier(candId, candsByRoot, acquiredRootIds);
-      if (tier < lowestTier) {
+      const retention = priority(candId);
+      if (tier < lowestTier || (tier === lowestTier && tier < 2 && retention < lowestPriority)) {
         lowestTier = tier;
+        lowestPriority = retention;
         victimIdx = idx;
-        if (tier === 0) break;
       }
     }
     if (victimIdx === -1 && addTier === 2) {
@@ -293,12 +298,14 @@ export function dropTrailingLowestTierRoot(
   trimmed: string[],
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>,
   acquiredRootIds: ReadonlySet<string>,
-  preferredRoots?: ReadonlySet<string>
+  preferredRoots?: ReadonlySet<string>,
+  rootRetentionPriority?: ReadonlyMap<string, number>
 ): boolean {
   if (trimmed.length === 0) return false;
   const obsByRoot = new Map(trimmed.map((r) => [r, rootRealObligations(r, candsByRoot)]));
   let dropIdx = -1;
   let bestPriority = Infinity;
+  let bestRetention = Infinity;
   for (let idx = trimmed.length - 1; idx >= 0; idx -= 1) {
     const id = trimmed[idx]!;
     const tier = rootObligationTier(id, candsByRoot, acquiredRootIds);
@@ -310,10 +317,11 @@ export function dropTrailingLowestTierRoot(
       const preferred = preferredRoots?.has(id) === true;
       priority = redundant ? (preferred ? 3 : 2) : (preferred ? 5 : 4);
     }
-    if (priority < bestPriority) {
+    const retention = rootRetentionPriority?.get(id) ?? 0;
+    if (priority < bestPriority || (priority === bestPriority && retention < bestRetention)) {
       bestPriority = priority;
+      bestRetention = retention;
       dropIdx = idx;
-      if (priority === 0) break;
     }
   }
   if (dropIdx === -1) return false;
@@ -367,10 +375,13 @@ export function nextFittingWidthTrials(params: Readonly<{
   witnessSlotByRoot: ReadonlyMap<string, PoolSlot>; candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>;
   acquiredRootIds?: ReadonlySet<string>;
   preferredRoots?: ReadonlySet<string>;
+  rootRetentionPriority?: ReadonlyMap<string, number>;
 }>): RepackSlotTrial[] {
   const acquired = params.acquiredRootIds ?? new Set<string>();
   let fitted = collectWidthTrials(params);
-  while (fitted.length === 0 && dropTrailingLowestTierRoot(params.trimmed, params.candsByRoot, acquired, params.preferredRoots)) {
+  while (fitted.length === 0 && dropTrailingLowestTierRoot(
+    params.trimmed, params.candsByRoot, acquired, params.preferredRoots, params.rootRetentionPriority
+  )) {
     fitted = collectWidthTrials(params);
   }
   return fitted;

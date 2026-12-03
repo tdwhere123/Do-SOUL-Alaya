@@ -12,7 +12,7 @@ import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from 
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "../../../recall/runtime/recall-index-commit.js";
 import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
-import { buildProjectionOpts } from "../../../recall/runtime/task-evidence-loop-repack.js";
+import { buildProjectionOpts } from "../../../recall/runtime/task-observation-page.js";
 import { encodeRecallAssembly } from "../../../recall/runtime/recall-page-encoding.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
 

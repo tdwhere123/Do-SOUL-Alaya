@@ -3,11 +3,9 @@ import {
   SourceSemanticResourceLedger,
   type InformationIndex,
   type RecallTaskEvidenceContext,
-  type ScopeCertificate,
-  type SoulMemorySearchResponseWire
 } from "@do-soul/alaya-protocol";
 import type { ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
-import { verifyDecodedDeliveryWithPlan, type VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
+import type { VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
 import { framedReceiptRepriceWork, repriceFramedReceipt } from "../observation/delivery-receipt-framing.js";
 import { advanceTaskObservationSession } from "../observation/task-gap-operator.js";
 import {
@@ -17,12 +15,10 @@ import {
   type ObservationDeliveryAttempt
 } from "../observation/task-navigation-settlement.js";
 import {
-  buildVerifiedContainerScopeCertificate,
   initializeTaskObservationSession,
   pickNextObservationAction
 } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
-import { issuedDeliveryIdOf, preparedDeliveryId } from "./index-continuation.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, preparedIndexRevisionDelta, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
 import { deliveryBudgetOf, framingInterruption, framingReserve, pageResourceRefusal } from "./recall-page-fit.js";
@@ -30,34 +26,21 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
 import type { sourceNominationCoordinates } from "./source-delivery-prefix.js";
+import { buildInitialPool, repackWithAcquiredCandidates } from "./task-evidence-loop-repack.js";
+import { evaluateCandidateDelivery, type TrialDelivery } from "./task-observation-delivery-evaluation.js";
 import {
-  buildInitialPool,
-  buildProjectionOpts,
-  buildResourceVector,
-  buildStageTimings,
   clonePoolByRoot,
   refreshMemberSurface,
-  repackWithAcquiredCandidates,
-  restorePoolByRoot,
-  wirePreservesPlannedEntries
-} from "./task-evidence-loop-repack.js";
-import { createRecallVerificationMeter, queryContainerManifest, verifyFinalRecallDeliveryReceipt, withRecallVerificationMeter } from "./task-evidence-loop-verify.js";
+  restorePoolByRoot
+} from "./task-observation-page.js";
+import { createRecallVerificationMeter, queryContainerManifest, verifyFinalRecallDeliveryReceipt } from "./task-evidence-loop-verify.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
 import { availableLoopWork, hydrateCallerPinnedObservations, remainingLoopMemoryBytes, remainingRequestWorkUnits } from "./task-pinned-hydration.js";
 import { executeGapAction } from "./task-observation-actions.js";
-import { projectCompactRecallWithinAllowance, projectRecallPassageWithinAllowance } from "./recall-final-projection.js";
-import { encodeRecallAssembly } from "./recall-page-encoding.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
 
 export { verifyFinalRecallDeliveryReceipt };
-
-type TaskObservationSession = NonNullable<RecallTaskEvidenceContext["session"]>;
-type TrialDelivery = VerifiedDecodedDelivery | Readonly<{
-  receipt?: never;
-  verification_refusal: SourceSemanticResourceExhausted;
-  verification_interruption: "work" | "memory";
-}>;
 
 function constructedDelivery(trial: TrialDelivery): VerifiedDecodedDelivery {
   if (trial.receipt !== undefined) return trial;
@@ -107,8 +90,9 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
   const evaluatedPins = new Set(selectionDiagnostics?.evaluated_pins ?? []);
   const acquiredRootIds = new Set<string>();
-  const effectiveDeliveryIdFor = (idx: InformationIndex): string =>
-    (pendingRequestDigest !== undefined ? preparedDeliveryId(pendingRequestDigest, idx) : issuedDeliveryIdOf(idx)) ?? deliveryId;
+  let continuityRoots = new Set<string>();
+  const candidateCache = new Map();
+  const discoveryCache = new Map();
   let currentSurface = refreshMemberSurface(input, initialIndex);
   let session = initializeTaskObservationSession({
     maxObservationSteps: baseTask.max_observation_steps,
@@ -125,132 +109,30 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let currentAssemblyBytes = 0;
   let peakVerifyWork = 0;
 
-  const evaluateCandidateDelivery = (
-    idx: InformationIndex,
-    previews: ReadonlyMap<string, string>,
-    metadata: Readonly<Record<string, RecallSourceMetadata>>,
+  const evaluate = (
+    idx: InformationIndex, previews: ReadonlyMap<string, string>, metadata: Readonly<Record<string, RecallSourceMetadata>>,
     enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
-    surface: ObserverMemberIndexSurface | undefined,
-    selectedRoots: readonly string[],
-    candCount: number,
-    diag: typeof selectionDiagnostics,
-    updateCert: boolean,
-    sessionOverride?: TaskObservationSession,
-    worstCaseOverhead?: Readonly<{ extraWorkUnits: number; extraMemoryBytes: number; minStageMs: number }>,
-    trialMeter?: SourceSemanticResourceLedger,
-    reservedWork = 0
-  ): TrialDelivery => {
-    const activeSession = sessionOverride ?? session;
-    const actual = cost.snapshot();
-    const baseTimings = buildStageTimings(actual, diag?.select_ms ?? 0);
-    const stageTimings = worstCaseOverhead === undefined ? baseTimings : {
-      compile_ms: Math.max(baseTimings.compile_ms, worstCaseOverhead.minStageMs),
-      acquire_ms: Math.max(baseTimings.acquire_ms, worstCaseOverhead.minStageMs),
-      observe_ms: Math.max(baseTimings.observe_ms, worstCaseOverhead.minStageMs),
-      select_ms: Math.max(baseTimings.select_ms, worstCaseOverhead.minStageMs),
-      encode_ms: Math.max(baseTimings.encode_ms, worstCaseOverhead.minStageMs),
-      verify_ms: worstCaseOverhead.minStageMs,
-      total_ms: worstCaseOverhead.minStageMs * 6
-    };
-    const baseVector = buildResourceVector(input, budget, cost, activeSession.steps_taken);
-    const resourceVector = worstCaseOverhead === undefined ? baseVector : {
-      ...baseVector,
-      work_units_spent: baseVector.work_units_spent + worstCaseOverhead.extraWorkUnits,
-      memory_bytes_spent: baseVector.memory_bytes_spent + worstCaseOverhead.extraMemoryBytes
-    };
-    const verifyPool = trialMeter === undefined
-      ? createRecallVerificationMeter({
-        work_units: Math.max(0, remainingRequestWorkUnits(input, cost) - reservedWork),
-        memory_bytes: idx === initialIndex ? Math.max(0, input.budget.memory_bytes - actual.retained_bytes_current)
-          : remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes)
-      })
-      : new SourceSemanticResourceLedger(trialMeter.remaining());
-    let wire: SoulMemorySearchResponseWire | undefined;
-    let passage: ReturnType<typeof projectRecallPassageWithinAllowance> | undefined;
-    let deliveredPayload: SoulMemorySearchResponseWire | NonNullable<typeof passage> | ReturnType<typeof projectCompactRecallWithinAllowance> | undefined;
-    const projectionOpts = buildProjectionOpts(enrichment, surface);
-    const buildVerifyInput = (
-      cert: ScopeCertificate | undefined,
-      manifestVerified: boolean | undefined,
-      meter: SourceSemanticResourceLedger,
-      rv: typeof resourceVector
-    ) => ({
-      wire: passage ?? wire!,
-      ...(passage === undefined ? {} : { companion_wire: wire }),
-      companion_projection_options: projectionOpts,
-      workspace_id: input.workspace_id, request_digest: requestDigest, snapshot_id: idx.snapshot_id,
-      program_kind: input.enumeration_policy ?? "native_query", selector_mode: baseTask.mode,
-      ...(diag?.anytime_bounds === undefined ? {} : { anytime_bounds: diag.anytime_bounds }),
-      candidate_count: Math.max(pool.byRoot.size, candCount),
-      selected_roots: idx === initialIndex ? selectedRootIds : selectedRoots,
-      task_evidence: { ...baseTask, session: activeSession, ...(cert === undefined ? {} : { scope_certificate: cert }) },
-      ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
-      stage_timings_ms: stageTimings,
-      meter,
-      ...(trialMeter === undefined ? {} : { sizing_only: true }),
-      defer_seal: trialMeter === undefined,
-      envelope: deliveredPayload,
-      resource_vector: rv
-    });
-    try {
-      try {
-        wire = encodeRecallAssembly(idx, previews, metadata, budget.max_total_tokens,
-          effectiveDeliveryIdFor(idx), input.governance, surface?.member_index, verifyPool);
-        if (idx === initialIndex) {
-          verifyPool.charge(1 + wire.results.length, 64 + wire.results.length * 32, "recall trial selected roots");
-          selectedRootIds = [...new Set(wire.results.flatMap(row =>
-            row.payload_available === true && row.target.kind === "source_evidence" ? [row.target.root_id] : []))];
-        }
-        passage = input.response_view === "passage" ? projectRecallPassageWithinAllowance(wire, projectionOpts, verifyPool) : undefined;
-        deliveredPayload = input.response_view === "compact" ? projectCompactRecallWithinAllowance(wire, verifyPool) : passage ?? wire;
-      } catch (error) {
-        if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
-        return { verification_refusal: error, verification_interruption: error.constraints?.memory === undefined ? "work" : "memory" };
-      }
-      let rawEval = withRecallVerificationMeter(verifyPool, (meter) =>
-        verifyDecodedDeliveryWithPlan(buildVerifyInput(verifiedCert, undefined, meter,
-          { ...resourceVector, work_units_spent: resourceVector.work_units_spent + verifyPool.spentWork })));
-      if (rawEval.verification_interruption === undefined &&
-        baseTask.contract.declared_scope.scope_kind === "frozen_authorized_subset" && manifest !== undefined
-        && rawEval.verified_intervals !== undefined) {
-        const nextCert = buildVerifiedContainerScopeCertificate({
-          contract: baseTask.contract, manifestStatus: manifest.status, manifestPins: manifest.pins,
-          pendingRoundCount: manifest.pendingRoundCount, exposures: rawEval.exposures, observations: baseTask.observations, checkedThroughIso: input.as_of
-        });
-        rawEval = withRecallVerificationMeter(verifyPool, (meter) => verifyDecodedDeliveryWithPlan(buildVerifyInput(
-          nextCert,
-          manifest.status === "verified_complete",
-          meter,
-          {
-            ...resourceVector,
-            work_units_spent: resourceVector.work_units_spent + verifyPool.spentWork
-          }
-        )));
-        if (updateCert && rawEval.receipt.within_wire_budget) verifiedCert = nextCert;
-      }
-      let { receipt } = rawEval;
-      if (idx !== initialIndex && wire !== undefined && !wirePreservesPlannedEntries(idx, wire)) {
-        receipt = { ...receipt, within_wire_budget: false };
-      }
-      return { ...rawEval, receipt };
-    } finally {
-      if (trialMeter !== undefined) {
-        trialMeter.charge(verifyPool.spentWork, 0, "repack receipt verification");
-        trialMeter.spentBytes += verifyPool.spentBytes;
-      } else if (verifyPool.spentWork > 0 || verifyPool.spentBytes > 0) {
-        if (verifyPool.spentWork > peakVerifyWork) peakVerifyWork = verifyPool.spentWork;
-        cost.add("payload", { budget_work: verifyPool.spentWork, charged_retained_bytes: verifyPool.spentBytes });
-        cost.addFieldBudgetWork(verifyPool.spentWork);
-      }
-    }
-  };
+    surface: ObserverMemberIndexSurface | undefined, selectedRoots: readonly string[], candidateCount: number,
+    diagnostics: typeof selectionDiagnostics, activeSession = session, acquiredRoots: ReadonlySet<string> = acquiredRootIds,
+    worstCaseOverhead?: Parameters<typeof evaluateCandidateDelivery>[0]["worstCaseOverhead"],
+    trialMeter?: SourceSemanticResourceLedger, reservedWork = 0
+  ) => evaluateCandidateDelivery({
+    input, baseTask, initialIndex, budget, manifest, cost, releasedPreLoopNativeBytes, deliveryId, requestDigest, pendingRequestDigest,
+    idx, previews, metadata, enrichment, surface, selectedRoots, candidateCount: Math.max(pool.byRoot.size, candidateCount),
+    diagnostics, verifiedCert, session: activeSession,
+    acquiredRoots, worstCaseOverhead, trialMeter, reservedWork, onVerifiedWork: (work) => { peakVerifyWork = Math.max(peakVerifyWork, work); }
+  });
 
-  const runEval = (reservedWork = 0): TrialDelivery =>
-    evaluateCandidateDelivery(
+  const runEval = (reservedWork = 0): TrialDelivery => {
+    const result = evaluate(
       currentIndex, currentPreviews, currentMetadata, currentEnrichment, currentSurface,
-      selectedRootIds, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length, selectionDiagnostics, true,
-      undefined, undefined, undefined, reservedWork
+      selectedRootIds, selectionDiagnostics?.candidate_count ?? currentIndex.entries.length, selectionDiagnostics,
+      session, acquiredRootIds, undefined, undefined, reservedWork
     );
+    if (result.receipt?.within_wire_budget === true) verifiedCert = result.certificate;
+    if (currentIndex === initialIndex && result.receipt !== undefined) selectedRootIds = result.receipt.selected_roots;
+    return result;
+  };
 
   const captureCheckpoint = () => ({
     index: currentIndex, previews: currentPreviews, metadata: currentMetadata, enrichment: currentEnrichment,
@@ -276,6 +158,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const initialEval = constructedDelivery(initialTrial);
   const initialCheckpoint = captureCheckpoint();
   let latestEval = initialEval;
+  let needsFinalEval = false;
   let stoppedOnCheckpoint = false;
   const finalizationWork = (receipt: VerifiedDecodedDelivery["receipt"]) =>
     framedReceiptRepriceWork(receipt) + 1 + RecallEnvelopeFraming.workForBytes(receipt.resource_vector.wire_bytes);
@@ -312,7 +195,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       baseFits: initialEval.receipt.within_wire_budget, pool, incumbentRoots: selectedRootIds,
       budget, nonSourceEntries: pool.nonSourceEntries,
       cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
-      addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds, initialSeedRootIds,
+      addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
+      initialSeedRootIds, continuityRoots, candidateCache, discoveryCache,
       fitCandidate: (trial, selected, trialMeter) => {
         const trialSurface = refreshMemberSurface(input, trial.index);
         const trialOverhead = {
@@ -320,10 +204,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
           extraMemoryBytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)),
           minStageMs: 99_999
         };
-        const fit = evaluateCandidateDelivery(
+        const fit = evaluate(
           trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface, selected, pool.byRoot.size,
           { anytime_bounds: preAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 99_999 },
-          false, session, trialOverhead, trialMeter
+          session, acquiredRootIds, trialOverhead, trialMeter
         );
         if (fit.verification_refusal !== undefined) throw fit.verification_refusal;
         return fit.receipt?.within_wire_budget === true;
@@ -380,10 +264,13 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     releasedPreLoopNativeBytes += transientScanBytes;
     let repackWork = 0;
     let repackedAccepted = false;
+    let repackFit: TrialDelivery | undefined;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const maxRepackWork = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, session.finalization_reserve)));
       const projectedSession = advanceTaskObservationSession(session, {
-        action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost + maxRepackWork,
+        // Gaps depend on the action history. The fit prices conservative receipt counters
+        // separately, and the next action still reserves against the actual session.
+        action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost,
         outcome: stepOutcome.interruptedByResourceLimit ? "resource_limited" : "observed", action_kind: gap.legal_action.kind
       });
       const capN = Math.max(99, pool.byRoot.size);
@@ -393,6 +280,11 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         encoder_fit_verified: false
       };
       const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
+      const { kind } = gap.legal_action;
+      const trialContinuityRoots = kind === "adjacent_turns" || kind === "open_directory_entry"
+        ? new Set([...continuityRoots, ...stepOutcome.addedRootIds,
+          ...(kind === "adjacent_turns" ? [gap.legal_action.root_id] : [])]) : continuityRoots;
+      let fitted: { index: InformationIndex; fit: TrialDelivery; surface?: ObserverMemberIndexSurface } | undefined;
       const repacked = repackWithAcquiredCandidates({
         input, baseTask, originIndex: initialIndex, baseIndex: currentIndex,
         basePreviews: currentPreviews, baseMetadata: currentMetadata, baseEnrichment: currentEnrichment, baseFits: prevFitsBudget,
@@ -400,6 +292,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
+        continuityRoots: trialContinuityRoots, candidateCache, discoveryCache,
         fitCandidate: (trial, selected, trialMeter) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
@@ -407,13 +300,15 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
             extraMemoryBytes: Math.max(1024, Math.min(budget.max_encoded_bytes * 4, input.budget.memory_bytes)),
             minStageMs: 99_999
           };
-          const fit = evaluateCandidateDelivery(
+          const fit = evaluate(
             trial.index, trial.previews, trial.metadata, trial.enrichment, trialSurface, selected, pool.byRoot.size,
             { anytime_bounds: worstCaseAnytime, candidate_count: pool.byRoot.size, selected_roots: selected, select_ms: 99_999 },
-            false, projectedSession, trialOverhead, trialMeter
+            projectedSession, trialAcquiredRootIds, trialOverhead, trialMeter
           );
           if (fit.verification_refusal !== undefined) throw fit.verification_refusal;
-          return fit.receipt?.within_wire_budget === true;
+          if (fit.receipt?.within_wire_budget !== true) return false;
+          fitted = { index: trial.index, fit, surface: trialSurface };
+          return true;
         }
       });
       repackWork = repacked.spentWork;
@@ -424,7 +319,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         currentAssemblyBytes = repacked.assembled.bytes;
         cost.adjustRetainedBytes(currentAssemblyBytes);
         selectedRootIds = repacked.selectedRootIds; selectionDiagnostics = repacked.diagnostics;
-        currentSurface = refreshMemberSurface(input, repacked.assembled.index); currentIndex = repacked.assembled.index;
+        currentIndex = repacked.assembled.index;
+        const accepted = fitted?.index === currentIndex ? fitted : undefined;
+        repackFit = accepted?.fit;
+        currentSurface = accepted === undefined ? refreshMemberSurface(input, currentIndex) : accepted.surface;
         currentPreviews = repacked.assembled.previews; currentMetadata = repacked.assembled.metadata; currentEnrichment = repacked.assembled.enrichment;
       }
     }
@@ -435,7 +333,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost + repackWork,
       outcome, action_kind: gap.legal_action.kind
     });
-    const evaluated = runEval(session.finalization_reserve);
+    const evaluated = repackFit ?? runEval(session.finalization_reserve);
     if (prevFitsBudget && evaluated.receipt?.within_wire_budget !== true) {
       restoreCheckpoint(stepBackup, true);
       if (repackedAccepted) {
@@ -447,10 +345,17 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       break;
     }
     latestEval = constructedDelivery(evaluated);
+    needsFinalEval = repackFit !== undefined;
     session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, postLoopFinalizationWork(latestEval.receipt)) };
     if (repackedAccepted) {
       cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
       for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);
+      if (gap.legal_action.kind === "adjacent_turns") {
+        continuityRoots.add(gap.legal_action.root_id);
+        for (const id of stepOutcome.addedRootIds) continuityRoots.add(id);
+      } else if (gap.legal_action.kind === "open_directory_entry") {
+        for (const id of stepOutcome.addedRootIds) continuityRoots.add(id);
+      }
     }
     if (outcome === "observed" || (outcome === "resource_limited" && repackedAccepted)) {
       observationAttempts.push({ action_key: gap.action_key, outcome, progress: decodedDeliveryProgress(latestEval) });
@@ -475,7 +380,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       const transferred = canTransfer ? transferPreparedIndexStateWithRollback(initialIndex, currentIndex) : undefined;
       // Transfer may return the selected index unchanged. Its wire, spans and
       // session are already verified; only the final counters need repricing.
-      const trialEval = transferred === undefined ? undefined : transferred.index === currentIndex ? latestEval : evaluateCandidateDelivery(
+      const reusedFinal = transferred?.index === currentIndex && !needsFinalEval;
+      const trialEval = transferred === undefined ? undefined : reusedFinal ? latestEval : evaluate(
         transferred.index,
         currentPreviews,
         currentMetadata,
@@ -484,8 +390,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         selectedRootIds,
         selectionDiagnostics?.candidate_count ?? transferred.index.entries.length,
         selectionDiagnostics,
-        true,
-        undefined,
+        session,
+        acquiredRootIds,
         retentionDelta > 0 ? { extraWorkUnits: 0, extraMemoryBytes: retentionDelta, minStageMs: 0 } : undefined,
         undefined, session.finalization_reserve
       );
@@ -501,6 +407,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         cost.add("index", { charged_retained_bytes: retentionDelta });
         currentIndex = transferred.index;
         latestEval = constructedDelivery(trialEval);
+        if (!reusedFinal) verifiedCert = (trialEval as TrialDelivery).certificate;
       }
     }
   }

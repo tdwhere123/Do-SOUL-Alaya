@@ -7,13 +7,10 @@ import {
   type IndexEntry,
   type InformationIndex,
   type PackCandidatePassage,
-  type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type ScopeInventoryPin,
-  type SoulMemorySearchResponseWire,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
-import type { ObserverMemberIndexSurface } from "../conditional-field/observers/observe-ports.js";
 import {
   computeFallbackInterruptedUb,
   computeVersionedIntervalUnionBytes,
@@ -24,9 +21,8 @@ import {
   type PackTaskContext
 } from "../observation/interval-union-pack-selector.js";
 import { hasExplicitEndpointOrder, scalarUtility } from "../observation/pack-score-evaluation.js";
-import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
-import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, previewPreparedIndexContinuation } from "./recall-index-commit.js";
+import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "./recall-index-commit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestActualCost, RequestCostLedger } from "./request-cost-ledger.js";
@@ -36,10 +32,13 @@ import {
   buildPackCandidatesForEvaluation,
   buildRepackCandidates,
   buildRootRetentionPriority,
-  captureBaseIndexSlots
+  captureBaseIndexSlots,
+  repackSlotCacheKey,
+  type RepackCandidateCache
 } from "./task-repack-candidates.js";
-import { buildFallbackIncrementalRoots, dropTrailingLowestTierRoot, nextFittingWidthTrials } from "./task-repack-width-trials.js";
-import { passageSlotExtras, slotIntervals } from "./task-witness-windows.js";
+import { buildFallbackIncrementalRoots, dropTrailingLowestTierRoot, fitSlotPrefixToAllowance, nextFittingWidthTrials } from "./task-repack-width-trials.js";
+import { assembleCandidateIndex, captureOpenAtByPin } from "./task-observation-page.js";
+import { fitSlotToMaxIntervals, slotWithWindow } from "./task-witness-windows.js";
 
 type RepackCandidateAssembly = ReturnType<typeof assembleCandidateIndex>;
 
@@ -57,31 +56,11 @@ type RepackWithAcquiredParams = Readonly<{
   releasedPreLoopNativeBytes?: number;
   addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
   initialSeedRootIds?: ReadonlySet<string>;
+  continuityRoots?: ReadonlySet<string>;
+  candidateCache?: RepackCandidateCache;
+  discoveryCache?: Map<string, Readonly<{ key: string; fitted: PoolSlot; estimate: number }>>;
   fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger) => boolean;
 }>;
-
-/** Verifies encoded wire rows preserve every planned source entry without omission or span truncation. */
-export function wirePreservesPlannedEntries(idx: InformationIndex, wire: SoulMemorySearchResponseWire): boolean {
-  if (wire.results.length !== idx.entries.length) return false;
-  for (let i = 0; i < idx.entries.length; i += 1) {
-    const entry = idx.entries[i]!;
-    if (entry.target.kind !== "source_evidence") continue;
-    const row = wire.results[i];
-    if (row?.payload_available !== true || row.target.kind !== "source_evidence" || row.target.span === undefined) {
-      return false;
-    }
-    if (versionedPinKey(row.target) !== versionedPinKey(entry.target)) return false;
-    if (entry.target.span !== undefined) {
-      if (
-        row.target.span.content_start !== entry.target.span.content_start ||
-        row.target.span.content_end !== entry.target.span.content_end
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
 
 /** Repacks the candidate pool with newly observed slices while honoring work, token, and wire limits. */
 export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
@@ -91,14 +70,8 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   } = params;
   const isPassage = input.response_view === "passage";
   const initialSeedRootIds = params.initialSeedRootIds ?? new Set(incumbentRoots);
-  const rootRetentionPriority = buildRootRetentionPriority(trialAcquiredRootIds, initialSeedRootIds);
+  const rootRetentionPriority = buildRootRetentionPriority(trialAcquiredRootIds, initialSeedRootIds, params.continuityRoots);
   const incumbentSlots = captureBaseIndexSlots(baseIndex, input.workspace_id, baseEnrichment, basePreviews, baseMetadata);
-  const attributionExposures = buildAttributionExposuresFromSlots([pool.byRoot.values(), incumbentSlots.values()], input.workspace_id);
-  const incumbentBuilt = buildPackCandidatesForEvaluation(
-    incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, manifestPins
-  );
-  const incumbentCands = incumbentBuilt.candidates.map((cand) => ({ ...cand, candidate_id: `incumbent-${cand.candidate_id}` }));
-  const completeIncumbent = incumbentBuilt.complete;
   const priorOpenAt = isPassage ? captureOpenAtByPin(incumbentSlots, baseEnrichment ?? captureIndexPassageEnrichment(baseIndex)) : undefined;
   const assemble = (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) => {
     // Entry, preview and metadata values borrow the pool. This hold pays for the
@@ -108,8 +81,6 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     return { ...assembleCandidateIndex(originIndex, baseIndex, pool, roots, input.budget.page_budget, nonSourceEntries, slots, priorOpenAt), bytes };
   };
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
-  const admissibleIncumbent = params.baseFits !== false && incumbentRoots.length <= maxSourceSlots &&
-    computeVersionedIntervalUnionBytes(incumbentCands, input.workspace_id) <= budget.max_total_tokens;
   const remainingWork = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, finalizationReserve)));
   const obsCount = baseTask.observations.length;
   const singleEvalWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 1 + 2 * Math.min(32, obsCount * obsCount);
@@ -135,13 +106,6 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       retainIncumbentBackup: true
     };
   }
-  const { candidates, byCandId, candsByRoot, singletonSlotByRoot, witnessSlotByRoot } = buildRepackCandidates(
-    input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, manifestPins
-  );
-  for (const cand of incumbentCands) {
-    candidates.push(cand);
-    byCandId.set(cand.candidate_id, incumbentBuilt.fittedSlots.get(cand.root_id) ?? incumbentSlots.get(cand.root_id)!);
-  }
   const startedAt = performance.now();
   const meter = new SourceSemanticResourceLedger({
     work_units: remainingWork,
@@ -149,7 +113,28 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   });
   const startedBytes = meter.bytes;
   try {
+    if (maxSourceSlots > 1 && obsCount === 0 && singleEvalWork === 1 && manifestPins === undefined &&
+        (baseTask.contract.declared_scope.authorized_inventory_pins?.length ?? 0) === 0 &&
+        baseTask.scope_certificate?.status !== "exhausted_under_contract") {
+      return repackDiscovery(params, maxSourceSlots, rootRetentionPriority, assemble, meter, startedAt);
+    }
+    const attributionExposures = buildAttributionExposuresFromSlots([pool.byRoot.values(), incumbentSlots.values()], input.workspace_id);
+    const incumbentBuilt = buildPackCandidatesForEvaluation(
+      incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, manifestPins
+    );
+    const incumbentCands = incumbentBuilt.candidates.map((cand) => ({ ...cand, candidate_id: `incumbent-${cand.candidate_id}` }));
+    const completeIncumbent = incumbentBuilt.complete;
+    const admissibleIncumbent = params.baseFits !== false && incumbentRoots.length <= maxSourceSlots &&
+      computeVersionedIntervalUnionBytes(incumbentCands, input.workspace_id) <= budget.max_total_tokens;
+    const { candidates, byCandId, candsByRoot, singletonSlotByRoot, witnessSlotByRoot } = buildRepackCandidates(
+      input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, manifestPins, params.candidateCache ?? new Map()
+    );
+    for (const cand of incumbentCands) {
+      candidates.push(cand);
+      byCandId.set(cand.candidate_id, incumbentBuilt.fittedSlots.get(cand.root_id) ?? incumbentSlots.get(cand.root_id)!);
+    }
     let selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
+    let fittedAssembly: ReturnType<typeof assemble> | undefined;
     let selectedRootIds: string[] = [];
     const selectedSlotByRoot = new Map<string, PoolSlot>();
     if (selectorWork >= 2) {
@@ -157,11 +142,13 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
         work_units: selectorWork,
         memory_bytes: meter.bytes
       });
-      selection = runRepackSelection({
+      const result = runRepackSelection({
         candidates, byCandId, maxSourceSlots, budget,
         incumbentIds: completeIncumbent && admissibleIncumbent ? incumbentCands.map((c) => c.candidate_id) : [],
         incumbentFitVerified: admissibleIncumbent, baseTask, rootRetentionPriority, attributionExposures, repackMeter, assemble, fitCandidate
       });
+      selection = result.selection;
+      fittedAssembly = result.fittedAssembly;
       meter.charge(repackMeter.spentWork, 0, "repack interval selection");
       meter.spentBytes += repackMeter.spentBytes;
       selectedRootIds = selection.selected_candidate_ids.flatMap((id) => {
@@ -189,7 +176,12 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       try {
         // The selector's probe ended with its scratch. Pay for this actual
         // assembly from the remaining request allowance before retaining it.
-        assembled = assemble(selectedRootIds, selectedSlotByRoot, meter);
+        if (fittedAssembly !== undefined) {
+          meter.charge(0, fittedAssembly.bytes, "retain fitted repack assembly");
+          assembled = fittedAssembly;
+        } else {
+          assembled = assemble(selectedRootIds, selectedSlotByRoot, meter);
+        }
       } catch (error) {
         if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
       }
@@ -209,6 +201,72 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   }
 }
 
+type AssembleCandidate = (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) =>
+  RepackCandidateAssembly & { bytes: number };
+
+function repackDiscovery(
+  params: RepackWithAcquiredParams, maxSlots: number, priority: ReadonlyMap<string, number>,
+  assemble: AssembleCandidate, meter: SourceSemanticResourceLedger, startedAt: number
+) {
+  const { input, pool, budget, addedRootIds, discoveryCache = new Map() } = params;
+  const preferred = new Set(addedRootIds);
+  const ordered = [...pool.byRoot].sort(([a], [b]) =>
+    (priority.get(b) ?? 0) - (priority.get(a) ?? 0) || Number(preferred.has(b)) - Number(preferred.has(a)));
+  const isPassage = input.response_view === "passage";
+  // Leave room for per-slot disclosure, continuity, receipt and directory frames.
+  // This estimate chooses a single starting width. Only the actual encoder admits it.
+  const sourceAllowance = Math.min(budget.max_total_tokens, budget.max_encoded_bytes);
+  const maxWidth = Math.max(256, Math.floor(sourceAllowance / Math.max(1, maxSlots)));
+  for (const width of [maxWidth, Math.floor(maxWidth / 2)]) {
+    const before = meter.bytes;
+    let fits = false;
+    try {
+      meter.charge(1 + ordered.length, 32 + ordered.length * 32, "discovery repack priority");
+      const selected = new Map<string, PoolSlot>();
+      let left = Math.floor(sourceAllowance * 0.8);
+      for (const [root, slot] of ordered) {
+        if (selected.size === maxSlots || left <= 0) break;
+        if (left < 64 || slot.entry.target.kind !== "source_evidence") continue;
+        const key = `${width}:${repackSlotCacheKey(slot, isPassage)}`;
+        let prepared = discoveryCache.get(root);
+        if (prepared?.key !== key) {
+          const prefix = fitSlotPrefixToAllowance(slot, params.baseIndex, width, undefined, isPassage);
+          const narrowed = prefix === undefined ? { ...slot } : slotWithWindow(slot, {
+            start_byte: slot.start_byte, end_byte: slot.start_byte + Buffer.byteLength(prefix, "utf8"), text: prefix
+          }, slot.extra_fragments);
+          const fitted = fitSlotToMaxIntervals(narrowed, isPassage);
+          if (fitted === undefined) continue;
+          prepared = { key, fitted: fitted.slot,
+            estimate: 160 + fitted.intervals.reduce((bytes, range) => bytes + range.end_byte - range.start_byte, 0) };
+          discoveryCache.set(root, prepared);
+        }
+        if (prepared.estimate > left) continue;
+        left -= prepared.estimate;
+        selected.set(root, prepared.fitted);
+      }
+      if (selected.size === 0 || !addedRootIds.some((id) => selected.has(id))) break;
+      const selectedRootIds = [...selected.keys()];
+      const assembly = assemble(selectedRootIds, selected, meter);
+      fits = params.fitCandidate(assembly, selectedRootIds, meter);
+      if (fits) return {
+        selectedRootIds, assembled: assembly, spentWork: meter.spentWork, retainIncumbentBackup: false,
+        diagnostics: { candidate_count: pool.byRoot.size, selected_roots: selectedRootIds,
+          select_ms: Math.max(0, performance.now() - startedAt), anytime_bounds: {
+            lower_bound_L: 0, upper_bound_U: 0, stop_reason: "budget_interrupted" as const, encoder_fit_verified: true,
+            frontier_summary: { unsplit_nodes: 0, pruned_by_upper_bound: 0, pruned_by_shared_dominance: 0, max_frontier_ub: 0 }
+          } }
+      };
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    } finally {
+      if (!fits) meter.bytes = before;
+    }
+  }
+  return { selectedRootIds: [...params.incumbentRoots], assembled: undefined, spentWork: meter.spentWork, retainIncumbentBackup: true,
+    diagnostics: { candidate_count: pool.byRoot.size, selected_roots: params.incumbentRoots, select_ms: Math.max(0, performance.now() - startedAt),
+      anytime_bounds: undefined } };
+}
+
 function runRepackSelection(params: Readonly<{
   candidates: readonly PackCandidatePassage[];
   byCandId: ReadonlyMap<string, PoolSlot>;
@@ -224,7 +282,8 @@ function runRepackSelection(params: Readonly<{
   fitCandidate: RepackWithAcquiredParams["fitCandidate"];
 }>) {
   const { candidates, byCandId, maxSourceSlots, budget, incumbentIds, incumbentFitVerified, baseTask, rootRetentionPriority, attributionExposures, repackMeter, assemble, fitCandidate } = params;
-  return selectJointIntervalUnionPack({
+  const fitted: { best?: Readonly<{ ids: readonly string[]; assembly: ReturnType<typeof assemble> }> } = {};
+  const selection = selectJointIntervalUnionPack({
     candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
     ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
     ...(incumbentFitVerified ? { incumbent_fit_verified: true } : {}),
@@ -248,11 +307,16 @@ function runRepackSelection(params: Readonly<{
         }
         const assembly = assemble(selectedRoots, selectedSlots, repackMeter);
         repackMeter.reserve(1, 0, "repack candidate verification");
-        return fitCandidate(assembly, selectedRoots, repackMeter);
+        const fits = fitCandidate(assembly, selectedRoots, repackMeter);
+        if (fits) fitted.best = { ids: selected.map((c) => c.candidate_id), assembly };
+        return fits;
       } finally { repackMeter.bytes = available; }
     },
     meter: repackMeter
   });
+  const winner = fitted.best;
+  return { selection, fittedAssembly: winner?.ids.length === selection.selected_candidate_ids.length &&
+    winner.ids.every((id, i) => id === selection.selected_candidate_ids[i]) ? winner.assembly : undefined };
 }
 
 function tryIncrementalRepackFallback(params: Readonly<{
@@ -280,7 +344,9 @@ function tryIncrementalRepackFallback(params: Readonly<{
   const hasVerifiedSelection = selection?.score_verified === true && selection.anytime_bounds?.encoder_fit_verified === true;
   const baseIncumbentRoots = (hasVerifiedSelection ? selectedRootIds : incumbentRoots).filter((r) => pool.byRoot.has(r)).slice(0, maxSourceSlots);
   const pendingAdditions = addedRootIds.filter((id) => pool.byRoot.has(id) && !baseIncumbentRoots.includes(id));
-  const incrementalRoots = buildFallbackIncrementalRoots(baseIncumbentRoots, pendingAdditions, maxSourceSlots, candsByRoot, trialAcquiredRootIds);
+  const incrementalRoots = buildFallbackIncrementalRoots(
+    baseIncumbentRoots, pendingAdditions, maxSourceSlots, candsByRoot, trialAcquiredRootIds, rootRetentionPriority
+  );
   if (incrementalRoots.length === 0) return undefined;
   const isPassage = input.response_view === "passage";
   const taskContext: PackTaskContext = {
@@ -308,7 +374,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
       const fitted = nextFittingWidthTrials({
         trimmed, pool, baseIndex, baseTask, input, maxTotalTokens: budget.max_total_tokens, maxEncodedBytes: budget.max_encoded_bytes,
         meter: fallbackMeter, nonSourceCount: nonSourceEntries.length, isPassage, selectedSlotByRoot, singletonSlotByRoot,
-        witnessSlotByRoot, candsByRoot, acquiredRootIds: trialAcquiredRootIds, preferredRoots
+        witnessSlotByRoot, candsByRoot, acquiredRootIds: trialAcquiredRootIds, preferredRoots, rootRetentionPriority
       });
       if (fitted.length === 0) break;
       const effectiveTrialWork = fallbackMeter.work >= 4_096 ? Math.max(singleTrialWork, 4_500) : singleTrialWork;
@@ -352,101 +418,12 @@ function tryIncrementalRepackFallback(params: Readonly<{
           };
         }
       }
-      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot, trialAcquiredRootIds, preferredRoots)) break;
+      if (!dropTrailingLowestTierRoot(trimmed, candsByRoot, trialAcquiredRootIds, preferredRoots, rootRetentionPriority)) break;
     }
   } catch (err) {
     if (!(err instanceof SourceSemanticResourceExhausted)) throw err;
   }
   return undefined;
-}
-
-function captureOpenAtByPin(
-  slots: ReadonlyMap<string, PoolSlot>,
-  enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined
-): ReadonlyMap<string, number> {
-  const offsets = new Map<string, number>();
-  for (const slot of slots.values()) {
-    if (slot.entry.target.kind !== "source_evidence") continue;
-    const openAt = enrichment?.[indexEntryCacheKey(slot.entry)]?.open_at;
-    if (openAt !== undefined && !slotCoversOffset(slot, openAt)) offsets.set(versionedPinKey(slot.entry.target), openAt);
-  }
-  return offsets;
-}
-
-function slotCoversOffset(slot: PoolSlot, offset: number): boolean {
-  return slotIntervals(slot, true).some(({ start_byte, end_byte }) => start_byte <= offset && offset < end_byte);
-}
-
-/** Assembles a candidate InformationIndex and its associated previews, metadata, and enrichment maps. */
-function assembleCandidateIndex(
-  originIndex: InformationIndex,
-  baseIndex: InformationIndex,
-  pool: Readonly<{ byRoot: Map<string, PoolSlot>; nonSourceEntries: IndexEntry[] }>,
-  selectedRootIds: readonly string[],
-  pageBudget: number,
-  nonSourceOverride?: readonly IndexEntry[],
-  slotOverrides?: ReadonlyMap<string, PoolSlot>,
-  passageOpenAt?: ReadonlyMap<string, number>
-) {
-  const entries: IndexEntry[] = [];
-  const previews = new Map<string, string>();
-  const metadata: Record<string, RecallSourceMetadata> = {};
-  const enrichment: Record<string, PassageItemEnrichment> = {};
-  for (const rootId of selectedRootIds) {
-    const slot = slotOverrides?.get(rootId) ?? pool.byRoot.get(rootId);
-    if (slot === undefined) continue;
-    entries.push(slot.entry);
-    const key = indexEntryCacheKey(slot.entry);
-    previews.set(key, slot.preview);
-    if (slot.metadata !== undefined) metadata[key] = slot.metadata;
-    if (passageOpenAt === undefined || slot.entry.target.kind !== "source_evidence") continue;
-    const oldOpenAt = passageOpenAt.get(versionedPinKey(slot.entry.target));
-    const openAt = oldOpenAt === undefined || slotCoversOffset(slot, oldOpenAt) ? undefined : oldOpenAt;
-    const extras = passageSlotExtras(slot);
-    if (openAt !== undefined || extras.length > 0) enrichment[key] = {
-      ...(openAt === undefined ? {} : { open_at: openAt }),
-      ...(extras.length === 0 ? {} : { extra_fragments: extras })
-    };
-  }
-  entries.push(...(nonSourceOverride ?? pool.nonSourceEntries));
-  const rawIndex: InformationIndex = {
-    ...baseIndex, entries,
-    representation: { ...baseIndex.representation, page_budget: pageBudget,
-      ...(entries.length > 1 ? { disclosure_codec: "page_delta" as const } : {}) }
-  };
-  const index = previewPreparedIndexContinuation(originIndex, rawIndex);
-  return { index, previews, metadata, ...(Object.keys(enrichment).length === 0 ? {} : { enrichment }) };
-}
-
-/** Builds passage-projection options from enrichment and directory-surface state. */
-export function buildProjectionOpts(
-  enrichment: Readonly<Record<string, PassageItemEnrichment>> | undefined,
-  surface: ObserverMemberIndexSurface | undefined
-): ProjectPassageRecallOptions {
-  return {
-    ...(surface?.continuity_by_label === undefined ? {} : { continuityByLabel: surface.continuity_by_label }),
-    ...(surface?.directory_attribution_by_label === undefined ? {} : { directoryAttributionByLabel: surface.directory_attribution_by_label }),
-    ...(enrichment === undefined ? {} : { enrichmentByEntryKey: enrichment })
-  };
-}
-
-/** Clones the mutable candidate pool map for step-level checkpoint rollback. */
-export function clonePoolByRoot(source: ReadonlyMap<string, PoolSlot>): Map<string, PoolSlot> {
-  const copy = new Map<string, PoolSlot>();
-  for (const [k, v] of source) {
-    copy.set(k, {
-      ...v,
-      ...(v.metadata === undefined ? {} : { metadata: { ...v.metadata } }),
-      ...(v.extra_fragments === undefined ? {} : { extra_fragments: v.extra_fragments.map((f) => ({ ...f })) })
-    });
-  }
-  return copy;
-}
-
-/** Restores the mutable candidate pool map from a captured checkpoint. */
-export function restorePoolByRoot(target: Map<string, PoolSlot>, backup: ReadonlyMap<string, PoolSlot>): void {
-  target.clear();
-  for (const [k, v] of backup) target.set(k, v);
 }
 
 /** Builds the initial pool of source slots and non-source entries from the starting index. */
@@ -472,22 +449,6 @@ export function buildInitialPool(index: InformationIndex, input: ConditionalFiel
     });
   }
   return { byRoot, nonSourceEntries, templateEntry };
-}
-
-/** Refreshes the directory member-index surface for the current delivered source entries. */
-export function refreshMemberSurface(input: ConditionalFieldRecallRequest, index: InformationIndex): ObserverMemberIndexSurface | undefined {
-  if (input.readers.renderMemberIndex === undefined) return undefined;
-  const deliveredSourceEntries = index.entries.flatMap((entry, idx) =>
-    entry.target.kind === "source_evidence"
-      ? [{ label: `R${String(idx + 1).padStart(2, "0")}`, rootId: entry.target.root_id }]
-      : []
-  );
-  return input.readers.renderMemberIndex({
-    deliveredRootIds: deliveredSourceEntries.map((entry) => entry.rootId),
-    deliveredSourceEntries,
-    shownCount: index.entries.length,
-    isPassage: input.response_view === "passage"
-  });
 }
 
 /** Projects phase timings from RequestActualCost for DeliveryStageTimingsMs. */

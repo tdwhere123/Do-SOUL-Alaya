@@ -1,5 +1,6 @@
 import {
   bridgeRecallQuery,
+  normalizeObservationInstantToUtc,
   sourceGoldRootIdentity,
   sourceIndexNativeRootKey,
   sourceRecallTarget,
@@ -210,8 +211,8 @@ function executeOpenDirectoryEntry(
   if (available < 1 || remBytes < 1) {
     return noActionProgress("resource_limited", 0);
   }
-  const { start_byte: offset, end_byte: openingEnd = Infinity } = directoryOpeningWindow(attribution);
-  const byteLimit = Math.min(16_384, budgetMaxTokens, remBytes, openingEnd - offset);
+  const { start_byte: offset } = directoryOpeningWindow(attribution);
+  const byteLimit = Math.min(16_384, budgetMaxTokens, remBytes);
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind: srcTarget.root_kind, rootId: srcTarget.root_id,
     revision: srcTarget.source_version, digest: srcTarget.content_digest, evidenceObjectId: srcTarget.evidence_object_id,
@@ -238,7 +239,38 @@ function actionProgress(workCost: number, newlyCoveredBytes: number, addedRootId
   return { outcome: "observed", workCost, newlyCoveredBytes, addedRootIds, ...(resourceLimited ? { interruptedByResourceLimit: true } : {}) };
 }
 
-type BridgeTarget = SourceEvidenceTarget & Readonly<{ opening_span?: readonly [number, number] }>;
+type BridgeTarget = SourceEvidenceTarget & Readonly<{
+  opening_span?: readonly [number, number];
+  lexical: boolean;
+  sourceId?: string | null;
+  recordedAt?: string | null;
+}>;
+
+function bridgeFamily(target: BridgeTarget): string {
+  const session = /^host-session:[^:]+(?=:r\d+$)/u.exec(target.sourceId ?? target.root_id)?.[0];
+  const recorded = target.recordedAt == null ? undefined : normalizeObservationInstantToUtc(target.recordedAt);
+  return session ?? (recorded === undefined ? target.root_id : `day:${recorded.slice(0, 10)}`);
+}
+
+function diverseBridgeReads(reads: readonly { target: BridgeTarget; offset: number }[]) {
+  const selected: typeof reads[number][] = [];
+  const families = new Set<string>();
+  for (const lexical of [true, false]) {
+    const deferred: typeof reads[number][] = [];
+    for (const read of reads) {
+      if (selected.length === 4) return selected;
+      if (read.target.lexical !== lexical) continue;
+      const family = bridgeFamily(read.target);
+      if (families.has(family)) deferred.push(read);
+      else {
+        families.add(family);
+        selected.push(read);
+      }
+    }
+    selected.push(...deferred.slice(0, 4 - selected.length));
+  }
+  return selected;
+}
 
 function rowMatchesTarget(row: SourceRootObserverRow, target: Pick<SourceEvidenceTarget,
   "root_kind" | "root_id" | "source_version" | "content_digest">, workspaceId: string): boolean {
@@ -272,10 +304,10 @@ function executeBridgeRecall(
 ): ActionExecutionOutcome {
   if (sourceEvidenceDisallowed(input)) return noActionProgress("read_failed", 0);
   const collected = collectBridgeCandidateTargets(input, gap, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes, coordinates);
-  const reads = collected.targets.flatMap(target => {
+  const reads = diverseBridgeReads(collected.targets.flatMap(target => {
     const offset = novelBridgeOffset(pool.byRoot.get(target.root_id), target);
     return offset === undefined ? [] : [{ target, offset }];
-  }).slice(0, 4);
+  }));
   if (reads.length === 0) {
     return noActionProgress(collected.resourceLimited ? "resource_limited" : collected.exhaustive ? "empty" : "read_failed", collected.workCost);
   }
@@ -380,11 +412,14 @@ function collectBridgeCandidateTargets(
         if (span !== undefined && span[1] > span[0]) openingByRoot.set(rootKey, span);
       });
     }
-    for (const r of nom.admitted_roots ?? []) {
-      const opening_span = openingByRoot.get(sourceGoldRootIdentity(r)) ?? openingByRoot.get(r.root_id);
-      pushTarget(opening_span === undefined ? r : { ...r, opening_span });
-    }
     const nominations = nom.result?.nominations ?? [];
+    const nominationsByRoot = new Map(nominations.map((r) => [sourceIndexNativeRootKey(r.source), r]));
+    for (const r of nom.admitted_roots ?? []) {
+      const rootKey = sourceGoldRootIdentity(r);
+      const opening_span = openingByRoot.get(rootKey) ?? openingByRoot.get(r.root_id);
+      const nomination = nominationsByRoot.get(rootKey);
+      pushTarget({ ...r, opening_span, lexical: (nomination?.lexical.length ?? 0) > 0, sourceId: nomination?.source.source_id });
+    }
     // Prefer lexical-matching bridge targets ahead of vector-only candidates so exact
     // bridge witnesses are neither crowded out of the hydration cap nor outranked by distractors.
     for (const lexicalOnly of [true, false] as const) {
@@ -392,7 +427,7 @@ function collectBridgeCandidateTargets(
         if ((r.lexical.length > 0) !== lexicalOnly) continue;
         if (r.source.target.kind === "source_evidence") {
           const opening_span = openingByRoot.get(sourceIndexNativeRootKey(r.source)) ?? openingByRoot.get(r.source.target.root_id);
-          pushTarget(opening_span === undefined ? r.source.target : { ...r.source.target, opening_span });
+          pushTarget({ ...r.source.target, opening_span, lexical: lexicalOnly, sourceId: r.source.source_id });
         }
       }
     }
@@ -425,10 +460,10 @@ function collectBridgeCandidateTargets(
         for (const row of page.rows) {
           if (!hydratedSourceRowEligible(input, effectiveAsOf, row)) continue;
           if (row.content === undefined || !tokenizeNeutral(row.content).some(token => bridgeSet.has(token))) continue;
-          pushTarget(sourceRecallTarget({
+          pushTarget({ ...sourceRecallTarget({
             workspace_id: row.workspace_id, root_kind: row.kind, root_id: row.root_id, source_version: row.revision,
             content_digest: row.digest, evidence_object_id: row.evidence_object_id
-          }));
+          }), lexical: true, recordedAt: row.event_time });
         }
         resourceLimited = page.resourceLimited === true;
         exhaustive = !page.truncated && !resourceLimited;

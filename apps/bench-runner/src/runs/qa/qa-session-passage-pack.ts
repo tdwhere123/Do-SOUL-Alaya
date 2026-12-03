@@ -29,9 +29,12 @@ export interface QaPublicPassage extends QaDeliveredCandidate {
 }
 export interface PackDeliveredPassagesInput {
   readonly finalRecall: unknown; readonly initialRecall?: unknown; readonly pointerResponses?: readonly unknown[];
+  readonly discoveryRecall?: unknown;
   readonly bridgeResponses?: readonly unknown[]; readonly priorEvidenceRecalls?: readonly unknown[];
   readonly fallbackAccumulated?: readonly unknown[];
   readonly admittedRootIds?: ReadonlySet<string>; readonly openedSlotKeys?: ReadonlySet<string>;
+  readonly protectedSpanIds?: ReadonlySet<string>;
+  readonly offeredSpanRanks?: ReadonlyMap<string, number>;
   readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
   readonly openedSlotCoverage?: ReadonlyMap<string, Readonly<{ completeFromZero: boolean; intervals: readonly { start: number; end: number }[] }>>;
   readonly workspaceId?: string; readonly maxPackedPassages?: number; readonly passageCharBudget?: number;
@@ -39,6 +42,7 @@ export interface PackDeliveredPassagesInput {
 export interface PackedDeliveredPassages {
   readonly passages: QaDeliveredCandidate[]; readonly deliveredIntervals: PhysicalByteInterval[];
   readonly tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>; readonly pinnedObjectIds: ReadonlySet<string>;
+  readonly droppedCount: number; readonly droppedRootIds: readonly string[];
 }
 interface NormalizedResponseRow {
   readonly candidate: QaDeliveredCandidate; readonly row: Record<string, unknown>;
@@ -68,26 +72,30 @@ export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[])
   });
 }
 export function packDeliveredPassagesForReader(input: PackDeliveredPassagesInput): PackedDeliveredPassages {
-  const hasRoundBreakdown = input.initialRecall !== undefined || (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
+  const hasRoundBreakdown = input.initialRecall !== undefined || input.discoveryRecall !== undefined ||
+    (input.pointerResponses?.length ?? 0) > 0 || (input.bridgeResponses?.length ?? 0) > 0;
   const bundle = readCalculationProofBundle(readReaderTaskReceipt(input.finalRecall));
   const proofPins = input.recoverableOperandPins ?? (bundle === undefined ? [] : calculationProofPins(bundle));
   const workspaceId = input.workspaceId ?? bundle?.workspaceId;
-  const { staged, deliveredIntervals } = stagePassagesForPacking(input, hasRoundBreakdown, proofPins, workspaceId);
+  const staged = stagePassagesForPacking(input, hasRoundBreakdown, proofPins, workspaceId);
   const grouped = deduplicateContainedPassages(orderBySessionGroups(staged), workspaceId);
   const ordered = hasRoundBreakdown ? boundOrderedPassages(grouped, input.maxPackedPassages ?? MAX_PACKED_PASSAGES) : grouped;
+  const bounded = boundPassageCharBudget(ordered, input.passageCharBudget ?? DEFAULT_PASSAGE_CHAR_BUDGET, proofPins, workspaceId);
+  const kept = new Map(bounded.map((entry) => [entry.discoveryOrder, entry.candidate.content.length]));
+  const dropped = grouped.filter((entry) => kept.get(entry.discoveryOrder) !== entry.candidate.content.length);
   const tierByObjectId = new Map<string, 0 | 1 | 2>(), pinnedObjectIds = new Set<string>();
-  for (const entry of ordered) {
+  for (const entry of bounded) {
     const prev = tierByObjectId.get(entry.candidate.objectId);
     if (prev === undefined || entry.tier < prev) tierByObjectId.set(entry.candidate.objectId, entry.tier);
     if (entry.rootId !== undefined) pinnedObjectIds.add(entry.candidate.objectId);
   }
-  const basePassages = ordered.map((entry, idx) =>
+  const passages = bounded.map((entry, idx) =>
     hasRoundBreakdown ? { ...entry.candidate, sourceRank: entry.candidate.sourceRank ?? idx + 1 } : entry.candidate
   );
-  const passages = boundPassageCharBudget(
-    basePassages, tierByObjectId, input.passageCharBudget ?? DEFAULT_PASSAGE_CHAR_BUDGET, proofPins, workspaceId
-  );
-  return { passages, deliveredIntervals, tierByObjectId, pinnedObjectIds };
+  const deliveredIntervals = [...bounded].sort((a, b) => a.discoveryOrder - b.discoveryOrder).flatMap(({ candidate }) =>
+    (candidate.sourceSegments ?? []).map(({ char_start: _start, char_end: _end, ...span }) => span));
+  return { passages, deliveredIntervals, tierByObjectId, pinnedObjectIds, droppedCount: dropped.length,
+    droppedRootIds: [...new Set(dropped.flatMap(({ rootId }) => rootId === undefined ? [] : [rootId]))] };
 }
 function sameTurnOrDate(a: StagedPassageEntry, b: StagedPassageEntry): boolean {
   if (a.rootId !== undefined && b.rootId === undefined) return false;
@@ -115,6 +123,7 @@ function isPassageTextSubsumed(shorter: string, longer: string): boolean {
 function deduplicateContainedPassages(entries: readonly StagedPassageEntry[], workspaceId?: string): StagedPassageEntry[] {
   const trimmed = entries.map((e) => e.candidate.content.trim()), tiers: Array<0 | 1 | 2> = entries.map((e) => e.tier);
   const candidates = entries.map((e) => e.candidate), dropped = new Array<boolean>(entries.length).fill(false);
+  const protectedSlots = entries.map((e) => e.protectedSlot === true);
   const order = entries.map((_, idx) => idx).sort((a, b) => trimmed[a]!.length - trimmed[b]!.length || entries[b]!.discoveryOrder - entries[a]!.discoveryOrder);
   for (const i of order) {
     const textA = trimmed[i]!;
@@ -130,32 +139,39 @@ function deduplicateContainedPassages(entries: readonly StagedPassageEntry[], wo
         areSourceSegmentsPhysicallySubsumed(candidates[i]!, candidates[j]!, entries[i]!.pinKey, entries[j]!.pinKey, workspaceId)
       ) {
         dropped[i] = true; tiers[j] = Math.min(tiers[j]!, tiers[i]!) as 0 | 1 | 2;
+        protectedSlots[j] ||= protectedSlots[i]!;
         break;
       }
     }
   }
-  return entries.flatMap((entry, idx) => (dropped[idx] ? [] : [{ ...entry, candidate: candidates[idx]!, tier: tiers[idx]! }]));
+  return entries.flatMap((entry, idx) => dropped[idx] ? [] : [{ ...entry, tier: tiers[idx]!, protectedSlot: protectedSlots[idx] }]);
 }
 function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: number): StagedPassageEntry[] {
   if (ordered.length <= maxCount) return [...ordered];
   const protectedPrefixes = new Set(ordered.flatMap((e) => (e.tier === 0 && e.sessionPrefix !== undefined ? [e.sessionPrefix] : [])));
   const isProtected = (e: StagedPassageEntry): boolean => e.tier === 0 || e.protectedSlot === true || (e.sessionPrefix !== undefined && protectedPrefixes.has(e.sessionPrefix));
   const dropped = new Set<number>(), excess = ordered.length - maxCount;
-  for (const targetTier of [2, 1] as const) for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) if (ordered[i]!.tier === targetTier && !isProtected(ordered[i]!)) dropped.add(i);
+  for (const allowProtected of [false, true]) {
+    for (const targetTier of [2, 1] as const) for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) {
+      const entry = ordered[i]!;
+      if (entry.tier === targetTier && (allowProtected || !isProtected(entry))) dropped.add(i);
+    }
+  }
   return ordered.filter((_, idx) => !dropped.has(idx));
 }
 function stagePassagesForPacking(
   input: PackDeliveredPassagesInput, hasRoundBreakdown: boolean, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
-): { readonly staged: StagedPassageEntry[]; readonly deliveredIntervals: PhysicalByteInterval[] } {
+): StagedPassageEntry[] {
   const coveredByPin = new Map<string, Array<{ start: number; end: number }>>();
   const operandRanges = mergeVersionedPhysicalIntervals(proofPins, workspaceId);
-  const seenFallback = new Set<string>(), deliveredIntervals: PhysicalByteInterval[] = [], staged: StagedPassageEntry[] = [];
+  const seenFallback = new Set<string>(), staged: StagedPassageEntry[] = [];
   const sessionByRootId = new Map<string, string>();
   const normalize = (response: unknown) => normalizeOneResponse(response, sessionByRootId, proofPins, workspaceId);
   const finalRows = normalize(input.finalRecall);
   const pointerGroups = (input.pointerResponses ?? []).map(normalize);
   const bridgeGroups = (input.bridgeResponses ?? []).map(normalize);
   const priorGroups = (input.priorEvidenceRecalls ?? []).map(normalize);
+  const discoveryRows = input.discoveryRecall === undefined ? [] : normalize(input.discoveryRecall);
   const initialRows = input.initialRecall !== undefined ? normalize(input.initialRecall) : [];
   const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map(normalize) : [];
   assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
@@ -163,8 +179,8 @@ function stagePassagesForPacking(
     if (input.admittedRootIds?.has(item.candidate.objectId) || (item.rootId !== undefined && input.admittedRootIds?.has(item.rootId))) return true;
     return candidateCoversProofPin(item.candidate, operandRanges, workspaceId);
   };
-  const acceptEntry = (raw: NormalizedResponseRow, baseTier: 1 | 2): boolean => {
-    const item = trimUnpinnedOpenedCoverage(raw, input); if (item === undefined) return false;
+  const acceptEntry = (raw: NormalizedResponseRow, baseTier: 0 | 1 | 2, protectedSlot = false): boolean => {
+    const item = baseTier === 0 ? raw : trimUnpinnedOpenedCoverage(raw, input); if (item === undefined) return false;
     const { candidate, rootId, intervals, pinKey } = item, segments = candidate.sourceSegments ?? [];
     if (pinKey !== undefined && item.allFragmentsPinned) {
       const pinnedRanges = segments.map((segment) => ({ start: segment.start_byte, end: segment.end_byte }));
@@ -176,25 +192,46 @@ function stagePassagesForPacking(
       if (seenFallback.has(fallbackKey)) return false;
       seenFallback.add(fallbackKey);
     }
-    for (const { char_start: _start, char_end: _end, ...span } of segments) deliveredIntervals.push(span);
     const enriched = enrichCandidateSession(candidate, rootId, sessionByRootId);
     const parsedTurn = parseSessionTurn(enriched.sessionId ?? enriched.objectId);
     staged.push({
       candidate: staged.length === 0 || (baseTier === 1 && !hasRoundBreakdown) ? enriched : { ...enriched, sourceRank: enriched.sourceRank ?? staged.length + 1 },
       rootId, pinKey, tier: isAdmittedRow(item) ? 0 : baseTier, discoveryOrder: staged.length, byteStart: intervals[0]?.start ?? 0,
-      sessionPrefix: parsedTurn?.prefix, turnIndex: parsedTurn?.turnIndex
+      sessionPrefix: parsedTurn?.prefix, turnIndex: parsedTurn?.turnIndex, protectedSlot
     });
     return true;
   };
+  const groundedRows = new Set<NormalizedResponseRow>();
+  if (input.protectedSpanIds?.size || input.offeredSpanRanks?.size) {
+    const offered: { row: NormalizedResponseRow; rank: number }[] = [];
+    for (const rows of [finalRows, ...priorGroups, ...pointerGroups, discoveryRows, ...bridgeGroups, initialRows, ...fallbackGroups]) {
+      for (const row of rows) {
+        const ids = issuedRowSpanIds(row.row);
+        if (ids.some((id) => input.protectedSpanIds?.has(id))) {
+          groundedRows.add(row);
+          acceptEntry(row, 0, true);
+          continue;
+        }
+        const rank = ids.reduce((min, id) => Math.min(min, input.offeredSpanRanks?.get(id) ?? Infinity), Infinity);
+        if (rank < Infinity) offered.push({ row, rank });
+      }
+    }
+    for (const { row } of offered.sort((a, b) => a.rank - b.rank)) {
+      if (acceptEntry(row, 1, true)) groundedRows.add(row);
+    }
+  }
   if (hasRoundBreakdown) {
     const deferredUnpinned: NormalizedResponseRow[] = [];
-    const take = (item: NormalizedResponseRow, tier: 1 | 2): boolean => {
+    const take = (item: NormalizedResponseRow, tier: 1 | 2, protect = false): boolean => {
+      if (groundedRows.has(item)) return false;
+      if (protect) return acceptEntry(item, tier, true);
       if (item.rootId === undefined) { deferredUnpinned.push(item); return false; }
       return acceptEntry(item, tier);
     };
+    for (const rows of pointerGroups) for (const item of rows) take(item, 1, true);
+    for (const item of discoveryRows) take(item, 1, true);
     for (const item of finalRows) take(item, 1);
     for (const rows of priorGroups) for (const item of rows) take(item, 1);
-    for (const rows of pointerGroups) for (const item of rows) take(item, 1);
     let novelBridgeSlots = 0;
     for (const rows of bridgeGroups) {
       let groupKept = 0;
@@ -210,30 +247,40 @@ function stagePassagesForPacking(
     for (const item of initialRows) take(item, 2);
     for (const item of deferredUnpinned) acceptEntry(item, 2);
   } else {
-    for (const item of finalRows) acceptEntry(item, 1);
-    for (const rows of fallbackGroups) for (const item of rows) acceptEntry(item, 2);
+    for (const item of finalRows) if (!groundedRows.has(item)) acceptEntry(item, 1);
+    for (const rows of fallbackGroups) for (const item of rows) if (!groundedRows.has(item)) acceptEntry(item, 2);
   }
-  return { staged, deliveredIntervals };
+  return staged;
+}
+
+function issuedRowSpanIds(row: Record<string, unknown>): string[] {
+  return [row.issued_spans, ...extractVerifiableRowFragments(row).map((frag) => frag.exactSlice?.issuedSpans)]
+    .flatMap((issued) => Array.isArray(issued) ? issued.flatMap((span) => {
+      const id = asPublicRecord(span)?.span_id;
+      return typeof id === "string" ? [id] : [];
+    }) : []);
 }
 function boundPassageCharBudget(
-  passages: readonly QaDeliveredCandidate[], tierByObjectId: ReadonlyMap<string, 0 | 1 | 2>, passageCharBudget: number,
-  proofPins: readonly PhysicalByteInterval[], workspaceId?: string
-): QaDeliveredCandidate[] {
-  let total = passages.reduce((sum, item) => sum + item.content.length, 0);
+  passages: readonly StagedPassageEntry[], passageCharBudget: number, proofPins: readonly PhysicalByteInterval[], workspaceId?: string
+): StagedPassageEntry[] {
+  let total = passages.reduce((sum, item) => sum + item.candidate.content.length, 0);
   if (total <= passageCharBudget) return [...passages];
-  const protectedFor = (cand: QaDeliveredCandidate) => extractProtectedProofCharRanges(cand, proofPins, workspaceId);
   const result = [...passages];
-  for (let i = result.length - 1; i >= 0 && total > passageCharBudget; i -= 1) {
-    const cand = result[i]!, tier = tierByObjectId.get(cand.objectId) ?? 2;
-    if (tier === 0 || protectedFor(cand).length > 0) continue;
-    if (cand.content.length > 1_200) {
-      const compacted = compactTextWithSegments(cand, 720, 240);
-      total -= cand.content.length - compacted.content.length;
-      result[i] = compacted;
-      continue;
+  for (const allowProtected of [false, true]) {
+    for (let i = result.length - 1; i >= 0 && total > passageCharBudget; i -= 1) {
+      const entry = result[i]!, cand = entry.candidate;
+      if (entry.tier === 0 || (!allowProtected && entry.protectedSlot) ||
+          extractProtectedProofCharRanges(cand, proofPins, workspaceId).length > 0) continue;
+      if (cand.content.length > 1_200) {
+        const compacted = compactTextWithSegments(cand, 720, 240);
+        if (total - cand.content.length + compacted.content.length <= passageCharBudget) {
+          result[i] = { ...entry, candidate: compacted };
+          return result;
+        }
+      }
+      total -= cand.content.length;
+      result.splice(i, 1);
     }
-    total -= cand.content.length;
-    result.splice(i, 1);
   }
   return result;
 }

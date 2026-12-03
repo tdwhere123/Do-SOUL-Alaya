@@ -7,7 +7,7 @@ import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-
 import { scoreQaQuestion } from "../../runs/qa/qa-harness.js";
 import { publicRecallReaderExtras, selectReaderCalculationDisclosure, type QaMemberIndexLine } from "../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
-import { hasSubjectMismatchOnly } from "../../runs/qa/qa-visible-calculation.js";
+import { hasSubjectMismatchOnly, readReaderTaskReceipt } from "../../runs/qa/qa-visible-calculation.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
@@ -286,8 +286,14 @@ async function evaluateItem(
   });
   const readerCalculation = selectReaderCalculationDisclosure(nav.finalRecall);
   const receipt = asPublicRecord(nav.finalRecall);
-  const taskReceipt = asPublicRecord(receipt?.task_delivery_receipt);
+  const taskReceipt = readReaderTaskReceipt(nav.finalRecall);
   const bounds = asPublicRecord(taskReceipt?.task_answer_bounds);
+  const timings = { ...nav.stats.timings, reader_ms: 0, judge_ms: 0 };
+  const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt) => {
+    const start = performance.now();
+    try { return await chat(system, prompt); }
+    finally { timings[phase] += performance.now() - start; }
+  };
   const scopeKind = nav.taskEvidence.contract.declared_scope?.scope_kind ?? "open_corpus";
   const objective = nav.taskEvidence.contract.objective;
   const receiptRow: Record<string, unknown> = {
@@ -307,6 +313,13 @@ async function evaluateItem(
     dropped_or_stale_observation_ids: taskReceipt?.dropped_or_stale_observation_ids,
     selected_roots: taskReceipt?.selected_roots,
     anytime_bounds: taskReceipt?.anytime_bounds,
+    stage_timings_ms: taskReceipt?.stage_timings_ms ?? receipt?.stage_timings_ms,
+    resource_vector: taskReceipt?.resource_vector ?? receipt?.resource_vector,
+    candidate_count: taskReceipt?.candidate_count ?? receipt?.candidate_count,
+    timings,
+    round2_skipped: nav.stats.round2Skipped,
+    packed_dropped_count: nav.stats.packedDroppedCount,
+    packed_dropped_root_ids: nav.stats.packedDroppedRootIds,
     reader_calculation_disclosed: false,
     acquisitionStats: nav.stats,
     delivered_count: nav.distilledPassages.length,
@@ -333,7 +346,7 @@ async function evaluateItem(
     onReaderAnswered: ({ calculationDisclosed }) => {
       receiptRow.reader_calculation_disclosed = calculationDisclosed;
     }
-  }, answerChat, judgeChat);
+  }, timeChat("reader_ms", answerChat), timeChat("judge_ms", judgeChat));
   receiptRow.reader_calculation_disclosed = verdict.calculationDisclosed ?? receiptRow.reader_calculation_disclosed;
   const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
   const exposed = verdict.contextExposure.filter((entry) => entry.includedContentChars > 0);
