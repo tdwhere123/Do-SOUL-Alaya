@@ -1,4 +1,4 @@
-import { indexEntryCacheKey, indexMemoryObjectId, sourceEvidenceRootKey, type IndexEntry } from "@do-soul/alaya-protocol";
+import { indexEntryCacheKey, indexMemoryObjectId, sameSourceEvidenceRoot, sourceEvidenceRootKey, type IndexEntry } from "@do-soul/alaya-protocol";
 import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
 import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage } from "../conditional-field/observers/observe-ports.js";
@@ -117,6 +117,12 @@ export class BoundedIndexPayload extends SourceIndexPayload {
         continue;
       }
       if (entry.target.kind === "source_evidence") {
+        const bracket = this.input.shortTurnBracket;
+        if (bracket !== undefined && sameSourceEvidenceRoot(entry.target, bracket.target)
+          && (tokenBudget === undefined || hydratedMinBytes + bracket.body_bytes > tokenBudget)) {
+          complete = false;
+          continue;
+        }
         if (continued === undefined && hydratedSourceCount > 0 && tokenBudget !== undefined && hydratedMinBytes > tokenBudget) {
           complete = false;
           continue;

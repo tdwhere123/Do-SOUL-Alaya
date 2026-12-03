@@ -98,34 +98,34 @@ export function resolveAnchorScopeClass(
   return { ok: true, scopeClass: anchorHead.record.scope_class ?? null };
 }
 
-/** Shared authority for verifying whether a candidate adjacent relation target is active, scoped, current, and readable. */
-export function verifyEligibleAdjacentTarget(input: Readonly<{
+type AdjacentEligibilityInput = Readonly<{
   readonly records: SqliteFieldSourceRecordRepo;
-  readonly openCurrent: SqliteSourceRootRecallReader["openCurrentSourceTarget"];
   readonly workspaceId: string;
   readonly observation: Pick<RecallAssertionObservation, "targetObjectId" | "resolvedAt" | "resolutionKind" | "validity">;
   readonly asOf: string;
   readonly anchorScopeClass: string | null;
   readonly authorizedScopes?: readonly string[] | null;
-  readonly byteBudget: number;
   readonly onRead?: AdjacentReadReporter;
   readonly allowance?: SourceRecordReadAllowance;
-}>): EligibleAdjacentTargetResult {
-  const { observation, asOf, anchorScopeClass, authorizedScopes, byteBudget, onRead } = input;
+}>;
+
+/** Read pinned identity and extent before opening any adjacent turn for delivery. */
+export function verifyAdjacentTargetIdentity(input: AdjacentEligibilityInput) {
+  const { observation, asOf, anchorScopeClass, authorizedScopes, onRead } = input;
   if (
     observation.resolvedAt !== null ||
     observation.resolutionKind !== null ||
     !isRelationValidityActiveAt(observation.validity, asOf, NO_TIMELESS_POLICIES)
   ) {
-    return { status: "ineligible" };
+    return { status: "ineligible" as const };
   }
   if (authorizedScopes !== undefined) {
-    if (anchorScopeClass === null) return { status: "ineligible" };
+    if (anchorScopeClass === null) return { status: "ineligible" as const };
     if (authorizedScopes !== null && !authorizedScopes.includes(anchorScopeClass)) {
-      return { status: "ineligible" };
+      return { status: "ineligible" as const };
     }
   }
-  if (byteBudget < 1 || !canReadAdjacentHead(input.allowance)) return { status: "budget_exhausted" };
+  if (!canReadAdjacentHead(input.allowance)) return { status: "budget_exhausted" as const };
   const candidateId = observation.targetObjectId;
   let openAllowance = input.allowance;
   const head = readAdjacentSourceHead(input.records, input.workspaceId, candidateId, (read) => {
@@ -137,7 +137,7 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
     }
     onRead?.(read);
   }, input.allowance);
-  if (head?.resourceLimited) return { status: "budget_exhausted" };
+  if (head?.resourceLimited) return { status: "budget_exhausted" as const };
   const raw = head?.record ?? null;
   if (
     head === null ||
@@ -147,7 +147,7 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
     (raw.valid_from !== null && (compareUtcInstants(raw.valid_from, asOf) ?? 1) > 0) ||
     (raw.valid_to !== null && (compareUtcInstants(asOf, raw.valid_to) ?? 0) >= 0)
   ) {
-    return { status: "ineligible" };
+    return { status: "ineligible" as const };
   }
   const target = sourceRecallTarget({
     workspace_id: input.workspaceId,
@@ -157,7 +157,18 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
     content_digest: raw.content_digest,
     evidence_object_id: raw.evidence_object_id
   });
-  const opened = input.openCurrent(input.workspaceId, target, byteBudget, 0, onRead, openAllowance);
+  return { status: "eligible" as const, target, raw, bodyBytes: head.bodyBytes, openAllowance };
+}
+
+/** Shared authority for verifying whether a candidate adjacent relation target is active, scoped, current, and readable. */
+export function verifyEligibleAdjacentTarget(input: AdjacentEligibilityInput & Readonly<{
+  readonly openCurrent: SqliteSourceRootRecallReader["openCurrentSourceTarget"];
+  readonly byteBudget: number;
+}>): EligibleAdjacentTargetResult {
+  if (input.byteBudget < 1) return { status: "budget_exhausted" };
+  const identity = verifyAdjacentTargetIdentity(input);
+  if (identity.status !== "eligible") return identity;
+  const opened = input.openCurrent(input.workspaceId, identity.target, input.byteBudget, 0, input.onRead, identity.openAllowance);
   if (opened.status === "unavailable" && opened.reason === "resource_limited") {
     return { status: "budget_exhausted" };
   }
@@ -165,7 +176,7 @@ export function verifyEligibleAdjacentTarget(input: Readonly<{
   if (!opened.row.content_complete && opened.row.content_end === 0) {
     return { status: "budget_exhausted" };
   }
-  return { status: "eligible", row: opened.row, raw };
+  return { status: "eligible", row: opened.row, raw: identity.raw };
 }
 
 export function readAdjacentSourceRoots(input: Readonly<{

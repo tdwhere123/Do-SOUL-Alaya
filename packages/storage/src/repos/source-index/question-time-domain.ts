@@ -11,6 +11,9 @@ export function questionTimeSql(preference: QuestionTimePreference): { sql: stri
     (SELECT s.event_time FROM source_records s WHERE s.workspace_id=r.workspace_id AND s.record_id=r.record_id)
     WHEN 'evidence_capsule' THEN (SELECT c.retained_source_event_time FROM evidence_capsules c
       WHERE c.workspace_id=r.workspace_id AND c.object_id=r.record_id) END`;
+  if (parsed.literal_day !== undefined && parsed.intervals.length === 0) {
+    return { sql: `substr(${stamp},1,10) = ?`, parameters: [parsed.literal_day] };
+  }
   return { sql: parsed.intervals.length === 0 ? "0" : `(${parsed.intervals.map(() =>
     `substr(${stamp},1,10) BETWEEN ? AND ?`).join(" OR ")})`,
     parameters: parsed.intervals.flatMap(interval => [interval.start, interval.end]) };

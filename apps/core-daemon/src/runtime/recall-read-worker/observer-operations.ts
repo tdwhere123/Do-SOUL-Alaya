@@ -38,7 +38,7 @@ import {
 } from "./source-semantic-index-acquisition.js";
 import { taskInterpretationReader } from "./source-semantic-discovery.js";
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
-import { appendShortTurnContinuity } from "./short-turn-continuity.js";
+import { captureBracketedShortTurn } from "./short-turn-continuity.js";
 import { capturePassageFitRequest } from "./passage-fit-request.js";
 
 const readersByRuntime = new WeakMap<RecallReadWorkerRuntime, Readonly<{ version: number; readers: ObserverReaders }>>();
@@ -138,12 +138,12 @@ export function runConditionalFieldWorkerRecall(
         };
       });
     };
-    const shortTurnContinuity = firstPage && isPassage && payload.task_evidence === undefined && adapters.readers === undefined;
-    const observedReaders: ObserverReaders = instrumented.nominateSources === undefined || (!shortTurnContinuity && observer === undefined)
+    const ordinaryPassage = firstPage && isPassage && payload.task_evidence === undefined && adapters.readers === undefined;
+    const observedReaders: ObserverReaders = instrumented.nominateSources === undefined || (!ordinaryPassage && observer === undefined)
       ? instrumented : { ...instrumented, nominateSources: input => {
-        const captured = instrumented.nominateSources!(input);
-        const nomination = shortTurnContinuity && input.funding !== "request"
-          ? appendShortTurnContinuity(captured, instrumented.adjacentSourceRoots, input, payload.as_of) : captured;
+        const acquire = () => instrumented.nominateSources!(input);
+        const nomination = ordinaryPassage && payload.budget.page_budget > 5 && input.funding !== "request"
+          ? inReadSnapshot(() => captureBracketedShortTurn(acquire(), runtime.database, input, payload.as_of)) : acquire();
         if (input.funding !== "request") observer?.nomination(nomination);
         return nomination;
       } };
@@ -367,7 +367,9 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
       }, observer === undefined ? undefined : input.sourceId,
       invocation === "original" && capacity !== undefined
         ? (isPassage ? PASSAGE_MEMBER_INDEX_OVERFLOW : MEMBER_INDEX_OVERFLOW) : 0,
-      isBridgeRequest ? "request" : "allowance");
+      isBridgeRequest ? "request" : "allowance", ordinary && isPassage && !isBridgeRequest
+        && input.sourceId === undefined && input.taskObservationBlock === undefined && input.hint === undefined
+        && input.sourceTemplate === undefined && input.sourceTaskObservation === undefined);
     meter.charge(capture.result.resources.work, capture.result.resources.memory_bytes, "source native acquisition");
     return capture;
   };

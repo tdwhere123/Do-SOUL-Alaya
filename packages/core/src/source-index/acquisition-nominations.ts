@@ -16,6 +16,7 @@ export type RetainedNomination = {
 type NominationCapture = Readonly<{
   view: "original" | "hint"; retained: SourceSemanticNominationOccurrence[]; progress: { lexical: number; vector: number };
 }>;
+export type ResidualNominationRoute = Readonly<{ representation?: "raw" | "statement"; domain?: "calendar_day" }>;
 
 /** One attempt ledger, scope guard, and retained-occurrence owner for every nomination lane. */
 export class AcquisitionNominations {
@@ -37,7 +38,7 @@ export class AcquisitionNominations {
     private readonly onStage?: (stage: QueryResourceRefusal["stage"]) => void) {}
 
   attempt(lexical: SourceIndexLexicalCandidate | null, vector: ScoredVectorRoot | null,
-    binding: SourceIndexVectorBinding | null, condition = false): boolean {
+    binding: SourceIndexVectorBinding | null, condition = false, residual?: ResidualNominationRoute): boolean {
     let stage: QueryResourceRefusal["stage"] = "nomination";
     const setStage = (next: QueryResourceRefusal["stage"]) => { stage = next; this.onStage?.(next); };
     const source = lexical?.source ?? vector!.source;
@@ -77,8 +78,8 @@ export class AcquisitionNominations {
       }
       if (scope !== "admitted") throw new CoreError("VALIDATION", "invalid source scope admission result");
       setStage("nomination");
-      const rank = vector === null ? null : this.vectorRank(vector.vector, condition);
-      this.retainNomination(channel, source, lexical?.lexical ?? null, rank, condition);
+      const rank = vector === null ? null : residual === undefined ? this.vectorRank(vector.vector, condition) : vector.vector;
+      this.retainNomination(channel, source, lexical?.lexical ?? null, rank, condition, residual);
     } catch (error) {
       // A thrown admission leaves this attempt unsettled, not a native-unknown result.
       if (this.counts.attempted > this.counts.admitted + this.counts.duplicate + this.counts.rejected) {
@@ -133,11 +134,13 @@ export class AcquisitionNominations {
   }
 
   private retainNomination(channel: "lexical" | "vector", source: SourceIndexTarget,
-    lexical: SourceIndexLexicalRank | null, vector: SourceIndexRootNomination["vector"], condition: boolean): void {
+    lexical: SourceIndexLexicalRank | null, vector: SourceIndexRootNomination["vector"], condition: boolean,
+    residual?: ResidualNominationRoute): void {
     // Admission owns canonical target validation. Reuse that admitted identity;
     // reconstructing it here copies and scans a key already retained by the reader.
-    if (this.timeRoute && lexical !== null) {
-      lexical = { ...lexical, domain: "question_time" };
+    const domain = residual?.domain ?? (this.timeRoute ? "question_time" : undefined);
+    if (domain !== undefined && lexical !== null) {
+      lexical = { ...lexical, domain };
       this.meter.retain(lexical, "restricted lexical rank provenance");
     }
     const key = sourceIndexNativeRootKey(source), previous = this.nominations.get(key);
@@ -166,31 +169,38 @@ export class AcquisitionNominations {
       this.observeNomination(channel, source, "duplicate", undefined, priorOriginal.source.target); return;
     }
     this.meter.charge(1, 192, "source nomination reference retention");
-    this.retainOccurrence(source, lexical, vector, condition);
-    this.nominations.set(key, { source, lexical: lexical === null ? [] : [lexical], vector });
+    this.retainOccurrence(source, lexical, vector, condition, residual);
+    // The combined nomination summary cannot represent a representation-local rank.
+    this.nominations.set(key, { source, lexical: lexical === null ? [] : [lexical],
+      vector: residual?.representation === undefined ? vector : null });
     this.counts.admitted++;
     this.observeNomination(channel, source, "admitted");
   }
 
   private retainOccurrence(source: SourceIndexTarget, lexical: SourceIndexLexicalRank | null,
-    vector: SourceIndexRootNomination["vector"], condition: boolean): void {
+    vector: SourceIndexRootNomination["vector"], condition: boolean, residual?: ResidualNominationRoute): void {
     const capture = this.capture;
     if (capture === undefined) return;
     const view = capture.view;
     const route: SourceSemanticNominationOccurrence["route"] = lexical !== null
       ? { kind: "lexical", native_rank: lexical.rank, lane: lexical.lane, lane_rank: lexical.lane_rank, bm25: lexical.bm25 }
       : { kind: "vector", native_rank: vector!.rank, cosine: vector!.cosine,
+        ...(residual?.representation === undefined ? {} : { representation: residual.representation }),
         window: { status: "available", window: vector!.window } };
-    const metadata = { reference: `${view}:${this.timeRoute ? "question-time:" : ""}${condition ? "condition-vector" : route.kind}:${route.native_rank}`,
+    const part = residual?.representation ?? residual?.domain ?? (residual === undefined ? "" : "residual");
+    const metadata = { reference: part === ""
+      ? `${view}:${this.timeRoute ? "question-time:" : ""}${condition ? "condition-vector" : route.kind}:${route.native_rank}`
+      : `${view}:${part}:${route.kind}:${route.native_rank}`,
       attempt: this.counts.attempted, view, route,
-      ...(lexical?.domain === undefined ? {} : { domain: lexical.domain }) };
+      ...(residual === undefined ? {} : { residual: true as const }),
+      ...((residual?.domain ?? lexical?.domain) === undefined ? {} : { domain: residual?.domain ?? lexical?.domain }) };
     this.meter.retain(metadata, "source retained nomination occurrence");
     // The native reader already owns and charges the immutable source graph.
     // Attach its reference after measuring the newly allocated metadata, rather
     // than traversing that same graph again for each lexical/vector occurrence.
     this.meter.charge(1, 8, "source retained occurrence source reference");
     capture.retained.push(Object.assign(metadata, { source }));
-    if (vector !== null) this.lastVectorRank = vector.rank;
+    if (vector !== null && residual === undefined) this.lastVectorRank = vector.rank;
   }
 
 }

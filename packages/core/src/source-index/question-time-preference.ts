@@ -18,6 +18,13 @@ export function recordedQuestionTime(preference: QuestionTimePreference): Questi
     : { interpretation_clock: preference.interpretation_clock, intervals: [{ start: starts[0]!, end: clock }] };
 }
 
+/** The literal day offers a separate recorded-source lookup under the same clock. */
+export function exactRecordedDay(preference: QuestionTimePreference | undefined): QuestionTimePreference | undefined {
+  const day = preference?.literal_day;
+  if (preference === undefined || day === undefined || day > preference.interpretation_clock.slice(0, 10)) return undefined;
+  return { interpretation_clock: preference.interpretation_clock, intervals: [], literal_day: day };
+}
+
 /** Contiguous original-head keys that both unrestricted lanes still prefix inside H_0. Empty when a lane is absent. */
 export function agreedQuestionTimeHeadPrefix(
   originalEntries: readonly (readonly [string, unknown])[],

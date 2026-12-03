@@ -171,6 +171,8 @@ export type NativeSourceNomination = Readonly<{
   /** An explicitly bound source pool can include scoped or proved catalog roots. */
   admitted_roots?: readonly import("@do-soul/alaya-protocol").SourceEvidenceTarget[];
   catalog_positions?: Readonly<Record<string, number>>;
+  short_turn_bracket?: Readonly<{ target: import("@do-soul/alaya-protocol").SourceEvidenceTarget;
+    body_bytes: number; anchors: readonly [string, string] }>;
   navigation_digests?: Readonly<{ original: string; hint?: string }>;
   /** Acquisition was paid outside field exploration; an explicit retained_bytes still belongs to field memory. */
   charged_by_caller?: true;

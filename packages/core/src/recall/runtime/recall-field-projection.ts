@@ -123,6 +123,7 @@ export function projectFromField(
       && input.readers.sourceRootChunkByteLimit !== undefined,
     ...(payloadContinuation === undefined ? { membershipTokenBudget: deliveryBudget.max_total_tokens } : {}),
     ordinaryDeliveryUnit: (sourceDeliveryConditions(interpretation)?.length ?? 0) > 0,
+    shortTurnBracket: state.native_sources?.short_turn_bracket,
     remainingMemoryBytes: state.remaining_memory_bytes, manifestationFor,
     onSourceReadFailure: work => cost.add("payload", work),
     ...(payloadContinuation === undefined

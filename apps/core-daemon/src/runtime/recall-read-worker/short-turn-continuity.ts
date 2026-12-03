@@ -1,81 +1,91 @@
-import type { NativeSourceNomination, ObserverReaders } from "@do-soul/alaya-core";
-import {
-  SourceSemanticResourceExhausted,
-  SourceSemanticResourceLedger,
-  sourceGoldRootIdentity,
-  sourceRecallTarget,
-  type SourceEvidenceTarget
-} from "@do-soul/alaya-protocol";
+import { fieldContractSha256, type NativeSourceNomination, type ObserverReaders } from "@do-soul/alaya-core";
+import { SourceSemanticResourceExhausted, SourceSemanticResourceLedger, sourceGoldRootIdentity } from "@do-soul/alaya-protocol";
+import { SqliteFieldSourceRecordRepo, SqliteRelationRecallReader, StorageError, type StorageDatabase } from "@do-soul/alaya-storage";
+import { resolveAnchorScopeClass, selectUnambiguousAdjacentCandidate,
+  verifyAdjacentTargetIdentity } from "@do-soul/alaya-storage/adjacent-source-root-reader";
 
-const MAX_ANCHORS = 16;
-const MAX_NEIGHBORS = 8;
+const PROTECTED_HEAD = 5;
 const SHORT_TURN_BYTES = 512;
-const ADJACENCY_ALLOWANCE = { work_units: 4096, memory_bytes: 512 * 1024 } as const;
+const PREDICATES = ["prev_round_in_session", "next_round_in_session"] as const;
+const RELATION_LIMIT = 8;
+const ALLOWANCE = { work_units: 512, memory_bytes: 2 * 1024 * 1024 };
 
 type NominationInput = Parameters<NonNullable<ObserverReaders["nominateSources"]>>[0];
 
-/** Append verified physical turns to the captured frontier. Catalog-only
- * positions put them after every native hit and keep the native lane ranks.
- */
-export function appendShortTurnContinuity(
+export function captureBracketedShortTurn(
   nomination: NativeSourceNomination,
-  read: ObserverReaders["adjacentSourceRoots"],
+  database: StorageDatabase,
   input: NominationInput,
   asOf: string
 ): NativeSourceNomination {
-  if (read === undefined || input.sourceId !== undefined || input.taskObservationBlock !== undefined ||
-    input.sourceTemplate !== undefined || input.sourceTaskObservation !== undefined ||
-    input.questionTime !== undefined || nomination.result === null || !nomination.charged_by_caller) return nomination;
-
+  if (input.sourceId !== undefined || input.taskObservationBlock !== undefined || input.sourceTemplate !== undefined
+    || input.sourceTaskObservation !== undefined || input.questionTime !== undefined
+    || nomination.result === null || !nomination.charged_by_caller) return nomination;
   const sources = nomination.result.nominations.map(({ source }) => source);
-  const roots = sources.map(({ target }) => target);
-  const seen = new Set(roots.map(sourceGoldRootIdentity));
-  const head = sources.slice(0, MAX_ANCHORS);
-  const anchors = head.filter(({ target, body_bytes }) =>
+  const anchors = sources.slice(0, PROTECTED_HEAD).filter(({ target, body_bytes }) =>
     target.root_kind === "source_record" && body_bytes > 0 && body_bytes <= SHORT_TURN_BYTES);
-  if (anchors.length === 0 || anchors.length * 2 < head.length) return nomination;
-
-  const meter = new SourceSemanticResourceLedger(ADJACENCY_ALLOWANCE);
-  const added: SourceEvidenceTarget[] = [];
+  if (anchors.length < 2) return nomination;
+  const meter = new SourceSemanticResourceLedger(ALLOWANCE);
+  const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+  const relations = new SqliteRelationRecallReader(database);
+  const ids = anchors.map(({ target }) => target.root_id);
+  const seen = new Set(sources.map(({ target }) => target.root_id));
+  const admitted = new Set(sources.map(({ target }) => sourceGoldRootIdentity(target)));
   let nativeBytes = 0;
-  for (const { target } of anchors) {
-    if (added.length >= MAX_NEIGHBORS || meter.work < 32 || meter.bytes < 16_384) break;
-    const page = read({
-      workspaceId: input.workspaceId, rootId: target.root_id, steps: 2, asOf,
-      byteLimit: 4 * SHORT_TURN_BYTES, authorizedScopes: input.authorizedScopes,
-      nativeByteLimit: meter.bytes, workLimit: meter.work
-    });
-    const work = Math.max(1, page.nativeWork ?? page.rowsRead);
-    const bytes = page.nativeBytes ?? page.bytesRead;
-    meter.charge(work, bytes, "ordinary short-turn adjacency");
+  const debit = (work: number, bytes: number) => {
     nativeBytes += bytes;
-    for (const { row } of [...page.rows].sort((left, right) => left.step - right.step)) {
-      if (added.length >= MAX_NEIGHBORS) break;
-      if (row.kind !== "source_record" || row.workspace_id !== input.workspaceId || row.content_complete !== true ||
-        row.retained_extent !== "body" || row.content_start !== 0 ||
-        row.content_end === undefined || row.content_end <= 0 || row.content_end > SHORT_TURN_BYTES) continue;
-      const root = sourceRecallTarget({ workspace_id: row.workspace_id, root_kind: row.kind,
-        root_id: row.root_id, source_version: row.revision, content_digest: row.digest,
-        evidence_object_id: row.evidence_object_id });
-      const key = sourceGoldRootIdentity(root);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      added.push(root);
+    meter.charge(work, bytes, "short-turn bracket read");
+  };
+  const onRead = (stats: { nativeVisits: number; bytesRead: number }) => debit(stats.nativeVisits, stats.bytesRead);
+  const allowance = () => ({ workLimit: meter.work, nativeByteLimit: meter.bytes });
+  const consecutive = (source: string, target: string, direction: typeof PREDICATES[number]) =>
+    relations.hasConsecutiveHostSessionRounds(input.workspaceId, source, target, direction,
+      stats => debit(stats.nativeVisits, stats.nativeBytes));
+  let bracket: NativeSourceNomination["short_turn_bracket"];
+  try {
+    meter.reserve(ids.length * PREDICATES.length * RELATION_LIMIT * 4, 1024, "short-turn batch reservation");
+    const batch = relations.readBatchBySubjects(input.workspaceId, ids, PREDICATES, RELATION_LIMIT, asOf,
+      { maxBytes: meter.bytes, onRead: stats => debit(stats.nativeVisits, stats.nativeBytes) });
+    const byDirection = PREDICATES.map(direction => ids.flatMap(anchor => {
+      const observation = selectUnambiguousAdjacentCandidate({
+        workspaceId: input.workspaceId, read: batch.get(anchor)?.get(direction), direction, sourceRootId: anchor, asOf,
+        hasConsecutiveHostSessionRounds: consecutive
+      });
+      return observation === null || seen.has(observation.targetObjectId) ? [] : [{ anchor, observation }];
+    }));
+    for (const next of byDirection[1]!) {
+      const id = next.observation.targetObjectId;
+      const prev = byDirection[0]!.find(candidate => candidate.anchor !== next.anchor &&
+        candidate.observation.targetObjectId === id);
+      if (prev === undefined || !consecutive(next.anchor, id, "next_round_in_session")
+        || !consecutive(prev.anchor, id, "prev_round_in_session")) continue;
+      const firstScope = resolveAnchorScopeClass(records, input.workspaceId, next.anchor, undefined, onRead, allowance());
+      const secondScope = resolveAnchorScopeClass(records, input.workspaceId, prev.anchor, undefined, onRead, allowance());
+      if (!firstScope.ok || !secondScope.ok || firstScope.scopeClass !== secondScope.scopeClass) continue;
+      const identity = verifyAdjacentTargetIdentity({ records, workspaceId: input.workspaceId, observation: next.observation,
+        asOf, anchorScopeClass: firstScope.scopeClass, authorizedScopes: input.authorizedScopes, allowance: allowance(), onRead });
+      if (identity.status !== "eligible" || identity.bodyBytes < 1 || identity.bodyBytes > SHORT_TURN_BYTES
+        || admitted.has(sourceGoldRootIdentity(identity.target))) continue;
+      bracket = { target: identity.target, body_bytes: identity.bodyBytes, anchors: [next.anchor, prev.anchor] };
+      break;
     }
+  } catch (error) {
+    if (!(error instanceof SourceSemanticResourceExhausted) && !(error instanceof StorageError && error.code === "RESOURCE_LIMIT")) throw error;
   }
   const prior = nomination.acquisition_resources ?? nomination.result.resources;
   const acquisition_resources = { ...prior, work: prior.work + meter.spentWork,
     memory_bytes: prior.memory_bytes + meter.spentBytes, native_bytes: prior.native_bytes + nativeBytes };
-  if (added.length === 0) return { ...nomination, acquisition_resources };
-  const admitted_roots = [...roots, ...added];
+  if (bracket === undefined) return { ...nomination, acquisition_resources };
+  const roots = sources.map(source => source.target);
+  const admitted_roots = [...roots.slice(0, PROTECTED_HEAD), bracket.target, ...roots.slice(PROTECTED_HEAD)];
   const catalog_positions = Object.fromEntries(admitted_roots.map((root, index) => [sourceGoldRootIdentity(root), index]));
   const retained = new SourceSemanticResourceLedger({ ...input.budget,
     memory_bytes: Math.max(0, input.budget.memory_bytes - (nomination.retained_bytes ?? 0)) });
-  try { retained.retain({ admitted_roots, catalog_positions }, "ordinary short-turn frontier"); }
+  try { retained.retain({ admitted_roots, catalog_positions, bracket }, "ordinary short-turn bracket"); }
   catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     return { ...nomination, acquisition_resources };
   }
-  return { ...nomination, admitted_roots, catalog_positions, acquisition_resources,
+  return { ...nomination, admitted_roots, catalog_positions, short_turn_bracket: bracket, acquisition_resources,
     retained_bytes: (nomination.retained_bytes ?? 0) + retained.spentBytes };
 }

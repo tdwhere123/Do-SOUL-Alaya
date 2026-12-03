@@ -13,7 +13,7 @@ import {
   type AcquisitionRepository,
   type ConditionVectorRoot
 } from "./condition-vector-discovery.js";
-import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, interleaveThreeWayIndexMembers,
+import { agreedQuestionTimeHeadPrefix, collectQuestionTimeIndexMembers, exactRecordedDay, interleaveThreeWayIndexMembers,
   preferQuestionTime, recordedQuestionTime,
   type QuestionTimeIndexMemberPrefix, type ScoredVectorRoot, type SourcePreferenceRetention } from "./question-time-preference.js";
 import { collapseStatementCandidates, evidenceWindow, StatementKeyRetention, type EvidenceDemands,
@@ -22,6 +22,7 @@ import { restoreSourceTemplate } from "./source-template-restoration.js";
 import { preferTaskObservations } from "./task-observation-preference.js";
 import { acquisitionResultEnvelopeCost, acquisitionNavigationDigestCost } from "./acquisition-prices.js";
 import { NativeVectorScan } from "./native-vector-scan.js";
+import { admitResidualSources } from "./residual-source-admission.js";
 import { observeLexicalCandidates, sourceTaskInventory,
   type SourceIndexAcquisitionFact, type SourceIndexAcquisitionObserver } from "./acquisition-observation.js";
 import {
@@ -34,7 +35,8 @@ type ScoredRoot = ScoredVectorRoot;
 type AcquisitionCapture = Readonly<{
   view: "original" | "hint"; grouped: boolean; retained: SourceSemanticNominationOccurrence[];
   progress: { lexical: number; vector: number }; associate?: EvidenceDemands;
-  preferenceRetention?: SourcePreferenceRetention; observationSourceId?: string; indexMembers?: number; funding?: "allowance" | "request";
+  preferenceRetention?: SourcePreferenceRetention; observationSourceId?: string; indexMembers?: number;
+  funding?: "allowance" | "request"; ordinaryResidual?: boolean;
 }>;
 
 /** Fixed-prefix policy: collect at most max_attempts lexical rows and max_vector_windows vectors;
@@ -71,7 +73,6 @@ export class AcquisitionQuery {
   private listingMeter: SourceSemanticResourceLedger | undefined;
   private readonly statements?: StatementKeyRetention;
   private conditionOverflow: readonly ConditionVectorRoot[] = [];
-
   private get requestFunded() { return this.capture?.funding === "request"; }
   private get conditionsEnabled() {
     const demands = this.capture?.associate;
@@ -163,10 +164,7 @@ export class AcquisitionQuery {
             ...listing, targetCount,
             maxExtraAttempts: Math.max(0, this.input.allowance.max_attempts - this.counts.attempted),
             nominationKeys: this.nominations.keys(), indexMembers: this.indexMembers, indexMemberKeys: this.indexMemberKeys,
-            retainIndexMember: (key, source) => this.retainIndexMember(key, source),
-            repository: this.repository, vectorBinding: this.native.vectorBinding, admitScope: this.admitScope,
-            unboundAdmissions: this.nominated.unboundAdmissions, boundAdmissions: this.nominated.boundAdmissions,
-            ...(this.listingMeter === undefined ? {} : { listingMeter: this.listingMeter })
+            ...this.indexMemberAdmission()
           });
         }
       } catch {
@@ -203,6 +201,22 @@ export class AcquisitionQuery {
     const temporal = Boolean(preference?.intervals.length);
     const conditionRequest = this.requestFunded && this.conditionsEnabled;
     const maxRoots = this.input.allowance.max_roots;
+    const day = exactRecordedDay(this.originalQuestionTime);
+    const raw = this.native.rawVectorCandidates, statement = this.native.statementVectorCandidates;
+    if (this.capture?.ordinaryResidual === true && !temporal && !this.conditionsEnabled && day !== undefined) {
+      this.nominatePrefix(true, cursor, [], Math.min(5, maxRoots));
+      const calendar = this.repository.readLexicalCandidates(
+        this.input.workspace_id, this.input.navigation_text, Math.min(32, this.input.allowance.max_attempts),
+        this.meter.remaining(), day);
+      this.absorb(calendar.resources);
+      if (calendar.resource_refusal) this.resourceRefusals.push(calendar.resource_refusal);
+      if (calendar.candidates.length === 0) { this.nominatePrefix(false, cursor); return undefined; }
+      const pending = admitResidualSources({ nominations: this.nominated, lexical: this.lexicalCandidates, raw, statement,
+        calendar: calendar.candidates, binding: this.native.vectorBinding, maxRoots, maxAttempts: this.input.allowance.max_attempts });
+      this.limited ||= pending;
+      if (!this.nominated.limited && this.nominations.size < maxRoots) this.nominatePrefix(false, cursor);
+      return undefined;
+    }
     const nativePending = conditionRequest ? false : this.nominatePrefix(temporal || this.conditionsEnabled, cursor, [],
       temporal || !this.conditionsEnabled ? maxRoots : Math.max(16, maxRoots - 6));
     const domain = preference?.intervals.length ? this.repository.readQuestionTimeDomain?.(
@@ -462,17 +476,18 @@ export class AcquisitionQuery {
     this.indexMemberKeys.add(key); this.indexMembers.push(source);
   }
 
+  private indexMemberAdmission() {
+    return { retainIndexMember: (key: string, source: SourceIndexTarget) => this.retainIndexMember(key, source),
+      repository: this.repository, vectorBinding: this.native.vectorBinding, admitScope: this.admitScope,
+      unboundAdmissions: this.nominated.unboundAdmissions, boundAdmissions: this.nominated.boundAdmissions,
+      ...(this.listingMeter === undefined ? {} : { listingMeter: this.listingMeter }) };
+  }
+
   private populateThreeWayIndexMembers(targetCount: number): void {
     interleaveThreeWayIndexMembers({
       lanes: [this.lexicalCandidates, this.native.rawVectorCandidates, this.native.statementVectorCandidates],
-      targetCount, maxExtraAttempts: targetCount * 4,
-      seen: new Set([...this.nominations.keys(), ...this.indexMemberKeys]),
-      indexMembers: this.indexMembers,
-      retainIndexMember: (key, source) => this.retainIndexMember(key, source),
-      repository: this.repository, vectorBinding: this.native.vectorBinding,
-      unboundAdmissions: this.nominated.unboundAdmissions, boundAdmissions: this.nominated.boundAdmissions,
-      admitScope: this.admitScope,
-      ...(this.listingMeter === undefined ? {} : { listingMeter: this.listingMeter })
+      targetCount, maxExtraAttempts: targetCount * 4, indexMembers: this.indexMembers,
+      seen: new Set([...this.nominations.keys(), ...this.indexMemberKeys]), ...this.indexMemberAdmission()
     });
   }
 

@@ -42,7 +42,8 @@ export async function runProductionBoundRecall(input: Readonly<{
     ? bindCallerQueryCoordinates({
         queryText: input.request.query,
         interpretationClock: resolvedClock,
-        coordinates: input.request.query_coordinates
+        coordinates: input.request.query_coordinates,
+        recognizeLiteralDay: input.request.response_view === "passage" && input.request.task_evidence === undefined
       })
     : undefined;
   const proposal = input.request.interpretation_proposal !== undefined

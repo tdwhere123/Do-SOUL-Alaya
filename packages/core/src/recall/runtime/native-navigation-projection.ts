@@ -110,9 +110,19 @@ function captureNativeNavigation(state: FieldEngineState, meter: SourceSemanticR
       const location = sourceIndexNavigationLocation(occurrence.source, window);
       const witness: RecallNavigationWitness = { contract: "native-query-navigation.v1", query_digest: queryDigest,
         view: occurrence.view, operator: route.kind === "lexical" ? "source_lexical" : "source_vector",
-        ordinal: lane.length, native_rank: route.native_rank, reference: occurrence.reference,
+        ordinal: occurrence.residual === true ? route.native_rank - 1 : lane.length,
+        native_rank: route.native_rank, reference: occurrence.reference,
         ...(occurrence.domain === undefined ? {} : { domain: occurrence.domain }),
+        ...(route.kind !== "vector" || route.representation === undefined ? {} : { vector_representation: route.representation }),
         ...(location === undefined ? {} : { location }) };
+      if (occurrence.residual === true) {
+        // Replaying local ranks as one interleaved combined lane would give them
+        // a different meaning. These roots already have a settled access order.
+        const position = pool.get(key)?.catalog_position ?? occurrence.attempt;
+        pool.set(key, { record_id: key, catalog_position: position });
+        catalog.set(key, witness);
+        continue;
+      }
       const row = { reference: occurrence.reference, root_key: key, native_rank: route.native_rank };
       append(key, row, witness); lane.push(row);
     }
@@ -175,9 +185,21 @@ export function nativeNavigationProjection(state: FieldEngineState, values: read
       memory_bytes: values.length * 16 });
     // A bound source without a captured catalog position may still be returned,
     // but cannot manufacture a total navigation order or a native hit witness.
-    const recordIds = "preferred_record_ids" in ordered ? ordered.preferred_record_ids
+    const nativeIds = "preferred_record_ids" in ordered ? ordered.preferred_record_ids
       : ordered.status === "ordered" ? ordered.record_ids
         : ordered.trace.filter(row => row.decision === "placed").map(row => row.record_id);
+    const recordIds = [...nativeIds];
+    const bracket = state.native_sources?.short_turn_bracket;
+    if (bracket !== undefined) {
+      const key = sourceFactKey(bracket.target), index = recordIds.indexOf(key);
+      const headKeys = new Set(recordIds.slice(0, 5));
+      const head = new Set(values.filter(value => headKeys.has(sourceFactKey(value.state.target)))
+        .map(value => value.state.target).flatMap(target => target.kind === "source_evidence" ? [target.root_id] : []));
+      if (index >= 5 && bracket.anchors.every(anchor => head.has(anchor))) {
+        recordIds.splice(index, 1);
+        recordIds.splice(5, 0, key);
+      }
+    }
     const positions = new Map(recordIds.map((key, index) => [key, index]));
     // Keep the complete order and its access ordinals. Only current field values
     // can borrow a witness in projection; the other captured roots are scratch.

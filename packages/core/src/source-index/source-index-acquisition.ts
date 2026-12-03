@@ -76,13 +76,14 @@ export class SourceIndexAcquisition {
    */
   public nominateWithWitness(input: SourceIndexAcquisitionInput, admitScope: SourceIndexScopeAdmission,
     view: "original" | "hint" = "original", observer?: SourceIndexAcquisitionObserver, associate?: EvidenceDemands,
-    preferenceRetention?: SourcePreferenceRetention, observationSourceId?: string, indexMembers = 0, funding: "allowance" | "request" = "allowance") {
+    preferenceRetention?: SourcePreferenceRetention, observationSourceId?: string, indexMembers = 0,
+    funding: "allowance" | "request" = "allowance", ordinaryResidual = false) {
     validateInput(input, admitScope, WITNESSED_SOURCE_INDEX_ROOT_CEILING);
     const retained: SourceSemanticNominationOccurrence[] = [];
     const query = new AcquisitionQuery(this.repository, this.sha256, input, admitScope, undefined,
       observer, { view, grouped: false, retained, progress: { lexical: 0, vector: 0 }, associate: view === "original" ? associate : undefined,
         ...(view === "original" && preferenceRetention !== undefined ? { preferenceRetention } : {}), observationSourceId,
-        indexMembers: view === "original" ? indexMembers : 0, funding });
+        indexMembers: view === "original" ? indexMembers : 0, funding, ordinaryResidual: view === "original" && ordinaryResidual });
     const result = query.run();
     return { result, witness: retained, ...(indexMembers > 0 && view === "original" ? { index_members: query.indexMembers } : {}),
       ...(query.questionTimeOrder === undefined ? {}

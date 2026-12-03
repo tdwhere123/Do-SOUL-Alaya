@@ -28,6 +28,7 @@ type SourcePayloadInput = Readonly<{
   readonly balanceMembershipHydration?: boolean;
   /** Admitted-condition delivery opens ordinary roots at one physical unit even without association. */
   readonly ordinaryDeliveryUnit?: boolean;
+  readonly shortTurnBracket?: NonNullable<import("../conditional-field/observers/observe-ports.js").NativeSourceNomination["short_turn_bracket"]>;
   readonly manifestationFor: (objectId: string) => ManifestationState;
   readonly payloadContinuation?: PayloadContinuationRequest;
   readonly onSourceReadFailure?: (work: Readonly<{ native_visits?: number; native_bytes?: number }>) => void;
