@@ -38,7 +38,7 @@ import {
   TemporalReadingInputSchema
 } from "./grounded-mention-observation.js";
 import { ObservationReferentResolutionSchema, ObservationSupportRoleSchema } from "./observation-operand.js";
-import { TaskObservationGapSchema } from "./task-observation-planning.js";
+import { BridgeRecallHintSchema, TaskObservationGapSchema } from "./task-observation-planning.js";
 import { AuthoritativeEvidenceSynthesisSchema, ObservedCountBoundsSchema, SemanticStatusSchema, TaskAnswerBoundsSchema, TaskOperandGapSchema } from "./task-reduction-authority.js";
 
 export const PublicIssuedSpanSchema = z.object({
@@ -57,6 +57,7 @@ export const CallerTaskContractInputSchema = z.object({
   identity_sort: ObservationIdentitySortSchema.optional(),
   premise_goals: z.array(PremiseGoalSchema).max(16).readonly().optional(),
   subject_requirement: z.enum(["any", "attributed_match"]).default("any"),
+  target_subject: NonEmptyStringSchema.max(128).optional(),
   temporal_requirement: TaskTemporalRequirementSchema.optional(),
   allowed_realization_states: z.array(RealizationStateSchema).min(1).max(3).readonly().default(["realized_current", "realized_historical"]),
   declared_scope: TaskDeclaredScopeSchema.default({ domain_id: "recall-open", scope_kind: "open_corpus" })
@@ -167,8 +168,10 @@ export const CallerTaskEvidenceRequestSchema = z
     equality_proposals: z.array(CallerEqualityEdgeProposalSchema).max(512).readonly().optional(),
     difference_proposals: z.array(CallerDifferenceEdgeProposalSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
+    bridge_hints: z.array(BridgeRecallHintSchema).max(8).readonly().optional(),
     max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional(),
-    max_source_bytes: PositiveIntSchema.max(65_536).optional()
+    max_source_bytes: PositiveIntSchema.max(65_536).optional(),
+    max_delivery_bytes: PositiveIntSchema.max(65_536).optional()
   })
   .strict()
   .readonly();
@@ -187,11 +190,13 @@ export const RecallTaskEvidenceContextSchema = z
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
+    bridge_hints: z.array(BridgeRecallHintSchema).max(8).readonly().optional(),
     scope_certificate: ScopeCertificateSchema.optional(),
     observation_producer: BoundedIdSchema.optional(),
     session: TaskObservationSessionSchema.optional(),
     max_observation_steps: NonNegativeIntSchema.max(TASK_EVIDENCE_MAX_OBSERVATION_STEPS).optional(),
-    max_source_bytes: PositiveIntSchema.max(65_536).optional()
+    max_source_bytes: PositiveIntSchema.max(65_536).optional(),
+    max_delivery_bytes: PositiveIntSchema.max(65_536).optional()
   })
   .strict()
   .readonly();

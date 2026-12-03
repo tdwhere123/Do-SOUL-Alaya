@@ -1,4 +1,5 @@
 import {
+  SourceSemanticResourceLedger,
   projectPassageRecallResponse, sourceRecallTarget,
   type MemorySearchPageResultWire, type ProjectPassageRecallOptions, type RecallMemberIndexLine,
   type SoulMemorySearchResponseWire, type SourceOpenTarget, type TaskObservationSession
@@ -12,6 +13,7 @@ import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/re
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { admitTaskDeliveryRetention } from "../../../recall/runtime/task-delivery-retention.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
 import { admitObs, catWith, contractFor } from "./task-selector-fixtures.js";
 
@@ -228,8 +230,16 @@ describe("navigation from decoded passage delivery", () => {
     expect(nativeCalls).toEqual([[seed.root_id, 2], [directory.root_id, openingOffset]]);
     const session = result.execution_receipt.verified_session;
     expect(session?.steps_taken).toBe(2);
-    expect(session?.spent_budget).toBe(5 + (cost.snapshot().phases.index?.budget_work ?? 0));
-    expect(result.execution_receipt.task_delivery_receipt?.resource_vector.work_units_spent).toBe(cost.totalBudgetWork());
+    const rebindWork = rollback ? 0 : Math.max(1, result.index.entries.length);
+    expect(session?.spent_budget).toBe(5 + (cost.snapshot().phases.index?.budget_work ?? 0) - rebindWork);
+    const retentionMeter = new SourceSemanticResourceLedger({ work_units: 64_000, memory_bytes: 256_000 });
+    admitTaskDeliveryRetention(retentionMeter, {
+      task_delivery_receipt: result.execution_receipt.task_delivery_receipt,
+      verified_session: session
+    });
+    expect(result.execution_receipt.task_delivery_receipt?.resource_vector.work_units_spent).toBe(
+      (cost.totalBudgetWork() ?? 0) - retentionMeter.spentWork
+    );
     expect(session?.failed_action_keys).toHaveLength(unavailable ? 1 : 0);
     if (rollback) {
       expect(session?.delivered_action_gains ?? []).toEqual([]);

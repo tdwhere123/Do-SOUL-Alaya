@@ -267,6 +267,13 @@ export {
   type ObservationAdmissionOptions
 } from "./recall/observation/grounded-observation-admission.js";
 export {
+  exactNumericMatch,
+  extractCompleteNumericTokens,
+  findMatchingNumericQuoteText,
+  findUnsplitQuoteText,
+  type NumericSpanToken
+} from "./recall/observation/numeric-quote-grounding.js";
+export {
   computeExposureSlicePin,
   issueHostSpanCatalog,
   issuePublicSpansForSlice,

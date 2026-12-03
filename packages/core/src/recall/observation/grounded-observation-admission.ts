@@ -1,6 +1,7 @@
 import {
   GroundedObservationInputSchema,
   GroundedObservationSchema,
+  ObservationInstantStringSchema,
   canonicalJson,
   compareObservationInstants,
   type GroundedObservation,
@@ -11,23 +12,30 @@ import {
   type ObservationAdmissionResult,
   type ObservationIdentitySort,
   type ObservationReadTarget,
+  type PremiseGoal,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
 import { isUtf8Boundary } from "../../memory/evidence-create/source-span-views.js";
+import {
+  exactNumericMatch,
+  extractCompleteNumericTokens,
+  findUnsplitQuoteCodeRanges,
+  rangesContainNumericTarget
+} from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, normalizeBindingValue, reconcileObservationBindings } from "./premise-bindings.js";
 import { resolveSpanTurnAttribution, verifyCatalogBoundToExposure } from "./span-catalog.js";
-
-const NUMERIC_LITERAL_RE = /[-+]?(?:(?:\d+(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?/gu;
-const UNSPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
   allow_ungrounded_temporal_span?: boolean;
   verify_proposal_operands?: boolean;
   identity_sort?: ObservationIdentitySort;
+  target_subject?: string;
+  premise_goals?: readonly PremiseGoal[];
+  temporal_requirement_kind?: "any" | "within_window";
   meter?: SourceSemanticResourceLedger;
 }>;
 
@@ -198,132 +206,6 @@ function resolveSupportingSpans(
   return { spans };
 }
 
-type NumericSpanToken = Readonly<{ start: number; end: number; value: number }>;
-type QuoteCodeRange = Readonly<{ relStart: number; relEnd: number; start: number; end: number; spanTokens: readonly NumericSpanToken[] }>;
-
-function exactNumericMatch(tokValue: number, targetVal: number): boolean {
-  if (targetVal === 0 || tokValue === 0) return tokValue === 0 && targetVal === 0;
-  if (Math.sign(tokValue) !== Math.sign(targetVal)) return false;
-  return Math.abs(tokValue - targetVal) <= 1e-12 * Math.max(Math.abs(tokValue), Math.abs(targetVal));
-}
-
-function isIdentifierLetter(ch: string): boolean {
-  return (ch === "_" || /\p{L}/u.test(ch)) && !UNSPACED_SCRIPT_RE.test(ch);
-}
-
-function hasTrailingIdentifierDigits(text: string, from: number): boolean {
-  let sawIdLetter = false;
-  for (let pos = from; pos < text.length; ) {
-    const cp = text.codePointAt(pos)!;
-    const ch = String.fromCodePoint(cp);
-    pos += cp > 0xffff ? 2 : 1;
-    if (isIdentifierLetter(ch)) {
-      sawIdLetter = true;
-      continue;
-    }
-    return sawIdLetter && /\p{Nd}/u.test(ch);
-  }
-  return false;
-}
-
-function extractCompleteNumericTokens(text: string, meter?: SourceSemanticResourceLedger): NumericSpanToken[] {
-  meter?.charge(Math.max(1, Math.ceil(Math.max(1, text.length) / 64)), text.length * 2, "numeric token scan");
-  const out: NumericSpanToken[] = [];
-  for (const match of text.matchAll(NUMERIC_LITERAL_RE)) {
-    let start = match.index;
-    let raw = match[0];
-    const end = start + raw.length;
-    const prevSign = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if ((raw.startsWith("-") || raw.startsWith("+")) && prevSign !== undefined && (/\p{Nd}/u.test(prevSign) || isIdentifierLetter(prevSign) || prevSign === ")")) {
-      start += 1;
-      raw = raw.slice(1);
-    }
-    const prev = start > 0 ? text.slice(Math.max(0, start - 2), start).match(/[\s\S]$/u)?.[0] : undefined;
-    if (prev !== undefined && (/\p{Nd}/u.test(prev) || isIdentifierLetter(prev) || prev === ".")) continue;
-    const next = end < text.length ? text.slice(end, Math.min(text.length, end + 2)).match(/^[\s\S]/u)?.[0] : undefined;
-    if (next !== undefined && (/\p{Nd}/u.test(next) || next === "_" || (next === "." && end + 1 < text.length && /\d/u.test(text[end + 1]!)))) continue;
-    if (hasTrailingIdentifierDigits(text, end)) continue;
-    const value = Number(raw.replace(/,/gu, ""));
-    if (Number.isFinite(value)) out.push({ start, end, value });
-  }
-  return out;
-}
-
-function findUtf8QuoteMatchesLinear(
-  span: IssuedSpanEntry,
-  quote: string,
-  meter?: SourceSemanticResourceLedger
-): readonly Readonly<{ relStart: number; relEnd: number; start: number; end: number }>[] {
-  meter?.charge(Math.max(1, Math.ceil(Math.max(1, quote.length) / 64)), quote.length * 2, "quote validation");
-  const quoteBytes = Buffer.from(quote, "utf8");
-  if (quoteBytes.length === 0 || quoteBytes.toString("utf8") !== quote || quote.trim().length === 0) return [];
-  const text = span.text, n = text.length, m = quote.length;
-  if (m > n) return [];
-  const spanBytes = Buffer.from(text, "utf8");
-  meter?.charge(Math.max(1, Math.ceil((spanBytes.length + quoteBytes.length) / 64)), spanBytes.length + (n + 1) * 4 + m * 4, "quote span scan");
-  const cuToRelByte = new Int32Array(n + 1).fill(-1);
-  let cu = 0;
-  for (let b = 0; b < spanBytes.length && cu <= n; ) {
-    cuToRelByte[cu] = span.rel_start + b;
-    const lead = spanBytes[b]!;
-    if (lead < 0x80) { b += 1; cu += 1; }
-    else if (lead < 0xe0) { b += 2; cu += 1; }
-    else if (lead < 0xf0) { b += 3; cu += 1; }
-    else { b += 4; cu += 2; }
-  }
-  if (cu === n) cuToRelByte[n] = span.rel_start + spanBytes.length;
-  const pi = new Int32Array(m);
-  for (let i = 1, q = 0; i < m; i += 1) {
-    while (q > 0 && quote.charCodeAt(q) !== quote.charCodeAt(i)) q = pi[q - 1]!;
-    if (quote.charCodeAt(q) === quote.charCodeAt(i)) q += 1;
-    pi[i] = q;
-  }
-  const out: Array<{ relStart: number; relEnd: number; start: number; end: number }> = [];
-  for (let i = 0, q = 0; i < n; i += 1) {
-    const ch = text.charCodeAt(i);
-    while (q > 0 && quote.charCodeAt(q) !== ch) q = pi[q - 1]!;
-    if (quote.charCodeAt(q) === ch) q += 1;
-    if (q === m) {
-      const start = i - m + 1, end = i + 1;
-      const relStart = cuToRelByte[start]!, relEnd = cuToRelByte[end]!;
-      if (relStart >= 0 && relEnd >= 0) {
-        meter?.charge(1, 32, "quote match hit");
-        out.push({ relStart, relEnd, start, end });
-      }
-      q = pi[q - 1]!;
-    }
-  }
-  return out;
-}
-
-function findUnsplitQuoteCodeRanges(span: IssuedSpanEntry, quote: string, meter?: SourceSemanticResourceLedger): QuoteCodeRange[] {
-  const occs = findUtf8QuoteMatchesLinear(span, quote, meter);
-  if (occs.length === 0) return [];
-  const spanTokens = extractCompleteNumericTokens(span.text, meter);
-  const ranges: QuoteCodeRange[] = [];
-  let leftIdx = 0, rightIdx = 0;
-  for (const occ of occs) {
-    while (leftIdx < spanTokens.length && spanTokens[leftIdx]!.end <= occ.start) leftIdx += 1;
-    while (rightIdx < spanTokens.length && spanTokens[rightIdx]!.end <= occ.end) rightIdx += 1;
-    const splitsLeft = leftIdx < spanTokens.length && spanTokens[leftIdx]!.start < occ.start;
-    const splitsRight = rightIdx < spanTokens.length && spanTokens[rightIdx]!.start < occ.end;
-    if (!splitsLeft && !splitsRight) ranges.push({ ...occ, spanTokens });
-  }
-  return ranges;
-}
-
-function rangesContainNumericTarget(ranges: readonly QuoteCodeRange[], targetVal: number): boolean {
-  if (ranges.length === 0) return false;
-  const matching = ranges[0]!.spanTokens.filter((t) => exactNumericMatch(t.value, targetVal));
-  if (matching.length === 0) return false;
-  let mIdx = 0;
-  for (const r of ranges) {
-    while (mIdx < matching.length && matching[mIdx]!.start < r.start) mIdx += 1;
-    if (mIdx < matching.length && matching[mIdx]!.end <= r.end) return true;
-  }
-  return false;
-}
-
 /**
  * Enforces explicit numeric literal grounding for `measure` on caller proposals (`verify_proposal_operands === true`)
  * or whenever `value_quote` is supplied. Entity/event counting uses `identity_quotient`, not unnumbered `singular_instance` measures.
@@ -385,15 +267,30 @@ function resolveTemporalReading(
       if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) return { reading: { kind: "undated" } };
     }
   }
-  if (options?.verify_proposal_operands === true && exposure?.recorded_at !== undefined
-      && (candidate.realization_state === "realized_current" || candidate.realization_state === "realized_historical")) {
-    const recMs = Date.parse(exposure.recorded_at), startMs = Date.parse(candidate.temporal_reading.start_iso);
-    if (Number.isFinite(recMs) && Number.isFinite(startMs) && startMs > recMs + 86_400_000
-        && !/\b\d{4}\b/u.test(candidate.temporal_reading.caller_time_quote ?? "")) {
-      return { reading: { kind: "undated" } };
+  if (options?.verify_proposal_operands === true && options.identity_sort?.kind === "recurrence_slot" &&
+      options.identity_sort.projection === "weekday" && options.temporal_requirement_kind === "any") {
+    return { reading: { kind: "undated" } };
+  }
+  let startIso = candidate.temporal_reading.start_iso;
+  let endIso = candidate.temporal_reading.end_iso;
+  if (options?.verify_proposal_operands === true && exposure?.recorded_at !== undefined &&
+      (candidate.realization_state === "realized_current" || candidate.realization_state === "realized_historical")) {
+    const recMs = Date.parse(exposure.recorded_at), startMs = Date.parse(startIso);
+    if (Number.isFinite(recMs) && Number.isFinite(startMs) && startMs > recMs + 86_400_000 &&
+        !/\b\d{4}\b/u.test(candidate.temporal_reading.caller_time_quote ?? "")) {
+      const shiftedStart = `${Number(startIso.slice(0, 4)) - 1}${startIso.slice(4)}`;
+      const shiftedEnd = `${Number(endIso.slice(0, 4)) - 1}${endIso.slice(4)}`;
+      const shiftOk = ObservationInstantStringSchema.safeParse(shiftedStart).success &&
+        ObservationInstantStringSchema.safeParse(shiftedEnd).success &&
+        (compareObservationInstants(shiftedStart, shiftedEnd) ?? 1) <= 0 &&
+        Date.parse(shiftedStart) <= recMs + 86_400_000 &&
+        startMs <= recMs + 370 * 86_400_000;
+      if (!shiftOk) return { reading: { kind: "undated" } };
+      startIso = shiftedStart;
+      endIso = shiftedEnd;
     }
   }
-  return { reading: { kind: "interval", start_iso: candidate.temporal_reading.start_iso, end_iso: candidate.temporal_reading.end_iso, time_span: timeSpan } };
+  return { reading: { kind: "interval", start_iso: startIso, end_iso: endIso, time_span: timeSpan } };
 }
 
 function applyDisjointSiblingTemporalLocality(
@@ -468,6 +365,8 @@ function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpa
   return null;
 }
 
+const isGenericSubjectRole = (s: string): boolean => s === "caller" || s === "user" || s === "assistant" || s === "system";
+
 function resolveAdmittedSubjectMatch(
   candidateSubjectMatch: GroundedObservationInput["subject_match"],
   exposure: SourceExposureDescriptor,
@@ -479,14 +378,33 @@ function resolveAdmittedSubjectMatch(
   if (options?.verify_proposal_operands !== true || candidateSubjectMatch !== "true") return candidateSubjectMatch;
   const turnAttr = resolveSpanTurnAttribution(exposure, mentionSpan);
   const normSpeaker = turnAttr?.speaker !== undefined ? normalizeBindingValue(turnAttr.speaker) : undefined;
+  const groundedText = [mentionSpan.text, ...supportingSpans.map((s) => s.text)].join("\n").normalize("NFKC").toLowerCase();
+  const mentionsPerson = (p: string): boolean => groundedText.includes(p) || groundedText.includes(p.replace(/-/gu, " "));
+  if (options.target_subject !== undefined) {
+    const normTarget = normalizeBindingValue(options.target_subject);
+    if (normTarget.length > 0 && !isGenericSubjectRole(normTarget)) {
+      const normHolder = bindings?.holder !== undefined ? normalizeBindingValue(bindings.holder) : undefined;
+      const goalTargetsPerson = (p: string): boolean => (options.premise_goals ?? []).some((g) =>
+        [g.required_bindings?.actor, g.required_bindings?.holder, g.required_bindings?.possessor]
+          .some((v) => v !== undefined && normalizeBindingValue(v) === p)
+      );
+      if (normHolder !== undefined && !isGenericSubjectRole(normHolder) && normHolder !== normTarget && !goalTargetsPerson(normHolder)) {
+        return "false";
+      }
+      const normActor = bindings?.actor !== undefined ? normalizeBindingValue(bindings.actor) : undefined;
+      const effectiveSubject = normActor ?? (normSpeaker !== undefined && !isGenericSubjectRole(normSpeaker) ? normSpeaker : undefined);
+      if (effectiveSubject !== undefined && !isGenericSubjectRole(effectiveSubject) && effectiveSubject !== normTarget && !goalTargetsPerson(effectiveSubject)) {
+        if (!mentionsPerson(normTarget)) return "false";
+        if (normHolder !== normTarget) return "unknown";
+      }
+    }
+  }
   const rawClaimed = bindings?.actor ?? bindings?.holder;
   const normClaimed = rawClaimed !== undefined ? normalizeBindingValue(rawClaimed) : undefined;
-  if (normSpeaker !== undefined && normSpeaker !== "user" && normSpeaker !== "assistant" && normSpeaker !== "system"
-      && normClaimed !== undefined && normClaimed !== "user" && normClaimed !== "assistant" && normClaimed !== normSpeaker) {
-    const groundedText = [mentionSpan.text, ...supportingSpans.map((s) => s.text)].join("\n").normalize("NFKC").toLowerCase();
-    if (!groundedText.includes(normClaimed) && !groundedText.includes(normClaimed.replace(/-/gu, " "))) {
-      return "unknown";
-    }
+  if (normSpeaker !== undefined && normSpeaker !== "user" && normSpeaker !== "assistant" && normSpeaker !== "system" &&
+      normClaimed !== undefined && normClaimed !== "user" && normClaimed !== "assistant" && normClaimed !== normSpeaker &&
+      !mentionsPerson(normClaimed)) {
+    return "unknown";
   }
   return candidateSubjectMatch;
 }

@@ -439,6 +439,19 @@ export function evaluateSingleObservationDimensions(
     })) {
     subject = "true";
   }
+  if (contract.subject_requirement === "attributed_match" && contract.target_subject !== undefined) {
+    const isGeneric = (s: string): boolean => s === "caller" || s === "user" || s === "assistant" || s === "system";
+    const normTarget = normalizeBindingValue(contract.target_subject);
+    if (normTarget.length > 0 && !isGeneric(normTarget)) {
+      const normHolder = obs.bindings?.holder !== undefined ? normalizeBindingValue(obs.bindings.holder) : undefined;
+      const goalTargetsHolder = normHolder !== undefined && goals.some((g) =>
+        [g.required_bindings?.actor, g.required_bindings?.holder, g.required_bindings?.possessor]
+          .some((v) => v !== undefined && normalizeBindingValue(v) === normHolder));
+      if (normHolder !== undefined && !isGeneric(normHolder) && normHolder !== normTarget && !goalTargetsHolder) {
+        subject = "false";
+      }
+    }
+  }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
   if (category === "true" && typeof obs.category_match !== "string") establishedGuards?.push(obs.category_match.guard);
   const realization = resolveRealizationTruth(obs, new Set(contract.allowed_realization_states), evalGuardExpr, establishedGuards);
@@ -474,35 +487,21 @@ function startsAfterLatestAsOf(obs: GroundedObservation, asOfIso: string): boole
 }
 
 export function partitionEvidenceByLatestAsOf(
-  observations: readonly GroundedObservation[],
-  eqEdges: readonly GroundedEqualityEdge[],
-  diffEdges: readonly GroundedDifferenceEdge[],
-  contract: TaskContract
+  observations: readonly GroundedObservation[], eqEdges: readonly GroundedEqualityEdge[],
+  diffEdges: readonly GroundedDifferenceEdge[], contract: TaskContract
 ): Readonly<{
-  inHorizonObservations: readonly GroundedObservation[];
-  postCutoffObservations: readonly GroundedObservation[];
-  inHorizonEqEdges: readonly GroundedEqualityEdge[];
-  inHorizonDiffEdges: readonly GroundedDifferenceEdge[];
+  inHorizonObservations: readonly GroundedObservation[]; postCutoffObservations: readonly GroundedObservation[];
+  inHorizonEqEdges: readonly GroundedEqualityEdge[]; inHorizonDiffEdges: readonly GroundedDifferenceEdge[];
 }> {
   const asOfIso = contract.objective.as_of_iso;
   if (asOfIso === undefined) {
-    return {
-      inHorizonObservations: observations,
-      postCutoffObservations: [],
-      inHorizonEqEdges: eqEdges,
-      inHorizonDiffEdges: diffEdges
-    };
+    return { inHorizonObservations: observations, postCutoffObservations: [], inHorizonEqEdges: eqEdges, inHorizonDiffEdges: diffEdges };
   }
-  const inHorizonObservations: GroundedObservation[] = [];
-  const postCutoffObservations: GroundedObservation[] = [];
-  for (const obs of observations) {
-    if (startsAfterLatestAsOf(obs, asOfIso)) postCutoffObservations.push(obs);
-    else inHorizonObservations.push(obs);
-  }
+  const inHorizonObservations: GroundedObservation[] = [], postCutoffObservations: GroundedObservation[] = [];
+  for (const obs of observations) (startsAfterLatestAsOf(obs, asOfIso) ? postCutoffObservations : inHorizonObservations).push(obs);
   const inHorizonIds = new Set(inHorizonObservations.map((o) => o.observation_id));
   return {
-    inHorizonObservations,
-    postCutoffObservations,
+    inHorizonObservations, postCutoffObservations,
     inHorizonEqEdges: eqEdges.filter((e) => inHorizonIds.has(e.left_observation_id) && inHorizonIds.has(e.right_observation_id)),
     inHorizonDiffEdges: diffEdges.filter((d) => inHorizonIds.has(d.left_observation_id) && inHorizonIds.has(d.right_observation_id))
   };

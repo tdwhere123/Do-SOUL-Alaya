@@ -119,7 +119,8 @@ function collectSubsetBridgeQueries(
   meter?.charge(1 + coveredObs.length + exposures.length, 64, "bridge preflight plan");
   const plan = planTaskObservations({
     contract: te.contract, reduction, observations: coveredObs, exposures,
-    ...(coveredEq === undefined ? {} : { equality_edges: coveredEq })
+    ...(coveredEq === undefined ? {} : { equality_edges: coveredEq }),
+    ...(te.bridge_hints === undefined ? {} : { bridge_hints: te.bridge_hints })
   });
   for (const gap of plan.gaps) {
     if (gap.legal_action.kind === "bridge_recall") {

@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  BridgeRecallHintSchema,
+  CallerTaskEvidenceRequestSchema,
   ControlPlaneObjectKind,
   MemoryDimension,
+  RecallTaskEvidenceContextSchema,
   RetentionPolicy,
-  ScopeClass
+  ScopeClass,
+  TaskContractSchema
 } from "../../index.js";
 import { BudgetSnapshotSchema } from "../../lifecycle/budget-snapshot.js";
 import { SoulMemorySearchRequestSchema } from "../../surfaces/mcp-types.js";
@@ -205,5 +209,52 @@ describe("v0.2 recall protocol contract", () => {
         }
       }).score_factors?.resolved_activation_weights?.relevance
     ).toBe(0.1);
+  });
+
+  it("keeps TaskEvidence schemas backward-compatible and validates target_subject, bridge_hints, and max_delivery_bytes", () => {
+    const minimalReq = CallerTaskEvidenceRequestSchema.parse({
+      contract: { objective: { kind: "open_qa" } }
+    });
+    expect(minimalReq.contract.target_subject).toBeUndefined();
+    expect(minimalReq.bridge_hints).toBeUndefined();
+    expect(minimalReq.max_delivery_bytes).toBeUndefined();
+
+    const fullReq = CallerTaskEvidenceRequestSchema.parse({
+      contract: { objective: { kind: "enumerate" }, subject_requirement: "attributed_match", target_subject: "Melanie" },
+      bridge_hints: [{ query_hint: "Melanie summer necklace", bridge_tokens: ["melanie", "necklace"] }],
+      max_delivery_bytes: 24_576
+    });
+    expect(fullReq.contract.target_subject).toBe("Melanie");
+    expect(fullReq.bridge_hints).toHaveLength(1);
+    expect(fullReq.max_delivery_bytes).toBe(24_576);
+
+    const parsedContract = TaskContractSchema.parse({
+      contract_version: 1,
+      task_revision: "rev-1",
+      query_digest: "qd-1",
+      objective: { kind: "open_qa" },
+      subject_requirement: "attributed_match",
+      target_subject: "Melanie",
+      temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" }
+    });
+    expect(parsedContract.target_subject).toBe("Melanie");
+
+    const parsedCtx = RecallTaskEvidenceContextSchema.parse({
+      mode: "select",
+      contract: parsedContract,
+      observations: [],
+      bridge_hints: [{ query_hint: "necklace", bridge_tokens: ["necklace"] }],
+      max_delivery_bytes: 24_576
+    });
+    expect(parsedCtx.bridge_hints).toHaveLength(1);
+    expect(parsedCtx.max_delivery_bytes).toBe(24_576);
+
+    expect(BridgeRecallHintSchema.safeParse({ query_hint: "q", bridge_tokens: [] }).success).toBe(false);
+    expect(CallerTaskEvidenceRequestSchema.safeParse({
+      contract: { objective: { kind: "open_qa" } },
+      max_delivery_bytes: 65_537
+    }).success).toBe(false);
   });
 });

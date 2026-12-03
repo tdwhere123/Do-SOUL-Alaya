@@ -1,6 +1,6 @@
 import {
   GapLegalActionSchema, canonicalJson,
-  type GapLegalAction, type GroundedObservation, type MissingDistinction,
+  type BridgeRecallHint, type GapLegalAction, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget, type PassageDirectoryAttribution, type PhysicalByteInterval, type RoutableObservationReadTarget,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
@@ -13,7 +13,7 @@ const INTERROGATIVE_PUNCT_RE = /[?？¿؟]/u;
 
 export type CorpusTokenStats = Readonly<{ n: number; df: ReadonlyMap<string, number>; idf: (t: string) => number }>;
 export type UnaddressableClue = Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>;
-export type BridgeRecallHint = Readonly<{ query_hint: string; bridge_tokens: readonly string[] }>;
+export type { BridgeRecallHint };
 type NavigationPin = Required<Pick<PhysicalByteInterval, "workspace_id" | "root_id" | "source_version" | "content_digest">>;
 
 export type DirectoryClueLike = Readonly<{

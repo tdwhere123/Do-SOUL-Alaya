@@ -110,6 +110,12 @@ export function bridgeRecallQuery(action: Extract<GapLegalAction, { kind: "bridg
   return action.bridge_tokens.join(" ");
 }
 
+export const BridgeRecallHintSchema = z.object({
+  query_hint: NonEmptyStringSchema.max(256),
+  bridge_tokens: z.array(NonEmptyStringSchema.max(64)).min(1).max(16).readonly()
+}).strict().readonly();
+export type BridgeRecallHint = z.infer<typeof BridgeRecallHintSchema>;
+
 export const TaskObservationGapSchema = z.object({
   gap_id: NonEmptyStringSchema, action_key: NonEmptyStringSchema, task_revision: BoundedIdSchema,
   cited_observation_ids: z.array(BoundedIdSchema).readonly(),

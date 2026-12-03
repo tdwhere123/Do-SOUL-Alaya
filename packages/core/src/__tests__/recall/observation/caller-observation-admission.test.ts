@@ -2,7 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   CallerTaskEvidenceRequestSchema, type GroundedObservationInput, type ObservationMeasure, type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
-import { admitGroundedObservations, bindCallerTaskEvidence, reduceTaskEvidence, requireHostSpan } from "../../../index.js";
+import {
+  admitGroundedObservations, bindCallerTaskEvidence, findMatchingNumericQuoteText, findUnsplitQuoteText,
+  planBridgePreflightWithBudget, reduceTaskEvidence, requireHostSpan
+} from "../../../index.js";
+import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/delivery-receipt-verifier.js";
 import type { GuardWorldModel } from "../../../recall/observation/guard-model.js";
 import { resolveSpanTurnAttribution } from "../../../recall/observation/span-catalog.js";
 import { assembleEvidenceSynthesis } from "../../../recall/observation/task-evidence-synthesis.js";
@@ -222,5 +226,128 @@ describe("caller observation admission", () => {
     );
     expect(userSynth.confirmed_components[0]?.speaker).toBe("user");
     expect(userSynth.confirmed_components[0]?.representative_quote).toBe("attend Zumba on Tuesdays");
+  });
+
+  it("grounds unsplit numeric quotes, enforces target_subject attribution, resolves g1/g2 aliases, and routes bridge_hints", () => {
+    expect(findUnsplitQuoteText("Spend 42 EUR (id A24B)", "42 EUR")).toBe("42 EUR");
+    expect(findUnsplitQuoteText("Spend 42 EUR (id A24B)", "2 EUR")).toBeUndefined();
+    expect(findUnsplitQuoteText("Spend 42 EUR (id A24B)", "   ")).toBeUndefined();
+    expect(findMatchingNumericQuoteText("Spend 42 EUR or 19 EUR", "42 EUR", 42)).toBe("42 EUR");
+    expect(findMatchingNumericQuoteText("Spend 42 EUR or 19 EUR", "42 EUR", 19)).toBeUndefined();
+
+    const text = [
+      "User: Caroline: Grandma gave Melanie a necklace.",
+      "User: Caroline: Did Melanie wear it to the park?",
+      "User: Caroline: I bought my own bracelet."
+    ].join("\n");
+    const exp = { ...makeExp("subj-attr", text), recorded_at: "2023-06-15T12:00:00.000Z" };
+    const cat = catWith(exp, [
+      "Grandma gave Melanie a necklace.",
+      "Did Melanie wear it to the park?",
+      "I bought my own bracelet.",
+      "wear it"
+    ]);
+    const necklaceSpan = requireHostSpan(cat, "Grandma gave Melanie a necklace.");
+    const questionSpan = requireHostSpan(cat, "Did Melanie wear it to the park?");
+    const braceletSpan = requireHostSpan(cat, "I bought my own bracelet.");
+    const common = {
+      task_revision: "rev-subj", root_id: exp.root_id, source_version: exp.source_version,
+      content_digest: exp.content_digest, category_match: "true" as const, realization_state: "realized_current" as const,
+      temporal_reading: { kind: "undated" as const }
+    };
+    const admitted = admitGroundedObservations(cat, [
+      { ...common, observation_id: "mel-holder", mention_span_id: necklaceSpan.span_id, bindings: { holder: "melanie" }, subject_match: "true" },
+      { ...common, observation_id: "caroline-asked", mention_span_id: questionSpan.span_id, subject_match: "true" },
+      { ...common, observation_id: "caroline-holder", mention_span_id: braceletSpan.span_id, bindings: { holder: "caroline" }, subject_match: "true" }
+    ], { verify_proposal_operands: true, target_subject: "melanie" });
+    const byId = new Map(admitted.admitted.map((o) => [o.observation_id, o]));
+    expect(byId.get("mel-holder")?.subject_match).toBe("true");
+    expect(byId.get("caroline-asked")?.subject_match).toBe("unknown");
+    expect(byId.get("caroline-holder")?.subject_match).toBe("false");
+
+    const weekdayAdmitted = admitGroundedObservations(cat, [{
+      ...common, observation_id: "weekday-slot", mention_span_id: necklaceSpan.span_id, subject_match: "true",
+      temporal_reading: {
+        kind: "interval", start_iso: "2023-06-14T00:00:00.000Z", end_iso: "2023-06-14T23:59:59.000Z",
+        time_span_id: questionSpan.span_id, caller_time_quote: "wear it"
+      }
+    }], { verify_proposal_operands: true, identity_sort: { kind: "recurrence_slot", projection: "weekday" }, temporal_requirement_kind: "any" });
+    expect(weekdayAdmitted.admitted[0]?.temporal_reading).toEqual({ kind: "undated" });
+
+    const reducedTarget = reduceTaskEvidence({
+      contract: { ...contractFor({ kind: "enumerate" }), task_revision: "rev-subj", subject_requirement: "attributed_match", target_subject: "melanie" },
+      observations: admitted.admitted,
+      exposures: [exp],
+      scope_certificate: closedCert("dom-subj", "rev-subj", [exp], admitted.admitted)
+    });
+    expect(reducedTarget.evidence_synthesis.disqualified_mentions).toEqual([
+      expect.objectContaining({ observation_id: "caroline-holder", reason: "subject_mismatch" })
+    ]);
+
+    const tStart = makeExp("start-root", "User: Race started on May 1, 2023.");
+    const tEnd = makeExp("end-root", "User: Race ended on May 5, 2023.");
+    const cStart = catWith(tStart, ["Race started on May 1, 2023.", "May 1, 2023"]);
+    const cEnd = catWith(tEnd, ["Race ended on May 5, 2023.", "May 5, 2023"]);
+    const oStart = {
+      ...admitObs(cStart, "obs-start", "Race started on May 1, 2023."),
+      temporal_reading: {
+        kind: "interval" as const, start_iso: "2023-05-01T00:00:00.000Z", end_iso: "2023-05-01T23:59:59.000Z",
+        time_span: requireHostSpan(cStart, "May 1, 2023")
+      },
+      goal_ids: ["g1"]
+    };
+    const oEnd = {
+      ...admitObs(cEnd, "obs-end", "Race ended on May 5, 2023."),
+      temporal_reading: {
+        kind: "interval" as const, start_iso: "2023-05-05T00:00:00.000Z", end_iso: "2023-05-05T23:59:59.000Z",
+        time_span: requireHostSpan(cEnd, "May 5, 2023")
+      },
+      goal_ids: ["g2"]
+    };
+    const boundAliases = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      max_observation_steps: 4,
+      max_delivery_bytes: 24_576,
+      bridge_hints: [{ query_hint: "race finish date", bridge_tokens: ["race", "finish"] }],
+      contract: {
+        task_revision: "rev-plan",
+        objective: { kind: "open_qa" },
+        target_subject: "  Melanie ",
+        premise_goals: [
+          { goal_id: "start-event", endpoint_order: 0, predicate: "started" },
+          { goal_id: "end-event", endpoint_order: 1, predicate: "ended" }
+        ]
+      },
+      observations: [oStart, oEnd]
+    }));
+    expect(boundAliases.contract.target_subject).toBe("melanie");
+    expect(boundAliases.max_delivery_bytes).toBe(24_576);
+    expect(boundAliases.observations.map((o) => o.goal_ids)).toEqual([["start-event"], ["end-event"]]);
+    const aliasReduced = reduceTaskEvidence({
+      contract: {
+        ...boundAliases.contract,
+        premise_goals: [
+          { goal_id: "start-event", endpoint_order: 0, join_vars: ["actor"], predicate: "started" },
+          { goal_id: "end-event", endpoint_order: 1, join_vars: ["actor"], predicate: "ended" }
+        ]
+      },
+      observations: boundAliases.observations.map((o) => ({ ...o, bindings: { actor: "nate" } })),
+      exposures: [tStart, tEnd]
+    });
+    expect(aliasReduced.evidence_synthesis.relational_join?.goal_pair_day_delta).toBe(4);
+    expect(planBridgePreflightWithBudget({ ...boundAliases, observations: [] }).queries[0]).toBe("race finish");
+    const verified = verifyDecodedDeliveryWithPlan({
+      wire: { delivery_id: "del-hints", total_count: 0, results: [] },
+      workspace_id: "ws-plan", request_digest: "req-hints", snapshot_id: "snap-hints",
+      program_kind: "native_query", selector_mode: "select", candidate_count: 0, selected_roots: [],
+      task_evidence: { ...boundAliases, observations: [] },
+      stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+      resource_vector: {
+        max_encoded_bytes: 100_000, max_total_tokens: 24_576, max_total_tokens_unit: "utf8_bytes",
+        page_budget: 8, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0,
+        provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+      }
+    });
+    expect(verified.receipt.next_actions?.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.query_hint === "race finish date")).toBe(true);
   });
 });

@@ -193,6 +193,7 @@ export const TaskContractSchema = z.object({
   identity_sort: ObservationIdentitySortSchema.optional(),
   premise_goals: z.array(PremiseGoalSchema).max(16).readonly().optional(),
   subject_requirement: z.enum(["any", "attributed_match"]),
+  target_subject: NonEmptyStringSchema.max(128).optional(),
   temporal_requirement: TaskTemporalRequirementSchema,
   allowed_realization_states: z.array(RealizationStateSchema).min(1).max(3).readonly(),
   declared_scope: TaskDeclaredScopeSchema

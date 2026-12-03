@@ -226,13 +226,18 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       }
       group.items.push({ index, proposal });
     }
+    const effectiveTempKind = caller.contract.temporal_requirement?.kind
+      ?? (bindOptions.questionTime !== undefined ? "within_window" : "any");
     const resolvedObservationAdmissions: ObservationAdmissionResult[] = new Array(obsProposals.length);
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
       const batch = admitGroundedObservations(group.catalog, candidates, {
         meter,
         verify_proposal_operands: true,
-        ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort })
+        ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort }),
+        ...(caller.contract.target_subject === undefined ? {} : { target_subject: caller.contract.target_subject }),
+        ...(caller.contract.premise_goals === undefined ? {} : { premise_goals: caller.contract.premise_goals }),
+        temporal_requirement_kind: effectiveTempKind
       });
       for (let i = 0; i < batch.results.length; i += 1) {
         resolvedObservationAdmissions[group.items[i]!.index] = batch.results[i]!;

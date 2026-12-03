@@ -35,7 +35,7 @@ import {
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { readJoinDomainValue } from "./premise-bindings.js";
+import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -203,16 +203,46 @@ export function bindCallerTaskEvidence(
     && ObservationInstantStringSchema.safeParse(rawClock).success
     ? { kind: "latest" as const, as_of_iso: rawClock }
     : caller.contract.objective;
+  const { target_subject: rawTargetSubject, ...contractRest } = caller.contract;
+  const normTargetSubject = rawTargetSubject !== undefined ? normalizeBindingValue(rawTargetSubject) : undefined;
   const contract: TaskContract = {
-    ...caller.contract,
+    ...contractRest,
+    ...(normTargetSubject !== undefined && normTargetSubject.length > 0 ? { target_subject: normTargetSubject } : {}),
     objective: boundObjective,
     temporal_requirement: boundTemporal,
     query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
     ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {})
   };
   const direct = (caller.observations ?? []).map((obs) => admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter));
-  const { observations, rejections } = reconcileObservationAdmission([...direct, ...(options?.resolvedObservationAdmissions ?? [])], {
+  const { observations: reconciledObs, rejections } = reconcileObservationAdmission([...direct, ...(options?.resolvedObservationAdmissions ?? [])], {
     meter: options?.meter, rejectDependencies: true
+  });
+  const goals = contract.premise_goals ?? [];
+  const knownGoalIds = new Set(goals.map((g) => g.goal_id));
+  const observations = goals.length === 0 ? reconciledObs : reconciledObs.map((obs) => {
+    if (obs.goal_ids === undefined) return obs;
+    const seen = new Set<string>();
+    const mapped: string[] = [];
+    for (const rawGoalId of obs.goal_ids) {
+      let resolved: string | undefined;
+      if (knownGoalIds.has(rawGoalId)) resolved = rawGoalId;
+      else {
+        const m = /^g(\d+)$/iu.exec(rawGoalId);
+        if (m !== null) {
+          const k = Number(m[1]);
+          if (k >= 1 && k <= goals.length) resolved = goals[k - 1]!.goal_id;
+        }
+      }
+      if (resolved !== undefined && !seen.has(resolved)) {
+        seen.add(resolved);
+        mapped.push(resolved);
+      }
+    }
+    if (mapped.length === 0) {
+      const { goal_ids: _omitted, ...rest } = obs;
+      return rest;
+    }
+    return { ...obs, goal_ids: mapped };
   });
   const rejected = [...rejections.values()].map(({ observation_id, reason }) => ({ observation_id, reason }));
   const base: RecallTaskEvidenceContext = {
@@ -221,8 +251,10 @@ export function bindCallerTaskEvidence(
     observations,
     ...(rejected.length > 0 ? { rejected_observation_proposals: rejected } : {}),
     ...(caller.guard_constraints === undefined ? {} : { guard_constraints: caller.guard_constraints }),
+    ...(caller.bridge_hints === undefined ? {} : { bridge_hints: caller.bridge_hints }),
     ...(steps === undefined ? {} : { max_observation_steps: steps }),
     ...(caller.max_source_bytes === undefined ? {} : { max_source_bytes: caller.max_source_bytes }),
+    ...(caller.max_delivery_bytes === undefined ? {} : { max_delivery_bytes: caller.max_delivery_bytes }),
     observation_producer: "caller_proposed"
   };
   return bindCallerTaskEvidenceEdges(base, caller.equality_edges, caller.difference_edges, options?.meter);

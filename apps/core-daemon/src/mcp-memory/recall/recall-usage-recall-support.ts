@@ -80,13 +80,18 @@ export function buildRecallPolicy(
   deliveryPath?: "legacy" | "canonical"
 ): RecallPolicy {
   const filters = resolveRecallPolicyFiltersFromSearchRequest(request);
+  const sourceCap = request.task_evidence?.max_source_bytes;
+  const deliveryCap = request.task_evidence?.max_delivery_bytes;
+  const effectiveMaxTotalTokens = sourceCap !== undefined && deliveryCap !== undefined
+    ? Math.min(sourceCap, deliveryCap)
+    : deliveryCap ?? sourceCap;
   return buildMemorySearchRecallPolicy({
     runtimeId: policyId,
     taskSurfaceId,
     maxResults: request.max_results,
     responseView: request.response_view,
     filters,
-    ...(request.task_evidence?.max_source_bytes === undefined ? {} : { maxTotalTokens: request.task_evidence.max_source_bytes }),
+    ...(effectiveMaxTotalTokens === undefined ? {} : { maxTotalTokens: effectiveMaxTotalTokens }),
     ...(deliveryPath === undefined ? {} : { deliveryPath })
   });
 }

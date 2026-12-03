@@ -322,6 +322,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     unread_spans: extracted.unread_spans,
     directory_entries: extracted.directory_entries,
     equality_edges: recoverableEq,
+    ...(input.task_evidence.bridge_hints === undefined ? {} : { bridge_hints: input.task_evidence.bridge_hints }),
     ...(verifiedSession === undefined ? {} : { session: verifiedSession }),
     meter
   });

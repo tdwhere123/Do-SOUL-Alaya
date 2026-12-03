@@ -140,7 +140,7 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
     expect(scoreFor("enumerate", [o1, o2, o3])).toEqual([]);
   });
 
-  it("bounds realized future intervals without explicit 4-digit year by exposure recorded_at", () => {
+  it("resolves bare month/day future intervals back 1 year and falls back to undated beyond 1 year", () => {
     const text = "User: Event on June 10th and also June 10, 2023 planned trip.";
     const exp = { ...makeExp("bound-rec", text), recorded_at: "2023-04-15T05:17:00.000Z" };
     const cat = catWith(exp, ["Event on June 10th", "June 10th", "June 10, 2023", "planned trip"]);
@@ -151,20 +151,22 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
       task_revision: "rev-plan", root_id: exp.root_id, source_version: exp.source_version,
       content_digest: exp.content_digest, mention_span_id: mentionId, subject_match: "true" as const, category_match: "true" as const
     };
-    const mkInterval = (quote: string, time_span_id = fullSpan) => ({
-      kind: "interval" as const, start_iso: "2023-06-10T00:00:00.000Z", end_iso: "2023-06-10T23:59:59.000Z",
+    const mkInterval = (quote: string, time_span_id = fullSpan, year = 2023) => ({
+      kind: "interval" as const, start_iso: `${year}-06-10T00:00:00.000Z`, end_iso: `${year}-06-10T23:59:59.000Z`,
       time_span_id, caller_time_quote: quote
     });
     const { admitted } = admitGroundedObservations(cat, [
-      { ...base, observation_id: "realized-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan) },
-      { ...base, observation_id: "hist-no-year", realization_state: "realized_historical", temporal_reading: mkInterval("June 10th", noYearSpan) },
-      { ...base, observation_id: "planned-no-year", realization_state: "planned_or_hypothetical", temporal_reading: mkInterval("June 10th", noYearSpan) },
-      { ...base, observation_id: "realized-with-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10, 2023") }
+      { ...base, observation_id: "realized-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
+      { ...base, observation_id: "hist-no-year", realization_state: "realized_historical", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
+      { ...base, observation_id: "far-future-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan, 2025) },
+      { ...base, observation_id: "planned-no-year", realization_state: "planned_or_hypothetical", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
+      { ...base, observation_id: "realized-with-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10, 2023", fullSpan, 2023) }
     ], { verify_proposal_operands: true });
-    const byId = new Map(admitted.map((o) => [o.observation_id, o.temporal_reading.kind]));
-    expect(byId.get("realized-no-year")).toBe("undated");
-    expect(byId.get("hist-no-year")).toBe("undated");
-    expect(byId.get("planned-no-year")).toBe("interval");
-    expect(byId.get("realized-with-year")).toBe("interval");
+    const byId = new Map(admitted.map((o) => [o.observation_id, o.temporal_reading]));
+    expect(byId.get("realized-no-year")).toMatchObject({ kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.000Z" });
+    expect(byId.get("hist-no-year")).toMatchObject({ kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.000Z" });
+    expect(byId.get("far-future-no-year")).toEqual({ kind: "undated" });
+    expect(byId.get("planned-no-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
+    expect(byId.get("realized-with-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
   });
 });
