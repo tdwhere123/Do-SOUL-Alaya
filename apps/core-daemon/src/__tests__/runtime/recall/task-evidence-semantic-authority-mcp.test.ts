@@ -98,6 +98,75 @@ describe("task_evidence single semantic authority over live daemon MCP", () => {
         ])
       );
       expect(fixture.prepareQuery.mock.calls.some(([arg]) => arg.navigation === "summer fair bracelet")).toBe(true);
+
+      // Latest objective with weekday recurrence_slot must preserve interval dates for as_of_iso cutoff checks (A1.2).
+      const latestWeekday = SoulRecallPassageResponseSchema.parse(
+        await callToolJson(client, "soul.recall", {
+          ...baseArgs,
+          task_evidence: {
+            mode: "select",
+            max_observation_steps: 0,
+            contract: {
+              objective: { kind: "latest" },
+              identity_sort: { kind: "recurrence_slot", projection: "weekday" },
+              subject_requirement: "attributed_match",
+              target_subject: "Melanie"
+            },
+            observation_proposals: [
+              {
+                observation_id: "obs-mel-weekday-latest",
+                delivery_id: spansPage.delivery_id,
+                label: mel.label,
+                mention_span_id: mel.span.span_id,
+                bindings: { holder: "melanie", weekday: "Wednesday" },
+                temporal_reading: {
+                  kind: "interval",
+                  start_iso: "2026-06-10T00:00:00.000Z",
+                  end_iso: "2026-06-10T23:59:59.999Z",
+                  time_span_id: mel.span.span_id,
+                  caller_time_quote: "June 10th"
+                }
+              }
+            ]
+          }
+        })
+      );
+      expect(latestWeekday.task_delivery_receipt?.evidence_synthesis?.confirmed_components[0]?.effective_iso).toBe("2026-06-10T23:59:59.999Z");
     }));
+  });
+
+  it("caps bridge vector windows safely within tight memory_bytes without self-sabotaging into read_budget", async () => {
+    const { WS, withIndexedSources } = await import("./source-semantic-index-acquisition.test-support.js");
+    const { nominateNativeSources } = await import("../../../runtime/recall-read-worker/observer-operations.js");
+    const records = Array.from({ length: 80 }, (_, idx) => ({
+      id: `turn-${idx}`,
+      text: idx === 79 ? "User: Alice: unique brass telescope discovery" : `User: Bob: routine filler note number ${idx}`,
+      vector: idx === 79 ? ([0, 1, 0] as const) : ([1, 0, 0] as const)
+    }));
+    await withIndexedSources(records, async (fixture) => {
+      const nom = nominateNativeSources(
+        fixture.database,
+        {
+          workspaceId: WS,
+          query: "brass telescope",
+          authorizedScopes: ["project"],
+          funding: "request",
+          budget: { work_units: 70_000, memory_bytes: 400_000 }
+        },
+        {
+          status: "available",
+          profile: fixture.selection.configuration.profile,
+          profile_id: fixture.selection.profile_id,
+          input_digest: `sha256:${"d".repeat(64)}`,
+          embedding: new Float32Array([0, 1, 0])
+        },
+        undefined,
+        "request"
+      );
+      // Bounded vector scan never self-sabotages into read_budget and finds the lexical+vector hits cleanly.
+      expect(nom.result?.vector.reason).not.toBe("read_budget");
+      expect(nom.result?.resource_refusals).toEqual([]);
+      expect(nom.result?.nominations.length).toBeGreaterThan(0);
+    });
   });
 });

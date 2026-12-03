@@ -72,5 +72,17 @@ describe("bridge preflight budget metering", () => {
     expect(partialPlan.remaining_subset_count).toBeGreaterThan(0);
     expect(partialPlan.work_units_spent).toBeLessThanOrEqual(tightWork);
     expect(partialPlan.queries.length).toBeGreaterThan(0);
+
+    const noHintsCost = planBridgePreflightWithBudget({ ...bound, observations: [] }, { maxQueries: 8 });
+    const withHintsCost = planBridgePreflightWithBudget({
+      ...bound,
+      observations: [],
+      bridge_hints: [
+        { query_hint: "studio visit", bridge_tokens: ["studio", "visit", "market"] },
+        { query_hint: "receipt lookup", bridge_tokens: ["receipt", "price", "art"] }
+      ]
+    }, { maxQueries: 8 });
+    expect(withHintsCost.work_units_spent).toBeGreaterThan(noHintsCost.work_units_spent);
+    expect(withHintsCost.memory_bytes_spent).toBeGreaterThan(noHintsCost.memory_bytes_spent);
   });
 });

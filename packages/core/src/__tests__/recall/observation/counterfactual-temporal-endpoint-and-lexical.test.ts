@@ -218,5 +218,26 @@ describe("counterfactual temporal contract, explicit endpoint priority & lexical
       boughtGoal,
       [boughtGoal, donatedGoal]
     )).toMatchObject({ status: "candidate", targeted: true });
+
+    const startEp = { goal_id: "ep-start", endpoint_order: 0 as const, required_bindings, predicate: "started" };
+    const endEp = { goal_id: "ep-end", endpoint_order: 1 as const, required_bindings, predicate: "finished" };
+    expect(evaluatePremiseGoalRow(
+      {
+        goal_ids: ["ep-start"],
+        bindings: required_bindings,
+        verbatim_text: "Dan finished June 5.",
+        temporal_reading: {
+          kind: "interval",
+          start_iso: "2023-06-05T00:00:00.000Z",
+          end_iso: "2023-06-05T23:59:59.999Z",
+          time_span: {
+            span_id: "s-1", root_id: "r-1", source_version: "v1", content_digest: "d-1",
+            rel_start: 0, rel_end: 20, abs_start: 0, abs_end: 20, kind: "sentence", text: "Dan finished June 5."
+          }
+        }
+      },
+      startEp,
+      [startEp, endEp]
+    )).toMatchObject({ status: "unwitnessed", targeted: false });
   });
 });

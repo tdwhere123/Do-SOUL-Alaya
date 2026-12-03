@@ -15,6 +15,7 @@ import {
 } from "@do-soul/alaya-core";
 import {
   AlayaError,
+  ObservationInstantStringSchema,
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   type CallerObservationProposal,
@@ -228,6 +229,9 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     }
     const effectiveTempKind = caller.contract.temporal_requirement?.kind
       ?? (bindOptions.questionTime !== undefined ? "within_window" : "any");
+    const objectiveAsOfIso = caller.contract.objective.as_of_iso
+      ?? (caller.contract.objective.kind === "latest" && ObservationInstantStringSchema.safeParse(bindOptions.interpretationClock).success
+        ? bindOptions.interpretationClock : undefined);
     const resolvedObservationAdmissions: ObservationAdmissionResult[] = new Array(obsProposals.length);
     for (const group of groupedProposals.values()) {
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
@@ -237,6 +241,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
         ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort }),
         ...(caller.contract.target_subject === undefined ? {} : { target_subject: caller.contract.target_subject }),
         ...(caller.contract.premise_goals === undefined ? {} : { premise_goals: caller.contract.premise_goals }),
+        ...(objectiveAsOfIso === undefined ? {} : { objective_as_of_iso: objectiveAsOfIso }),
         temporal_requirement_kind: effectiveTempKind
       });
       for (let i = 0; i < batch.results.length; i += 1) {

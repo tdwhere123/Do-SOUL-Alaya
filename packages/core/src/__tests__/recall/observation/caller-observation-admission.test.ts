@@ -350,4 +350,123 @@ describe("caller observation admission", () => {
     });
     expect(verified.receipt.next_actions?.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.query_hint === "race finish date")).toBe(true);
   });
+
+  it("enforces concrete speaker over generic actor, boundary-aware Ann/Joann & 小明/王小明, scoped goal exemptions, full-row/reducer parity, and goal_ids soundness", () => {
+    const text = [
+      "User: Bob: I went hiking alone.",
+      "User: Joann: I painted a landscape.",
+      "User: 王小明: 我买了一只猫。",
+      "User: I attended a concert.",
+      "User: Bob: Alice won the prize."
+    ].join("\n");
+    const exp = makeExp("sound-subj", text);
+    const cat = catWith(exp, [
+      "I went hiking alone.",
+      "I painted a landscape.",
+      "我买了一只猫。",
+      "I attended a concert.",
+      "Alice won the prize."
+    ]);
+    const bobSpan = requireHostSpan(cat, "I went hiking alone.");
+    const joannSpan = requireHostSpan(cat, "I painted a landscape.");
+    const wangSpan = requireHostSpan(cat, "我买了一只猫。");
+    const unattrSpan = requireHostSpan(cat, "I attended a concert.");
+    const bobAboutAliceSpan = requireHostSpan(cat, "Alice won the prize.");
+
+    const base = {
+      task_revision: "rev-sound", root_id: exp.root_id, source_version: exp.source_version,
+      content_digest: exp.content_digest, category_match: "true" as const,
+      realization_state: "realized_current" as const, temporal_reading: { kind: "undated" as const },
+      subject_match: "true" as const
+    };
+    const goals = [
+      { goal_id: "bob-painting", required_bindings: { actor: "bob" }, predicate: "painted landscape" }
+    ];
+
+    const aliceAdmitted = admitGroundedObservations(cat, [
+      { ...base, observation_id: "generic-user-bob-speaker", mention_span_id: bobSpan.span_id, bindings: { actor: "user" } },
+      { ...base, observation_id: "unattributed-user", mention_span_id: unattrSpan.span_id, bindings: { actor: "user" } },
+      { ...base, observation_id: "unrelated-goal-bob", mention_span_id: bobSpan.span_id, bindings: { actor: "bob" }, goal_ids: ["other_goal"] },
+      { ...base, observation_id: "bob-mentions-alice", mention_span_id: bobAboutAliceSpan.span_id }
+    ], { verify_proposal_operands: true, target_subject: "Alice", premise_goals: goals });
+    const byAlice = new Map(aliceAdmitted.admitted.map((o) => [o.observation_id, o.subject_match]));
+    expect(byAlice.get("generic-user-bob-speaker")).toBe("false");
+    expect(byAlice.get("unattributed-user")).toBe("unknown");
+    expect(byAlice.get("unrelated-goal-bob")).toBe("false");
+    expect(byAlice.get("bob-mentions-alice")).toBe("unknown");
+
+    const annAdmitted = admitGroundedObservations(cat, [
+      { ...base, observation_id: "joann-not-ann", mention_span_id: joannSpan.span_id }
+    ], { verify_proposal_operands: true, target_subject: "Ann" });
+    expect(annAdmitted.admitted[0]?.subject_match).toBe("false");
+
+    const xiaomingAdmitted = admitGroundedObservations(cat, [
+      { ...base, observation_id: "wang-not-xiaoming", mention_span_id: wangSpan.span_id }
+    ], { verify_proposal_operands: true, target_subject: "小明" });
+    expect(xiaomingAdmitted.admitted[0]?.subject_match).toBe("false");
+
+    const fullRowExp = makeExp("full-row-turn", "User: Bob: I went hiking alone.");
+    const fullRowCat = catWith(fullRowExp, ["User: Bob: I went hiking alone."]);
+    const fullObs = admitObs(fullRowCat, "full-bob", "User: Bob: I went hiking alone.");
+    const boundFull = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract: {
+        task_revision: "rev-full",
+        objective: { kind: "enumerate" },
+        subject_requirement: "attributed_match",
+        target_subject: "Alice",
+        premise_goals: [
+          { goal_id: "g1", predicate: "hiking" },
+          { goal_id: "g2", predicate: "cycling" }
+        ]
+      },
+      observations: [{ ...fullObs, bindings: { actor: "user" }, goal_ids: ["unknown_goal", "g2"] }]
+    }));
+    expect(boundFull.observations[0]?.subject_match).toBe("false");
+    expect(boundFull.observations[0]?.goal_ids).toEqual(["unknown_goal", "g2"]);
+
+    const directReducerCheck = reduceTaskEvidence({
+      contract: {
+        ...contractFor({ kind: "enumerate" }),
+        task_revision: "rev-plan",
+        subject_requirement: "attributed_match",
+        target_subject: "Alice"
+      },
+      observations: [{ ...admitObs(cat, "direct-actor-bob", "I went hiking alone."), bindings: { actor: "bob" } }],
+      exposures: [exp],
+      scope_certificate: closedCert("dom-direct", "rev-plan", [exp], [{ ...admitObs(cat, "direct-actor-bob", "I went hiking alone."), bindings: { actor: "bob" } }])
+    });
+    expect(directReducerCheck.evidence_synthesis.disqualified_mentions).toEqual([
+      expect.objectContaining({ observation_id: "direct-actor-bob", reason: "subject_mismatch" })
+    ]);
+
+    const preservedUnknown = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract: {
+        task_revision: "rev-unknown-goal",
+        objective: { kind: "open_qa" },
+        premise_goals: [{ goal_id: "actual-goal", required_bindings: { actor: "bob" } }]
+      },
+      observations: [{ ...admitObs(cat, "obs-unknown-goal", "I went hiking alone."), bindings: { actor: "bob" }, goal_ids: ["unknown_goal"] }]
+    }));
+    expect(preservedUnknown.observations[0]?.goal_ids).toEqual(["unknown_goal"]);
+    const unknownReduced = reduceTaskEvidence({
+      contract: preservedUnknown.contract,
+      observations: preservedUnknown.observations,
+      exposures: [exp]
+    });
+    expect(unknownReduced.evidence_synthesis.relational_join?.goal_satisfaction[0]?.status).toBe("unwitnessed");
+
+    const literalGGoals = bindCallerTaskEvidence(CallerTaskEvidenceRequestSchema.parse({
+      contract: {
+        task_revision: "rev-literal-g",
+        objective: { kind: "open_qa" },
+        premise_goals: [
+          { goal_id: "g2", predicate: "hiking" },
+          { goal_id: "g1", predicate: "cycling" },
+          { goal_id: "third", predicate: "swimming" }
+        ]
+      },
+      observations: [{ ...admitObs(cat, "obs-lit-g", "I went hiking alone."), goal_ids: ["g1", "g3"] }]
+    }));
+    expect(literalGGoals.observations[0]?.goal_ids).toEqual(["g1", "g3"]);
+  });
 });

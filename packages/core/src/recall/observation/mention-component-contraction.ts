@@ -7,6 +7,7 @@ import {
   evalGuard, evalGuard3, resolveTruthConservative, resolveTruthInWorld, type ThreeValuedTruth
 } from "./guard-model.js";
 import { evaluatePremiseGoalRow, hasConflictingPremiseBindings, normalizeBindingValue } from "./premise-bindings.js";
+import { resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 type TemporalWindowStatus = "within_window" | "outside_window" | "ambiguous_overlap" | "undated";
 type ComponentTemporalStatus = TemporalWindowStatus | "conflict";
@@ -439,18 +440,21 @@ export function evaluateSingleObservationDimensions(
     })) {
     subject = "true";
   }
-  if (contract.subject_requirement === "attributed_match" && contract.target_subject !== undefined) {
-    const isGeneric = (s: string): boolean => s === "caller" || s === "user" || s === "assistant" || s === "system";
-    const normTarget = normalizeBindingValue(contract.target_subject);
-    if (normTarget.length > 0 && !isGeneric(normTarget)) {
-      const normHolder = obs.bindings?.holder !== undefined ? normalizeBindingValue(obs.bindings.holder) : undefined;
-      const goalTargetsHolder = normHolder !== undefined && goals.some((g) =>
-        [g.required_bindings?.actor, g.required_bindings?.holder, g.required_bindings?.possessor]
-          .some((v) => v !== undefined && normalizeBindingValue(v) === normHolder));
-      if (normHolder !== undefined && !isGeneric(normHolder) && normHolder !== normTarget && !goalTargetsHolder) {
-        subject = "false";
-      }
-    }
+  if (contract.subject_requirement === "attributed_match" && contract.target_subject !== undefined && subject !== "false") {
+    const resolved = resolveGroundedSubjectMatch({
+      subject_match: subject,
+      turn_speaker: resolveObservationTurnSpeaker(undefined, obs.mention_span, obs.supporting_spans),
+      mention_span: obs.mention_span,
+      supporting_spans: obs.supporting_spans,
+      bindings: obs.bindings,
+      goal_ids: obs.goal_ids,
+      referent_resolution: obs.referent_resolution,
+      support_role: obs.support_role,
+      temporal_reading: obs.temporal_reading,
+      target_subject: contract.target_subject,
+      premise_goals: goals
+    });
+    if (typeof resolved === "string") subject = resolved;
   }
   const category: ThreeValuedTruth = revisionMatches ? evalTruth(obs.category_match) : "unknown";
   if (category === "true" && typeof obs.category_match !== "string") establishedGuards?.push(obs.category_match.guard);

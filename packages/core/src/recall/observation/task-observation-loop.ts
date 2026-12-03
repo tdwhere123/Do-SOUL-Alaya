@@ -35,7 +35,7 @@ import {
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
+import { normalizeBindingValue, readJoinDomainValue, resolveObservationGoalIds } from "./premise-bindings.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -213,36 +213,19 @@ export function bindCallerTaskEvidence(
     query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
     ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {})
   };
-  const direct = (caller.observations ?? []).map((obs) => admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter));
+  const attribution = {
+    ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),
+    ...(contract.premise_goals === undefined ? {} : { premise_goals: contract.premise_goals })
+  };
+  const direct = (caller.observations ?? []).map((obs) =>
+    admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter, attribution));
   const { observations: reconciledObs, rejections } = reconcileObservationAdmission([...direct, ...(options?.resolvedObservationAdmissions ?? [])], {
     meter: options?.meter, rejectDependencies: true
   });
   const goals = contract.premise_goals ?? [];
-  const knownGoalIds = new Set(goals.map((g) => g.goal_id));
   const observations = goals.length === 0 ? reconciledObs : reconciledObs.map((obs) => {
-    if (obs.goal_ids === undefined) return obs;
-    const seen = new Set<string>();
-    const mapped: string[] = [];
-    for (const rawGoalId of obs.goal_ids) {
-      let resolved: string | undefined;
-      if (knownGoalIds.has(rawGoalId)) resolved = rawGoalId;
-      else {
-        const m = /^g(\d+)$/iu.exec(rawGoalId);
-        if (m !== null) {
-          const k = Number(m[1]);
-          if (k >= 1 && k <= goals.length) resolved = goals[k - 1]!.goal_id;
-        }
-      }
-      if (resolved !== undefined && !seen.has(resolved)) {
-        seen.add(resolved);
-        mapped.push(resolved);
-      }
-    }
-    if (mapped.length === 0) {
-      const { goal_ids: _omitted, ...rest } = obs;
-      return rest;
-    }
-    return { ...obs, goal_ids: mapped };
+    const mapped = resolveObservationGoalIds(obs.goal_ids, goals);
+    return mapped === obs.goal_ids ? obs : { ...obs, goal_ids: mapped };
   });
   const rejected = [...rejections.values()].map(({ observation_id, reason }) => ({ observation_id, reason }));
   const base: RecallTaskEvidenceContext = {

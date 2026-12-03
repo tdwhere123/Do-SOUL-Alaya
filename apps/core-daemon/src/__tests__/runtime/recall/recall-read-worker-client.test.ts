@@ -677,8 +677,8 @@ describe("RecallReadWorkerClient", () => {
           expect(out.execution_receipt?.task_delivery_receipt?.resource_vector.open_actions_taken).toBeGreaterThanOrEqual(1);
           expect(fixture.repository instanceof SqliteSourceIndexRepository).toBe(true);
 
-          // Both budgets are below bridge-vector admission. The field spends its
-          // allowance on the index, leaving the control page without a verified receipt.
+          // Both budgets are below bridge-vector admission so bridge pre-preparation is skipped,
+          // and selectTaskEvidencePageOrder fast-paths on observations: [] without draining framing_work.
           const subThresholdQueries: string[] = [];
           const subClient = createRecallReadWorkerClient({
             databaseFilename: fixture.filename,
@@ -694,18 +694,25 @@ describe("RecallReadWorkerClient", () => {
             for (const work_units of [60_000, 65_536]) {
               const request = { ...baseReq, budget: { ...baseReq.budget, work_units } };
               const port = subClient.conditionalFieldPort;
-              await expect(port.withPreparedExecution!(
+              const subOut = await port.withPreparedExecution!(
                 request,
                 captured => withRecallReadSnapshot(subClient.readSnapshot, () => port.recall(captured))
-              )).rejects.toMatchObject({ details: {
-                outcome: "resource_exhausted", resource: "framing_work", reason: "framing_interrupted",
-                execution_receipt: { actual: {
-                  request_work_units_spent: expect.any(Number),
-                  phases: { acquire: { budget_work: expect.any(Number) }, index: { budget_work: expect.any(Number) } }
-                } }
-              } });
+              );
+              expect(subOut.execution_receipt?.task_delivery_receipt?.within_wire_budget).toBe(true);
             }
             expect(subThresholdQueries).toEqual(["initial seed", "initial seed"]);
+
+            const exhaustedReq = { ...baseReq, budget: { ...baseReq.budget, work_units: 800 } };
+            await expect(subClient.conditionalFieldPort.withPreparedExecution!(
+              exhaustedReq,
+              captured => withRecallReadSnapshot(subClient.readSnapshot, () => subClient.conditionalFieldPort.recall(captured))
+            )).rejects.toMatchObject({ details: {
+              outcome: "resource_exhausted", resource: "framing_work", reason: "framing_interrupted",
+              execution_receipt: { actual: {
+                request_work_units_spent: expect.any(Number),
+                phases: { acquire: { budget_work: expect.any(Number) }, index: { budget_work: expect.any(Number) } }
+              } }
+            } });
           } finally {
             await subClient.close();
           }

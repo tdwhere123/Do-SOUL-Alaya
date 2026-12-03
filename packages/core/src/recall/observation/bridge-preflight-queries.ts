@@ -116,7 +116,10 @@ function collectSubsetBridgeQueries(
     delivered_intervals, exposures,
     ...(meter === undefined ? {} : { meter })
   });
-  meter?.charge(1 + coveredObs.length + exposures.length, 64, "bridge preflight plan");
+  const hintCount = te.bridge_hints?.length ?? 0;
+  const hintTokenCount = (te.bridge_hints ?? []).reduce((sum, hint) => sum + hint.bridge_tokens.length, 0);
+  meter?.charge(1 + coveredObs.length + exposures.length + hintCount + hintTokenCount,
+    64 + hintCount * 32 + hintTokenCount * 16, "bridge preflight plan");
   const plan = planTaskObservations({
     contract: te.contract, reduction, observations: coveredObs, exposures,
     ...(coveredEq === undefined ? {} : { equality_edges: coveredEq }),

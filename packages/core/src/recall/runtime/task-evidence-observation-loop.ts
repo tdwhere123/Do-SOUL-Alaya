@@ -103,6 +103,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   const finalReserve = framingReserve(input.budget.page_budget);
   const manifest = queryContainerManifest(input, baseTask, cost, finalReserve, releasedPreLoopNativeBytes);
   const pool = buildInitialPool(initialIndex, input);
+  const initialSeedRootIds = new Set(pool.byRoot.keys());
   let selectionDiagnostics = readSelectionDiagnostics(initialIndex);
   const evaluatedPins = new Set(selectionDiagnostics?.evaluated_pins ?? []);
   const acquiredRootIds = new Set<string>();
@@ -303,7 +304,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       baseFits: initialEval.receipt.within_wire_budget, pool, incumbentRoots: selectedRootIds,
       budget, nonSourceEntries: pool.nonSourceEntries,
       cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
-      addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
+      addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds, initialSeedRootIds,
       fitCandidate: (trial, selected, trialMeter) => {
         const trialSurface = refreshMemberSurface(input, trial.index);
         const trialOverhead = {
@@ -365,6 +366,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       sourceNominationCoordinates: params.sourceNominationCoordinates,
       releasedPreLoopNativeBytes
     });
+    const actionNativeDelta = Math.max(0, cost.snapshot().native_bytes - beforeAction);
+    const retainedActionBytes = Math.min(actionNativeDelta, Math.max(0, stepOutcome.newlyCoveredBytes));
+    const transientScanBytes = actionNativeDelta - retainedActionBytes;
+    releasedPreLoopNativeBytes += transientScanBytes;
     let repackWork = 0;
     let repackedAccepted = false;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
@@ -386,7 +391,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         pool, incumbentRoots: selectedRootIds,
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
-        addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds,
+        addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
         fitCandidate: (trial, selected, trialMeter) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
@@ -417,7 +422,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     }
     const outcome = stepOutcome.interruptedByResourceLimit === true ? "resource_limited" : stepOutcome.outcome;
     if (outcome === "resource_limited" && !repackedAccepted) restoreCheckpoint(stepBackup, true);
-    if (!repackedAccepted) releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeAction;
+    if (!repackedAccepted) releasedPreLoopNativeBytes += retainedActionBytes;
     session = advanceTaskObservationSession(session, {
       action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost + repackWork,
       outcome, action_kind: gap.legal_action.kind
@@ -427,7 +432,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       restoreCheckpoint(stepBackup, true);
       if (repackedAccepted) {
         cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
-        releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeAction;
+        releasedPreLoopNativeBytes += retainedActionBytes;
       }
       latestEval = stepBackupEval;
       stoppedOnCheckpoint = true;

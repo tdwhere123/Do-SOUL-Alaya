@@ -316,12 +316,16 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
   };
   const isBridgeRequest = input.funding === "request";
   const canFundVector = isBridgeRequest && input.budget.work_units >= 65_536 && input.budget.memory_bytes >= 393_216;
-  const allowance: SourceIndexNominationAllowance = isBridgeRequest
-    ? { max_attempts: 48, max_roots: 8, max_vector_windows: canFundVector ? 1024 : 0 }
-    : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
   const effectiveVector: SourceIndexQueryVector = isBridgeRequest && !canFundVector && queryVector.status === "available"
     ? { status: "unavailable", reason: "request_budget_insufficient" }
     : queryVector;
+  const demands = bindEvidenceDemands(input.evidenceConditions, evidence, effectiveVector, input.evidenceRelation);
+  const bridgeMaxVectorWindows = canFundVector
+    ? computeBridgeMaxVectorWindows(input.budget, effectiveVector, evidence, demands.status === "ready")
+    : 0;
+  const allowance: SourceIndexNominationAllowance = isBridgeRequest
+    ? { max_attempts: 48, max_roots: 8, max_vector_windows: bridgeMaxVectorWindows }
+    : (isPassage ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE);
   const fields = { workspace_id: input.workspaceId, vector: effectiveVector,
     allowance,
     ...(input.questionTime === undefined ? {} : { question_time: input.questionTime }),
@@ -333,7 +337,6 @@ export function nominateNativeSources(database: StorageDatabase, input: Nominati
   const meter = new SourceSemanticResourceLedger(budget);
   let prepaidCapture: NativeSourceNomination | undefined;
   if (capacity !== undefined) meter.charge(capacity.resources.work, capacity.resources.memory_bytes, "source acquisition capacity reads");
-  const demands = bindEvidenceDemands(input.evidenceConditions, evidence, effectiveVector, input.evidenceRelation);
   const run = (navigation_text: string, allowance: SourceIndexNominationAllowance, invocation: "original" | "hint") => {
     const capture = acquisition.nominateWithWitness({ ...fields, allowance, navigation_text, budget: meter.remaining(),
       ...(invocation === "hint" ? { question_time: undefined, source_template: undefined, source_task_observation: undefined } : {}) }, admit, invocation,
@@ -452,6 +455,32 @@ export function createConditionalFieldObserverReaders(database: StorageDatabase,
       input.funding === "request" ? undefined : onMemberIndex
     )
   };
+}
+
+function computeBridgeMaxVectorWindows(
+  budget: NominationInput["budget"],
+  effectiveVector: SourceIndexQueryVector,
+  evidence: PreparedEvidence | undefined,
+  hasReadyConditions: boolean
+): number {
+  let dims = 384;
+  if (effectiveVector.status === "available") {
+    dims = effectiveVector.profile.dimensions;
+  } else {
+    const firstAvail = evidence?.find((entry) => entry.vector.status === "available")?.vector;
+    if (firstAvail?.status === "available") dims = firstAvail.profile.dimensions;
+  }
+  const reserveMemory = Math.min(224_000, Math.floor(budget.memory_bytes * 0.5));
+  const reserveWork = Math.min(28_000, Math.floor(budget.work_units * 0.35));
+  let usableMemory = Math.max(0, budget.memory_bytes - reserveMemory);
+  let usableWork = Math.max(0, budget.work_units - reserveWork);
+  if (hasReadyConditions) {
+    usableMemory = Math.floor(usableMemory / 3);
+    usableWork = Math.floor(usableWork / 3);
+  }
+  const perWindowMemory = Math.max(2_048, 1_536 + dims * 8);
+  const perWindowWork = Math.max(512, 384 + dims * 2);
+  return Math.max(1, Math.min(1024, Math.floor(usableMemory / perWindowMemory), Math.floor(usableWork / perWindowWork)));
 }
 
 function readersFor(runtime: RecallReadWorkerRuntime): ObserverReaders {

@@ -1,5 +1,5 @@
 import {
-  GapLegalActionSchema, canonicalJson,
+  GapLegalActionSchema, bridgeRecallQuery, canonicalJson,
   type BridgeRecallHint, type GapLegalAction, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget, type PassageDirectoryAttribution, type PhysicalByteInterval, type RoutableObservationReadTarget,
   type SourceExposureDescriptor
@@ -109,7 +109,7 @@ export function computeActionKey(action: GapLegalAction): string {
     case "open_directory_entry": return directoryActionKey(action.target);
     case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, canonicalPinnedActionTarget(action.target)]);
     case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, canonicalPinnedActionTarget(action.target)]);
-    case "bridge_recall": return canonicalJson(["bridge_recall", action.query_hint, action.bridge_tokens]);
+    case "bridge_recall": return canonicalJson(["bridge_recall", bridgeRecallQuery(action)]);
   }
 }
 

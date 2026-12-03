@@ -193,7 +193,18 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
   reserveMemoryBytes?: number;
 }>): Readonly<{ size: number; at(index: number): FieldValue | undefined }> | undefined {
   const { originState, state, input, interpretation, snapshot, baseOrderedValues, meter, cost } = params;
-  if (input.task_evidence?.mode !== "select" || input.continuation != null || input.payload_continuation !== undefined) {
+  const task = input.task_evidence;
+  if (task?.mode !== "select" || input.continuation != null || input.payload_continuation !== undefined) {
+    return baseOrderedValues;
+  }
+  const hasSelectionTargets =
+    task.observations.length > 0 ||
+    (task.equality_edges?.length ?? 0) > 0 ||
+    (task.difference_edges?.length ?? 0) > 0 ||
+    (task.guard_constraints?.length ?? 0) > 0 ||
+    task.scope_certificate?.status === "exhausted_under_contract" ||
+    (task.contract.declared_scope.authorized_inventory_pins?.length ?? 0) > 0;
+  if (!hasSelectionTargets) {
     return baseOrderedValues;
   }
   const existing = SELECTION_BY_ORIGIN.get(originState);
@@ -223,7 +234,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       const diagnostics: TaskSelectionDiagnostics = { candidate_count: 0, selected_roots: [], select_ms: Math.max(0, performance.now() - startedAt) };
       const emptyOutcome: CachedTaskSelection = {
         ordered_values: arrayAccessor(allValues), diagnostics,
-        selected_candidate_ids: [], committed_spans: new Map(), task_evidence: input.task_evidence
+        selected_candidate_ids: [], committed_spans: new Map(), task_evidence: task
       };
       SELECTION_BY_ORIGIN.set(originState, emptyOutcome);
       return emptyOutcome.ordered_values;
@@ -235,7 +246,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length, packMeter);
     const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens);
     selectorMeter = new SourceSemanticResourceLedger({
-      work_units: childMeter.work,
+      work_units: Math.min(childMeter.work, 24_000),
       memory_bytes: remainingCandidateBytes
     });
     const selection = selectJointIntervalUnionPack({
@@ -244,12 +255,12 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       max_source_bytes: budget.max_total_tokens,
       ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
       task_context: {
-        contract: input.task_evidence.contract,
-        observations: input.task_evidence.observations,
-        ...(input.task_evidence.equality_edges === undefined ? {} : { equality_edges: input.task_evidence.equality_edges }),
-        ...(input.task_evidence.difference_edges === undefined ? {} : { difference_edges: input.task_evidence.difference_edges }),
-        ...(input.task_evidence.guard_constraints === undefined ? {} : { guard_constraints: input.task_evidence.guard_constraints }),
-        ...(input.task_evidence.scope_certificate === undefined ? {} : { scope_certificate: input.task_evidence.scope_certificate })
+        contract: task.contract,
+        observations: task.observations,
+        ...(task.equality_edges === undefined ? {} : { equality_edges: task.equality_edges }),
+        ...(task.difference_edges === undefined ? {} : { difference_edges: task.difference_edges }),
+        ...(task.guard_constraints === undefined ? {} : { guard_constraints: task.guard_constraints }),
+        ...(task.scope_certificate === undefined ? {} : { scope_certificate: task.scope_certificate })
       },
       fit_pack: fitPack,
       meter: selectorMeter,
@@ -305,7 +316,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
     };
     const outcome: CachedTaskSelection = {
       ordered_values: arrayAccessor(reordered), diagnostics,
-      selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: input.task_evidence,
+      selected_candidate_ids: selection.selected_candidate_ids, committed_spans: committedSpans, task_evidence: task,
       ...(witnessWindows.size === 0 ? {} : { witness_windows: witnessWindows }), is_passage: input.response_view === "passage"
     };
     SELECTION_BY_ORIGIN.set(originState, outcome);
@@ -480,9 +491,10 @@ function buildCandidateInfos(
       if (remainingCandidateBytes <= 128) break;
       calledSourceRoot = true;
       try {
+        const isReferenced = referencedRootIds.has(t.root_id);
         const rawByteLimit = range !== undefined
           ? Math.max(1, range.end_byte - range.start_byte)
-          : Math.min(16_384, budget.max_total_tokens, budget.max_encoded_bytes);
+          : Math.min(isReferenced ? 16_384 : 8_192, budget.max_total_tokens, budget.max_encoded_bytes);
         const byteLimit = Math.min(rawByteLimit, remainingCandidateBytes - 128);
         const page = input.readers.sourceRoot({
           purpose: "payload", workspaceId: input.workspace_id, rootKind: t.root_kind, rootId: t.root_id,

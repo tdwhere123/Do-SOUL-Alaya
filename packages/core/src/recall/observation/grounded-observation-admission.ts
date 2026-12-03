@@ -1,7 +1,6 @@
 import {
   GroundedObservationInputSchema,
   GroundedObservationSchema,
-  ObservationInstantStringSchema,
   canonicalJson,
   compareObservationInstants,
   type GroundedObservation,
@@ -25,8 +24,9 @@ import {
 } from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
-import { isProposalIdentifierGroundedInExposure, normalizeBindingValue, reconcileObservationBindings } from "./premise-bindings.js";
-import { resolveSpanTurnAttribution, verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
+import { verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -36,6 +36,7 @@ export type ObservationAdmissionOptions = Readonly<{
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
   temporal_requirement_kind?: "any" | "within_window";
+  objective_as_of_iso?: string;
   meter?: SourceSemanticResourceLedger;
 }>;
 
@@ -81,7 +82,8 @@ export function admitFullCallerObservation(
   obs: GroundedObservation,
   taskRevision: string,
   identitySort?: ObservationIdentitySort,
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger,
+  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals">
 ): ObservationAdmissionResult {
   meter?.charge(1, 256, "full caller observation admission");
   const id = obs.observation_id;
@@ -96,7 +98,30 @@ export function admitFullCallerObservation(
   if (groundingFailure !== null) return groundingFailure;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
-  return { status: "admitted", observation: { ...obs, task_revision: obs.task_revision ?? taskRevision } };
+  const subjectMatch = attribution !== undefined && obs.subject_match === "true"
+    ? resolveGroundedSubjectMatch({
+        subject_match: obs.subject_match,
+        turn_speaker: resolveObservationTurnSpeaker(undefined, obs.mention_span, obs.supporting_spans),
+        mention_span: obs.mention_span,
+        supporting_spans: obs.supporting_spans,
+        bindings: binding.bindings,
+        goal_ids: obs.goal_ids,
+        referent_resolution: obs.referent_resolution,
+        support_role: obs.support_role,
+        temporal_reading: obs.temporal_reading,
+        ...(attribution.target_subject === undefined ? {} : { target_subject: attribution.target_subject }),
+        ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals })
+      })
+    : obs.subject_match;
+  return {
+    status: "admitted",
+    observation: {
+      ...obs,
+      ...(binding.bindings === undefined ? {} : { bindings: binding.bindings }),
+      subject_match: subjectMatch,
+      task_revision: obs.task_revision ?? taskRevision
+    }
+  };
 }
 
 function admitObservationWithVerifiedCatalog(
@@ -124,9 +149,21 @@ function admitObservationWithVerifiedCatalog(
     return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
   }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
-  const subjectMatch = resolveAdmittedSubjectMatch(
-    candidate.subject_match, exposure, mentionSpan, supporting.spans, bindingResult.bindings, options
-  );
+  const subjectMatch = options?.verify_proposal_operands === true && candidate.subject_match === "true"
+    ? resolveGroundedSubjectMatch({
+        subject_match: candidate.subject_match,
+        turn_speaker: resolveObservationTurnSpeaker(exposure, mentionSpan, supporting.spans),
+        mention_span: mentionSpan,
+        supporting_spans: supporting.spans,
+        bindings: bindingResult.bindings,
+        goal_ids: candidate.goal_ids,
+        referent_resolution: candidate.referent_resolution,
+        support_role: candidate.support_role,
+        temporal_reading: temporal.reading,
+        ...(options.target_subject === undefined ? {} : { target_subject: options.target_subject }),
+        ...(options.premise_goals === undefined ? {} : { premise_goals: options.premise_goals })
+      })
+    : candidate.subject_match;
 
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id, workspace_id: exposure.workspace_id,
@@ -268,26 +305,18 @@ function resolveTemporalReading(
     }
   }
   if (options?.verify_proposal_operands === true && options.identity_sort?.kind === "recurrence_slot" &&
-      options.identity_sort.projection === "weekday" && options.temporal_requirement_kind === "any") {
+      options.identity_sort.projection === "weekday" && options.temporal_requirement_kind === "any" &&
+      options.objective_as_of_iso === undefined) {
     return { reading: { kind: "undated" } };
   }
-  let startIso = candidate.temporal_reading.start_iso;
-  let endIso = candidate.temporal_reading.end_iso;
+  const startIso = candidate.temporal_reading.start_iso;
+  const endIso = candidate.temporal_reading.end_iso;
   if (options?.verify_proposal_operands === true && exposure?.recorded_at !== undefined &&
       (candidate.realization_state === "realized_current" || candidate.realization_state === "realized_historical")) {
     const recMs = Date.parse(exposure.recorded_at), startMs = Date.parse(startIso);
     if (Number.isFinite(recMs) && Number.isFinite(startMs) && startMs > recMs + 86_400_000 &&
         !/\b\d{4}\b/u.test(candidate.temporal_reading.caller_time_quote ?? "")) {
-      const shiftedStart = `${Number(startIso.slice(0, 4)) - 1}${startIso.slice(4)}`;
-      const shiftedEnd = `${Number(endIso.slice(0, 4)) - 1}${endIso.slice(4)}`;
-      const shiftOk = ObservationInstantStringSchema.safeParse(shiftedStart).success &&
-        ObservationInstantStringSchema.safeParse(shiftedEnd).success &&
-        (compareObservationInstants(shiftedStart, shiftedEnd) ?? 1) <= 0 &&
-        Date.parse(shiftedStart) <= recMs + 86_400_000 &&
-        startMs <= recMs + 370 * 86_400_000;
-      if (!shiftOk) return { reading: { kind: "undated" } };
-      startIso = shiftedStart;
-      endIso = shiftedEnd;
+      return { reading: { kind: "undated" } };
     }
   }
   return { reading: { kind: "interval", start_iso: startIso, end_iso: endIso, time_span: timeSpan } };
@@ -363,50 +392,6 @@ function checkSpanBoundaries(exposure: SourceExposureDescriptor, span: IssuedSpa
     return reject(observationId, "invalid_utf8_boundary", `span ${span.span_id} has non-UTF-8 boundary offsets`);
   }
   return null;
-}
-
-const isGenericSubjectRole = (s: string): boolean => s === "caller" || s === "user" || s === "assistant" || s === "system";
-
-function resolveAdmittedSubjectMatch(
-  candidateSubjectMatch: GroundedObservationInput["subject_match"],
-  exposure: SourceExposureDescriptor,
-  mentionSpan: IssuedSpanEntry,
-  supportingSpans: readonly IssuedSpanEntry[],
-  bindings: GroundedObservation["bindings"],
-  options?: ObservationAdmissionOptions
-): GroundedObservationInput["subject_match"] {
-  if (options?.verify_proposal_operands !== true || candidateSubjectMatch !== "true") return candidateSubjectMatch;
-  const turnAttr = resolveSpanTurnAttribution(exposure, mentionSpan);
-  const normSpeaker = turnAttr?.speaker !== undefined ? normalizeBindingValue(turnAttr.speaker) : undefined;
-  const groundedText = [mentionSpan.text, ...supportingSpans.map((s) => s.text)].join("\n").normalize("NFKC").toLowerCase();
-  const mentionsPerson = (p: string): boolean => groundedText.includes(p) || groundedText.includes(p.replace(/-/gu, " "));
-  if (options.target_subject !== undefined) {
-    const normTarget = normalizeBindingValue(options.target_subject);
-    if (normTarget.length > 0 && !isGenericSubjectRole(normTarget)) {
-      const normHolder = bindings?.holder !== undefined ? normalizeBindingValue(bindings.holder) : undefined;
-      const goalTargetsPerson = (p: string): boolean => (options.premise_goals ?? []).some((g) =>
-        [g.required_bindings?.actor, g.required_bindings?.holder, g.required_bindings?.possessor]
-          .some((v) => v !== undefined && normalizeBindingValue(v) === p)
-      );
-      if (normHolder !== undefined && !isGenericSubjectRole(normHolder) && normHolder !== normTarget && !goalTargetsPerson(normHolder)) {
-        return "false";
-      }
-      const normActor = bindings?.actor !== undefined ? normalizeBindingValue(bindings.actor) : undefined;
-      const effectiveSubject = normActor ?? (normSpeaker !== undefined && !isGenericSubjectRole(normSpeaker) ? normSpeaker : undefined);
-      if (effectiveSubject !== undefined && !isGenericSubjectRole(effectiveSubject) && effectiveSubject !== normTarget && !goalTargetsPerson(effectiveSubject)) {
-        if (!mentionsPerson(normTarget)) return "false";
-        if (normHolder !== normTarget) return "unknown";
-      }
-    }
-  }
-  const rawClaimed = bindings?.actor ?? bindings?.holder;
-  const normClaimed = rawClaimed !== undefined ? normalizeBindingValue(rawClaimed) : undefined;
-  if (normSpeaker !== undefined && normSpeaker !== "user" && normSpeaker !== "assistant" && normSpeaker !== "system" &&
-      normClaimed !== undefined && normClaimed !== "user" && normClaimed !== "assistant" && normClaimed !== normSpeaker &&
-      !mentionsPerson(normClaimed)) {
-    return "unknown";
-  }
-  return candidateSubjectMatch;
 }
 
 function reject(observationId: string, reason: ObservationAdmissionRefusalReason, detail: string): ObservationAdmissionResult & { status: "rejected" } {

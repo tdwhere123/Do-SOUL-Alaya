@@ -230,14 +230,12 @@ function classifySiblingGoalLexicalEvidence(
   goal: PremiseGoal,
   allGoals: readonly PremiseGoal[]
 ): "matched" | "undecided" | "contradicted" {
-  if ((goal.endpoint_order === 0 || goal.endpoint_order === 1) &&
+  const datedEndpoint = (goal.endpoint_order === 0 || goal.endpoint_order === 1) &&
     premise.goal_ids?.length === 1 && premise.goal_ids[0] === goal.goal_id &&
     premise.temporal_reading?.kind === "interval" &&
     allGoals.some((other) => other.goal_id !== goal.goal_id &&
       (other.endpoint_order === 0 || other.endpoint_order === 1) &&
-      other.endpoint_order !== goal.endpoint_order)) {
-    return "matched";
-  }
+      other.endpoint_order !== goal.endpoint_order);
   const text = premise.verbatim_text;
   if (allGoals.length < 2 || text === undefined || text.trim().length === 0) return "matched";
   const ownTokens = goalLexicalTokens(goal);
@@ -256,7 +254,34 @@ function classifySiblingGoalLexicalEvidence(
   if (matchesSibling || (premise.goal_ids?.length ?? 0) !== 1 || premise.goal_ids?.[0] !== goal.goal_id) {
     return "contradicted";
   }
-  return "undecided";
+  return datedEndpoint ? "matched" : "undecided";
+}
+
+/** Resolves g1/g2 positional aliases only when no goal literally uses a ^g\d+$ goal_id, preserving explicit unknown citations. */
+export function resolveObservationGoalIds(
+  goalIds: readonly string[] | undefined,
+  goals: readonly PremiseGoal[]
+): readonly string[] | undefined {
+  if (goalIds === undefined || goalIds.length === 0 || goals.length === 0) return goalIds;
+  const knownGoalIds = new Set(goals.map((g) => g.goal_id));
+  const hasLiteralGNumberGoal = goals.some((g) => /^g\d+$/iu.test(g.goal_id));
+  const seen = new Set<string>();
+  const mapped: string[] = [];
+  for (const rawGoalId of goalIds) {
+    let resolved = rawGoalId;
+    if (!knownGoalIds.has(rawGoalId) && !hasLiteralGNumberGoal) {
+      const match = /^g(\d+)$/iu.exec(rawGoalId);
+      if (match !== null) {
+        const index = Number(match[1]);
+        if (index >= 1 && index <= goals.length) resolved = goals[index - 1]!.goal_id;
+      }
+    }
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      mapped.push(resolved);
+    }
+  }
+  return mapped;
 }
 
 export function evaluatePremiseGoalRow(

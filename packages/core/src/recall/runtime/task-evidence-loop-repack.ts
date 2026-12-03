@@ -53,6 +53,7 @@ type RepackWithAcquiredParams = Readonly<{
   finalizationReserve: number; manifestPins?: readonly ScopeInventoryPin[];
   releasedPreLoopNativeBytes?: number;
   addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
+  initialSeedRootIds?: ReadonlySet<string>;
   fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger) => boolean;
 }>;
 
@@ -86,9 +87,10 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     manifestPins, addedRootIds, newlyCoveredBytes, trialAcquiredRootIds, fitCandidate
   } = params;
   const isPassage = input.response_view === "passage";
+  const initialSeedRootIds = params.initialSeedRootIds ?? new Set(incumbentRoots);
   const incumbentSlots = captureBaseIndexSlots(baseIndex, input.workspace_id, baseEnrichment, basePreviews, baseMetadata);
   const incumbentCands = buildPackCandidatesForEvaluation(
-    incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins
+    incumbentRoots, incumbentSlots, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds
   ).map((cand) => ({ ...cand, candidate_id: `incumbent-${cand.candidate_id}` }));
   const completeIncumbent = incumbentCands.length === incumbentRoots.length;
   const priorOpenAt = isPassage ? captureOpenAtByPin(incumbentSlots, baseEnrichment ?? captureIndexPassageEnrichment(baseIndex)) : undefined;
@@ -121,7 +123,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     };
   }
   const { candidates, byCandId, candsByRoot, singletonSlotByRoot, witnessSlotByRoot } = buildRepackCandidates(
-    input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, trialAcquiredRootIds, manifestPins
+    input, baseTask, baseIndex, pool, budget.max_total_tokens, maxSourceSlots, trialAcquiredRootIds, manifestPins, initialSeedRootIds
   );
   for (const cand of incumbentCands) {
     candidates.push(cand);
@@ -159,7 +161,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     }
     const incremental = tryIncrementalRepackFallback({
       input, baseTask, baseIndex, pool, incumbentRoots, incumbentSlots, incumbentCands, budget, nonSourceEntries, meter,
-      manifestPins, trialAcquiredRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+      manifestPins, trialAcquiredRootIds, initialSeedRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
       selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, assemble, fitCandidate, startedAt,
       incumbentFitVerified: admissibleIncumbent
     });
@@ -242,7 +244,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
   incumbentSlots: ReadonlyMap<string, PoolSlot>; incumbentCands: readonly PackCandidatePassage[]; incumbentFitVerified: boolean;
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>; nonSourceEntries: readonly IndexEntry[];
   meter: SourceSemanticResourceLedger; manifestPins?: readonly ScopeInventoryPin[];
-  trialAcquiredRootIds: ReadonlySet<string>; addedRootIds: readonly string[]; newlyCoveredBytes: number;
+  trialAcquiredRootIds: ReadonlySet<string>; initialSeedRootIds: ReadonlySet<string>; addedRootIds: readonly string[]; newlyCoveredBytes: number;
   maxSourceSlots: number; selectorWork: number; selection: ReturnType<typeof selectJointIntervalUnionPack> | undefined;
   selectedRootIds: readonly string[]; selectedSlotByRoot: ReadonlyMap<string, PoolSlot>;
   singletonSlotByRoot: ReadonlyMap<string, PoolSlot>; witnessSlotByRoot: ReadonlyMap<string, PoolSlot>;
@@ -251,7 +253,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
 }>) {
   const {
     input, baseTask, baseIndex, pool, incumbentRoots, incumbentSlots, incumbentCands, incumbentFitVerified, budget, nonSourceEntries, meter: fallbackMeter,
-    manifestPins, trialAcquiredRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
+    manifestPins, trialAcquiredRootIds, initialSeedRootIds, addedRootIds, newlyCoveredBytes, maxSourceSlots, selectorWork, selection,
     selectedRootIds, selectedSlotByRoot, singletonSlotByRoot, witnessSlotByRoot, candsByRoot, assemble, fitCandidate, startedAt
   } = params;
   const needsFallback = (addedRootIds.length > 0 || newlyCoveredBytes > 0)
@@ -275,7 +277,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
   try {
     if (incumbentFitVerified && incumbentRoots.length !== incumbentCands.length) return undefined;
     const prior = hasVerifiedSelection ? buildPackCandidatesForEvaluation(
-      baseIncumbentRoots, selectedSlotByRoot, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins
+      baseIncumbentRoots, selectedSlotByRoot, incumbentSlots, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds
     ) : incumbentFitVerified ? incumbentCands : [];
     const incumbentScore = prior.length === 0 ? emptyPackScore(true) : evaluatePack(prior, taskContext, undefined, fallbackMeter);
     const trimmed = [...incrementalRoots];
@@ -293,7 +295,7 @@ function tryIncrementalRepackFallback(params: Readonly<{
         ? [...fitted].reverse()
         : (fallbackMeter.work < singleTrialWork * 3 && fitted.length === 3 ? [fitted[0]!, fitted[2]!, fitted[1]!] : fitted);
       for (const { roots: trialRoots, slotMap } of slotTrials) {
-        const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins);
+        const trialCands = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, trialAcquiredRootIds, manifestPins, initialSeedRootIds);
         const assemblyWork = Math.max(1, trialCands.length);
         const verifyWork = Math.max(1, trialRoots.length + 1);
         if (fallbackMeter.work < assemblyWork + verifyWork) continue;

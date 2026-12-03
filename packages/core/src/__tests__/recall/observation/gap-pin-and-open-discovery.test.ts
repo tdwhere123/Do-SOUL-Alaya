@@ -140,10 +140,10 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
     expect(scoreFor("enumerate", [o1, o2, o3])).toEqual([]);
   });
 
-  it("resolves bare month/day future intervals back 1 year and falls back to undated beyond 1 year", () => {
-    const text = "User: Event on June 10th and also June 10, 2023 planned trip.";
+  it("downgrades un-yeared future realized intervals to undated without shifting -1 year and keeps weekday dates when objective_as_of_iso is set", () => {
+    const text = "User: Event on June 10th and last Monday and also June 10, 2023 planned trip.";
     const exp = { ...makeExp("bound-rec", text), recorded_at: "2023-04-15T05:17:00.000Z" };
-    const cat = catWith(exp, ["Event on June 10th", "June 10th", "June 10, 2023", "planned trip"]);
+    const cat = catWith(exp, ["Event on June 10th", "June 10th", "last Monday", "June 10, 2023", "planned trip"]);
     const mentionId = requireHostSpan(cat, "Event on June 10th").span_id;
     const noYearSpan = requireHostSpan(cat, "Event on June 10th").span_id;
     const fullSpan = cat.spans.find((s) => s.text === text)!.span_id;
@@ -157,16 +157,69 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
     });
     const { admitted } = admitGroundedObservations(cat, [
       { ...base, observation_id: "realized-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
-      { ...base, observation_id: "hist-no-year", realization_state: "realized_historical", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
+      { ...base, observation_id: "relative-no-year", realization_state: "realized_historical", temporal_reading: mkInterval("last Monday", fullSpan, 2023) },
       { ...base, observation_id: "far-future-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan, 2025) },
       { ...base, observation_id: "planned-no-year", realization_state: "planned_or_hypothetical", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
       { ...base, observation_id: "realized-with-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10, 2023", fullSpan, 2023) }
     ], { verify_proposal_operands: true });
     const byId = new Map(admitted.map((o) => [o.observation_id, o.temporal_reading]));
-    expect(byId.get("realized-no-year")).toMatchObject({ kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.000Z" });
-    expect(byId.get("hist-no-year")).toMatchObject({ kind: "interval", start_iso: "2022-06-10T00:00:00.000Z", end_iso: "2022-06-10T23:59:59.000Z" });
+    expect(byId.get("realized-no-year")).toEqual({ kind: "undated" });
+    expect(byId.get("relative-no-year")).toEqual({ kind: "undated" });
     expect(byId.get("far-future-no-year")).toEqual({ kind: "undated" });
     expect(byId.get("planned-no-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
     expect(byId.get("realized-with-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
+
+    const weekdayWithAsOf = admitGroundedObservations(cat, [{
+      ...base, observation_id: "weekday-as-of", realization_state: "realized_current",
+      temporal_reading: mkInterval("June 10, 2023", fullSpan, 2023)
+    }], {
+      verify_proposal_operands: true,
+      identity_sort: { kind: "recurrence_slot", projection: "weekday" },
+      temporal_requirement_kind: "any",
+      objective_as_of_iso: "2023-06-15T00:00:00.000Z"
+    });
+    expect(weekdayWithAsOf.admitted[0]?.temporal_reading).toMatchObject({
+      kind: "interval", start_iso: "2023-06-10T00:00:00.000Z"
+    });
+  });
+
+  it("allows open-scope discovery when hints are unusable or settled and deduplicates identical bridge_tokens", () => {
+    const exp = makeExp("disc-empty-hint", "Nate made coconut milk ice cream.", undefined, undefined, "ws-disc");
+    const cat = catWith(exp, ["coconut milk ice cream"]);
+    const obs = {
+      ...admitObs(cat, "obs-disc-1", "coconut milk ice cream"),
+      bindings: { actor: "nate", item_class: "ice-cream", entity: "coconut-milk-ice-cream" }
+    };
+    const contract = { ...contractFor({ kind: "enumerate" }), query_tokens: ["recipes"] };
+    const reduction = reduceTaskEvidence({ contract, observations: [obs], exposures: [exp] });
+
+    const emptyHintPlan = planTaskObservations({
+      contract, reduction, observations: [obs], exposures: [exp],
+      bridge_hints: [{ query_hint: "   ", bridge_tokens: ["ignored"] }]
+    });
+    expect(emptyHintPlan.gaps.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.bridge_tokens.includes("ice"))).toBe(true);
+
+    const settledHintAction = { kind: "bridge_recall" as const, query_hint: "settled", bridge_tokens: ["alreadydone"] };
+    const settledHintPlan = planTaskObservations({
+      contract, reduction, observations: [obs], exposures: [exp],
+      bridge_hints: [{ query_hint: "settled", bridge_tokens: ["alreadydone"] }],
+      session: {
+        schema_version: 1, total_budget: 10, remaining_budget: 10, spent_budget: 0, finalization_reserve: 1,
+        min_envelope: 0, max_steps: 4, remaining_steps: 4, steps_taken: 0,
+        settled_action_keys: [computeActionKey(settledHintAction)], failed_action_keys: [],
+        zero_gain_action_keys: [], attempted_action_keys: [], cancelled: false
+      }
+    });
+    expect(settledHintPlan.gaps.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.bridge_tokens.includes("ice"))).toBe(true);
+
+    const dupPlan = planTaskObservations({
+      contract, reduction, observations: [obs], exposures: [exp],
+      bridge_hints: [
+        { query_hint: "first display label", bridge_tokens: ["same", "tokens"] },
+        { query_hint: "second display label", bridge_tokens: ["same", "tokens"] }
+      ]
+    });
+    const dupBridges = dupPlan.gaps.filter((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.bridge_tokens.join(" ") === "same tokens");
+    expect(dupBridges).toHaveLength(1);
   });
 });

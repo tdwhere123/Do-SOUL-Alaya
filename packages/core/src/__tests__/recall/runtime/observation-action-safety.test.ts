@@ -2341,4 +2341,133 @@ describe("observation action safety invariants", () => {
       })
     ).toThrow(/repack width candidate probe/);
   });
+
+  it("fast-paths selectTaskEvidencePageOrder on empty observations, keeps initial seeds alongside newly acquired roots, and releases transient nomination scan bytes across multi-step bridge loops", () => {
+    const emptyObsContract: TaskContract = {
+      contract_version: 1, task_revision: "rev-fast", query_digest: "qd-fast",
+      query_tokens: ["spitfire"], objective: { kind: "open_qa" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"],
+      declared_scope: { domain_id: "dom-fast", scope_kind: "open_corpus" }
+    };
+    const makeRow = (id: string, body: string) => ({
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: id,
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: body, content_start: 0, content_end: body.length, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+    });
+    const seedRows = [
+      makeRow("root-seed-0", "initial hit spitfire model"),
+      makeRow("root-seed-1", "initial hit secondary context"),
+      makeRow("root-seed-2", "initial hit trailing note")
+    ];
+    const bridgeARow = makeRow("root-bridge-a", "bridge alpha scale model kit");
+    const bridgeBRow = makeRow("root-bridge-b", "bridge beta hobby shop");
+    let pageSelReads = 0;
+    const baseInput = {
+      workspace_id: "ws-safety", query_text: "spitfire", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 120_000, memory_bytes: 120_000, page_budget: 4, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 36_864, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: seedRows, nativeVisits: 3, nativeBytes: 256, rowsRead: 3, bytesRead: 256, truncated: false, unavailable: false }),
+        sourceRoot: (req: SourceRootRequest) => {
+          pageSelReads += 1;
+          const hit = [...seedRows, bridgeARow, bridgeBRow].find((r) => r.root_id === req.rootId);
+          return hit ? { row: hit, unavailable: false, rowsRead: 1, bytesRead: hit.content.length } : { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 };
+        }
+      },
+      task_evidence: {
+        mode: "select", contract: emptyObsContract, observations: [], max_observation_steps: 4,
+        bridge_hints: [
+          { query_hint: "scale model kit", bridge_tokens: ["scale", "model", "kit"] },
+          { query_hint: "hobby shop", bridge_tokens: ["hobby", "shop"] }
+        ]
+      }
+    } as unknown as ConditionalFieldRecallRequest;
+    const fastOrigin = {} as Parameters<typeof selectTaskEvidencePageOrder>[0]["originState"];
+    const fastMeter = new SourceSemanticResourceLedger({ work_units: 60_000, memory_bytes: 60_000 });
+    const fastValues = seedRows.map((r) => ({
+      accepting: true,
+      milligrades: 900,
+      state: {
+        target: sourceRecallTarget({
+          workspace_id: "ws-safety", root_kind: "source_record", root_id: r.root_id,
+          source_version: "v1", content_digest: DIG_U, evidence_object_id: null
+        }),
+        hypothesis_id: "h-1", program_state: "p-1", time_state: "t-1", binding_context: "b-1"
+      }
+    })) as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["snapshot"]["values"];
+    const fastAccessor = { size: fastValues.length, at: (idx: number) => fastValues[idx] };
+    const fastOut = selectTaskEvidencePageOrder({
+      originState: fastOrigin,
+      state: { source_facts: new Map() } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["state"],
+      input: baseInput,
+      interpretation: { query_id: "q-fast", snapshot_id: SNAPSHOT_ID } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["interpretation"],
+      snapshot: { values: fastValues } as unknown as Parameters<typeof selectTaskEvidencePageOrder>[0]["snapshot"],
+      baseOrderedValues: fastAccessor,
+      meter: fastMeter,
+      cost: new RequestCostLedger(),
+      requestDigest: "req-fast",
+      reserveWorkForFraming: 0
+    });
+    expect(fastOut).toBe(fastAccessor);
+    expect(pageSelReads).toBe(0);
+    expect(fastMeter.spentWork).toBe(0);
+
+    // Full loop: 3 initial seeds + 2 multi-step bridge probes that each incur 70 KB transient scan native_bytes
+    // inside a 120 KB memory_bytes budget (would fail at step 1 without transient scan byte release,
+    // and would evict all initial seeds without seed:<root> obligations).
+    const seedOnlyRun = runConditionalFieldRecallWithReceipt({
+      ...baseInput,
+      task_evidence: { ...baseInput.task_evidence!, max_observation_steps: 0 }
+    });
+    let nomCalls = 0;
+    const loopRes = runTaskEvidenceObservationLoop({
+      input: {
+        ...baseInput,
+        snapshot_id: seedOnlyRun.index.snapshot_id,
+        readers: {
+          ...baseInput.readers,
+          nominateSources: (args) => {
+            nomCalls += 1;
+            const targetRow = args.query.includes("scale") ? bridgeARow : bridgeBRow;
+            return {
+              result: {
+                policy: "source-index-interleaved-prefix.v1",
+                navigation_digest: null,
+                completion: "complete",
+                nominations: [],
+                accounting: { attempted: 1, admitted: 1, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0 },
+                resources: { work: 10, memory_bytes: 70_000, native_bytes: 70_000, sql_internal_work: "unknown" },
+                resource_refusals: [],
+                lexical: { completion: "complete", index_coverage: "complete", reason: null, limitations: [], tokenization: null },
+                vector: { completion: "not_run", state: null, reason: "not_requested", inspected_windows: 0, invalid_windows: 0, validation: "not_run", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "not_requested" } },
+                limitations: []
+              },
+              witness: [],
+              admitted_roots: [sourceRecallTarget({
+                workspace_id: "ws-safety", root_kind: "source_record", root_id: targetRow.root_id,
+                source_version: "v1", content_digest: DIG_U, evidence_object_id: null
+              })]
+            };
+          }
+        }
+      },
+      initialIndex: seedOnlyRun.index,
+      cost: new RequestCostLedger(),
+      executionReceipt: seedOnlyRun.execution_receipt,
+      deliveryId: "del-multistep",
+      requestDigest: "req-multistep"
+    });
+    expect(nomCalls).toBe(2);
+    expect(loopRes.execution_receipt.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(2);
+    const deliveredRoots = loopRes.execution_receipt.task_delivery_receipt?.selected_roots ?? [];
+    expect(deliveredRoots).toContain("root-bridge-a");
+    expect(deliveredRoots).toContain("root-bridge-b");
+    expect(deliveredRoots).toContain("root-seed-0");
+    // page_budget = 4: 2 acquired roots displace only 1 trailing seed (root-seed-2), keeping top seeds root-seed-0 & root-seed-1.
+    expect(deliveredRoots).toHaveLength(4);
+    expect(deliveredRoots).toContain("root-seed-1");
+  });
 });

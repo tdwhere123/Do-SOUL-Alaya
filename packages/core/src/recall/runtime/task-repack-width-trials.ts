@@ -14,6 +14,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 import { sourceDeliveryEnds, sourceDeliveryPrefix } from "./source-delivery-prefix.js";
 import { projectSourceDisclosure } from "./source-disclosure.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
+import { resolveSlotObligationIds } from "./task-repack-candidates.js";
 import { slotIntervals, slotWindowKey, slotWithWindow } from "./task-witness-windows.js";
 
 type RepackSlotTrial = Readonly<{ roots: string[]; slotMap: ReadonlyMap<string, PoolSlot> }>;
@@ -83,7 +84,8 @@ export function makeTrimmedSlotView(
   input: ConditionalFieldRecallRequest,
   baseTask: RecallTaskEvidenceContext,
   trialAcquiredRootIds: ReadonlySet<string>,
-  manifestPins: readonly ScopeInventoryPin[] | undefined
+  manifestPins: readonly ScopeInventoryPin[] | undefined,
+  initialSeedRootIds: ReadonlySet<string> = new Set()
 ): Readonly<{ cand: PackCandidatePassage; slot: PoolSlot }> | undefined {
   const relBytes = Buffer.byteLength(trimmedPreview, "utf8");
   const encodedEnd = slot.start_byte + relBytes;
@@ -99,7 +101,7 @@ export function makeTrimmedSlotView(
   const cand: PackCandidatePassage = {
     candidate_id: `cand-loop-${pos}-${suffix}`, root_id: t.root_id, source_version: t.source_version, content_digest: t.content_digest,
     intervals, unlocked_component_ids: [], access_position: pos * 4 + variantRank,
-    obligation_ids: obligations.length === 0 && trialAcquiredRootIds.has(t.root_id) ? [`acquired:${t.root_id}`] : obligations
+    obligation_ids: resolveSlotObligationIds(t.root_id, obligations, baseTask, trialAcquiredRootIds, initialSeedRootIds)
   };
   return { cand, slot: trimmedSlot };
 }
@@ -195,7 +197,7 @@ function buildIncrementalShareSlots(
   return out;
 }
 
-/** Classifies a pool root's task obligation tier across all variants: 2 = real task obligation, 1 = acquired-only, 0 = none. */
+/** Classifies a pool root's task obligation tier across all variants: 2 = real task obligation, 1 = acquired-only, 0 = none/seed-only. */
 function rootObligationTier(
   rootId: string,
   candsByRoot: ReadonlyMap<string, readonly PackCandidatePassage[]>
@@ -203,8 +205,8 @@ function rootObligationTier(
   let best: 0 | 1 | 2 = 0;
   for (const cand of candsByRoot.get(rootId) ?? []) {
     for (const id of cand.obligation_ids) {
-      if (!id.startsWith("acquired:")) return 2;
-      best = 1;
+      if (!id.startsWith("acquired:") && !id.startsWith("seed:")) return 2;
+      if (id.startsWith("acquired:") && best < 1) best = 1;
     }
   }
   return best;
@@ -214,7 +216,7 @@ function rootRealObligations(rootId: string, candsByRoot: ReadonlyMap<string, re
   const obs = new Set<string>();
   for (const cand of candsByRoot.get(rootId) ?? []) {
     for (const id of cand.obligation_ids) {
-      if (!id.startsWith("acquired:")) obs.add(id);
+      if (!id.startsWith("acquired:") && !id.startsWith("seed:")) obs.add(id);
     }
   }
   return obs;
