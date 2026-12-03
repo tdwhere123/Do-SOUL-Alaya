@@ -51,6 +51,26 @@ it("deduplicates exact text and replaces covered snippets while retaining distin
     .toEqual([complete, differentSpeaker, differentDay]);
 });
 
+it("deduplicates dated substring matches across deliveries in either order at the forty-character threshold", () => {
+  const recordedAt = "2023-05-25T05:26:00.000Z";
+  const excerpt = {
+    objectId: "excerpt", content: "The eastern gate opens again after noon.",
+    deliveryId: "primary", sessionId: "primary:S01", recordedAt, speaker: "User"
+  };
+  const complete = {
+    ...excerpt, objectId: "complete", content: `Check the posted notice. ${excerpt.content}`,
+    deliveryId: "followup", sessionId: "followup:S01"
+  };
+  const shortTurn = { ...excerpt, objectId: "short", content: "The eastern gate opens again after noon" };
+  const unknownDate = { ...excerpt, recordedAt: undefined };
+  const unknownDateComplete = { ...complete, recordedAt: undefined };
+  expect(deduplicateQaPassages([excerpt, complete])).toEqual([complete]);
+  expect(deduplicateQaPassages([complete, excerpt])).toEqual([complete]);
+  expect(deduplicateQaPassages([shortTurn, complete])).toEqual([shortTurn, complete]);
+  expect(deduplicateQaPassages([complete, shortTurn])).toEqual([complete, shortTurn]);
+  expect(deduplicateQaPassages([unknownDate, unknownDateComplete])).toEqual([unknownDate, unknownDateComplete]);
+});
+
 it("preserves an explicit unknown recorded time and excludes directory text from delivered passages", () => {
   const page = collectPublicQaEvidence({
     delivery_id: "delivery_example",
@@ -116,6 +136,7 @@ it("sends a label-blind reasoning-first prompt at 450 tokens and passes only the
     expect.stringContaining("[Memory 1]\nThe count is three."),
     { maxOutputTokens: 450 }
   );
+  expect(reader.mock.calls[0]?.join(" ")).toContain("use the latest dated memory even when it is approximate or tentative");
   expect(reader.mock.calls[0]?.join(" ")).not.toContain("PRIVATE_EXPLANATION");
   expect(judge).toHaveBeenCalledWith(
     expect.stringContaining("strict grader"),

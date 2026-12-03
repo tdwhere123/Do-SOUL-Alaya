@@ -208,13 +208,14 @@ export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: 
       const b = other.passage.byteSpan;
       const sameSpan = sameRoot && a !== undefined && b !== undefined && a[0] === b[0] && a[1] === b[1];
       const sameContext = sameRoot || (date !== undefined && passage.sessionId === other.passage.sessionId);
-      if (sameSpan || text === other.text || (sameContext && other.text.includes(text))) {
+      const canCompareSubstrings = sameContext || (date !== undefined && Math.min(text.length, other.text.length) >= 40);
+      if (sameSpan || text === other.text || (canCompareSubstrings && other.text.includes(text))) {
         if (other.text.length >= text.length) {
           covered = true;
           break;
         }
         redundant.push(index);
-      } else if (sameContext && text.includes(other.text)) {
+      } else if (canCompareSubstrings && text.includes(other.text)) {
         redundant.push(index);
       }
     }
