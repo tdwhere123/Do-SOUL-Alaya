@@ -109,6 +109,14 @@ export function normalizeBindingValueForKey(key: string, rawVal: unknown): strin
   const value = normalizeBindingValue(rawVal);
   return value.length > 0 && value.length <= 256 ? value : undefined;
 }
+/** Caps `target_subject` to the protocol `CallerTaskContractInputSchema` max of 128. */
+export function normalizeTargetSubject(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const value = normalizeBindingValue(raw);
+  if (value.length === 0) return undefined;
+  const capped = value.length <= 128 ? value : value.slice(0, 128).replace(/-+$/gu, "");
+  return capped.length > 0 ? capped : undefined;
+}
 export function buildSortAlignedBindings(
   identitySort: ObservationIdentitySort | undefined, slug: string | undefined, actor: string | undefined,
   weekday: string | undefined, recurrenceSlot: string | undefined, stateKey: string | undefined,

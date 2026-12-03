@@ -315,7 +315,7 @@ async function evaluateItem(
   };
   onReceipt(receiptRow);
   const mergedMemberIndex = mergeMemberIndex(
-    [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses],
+    [nav.finalRecall, nav.initialRecall, ...nav.bridgeResponses, ...(nav.priorEvidenceRecalls ?? [])],
     item.question,
     nav.distilledPassages.map((c) => c.content)
   );

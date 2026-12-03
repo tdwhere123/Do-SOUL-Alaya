@@ -29,7 +29,8 @@ export interface QaPublicPassage extends QaDeliveredCandidate {
 }
 export interface PackDeliveredPassagesInput {
   readonly finalRecall: unknown; readonly initialRecall?: unknown; readonly pointerResponses?: readonly unknown[];
-  readonly bridgeResponses?: readonly unknown[]; readonly fallbackAccumulated?: readonly unknown[];
+  readonly bridgeResponses?: readonly unknown[]; readonly priorEvidenceRecalls?: readonly unknown[];
+  readonly fallbackAccumulated?: readonly unknown[];
   readonly admittedRootIds?: ReadonlySet<string>; readonly openedSlotKeys?: ReadonlySet<string>;
   readonly recoverableOperandPins?: readonly PhysicalByteInterval[];
   readonly openedSlotCoverage?: ReadonlyMap<string, Readonly<{ completeFromZero: boolean; intervals: readonly { start: number; end: number }[] }>>;
@@ -48,6 +49,7 @@ interface StagedPassageEntry {
   readonly candidate: QaDeliveredCandidate; readonly rootId: string | undefined; readonly pinKey: string | undefined;
   readonly tier: 0 | 1 | 2; readonly discoveryOrder: number; readonly byteStart: number;
   readonly sessionPrefix: string | undefined; readonly turnIndex: number | undefined;
+  readonly protectedSlot?: boolean;
 }
 export function normalizePublicQaPassages(delivered: readonly QaPublicPassage[]): QaDeliveredCandidate[] {
   const decodedDisclosures = decodePageDisclosures(delivered);
@@ -137,7 +139,7 @@ function deduplicateContainedPassages(entries: readonly StagedPassageEntry[], wo
 function boundOrderedPassages(ordered: readonly StagedPassageEntry[], maxCount: number): StagedPassageEntry[] {
   if (ordered.length <= maxCount) return [...ordered];
   const protectedPrefixes = new Set(ordered.flatMap((e) => (e.tier === 0 && e.sessionPrefix !== undefined ? [e.sessionPrefix] : [])));
-  const isProtected = (e: StagedPassageEntry): boolean => e.tier === 0 || (e.sessionPrefix !== undefined && protectedPrefixes.has(e.sessionPrefix));
+  const isProtected = (e: StagedPassageEntry): boolean => e.tier === 0 || e.protectedSlot === true || (e.sessionPrefix !== undefined && protectedPrefixes.has(e.sessionPrefix));
   const dropped = new Set<number>(), excess = ordered.length - maxCount;
   for (const targetTier of [2, 1] as const) for (let i = ordered.length - 1; i >= 0 && dropped.size < excess; i -= 1) if (ordered[i]!.tier === targetTier && !isProtected(ordered[i]!)) dropped.add(i);
   return ordered.filter((_, idx) => !dropped.has(idx));
@@ -153,6 +155,7 @@ function stagePassagesForPacking(
   const finalRows = normalize(input.finalRecall);
   const pointerGroups = (input.pointerResponses ?? []).map(normalize);
   const bridgeGroups = (input.bridgeResponses ?? []).map(normalize);
+  const priorGroups = (input.priorEvidenceRecalls ?? []).map(normalize);
   const initialRows = input.initialRecall !== undefined ? normalize(input.initialRecall) : [];
   const fallbackGroups = !hasRoundBreakdown ? (input.fallbackAccumulated ?? []).map(normalize) : [];
   assignPointerComponentSessions([...pointerGroups, ...fallbackGroups], sessionByRootId);
@@ -190,8 +193,20 @@ function stagePassagesForPacking(
       return acceptEntry(item, tier);
     };
     for (const item of finalRows) take(item, 1);
+    for (const rows of priorGroups) for (const item of rows) take(item, 1);
     for (const rows of pointerGroups) for (const item of rows) take(item, 1);
-    for (const rows of bridgeGroups) for (const item of rows) take(item, isAdmittedRow(item) ? 1 : 2);
+    let novelBridgeSlots = 0;
+    for (const rows of bridgeGroups) {
+      let groupKept = 0;
+      for (const item of rows) {
+        const admitted = isAdmittedRow(item), before = staged.length;
+        take(item, admitted ? 1 : 2);
+        if (!admitted && staged.length > before && groupKept < 2 && novelBridgeSlots < 6) {
+          staged[staged.length - 1] = { ...staged[staged.length - 1]!, tier: 1, protectedSlot: true };
+          groupKept += 1; novelBridgeSlots += 1;
+        }
+      }
+    }
     for (const item of initialRows) take(item, 2);
     for (const item of deferredUnpinned) acceptEntry(item, 2);
   } else {

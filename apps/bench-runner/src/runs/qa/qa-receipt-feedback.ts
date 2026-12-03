@@ -27,6 +27,7 @@ export interface PublicQaPointerAcquisition {
   readonly pointerResponses: unknown[]; readonly shortTurnResponseIndices: number[];
   readonly openedSlotKeys: Set<string>; readonly openedSlotRootIds: Map<string, string>;
   readonly openedSlotCoverage: Map<string, OpenedSlotCoverage>;
+  readonly completedPointerCallKeys: Set<string>; readonly completedBridgeQueries: Set<string>;
   readonly stats: { -readonly [Key in keyof PublicQaAcquisitionStats]: PublicQaAcquisitionStats[Key] };
 }
 export interface PlannedOpenPointerCall {
@@ -50,8 +51,16 @@ export function createPublicQaPointerAcquisition(): PublicQaPointerAcquisition {
   return {
     pointerResponses: [], shortTurnResponseIndices: [], openedSlotKeys: new Set(),
     openedSlotRootIds: new Map(), openedSlotCoverage: new Map(),
+    completedPointerCallKeys: new Set(), completedBridgeQueries: new Set(),
     stats: { openPointerAttempts: 0, openPointerCalls: 0, openPointerFailures: 0, incompleteContinuations: 0, directoryOpens: 0, shortTurnExpansions: 0 }
   };
+}
+export function canonicalBridgeQuery(query: string): string {
+  return query.trim().toLowerCase().replace(/\s+/gu, " ");
+}
+function pointerCallKey(target: ReceiptPointerRead["target"], window: ReceiptPointerRead["window"]): string {
+  const address = target.kind === "delivery_slot" ? [target.delivery_id, target.label] : versionedPinKey(target);
+  return JSON.stringify([address, window]);
 }
 function recordOpenedPointerSlot(
   args: Record<string, unknown>, response: unknown, openedSlotKeys: Set<string>,
@@ -187,13 +196,17 @@ export function receiptPointerArgs(read: ReceiptPointerRead, responses: readonly
 export function collectReceiptReads(input: Readonly<{
   actions: readonly GapLegalAction[]; priorQueries: readonly string[]; workspaceId?: string | undefined;
   openedSlotKeys: ReadonlySet<string>; maxBridgeQueries?: number;
+  completedPointerCallKeys?: ReadonlySet<string>; completedBridgeQueries?: ReadonlySet<string>;
 }>): readonly ReceiptRead[] {
   const plans: ReceiptRead[] = [], seenCallKeys = new Set<string>();
-  const seenQueries = new Set(input.priorQueries.map((q) => q.trim().toLowerCase()));
+  const seenQueries = new Set([
+    ...input.priorQueries.map(canonicalBridgeQuery),
+    ...(input.completedBridgeQueries ?? [])
+  ].filter((q) => q.length > 0));
   const queryCap = input.maxBridgeQueries ?? MAX_RECEIPT_BRIDGE_QUERIES;
   let queryCount = 0;
   const pushQuery = (raw: string): void => {
-    const query = raw.trim(), key = query.toLowerCase();
+    const query = raw.trim(), key = canonicalBridgeQuery(query);
     if (!query || seenQueries.has(key) || queryCount >= queryCap) return;
     seenQueries.add(key); queryCount += 1; plans.push({ kind: "bridge_recall", query });
   };
@@ -202,9 +215,8 @@ export function collectReceiptReads(input: Readonly<{
     if (target.kind === "delivery_slot" && !RecallLabelSchema.safeParse(target.label).success) return;
     const slotKey = kind === "open_directory" && target.kind === "delivery_slot" ? `${target.delivery_id}:${target.label}` : undefined;
     if (slotKey !== undefined && input.openedSlotKeys.has(slotKey)) return;
-    const address = target.kind === "delivery_slot" ? [target.delivery_id, target.label] : versionedPinKey(target);
-    const key = JSON.stringify([address, window]);
-    if (seenCallKeys.has(key)) return;
+    const key = pointerCallKey(target, window);
+    if (seenCallKeys.has(key) || input.completedPointerCallKeys?.has(key) === true) return;
     seenCallKeys.add(key);
     plans.push({ kind, target, window });
   };
@@ -230,6 +242,7 @@ export async function executeReceiptReads(input: Readonly<{
   const seenResponses = [...priorResponses];
   for (const read of collectReceiptReads({
     actions: receipt.nextActions, workspaceId, openedSlotKeys: pointers.openedSlotKeys, priorQueries,
+    completedPointerCallKeys: pointers.completedPointerCallKeys, completedBridgeQueries: pointers.completedBridgeQueries,
     ...(input.maxBridgeQueries === undefined ? {} : { maxBridgeQueries: input.maxBridgeQueries })
   })) {
     try {
@@ -238,6 +251,7 @@ export async function executeReceiptReads(input: Readonly<{
         const response = await recallBridge(read.query);
         bridges.push({ query: read.query, response });
         seenResponses.push(response);
+        pointers.completedBridgeQueries.add(canonicalBridgeQuery(read.query));
       } else {
         if (pointers.stats.openPointerAttempts >= pointerBudget) continue;
         const args = receiptPointerArgs(read, seenResponses, workspaceId);
@@ -246,6 +260,7 @@ export async function executeReceiptReads(input: Readonly<{
         if (response === undefined) continue;
         pointerReads.push({ read, args, response });
         seenResponses.push(response);
+        pointers.completedPointerCallKeys.add(pointerCallKey(read.target, read.window));
         if (read.kind === "open_directory") {
           const rootId = openedPointerRootId(response);
           if (rootId !== undefined) directoryRootIds.add(rootId);

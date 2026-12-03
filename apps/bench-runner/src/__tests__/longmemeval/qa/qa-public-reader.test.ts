@@ -664,6 +664,8 @@ describe("label-blind reader prompt", () => {
     expect(ANSWER_SYSTEM_UNIVERSAL.length).toBeLessThan(4_000);
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain('{"reasoning":string,"premise_check":{"queried_premise":string,"queried_person":string,"attested_holders":[string],"status":"supported"|"grounded_inference"|"only_other_person"|"contradicted_or_missing"},"must_abstain":boolean,"final_answer":string}');
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("scope=open_partial");
+    expect(ANSWER_SYSTEM_UNIVERSAL).toContain("conditional_on_extraction");
+    expect(ANSWER_SYSTEM_UNIVERSAL).not.toContain("Never output a count below");
     expect(ANSWER_SYSTEM_UNIVERSAL).toContain("premise_check");
     expect(ANSWER_SYSTEM_UNIVERSAL).not.toMatch(/Sweden|Xenoblade|Plesiosaur|\bACL\b/u);
     expect(extractReaderFinalAnswer(JSON.stringify({

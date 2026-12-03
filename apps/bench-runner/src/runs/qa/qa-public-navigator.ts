@@ -7,7 +7,7 @@ import { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPl
 import type { QaDeliveredCandidate } from "./qa-harness.js";
 import { asPublicRecord } from "./qa-public-recall.js";
 import {
-  createPublicQaPointerAcquisition, executeReceiptReads, formatReceiptGapsBlock, inspectTaskDeliveryReceipt,
+  canonicalBridgeQuery, createPublicQaPointerAcquisition, executeReceiptReads, formatReceiptGapsBlock, inspectTaskDeliveryReceipt,
   isCancellationError, isRound1ReceiptSettled, openTrackedPublicQaPointer, recoverableTaskCode,
   type PublicQaAcquisitionStats, type RecoverableTaskCode
 } from "./qa-receipt-feedback.js";
@@ -25,6 +25,7 @@ export interface PublicQaNavigationStats extends PublicQaAcquisitionStats, Parti
 }
 export interface PublicQaNavigationResult {
   readonly initialRecall: unknown; readonly bridgeResponses: readonly unknown[]; readonly pointerResponses: readonly unknown[];
+  readonly priorEvidenceRecalls?: readonly unknown[];
   readonly finalRecall: unknown; readonly taskEvidence: CallerTaskEvidenceRequest; readonly distilledPassages: readonly QaDeliveredCandidate[];
   readonly pinnedObjectIds: ReadonlySet<string>; readonly stats: PublicQaNavigationStats;
 }
@@ -70,9 +71,38 @@ async function runTaskEvidenceRecallWithContractFallback(
     if (previous !== undefined && code !== undefined) {
       return { ...previous, recovery: { proposalRecovery: "retained_first_round", proposalRecoveryCode: code, retained_first_round: true } };
     }
-    if ((code !== "VALIDATION" && code !== "RESOURCE_EXHAUSTED") || !taskEvidence.observation_proposals?.length) throw error;
-    if (code === "RESOURCE_EXHAUSTED" && taskEvidence.observation_proposals.length > 6) {
-      const kept = taskEvidence.observation_proposals.slice(0, 6), ids = new Set(kept.map((p) => p.observation_id));
+    const proposalCount = taskEvidence.observation_proposals?.length ?? 0;
+    if (code === "RESOURCE_EXHAUSTED" && proposalCount === 0) {
+      const hints = taskEvidence.bridge_hints?.length ? { bridge_hints: taskEvidence.bridge_hints } : {};
+      if (taskEvidence.max_delivery_bytes !== undefined) {
+        try {
+          const withoutBytes = CallerTaskEvidenceRequestSchema.parse({
+            mode: "select", max_observation_steps: taskEvidence.max_observation_steps ?? TASK_EVIDENCE_MAX_OBSERVATION_STEPS,
+            contract: taskEvidence.contract, ...hints
+          });
+          return {
+            response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...opts, taskEvidence: withoutBytes }),
+            effective: withoutBytes, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: "RESOURCE_EXHAUSTED" }
+          };
+        } catch (err2) {
+          if (recoverableTaskCode(err2) !== "RESOURCE_EXHAUSTED") throw err2;
+        }
+      }
+      if ((taskEvidence.max_observation_steps ?? 0) > 0) {
+        const stripped = CallerTaskEvidenceRequestSchema.parse({
+          mode: "select", max_observation_steps: 0, contract: taskEvidence.contract
+        });
+        return {
+          response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...opts, taskEvidence: stripped }),
+          effective: stripped, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: "RESOURCE_EXHAUSTED" }
+        };
+      }
+      throw error;
+    }
+    if ((code !== "VALIDATION" && code !== "RESOURCE_EXHAUSTED") || proposalCount === 0) throw error;
+    const proposals = taskEvidence.observation_proposals ?? [];
+    if (code === "RESOURCE_EXHAUSTED" && proposals.length > 6) {
+      const kept = proposals.slice(0, 6), ids = new Set(kept.map((p) => p.observation_id));
       const trimmed = CallerTaskEvidenceRequestSchema.parse({
         ...taskEvidence, observation_proposals: kept,
         ...(taskEvidence.equality_proposals ? { equality_proposals: taskEvidence.equality_proposals.filter((e) => ids.has(e.left_observation_id) && ids.has(e.right_observation_id)) } : {}),
@@ -169,6 +199,23 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       openedDirs += 1;
     } catch (error) { if (isCancellationError(error)) throw error; }
   }
+  if (discoveryReceipt.semanticStatus === undefined && plan.bridgeQueries.length > 0) {
+    const seen = new Set<string>([canonicalBridgeQuery(input.question), ...executedBridgeQueries.map(canonicalBridgeQuery)]);
+    let fallbackCalls = 0;
+    for (const query of plan.bridgeQueries) {
+      if (fallbackCalls >= 2) break;
+      const key = canonicalBridgeQuery(query);
+      if (key.length === 0 || seen.has(key)) continue;
+      seen.add(key); fallbackCalls += 1;
+      try {
+        const response = await recallBridge(query);
+        executedBridgeQueries.push(query); bridgeResponses.push(response);
+        pointerAcq.completedBridgeQueries.add(key);
+      } catch (error) {
+        if (isCancellationError(error) || recoverableTaskCode(error) === undefined) throw error;
+      }
+    }
+  }
   const focusTokens = surfaceTokenSet([input.question, ...plan.bridgeQueries, ...executedBridgeQueries].join(" "));
   const menu = collectCandidateSpanMenu(
     [...(discoveryRecall === initialRecall ? [] : [discoveryRecall]), initialRecall, ...bridgeResponses.filter((r) => r !== discoveryRecall)],
@@ -190,7 +237,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
       pointers: pointerAcq, pointerBudget: MAX_OPEN_POINTER_TOTAL, recallBridge, openPointer: openFullPointer
     });
     const round2PtrResponses: unknown[] = [];
-    for (const { response } of reads.bridges) bridgeResponses.push(response);
+    for (const { query, response } of reads.bridges) { executedBridgeQueries.push(query); bridgeResponses.push(response); }
     for (const { response } of reads.pointerReads) {
       pointerAcq.pointerResponses.push(response);
       round2PtrResponses.push(response);
@@ -220,14 +267,17 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
   }
   const finalReceipt = finalRecall === round1Run.response ? receipt1 : inspectTaskDeliveryReceipt(finalRecall);
   const proofPins = finalReceipt.recoverableProofPins ?? finalReceipt.recoverableOperandPins;
+  const priorEvidenceRecalls = finalRecall !== round1Run.response ? [round1Run.response] : [];
   const packed = packDeliveredPassagesForReader({
     finalRecall, initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses,
     openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
+    ...(priorEvidenceRecalls.length > 0 ? { priorEvidenceRecalls } : {}),
     ...(proofPins === undefined ? {} : { recoverableOperandPins: proofPins }),
     ...(workspaceId === undefined ? {} : { workspaceId }), maxPackedPassages: 24, passageCharBudget: 40_000
   });
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,
+    ...(priorEvidenceRecalls.length > 0 ? { priorEvidenceRecalls } : {}),
     taskEvidence: effectiveTaskEvidence, distilledPassages: packed.passages, pinnedObjectIds: packed.pinnedObjectIds,
     stats: {
       ...pointerAcq.stats, plannerStatus: plan.status, bridgeRecallCalls: bridgeResponses.length, issuedSpansOffered: offeredSpanCount,

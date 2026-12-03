@@ -1182,6 +1182,10 @@ describe("manifest-qa CLI", () => {
     );
     expect(cjkMatched[0]?.line).toBe("2023-05-02: 他在社区中心学陶艺。");
     expect(mergeMemberIndex([{ member_index: [{ line: "a" }, { line: "b" }] }], "z", []).map((e) => e.line)).toEqual(["a", "b"]);
+    expect(mergeMemberIndex(
+      [{ member_index: [{ line: "round2" }] }, { member_index: [{ line: "init" }] }, { member_index: [{ line: "round1" }] }],
+      "z", []
+    ).map((e) => e.line)).toEqual(["round2", "init", "round1"]);
     const twoHopMatched = mergeMemberIndex(
       [{ member_index: [...fillers, { line: "2023-08-18: Submitted manuscript to Nordic Ecological Journal Symposium." }] }],
       "What deadline applies to my recent paper?",

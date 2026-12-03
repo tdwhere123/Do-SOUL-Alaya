@@ -152,7 +152,7 @@ describe("QA answer disclosure", () => {
         final_answer: "The adoption agency Melanie is considering supports LGBTQ+ individuals."
       }),
       "What type of individuals does the adoption agency Melanie is considering support?"
-    )).toBe("The provided memories do not contain enough information to answer this question.");
+    )).toBe("The adoption agency Melanie is considering supports LGBTQ+ individuals.");
 
     expect(extractReaderFinalAnswer(
       JSON.stringify({
@@ -167,7 +167,7 @@ describe("QA answer disclosure", () => {
         final_answer: "The adoption agency supports LGBTQ+ individuals."
       }),
       "What type of individuals does the adoption agency Melanie is considering support?"
-    )).toBe("The provided memories do not contain enough information to answer this question.");
+    )).toBe("The adoption agency supports LGBTQ+ individuals.");
 
     expect(extractReaderFinalAnswer(
       JSON.stringify({
@@ -193,6 +193,15 @@ describe("QA answer disclosure", () => {
     }), "What was grandma's gift to Melanie?", new Set());
     expect(plan.subjectRequirement).toBe("attributed_match");
     expect(plan.targetSubject).toBe("caroline");
+  });
+  it("caps target_subject at 128 chars so compiled contracts do not throw", () => {
+    const plan = parseNavigationPlan(JSON.stringify({
+      objective_kind: "open_qa",
+      subject_requirement: "attributed_match",
+      target_subject: `Caroline-${"x".repeat(200)}`
+    }), "What was grandma's gift to Melanie?", new Set());
+    expect(plan.status).toBe("ok");
+    expect(plan.targetSubject?.length).toBeLessThanOrEqual(128);
   });
 
   it("maps positional goal aliases, disqualifies a mismatched holder, and shifts a prior-year date", async () => {

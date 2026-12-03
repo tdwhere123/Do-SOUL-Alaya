@@ -684,7 +684,7 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
         const reader = await scoreQaQuestion({
           questionId: "pottery-hours", questionType: "multi-session", isAbstention: false,
           question: "What weekday is Elena's pottery venue open?", questionDate: "2023-06-15T12:00:00Z",
-          goldAnswer: "Friday", delivered: nav.distilledPassages, 
+          goldAnswer: "Friday", delivered: nav.distilledPassages,
           calculation: selectReaderCalculationDisclosure(nav.finalRecall)
         }, async (_system, prompt) => {
           expect(prompt).toContain("[Public calculation]");

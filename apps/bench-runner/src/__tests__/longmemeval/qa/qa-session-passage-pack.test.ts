@@ -553,4 +553,40 @@ describe("source_time strict priority and UTC weekday formatting", () => {
     });
     expect(continuityAliases.passages.map((p) => p.objectId).sort()).toEqual(["mem-s1", "mem-s2"]);
   });
+  it("keeps novel bridge-only witnesses and prior-round pages when 24 non-proof-pinned rows exist", () => {
+    const finals = Array.from({ length: 24 }, (_, i) => makePinnedRow(
+      `final-${i}`,
+      `User: Final filler passage number ${i} with enough unique text to stand alone.`
+    ));
+    const packed = packDeliveredPassagesForReader({
+      finalRecall: { results: finals },
+      initialRecall: { results: [] },
+      bridgeResponses: [{ results: [makePinnedRow("bridge-wit", "User: Novel bridge-only witness about the kiln firing schedule.")] }],
+      workspaceId: "ws-pack",
+      maxPackedPassages: 24
+    });
+    expect(packed.passages.some((p) => p.objectId === "bridge-wit")).toBe(true);
+    expect(packed.passages.length).toBeLessThanOrEqual(24);
+
+    const withProof = packDeliveredPassagesForReader({
+      finalRecall: { results: [makePinnedRow("proof-1", "User: Proof pinned kiln Friday nights."), ...finals] },
+      initialRecall: { results: [] },
+      bridgeResponses: [{ results: [makePinnedRow("bridge-wit", "User: Novel bridge-only witness about the kiln firing schedule.")] }],
+      admittedRootIds: new Set(["proof-1"]),
+      workspaceId: "ws-pack",
+      maxPackedPassages: 24
+    });
+    expect(withProof.passages.some((p) => p.objectId === "proof-1")).toBe(true);
+    expect(withProof.tierByObjectId.get("proof-1")).toBe(0);
+    expect(withProof.passages.some((p) => p.objectId === "bridge-wit")).toBe(true);
+
+    const prior = packDeliveredPassagesForReader({
+      finalRecall: { results: [makePinnedRow("r2", "User: Round two page with unique kiln hours.")] },
+      priorEvidenceRecalls: [{ results: [makePinnedRow("r1", "User: Round one page with unique studio address.")] }],
+      initialRecall: { results: [] },
+      workspaceId: "ws-pack"
+    });
+    expect(prior.passages.some((p) => p.objectId === "r1")).toBe(true);
+    expect(prior.passages.some((p) => p.objectId === "r2")).toBe(true);
+  });
 });

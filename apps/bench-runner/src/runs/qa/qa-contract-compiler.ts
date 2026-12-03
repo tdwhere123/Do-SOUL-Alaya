@@ -9,7 +9,8 @@ import type { QaChatFn } from "./qa-chat.js";
 
 import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows, collectPublicRecallRows, publicRecallContentText } from "./qa-public-recall.js";
 import { formatIsoWithUtcWeekday } from "./qa-session-passage-pack.js";
-import { normalizeBindingValueForKey, normalizePremiseVarKey, parseJsonLenient, parseValidIsoDate } from "./qa-proposal-grounding.js";
+import { normalizeBindingValueForKey, normalizePremiseVarKey, normalizeTargetSubject, parseJsonLenient, parseValidIsoDate } from "./qa-proposal-grounding.js";
+import { buildTaskEvidenceContractRequest } from "./qa-task-evidence-proposals.js";
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const MAX_BRIDGE_QUERIES = 6;
 const MAX_DIRECTORY_LABELS = 4;
@@ -242,6 +243,23 @@ function fallbackNavigationPlan(question: string, clockIso?: string): Navigation
     subjectRequirement: "any", allowedRealizationStates: DEFAULT_REALIZATION_STATES
   };
 }
+function compiledContractParses(plan: NavigationPlan): boolean {
+  try {
+    buildTaskEvidenceContractRequest(plan);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function finalizeNavigationPlan(plan: NavigationPlan, question: string, clockIso?: string): NavigationPlan {
+  if (plan.status === "fallback") return plan;
+  if (compiledContractParses(plan)) return plan;
+  const stripped: NavigationPlan = {
+    ...plan, subjectRequirement: "any", bridgeHints: [],
+    targetSubject: undefined, identitySort: undefined, premiseGoals: undefined, premiseDescriptions: undefined
+  };
+  return compiledContractParses(stripped) ? stripped : fallbackNavigationPlan(question, clockIso);
+}
 function compileIdentitySort(rec: Record<string, unknown>): ObservationIdentitySort | undefined {
   if (rec.identity_sort === "entity" || rec.identity_sort === "event_instance") return { kind: rec.identity_sort };
   if (rec.identity_sort === "weekday_slot") return { kind: "recurrence_slot", projection: "weekday" };
@@ -306,9 +324,9 @@ export function parseNavigationPlan(
   const objective = rec.identity_sort === "holder_item_class" && rawIdentitySort === undefined ? compileObjective({ objective_kind: "open_qa" }, asOfIso) : compileObjective(rec, asOfIso, clockIso);
   const effectiveIdentitySort = objective.kind === "open_qa" || objective.kind === "latest" ? undefined : rawIdentitySort ?? ((objective.kind === "enumerate" || objective.kind === "exact_count") ? { kind: "entity" as const } : undefined);
   const subjectRequirement: "any" | "attributed_match" = rec.subject_requirement === "attributed_match" ? "attributed_match" : "any";
-  const targetSubject = subjectRequirement === "attributed_match" ? normalizeBindingValueForKey("actor", rec.target_subject) : undefined;
+  const targetSubject = subjectRequirement === "attributed_match" ? normalizeTargetSubject(rec.target_subject) : undefined;
   const { premiseGoals, premiseDescriptions } = compilePremiseGoals(rec, validConditions);
-  return {
+  return finalizeNavigationPlan({
     status: "ok", ...(queryCoordinates === undefined ? {} : { queryCoordinates }),
     bridgeQueries, bridgeHints: compileBridgeHints(bridgeQueries), directoryLabels, objective, subjectRequirement,
     allowedRealizationStates: rec.include_hypothetical === true ? HYPOTHETICAL_REALIZATION_STATES : DEFAULT_REALIZATION_STATES,
@@ -316,7 +334,7 @@ export function parseNavigationPlan(
     ...(effectiveIdentitySort === undefined ? {} : { identitySort: effectiveIdentitySort }),
     temporalRequirement: (qualifyingIntervals.length > 0 ? compileTemporalRequirementFromIntervals(qualifyingIntervals, clockIso) : undefined) ?? { kind: "any" },
     ...(premiseGoals === undefined ? {} : { premiseGoals }), ...(premiseDescriptions === undefined ? {} : { premiseDescriptions })
-  };
+  }, question, clockIso);
 }
 /** Plans public coordinates, multi-hop bridge queries, and full TaskContract in 1 bounded LLM call. */
 export async function planPublicRecallNavigation(
