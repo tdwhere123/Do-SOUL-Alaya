@@ -634,7 +634,9 @@ describe("integrated caller-to-daemon proposal operand admission", () => {
                 contract?: { target_subject?: string };
               };
               expect(te.max_delivery_bytes).toBe(36_864);
-              expect(te.bridge_hints?.length).toBeGreaterThan(0);
+              if (te.observation_proposals === undefined || te.observation_proposals.length === 0) {
+                expect(te.bridge_hints?.length).toBeGreaterThan(0);
+              }
               expect(te.contract?.target_subject).toMatch(/elena/iu);
               const parsed = SoulRecallPassageResponseSchema.parse(resp);
               if (te.observation_proposals === undefined || te.observation_proposals.length === 0) {

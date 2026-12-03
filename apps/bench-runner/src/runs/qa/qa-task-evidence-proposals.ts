@@ -86,11 +86,9 @@ function parseObservationProposals(
     const rawValueQuote = typeof obs?.value_quote === "string" ? obs.value_quote.trim() : "";
     let valueQuote: string | undefined;
     if (measure !== undefined) {
-      if (rawValueQuote.length > 0) {
-        const candidateQuote = findMatchingNumericQuoteText(target.text, rawValueQuote, measure.value);
-        if (candidateQuote !== undefined) valueQuote = candidateQuote;
-        else measure = undefined;
-      } else {
+      const quoted = rawValueQuote.length > 0 ? findMatchingNumericQuoteText(target.text, rawValueQuote, measure.value) : undefined;
+      if (quoted !== undefined) valueQuote = quoted;
+      else {
         const matchedSpanTok = spanTokens.find((t) => exactNumericMatch(t.value, measure!.value));
         if (matchedSpanTok !== undefined) valueQuote = target.text.slice(matchedSpanTok.start, matchedSpanTok.end);
         else measure = undefined;
@@ -217,12 +215,12 @@ type TaskEvidenceContractOptions = Readonly<{
   objective: TaskObjective; identitySort?: ObservationIdentitySort;
   subjectRequirement?: "any" | "attributed_match"; targetSubject?: string; allowedRealizationStates?: readonly RealizationState[];
   temporalRequirement?: TaskTemporalRequirement; premiseGoals?: readonly PremiseGoal[];
-  bridgeHints?: readonly BridgeRecallHint[];
+  bridgeHints?: readonly BridgeRecallHint[]; maxObservationSteps?: number;
 }>;
 export function buildTaskEvidenceContractRequest(input: TaskEvidenceContractOptions): CallerTaskEvidenceRequest {
   return CallerTaskEvidenceRequestSchema.parse({
     mode: "select",
-    max_observation_steps: MAX_TASK_EVIDENCE_OBSERVATION_STEPS,
+    max_observation_steps: input.maxObservationSteps ?? MAX_TASK_EVIDENCE_OBSERVATION_STEPS,
     max_delivery_bytes: TASK_EVIDENCE_MAX_DELIVERY_BYTES,
     ...(input.bridgeHints !== undefined && input.bridgeHints.length > 0 ? { bridge_hints: input.bridgeHints } : {}),
     contract: {

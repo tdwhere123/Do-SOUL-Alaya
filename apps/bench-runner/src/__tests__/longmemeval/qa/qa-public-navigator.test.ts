@@ -121,7 +121,7 @@ describe("qa-public-navigator", () => {
     expect(nav.taskEvidence.observation_proposals?.[0]?.mention_span_id).toBe("sp_4444555566667777_S1");
     expect(runOpenPointer).not.toHaveBeenCalled();
   });
-  it("retains <=2 numeric/date sibling spans per hit slice with recordedAt/speaker and scales menu to 32 entries", () => {
+  it("retains <=2 numeric/date sibling spans per hit slice with recordedAt/speaker and scales menu to 40 entries", () => {
     const digest = `sha256:${"f".repeat(64)}`;
     const sliceSpans = [
       { span_id: "sp_1111222233334444_S1", kind: "sentence", text: "User: Caroline: My adoption paperwork moved forward." },
@@ -130,7 +130,7 @@ describe("qa-public-navigator", () => {
       { span_id: "sp_1111222233334444_S4", kind: "sentence", text: "Third numeric note 999 should cap at 2 siblings." },
       { span_id: "sp_1111222233334444_S5", kind: "sentence", text: "Unrelated text without digits or focus tokens." }
     ];
-    const extraItems = Array.from({ length: 32 }, (_, idx) => ({
+    const extraItems = Array.from({ length: 37 }, (_, idx) => ({
       kind: "source_passage", rank: idx + 2, label: `R${String(idx + 2).padStart(2, "0")}`,
       source_time: { kind: "known", at: "2023-05-12T08:00:00.000Z" }, payload_available: true,
       fragments: [{
@@ -151,7 +151,7 @@ describe("qa-public-navigator", () => {
       ]
     };
     const menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("adoption paperwork"));
-    expect(menu).toHaveLength(32);
+    expect(menu).toHaveLength(40);
     expect(menu.some((m) => m.text.includes("February 1st") && m.recordedAt === "2023-01-20T14:30:00.000Z" && m.speaker === "Caroline")).toBe(true);
     expect(menu.some((m) => m.text.includes("$450"))).toBe(true);
     expect(menu.some((m) => m.text.includes("Third numeric note 999"))).toBe(false);
@@ -534,11 +534,11 @@ describe("qa-public-navigator", () => {
       { goal_id: "end", endpoint_order: 1, join_vars: ["actor"], output_vars: ["venue"], focus_tokens: ["departure"], predicate: "Actor departed" }
     ]);
   });
-  it("filters excludeSpanKeys before MAX_SPAN_MENU=32 cap and includes min-6-char + adjacent non-numeric sibling spans", () => {
-    const spans = Array.from({ length: 34 }, (_, idx) => ({
+  it("filters excludeSpanKeys before MAX_SPAN_MENU=40 cap and includes min-6-char + adjacent non-numeric sibling spans", () => {
+    const spans = Array.from({ length: 42 }, (_, idx) => ({
       span_id: `sp_1111222233334444_S${idx + 1}`,
       kind: "sentence",
-      text: idx === 32 ? "Italy!" : idx === 33 ? "Natural History Museum" : `Visited gallery number ${idx + 1} with guide.`
+      text: idx === 40 ? "Italy!" : idx === 41 ? "Natural History Museum" : `Visited gallery number ${idx + 1} with guide.`
     }));
     const recall = {
       delivery_id: "del-menu",
@@ -548,10 +548,10 @@ describe("qa-public-navigator", () => {
       }]
     };
     const round1Menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("visited gallery italy"));
-    expect(round1Menu).toHaveLength(32);
-    expect(round1Menu.some((m) => m.spanId === "sp_1111222233334444_S33")).toBe(false);
+    expect(round1Menu).toHaveLength(40);
+    expect(round1Menu.some((m) => m.spanId === "sp_1111222233334444_S41")).toBe(false);
 
-    // Passing excludeSpanKeys of round1Menu skips seen spans BEFORE .slice(0, 32), surfacing S33 ("Italy!") and adjacent non-numeric S34 ("Natural History Museum")
+    // Passing excludeSpanKeys of round1Menu skips seen spans BEFORE the cap, surfacing S41 ("Italy!") and adjacent non-numeric S42 ("Natural History Museum")
     const round2Menu = collectCandidateSpanMenu([recall], [], surfaceTokenSet("visited gallery italy"), new Set(round1Menu.map((m) => m.spanId)));
     expect(round2Menu.map((m) => m.text)).toEqual(["Italy!", "Natural History Museum"]);
   });

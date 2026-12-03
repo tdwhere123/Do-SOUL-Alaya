@@ -250,18 +250,9 @@ function renderCalculation(calculation: QaPublicCalculationDisclosure | undefine
 }
 function renderMemberIndex(memberIndex: readonly QaMemberIndexLine[]): string {
   if (memberIndex.length === 0) return "";
-  const deliveriesByLabel = new Map<string, Set<string | undefined>>();
-  for (const { label, deliveryId } of memberIndex) {
-    if (label === undefined) continue;
-    const deliveries = deliveriesByLabel.get(label) ?? new Set();
-    deliveries.add(deliveryId);
-    deliveriesByLabel.set(label, deliveries);
-  }
   return `[Member Index]\n${memberIndex.map((item, idx) => {
     const formatted = typeof item.date === "string" && item.date.length > 0 ? formatIsoWithUtcWeekday(item.date) : undefined;
-    const ambiguous = item.label !== undefined && (deliveriesByLabel.get(item.label)?.size ?? 0) > 1;
-    const source = ambiguous && item.deliveryId !== undefined ? ` | delivery=${item.deliveryId}` : "";
-    return `[${item.label ?? `M${idx + 1}`}${source}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
+    return `[${item.label ?? `M${idx + 1}`}${formatted ? ` | recorded=${formatted}` : ""}] ${item.line}`;
   }).join("\n")}`;
 }
 function appendSection(base: string, section: string): string {

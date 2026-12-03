@@ -18,6 +18,23 @@ import {
 } from "./qa-task-evidence-proposals.js";
 export { adaptCoordinatesForQuery, planPublicRecallNavigation, type NavigationPlan };
 const MAX_OPEN_POINTER_TOTAL = 12, DISCOVERY_POINTER_BUDGET = 6;
+const ROUND1_OBSERVATION_STEPS = 4, ROUND2_OBSERVATION_STEPS = 2;
+function residualBridgeHints(
+  hints: NavigationPlan["bridgeHints"], receipt: ReturnType<typeof inspectTaskDeliveryReceipt>
+): NavigationPlan["bridgeHints"] {
+  if (receipt.semanticStatus === undefined) return hints;
+  const pending = new Set<string>();
+  for (const action of receipt.nextActions) {
+    if (action.kind !== "bridge_recall") continue;
+    const key = canonicalBridgeQuery(action.query_hint);
+    if (key.length > 0) pending.add(key);
+  }
+  return hints.filter((hint) => pending.has(canonicalBridgeQuery(hint.query_hint)));
+}
+function withoutStaleDiscoveryBridges(req: CallerTaskEvidenceRequest, steps: number): CallerTaskEvidenceRequest {
+  const { bridge_hints: _stale, ...rest } = req;
+  return CallerTaskEvidenceRequestSchema.parse({ ...rest, max_observation_steps: steps });
+}
 type ProposalRecovery = Readonly<{ proposalRecovery: "contract_only" | "retained_first_round"; proposalRecoveryCode: RecoverableTaskCode; retained_first_round?: boolean }>;
 export interface PublicQaNavigationStats extends PublicQaAcquisitionStats, Partial<ProposalRecovery> {
   readonly plannerStatus: "ok" | "fallback"; readonly bridgeRecallCalls: number; readonly issuedSpansOffered: number;
@@ -233,8 +250,14 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     [...(discoveryRecall === initialRecall ? [] : [discoveryRecall]), initialRecall, ...bridgeResponses.filter((r) => r !== discoveryRecall)],
     pointerAcq.pointerResponses, focusTokens, undefined, undefined, adjacentPointerActions
   );
+  const discoverySucceeded = discoveryReceipt.semanticStatus !== undefined;
   const proposed = await buildTaskEvidenceProposals({
-    question: input.question, questionDate: input.questionDate, ...plan, menu, chat: input.chat
+    question: input.question, questionDate: input.questionDate, ...plan,
+    ...(discoverySucceeded ? {
+      maxObservationSteps: ROUND1_OBSERVATION_STEPS,
+      bridgeHints: residualBridgeHints(plan.bridgeHints, discoveryReceipt)
+    } : {}),
+    menu, chat: input.chat
   });
   const round1Run = await runTaskEvidenceRecallWithContractFallback(input, proposed.request, finalCoords);
   let effectiveTaskEvidence = round1Run.effective, finalRecall = round1Run.response, offeredSpanCount = menu.length;
@@ -302,7 +325,9 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
         menu: newMenu, chat: input.chat
       });
       if (incremental.count > 0 || incremental.request.equality_proposals?.length || incremental.request.difference_proposals?.length) {
-        const merged = mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request);
+        const merged = withoutStaleDiscoveryBridges(
+          mergeTaskEvidenceRequests(effectiveTaskEvidence, incremental.request), ROUND2_OBSERVATION_STEPS
+        );
         const round2Run = await runTaskEvidenceRecallWithContractFallback(input, merged, finalCoords, round1Run);
         effectiveTaskEvidence = round2Run.effective;
         finalRecall = round2Run.response;
@@ -319,7 +344,7 @@ export async function runPublicQaNavigation(input: RunPublicQaNavigationInput): 
     openedSlotKeys: pointerAcq.openedSlotKeys, openedSlotCoverage: pointerAcq.openedSlotCoverage,
     ...(priorEvidenceRecalls.length > 0 ? { priorEvidenceRecalls } : {}),
     ...(proofPins === undefined ? {} : { recoverableOperandPins: proofPins }),
-    ...(workspaceId === undefined ? {} : { workspaceId }), maxPackedPassages: 24, passageCharBudget: 40_000
+    ...(workspaceId === undefined ? {} : { workspaceId }), maxPackedPassages: 24, passageCharBudget: 26_000
   });
   return {
     initialRecall, bridgeResponses, pointerResponses: pointerAcq.pointerResponses, finalRecall,

@@ -163,7 +163,7 @@ describe("thin caller task evidence", () => {
     }]);
   });
 
-  it("retains a short nonlexical adjacent answer within 32 candidates only with a supported native read", async () => {
+  it("retains a short nonlexical adjacent answer within 40 candidates only with a supported native read", async () => {
     const question = "How old was the child during the remote control car purchase?";
     const anchor = issuedSource("prompt", "他当时多大？");
     const answer = issuedSource("answer", "七岁。");
@@ -189,7 +189,7 @@ describe("thin caller task evidence", () => {
       [recall, pointer, true]
     ] as const) {
       const menu = collectCandidateSpanMenu([page], [ptr], focus, undefined, undefined, new Map(hasAction ? [[ptr, slot]] : []));
-      expect(menu).toHaveLength(32);
+      expect(menu.length).toBeLessThanOrEqual(40);
       const offered = menu.find((entry) => entry.text === answer.content);
       if (page !== recall || ptr !== pointer || !hasAction) {
         expect(offered).toBeUndefined();

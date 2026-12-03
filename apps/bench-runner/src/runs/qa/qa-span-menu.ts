@@ -6,7 +6,7 @@ import { asPublicRecord, collectDeliveredLabelsForRecall, collectDirectoryRows, 
 const RECALL_LABEL_RE = /^R\d{2,4}$/u;
 const DIALOGUE_SPEAKER_RE = /^User:\s*([^:\r\n]{1,32}):\s/u;
 const TURN_ROLE_RE = /^(User|Assistant):\s/u;
-const MAX_SPAN_MENU = 32;
+const MAX_SPAN_MENU = 40;
 const MAX_DIRECTORY_MENU = 24;
 const MAX_SIBLINGS_PER_SLICE = 2;
 const MIN_SPAN_MENU_CHARS = 6;
@@ -38,33 +38,23 @@ export interface UnopenedDirectoryMenuEntry {
 
 export const surfaceTokenSet = (text: string): Set<string> =>
   new Set(ftsSurfaceTokens(text.normalize("NFKC").toLowerCase()).map((tok) => tok.text).filter((tok) => tok.length >= 2));
-
 const nonEmptyStr = (v: unknown): string | undefined => typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
-
 function sourceTimeAt(value: unknown): string | undefined {
   const rec = asPublicRecord(value);
   return rec?.kind === "known" ? nonEmptyStr(rec.at) : undefined;
 }
-
 function disclosureSourceTimeAt(value: unknown): string | undefined {
-  if (Array.isArray(value) && value.length >= 6) return sourceTimeAt(value[5]);
-  return sourceTimeAt(asPublicRecord(value)?.source_time);
+  return Array.isArray(value) && value.length >= 6 ? sourceTimeAt(value[5]) : sourceTimeAt(asPublicRecord(value)?.source_time);
 }
 
 function extractRecordedAt(primary: Record<string, unknown>, fallback?: Record<string, unknown>, sharedDisclosure?: unknown): string | undefined {
-  return sourceTimeAt(primary.source_time) ??
-    disclosureSourceTimeAt(primary.source_disclosure) ??
-    sourceTimeAt(fallback?.source_time) ??
-    disclosureSourceTimeAt(fallback?.source_disclosure) ??
-    disclosureSourceTimeAt(sharedDisclosure) ??
-    nonEmptyStr(primary.recorded_at) ??
-    nonEmptyStr(fallback?.recorded_at);
+  return sourceTimeAt(primary.source_time) ?? disclosureSourceTimeAt(primary.source_disclosure) ??
+    sourceTimeAt(fallback?.source_time) ?? disclosureSourceTimeAt(fallback?.source_disclosure) ??
+    disclosureSourceTimeAt(sharedDisclosure) ?? nonEmptyStr(primary.recorded_at) ?? nonEmptyStr(fallback?.recorded_at);
 }
-
 function dialoguePrefixSpeaker(text: string): string | undefined {
   const named = DIALOGUE_SPEAKER_RE.exec(text)?.[1]?.trim();
-  if (named !== undefined && named.length > 0) return named;
-  return TURN_ROLE_RE.exec(text)?.[1];
+  return named !== undefined && named.length > 0 ? named : TURN_ROLE_RE.exec(text)?.[1];
 }
 
 function extractDirectorySpeakers(rec: Record<string, unknown>): Map<string, string> {
@@ -97,14 +87,7 @@ function resolveSliceSpeaker(primary: Record<string, unknown>, fallback?: Record
   return dialoguePrefixSpeaker(sliceText) ?? direct ?? hostRole;
 }
 
-type OpenedSourceSlice = Readonly<{
-  target: SourceOpenTarget;
-  workspaceId: string;
-  startByte: number;
-  endByte: number;
-  content: string;
-  issuedSpans: readonly unknown[];
-}>;
+type OpenedSourceSlice = Readonly<{ target: SourceOpenTarget; workspaceId: string; startByte: number; endByte: number; content: string; issuedSpans: readonly unknown[] }>;
 
 function openedSourceSlice(rawTarget: unknown, holder: Record<string, unknown> | undefined): OpenedSourceSlice | undefined {
   const source = asPublicRecord(rawTarget), target = parseCleanSourceTarget(source), span = asPublicRecord(holder?.span);
@@ -136,9 +119,7 @@ function recallMatchRanges(recalls: readonly unknown[], action: Record<string, u
 }
 
 function overlapsFocus(text: string, focus: ReadonlySet<string>, extra?: ReadonlySet<string>): boolean {
-  for (const token of surfaceTokenSet(text)) {
-    if (focus.has(token) || extra?.has(token) === true) return true;
-  }
+  for (const token of surfaceTokenSet(text)) if (focus.has(token) || extra?.has(token) === true) return true;
   return false;
 }
 
@@ -179,6 +160,28 @@ function shortAdjacentCandidate(
     ...(recordedAt === undefined ? {} : { recordedAt }), ...(speaker === undefined ? {} : { speaker }),
     adjacentContext: { relation, anchorText: anchor.text.trim().slice(0, MAX_SHORT_ADJACENT_TURN_CHARS) }
   };
+}
+
+function selectDiverseScoredSpans<T extends CandidateSpanMenuEntry & { readonly score: number }>(
+  scored: readonly T[], reserved: number
+): Array<Omit<T, "score">> {
+  const budget = Math.max(0, MAX_SPAN_MENU - reserved);
+  const ranked = [...scored].sort((a, b) => b.score - a.score);
+  const groups: T[][] = [], seenRoot = new Map<string, number>(), picked = new Set<string>(), selected: T[] = [];
+  for (const entry of ranked) {
+    const key = entry.sourceTarget?.root_id ?? (entry.deliveryId !== undefined && entry.label !== undefined ? `${entry.deliveryId}:${entry.label}` : entry.spanId);
+    const idx = seenRoot.get(key);
+    if (idx === undefined) { seenRoot.set(key, groups.length); groups.push([entry]); } else groups[idx]!.push(entry);
+  }
+  for (const nth of [0, 1]) for (const group of groups) {
+    const item = group[nth];
+    if (item !== undefined && selected.length < budget && !picked.has(item.spanId)) { picked.add(item.spanId); selected.push(item); }
+  }
+  for (const entry of ranked) {
+    if (selected.length >= budget) break;
+    if (!picked.has(entry.spanId)) { picked.add(entry.spanId); selected.push(entry); }
+  }
+  return selected.map(({ score: _score, ...entry }) => entry);
 }
 
 export function collectCandidateSpanMenu(
@@ -303,10 +306,10 @@ export function collectCandidateSpanMenu(
       if (candidate !== undefined && !excludeSpanKeys?.has(candidate.spanId)) adjacentCandidates.set(candidate.spanId, candidate);
     }
   }
-  // Leave room within the same menu for issued short turns that lexical overlap cannot nominate.
-  const topScored = scored.filter((entry) => !adjacentCandidates.has(entry.spanId))
-    .sort((a, b) => b.score - a.score).slice(0, MAX_SPAN_MENU - adjacentCandidates.size);
-  return [...topScored.map(({ score: _score, ...entry }) => entry), ...adjacentCandidates.values()].map((entry, idx) => ({
+  const selected = selectDiverseScoredSpans(
+    scored.filter((entry) => !adjacentCandidates.has(entry.spanId)), adjacentCandidates.size
+  );
+  return [...selected, ...adjacentCandidates.values()].map((entry, idx) => ({
     ...entry, ref: `C${String(idx + 1).padStart(2, "0")}`
   }));
 }
@@ -321,7 +324,6 @@ function fragmentSlicePin(issuedSpans: unknown): string | undefined {
   return undefined;
 }
 
-/** Filters a recall response down to only items/fragments carrying source bytes not already covered by `priorResponses`. */
 export function filterResponseToUncoveredSourceBytes(
   response: unknown,
   priorResponses: readonly unknown[],
@@ -452,7 +454,6 @@ export function filterResponseToUncoveredSourceBytes(
   return undefined;
 }
 
-/** Collects up to 24 unique unopened undelivered directory lines round-robin across recall pages (`D01..D24`). */
 export function collectUnopenedDirectoryMenu(
   recalls: readonly unknown[], openedSlotKeys: ReadonlySet<string>
 ): readonly UnopenedDirectoryMenuEntry[] {

@@ -353,8 +353,9 @@ it("deduplicates repeated directory slots and preserves equal summaries from dis
   expect(memberIndex).toHaveLength(5);
   expect(memberIndex.map((entry) => entry.date)).toEqual(["2025-01-01", null, "2025-01-04", "2025-01-05", "2025-01-06"]);
   const reader = buildQaAnswerContextReceipt([], { memberIndex });
-  expect(reader.context).toContain("[R02 | delivery=delivery-a | recorded=2025-01-01]");
-  expect(reader.context).toContain("[R02 | delivery=delivery-b | recorded=2025-01-04]");
+  expect(reader.context).toContain("[R02 | recorded=2025-01-01]");
+  expect(reader.context).toContain("[R02 | recorded=2025-01-04]");
+  expect(reader.context).not.toContain("delivery=");
   expect(reader.context).toContain(`[R03] ${line}`);
   expect(reader.exposures).toEqual([]);
 });
