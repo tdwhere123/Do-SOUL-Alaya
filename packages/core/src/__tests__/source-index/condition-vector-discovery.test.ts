@@ -346,7 +346,7 @@ describe("condition-vector candidate reachability and 16-root native head parity
     const base16 = run(16), with16 = run(16, demands), with24 = run(24, demands);
     expect(with16.result.nominations.map(r => r.source.source_id)).toEqual(base16.result.nominations.map(r => r.source.source_id));
     expect(with16.result.nominations.map(r => r.source.source_id)).not.toContain("unseen-in-window-cond");
-    expect(with16.index_members?.[0]?.source_id).toBe("unseen-in-window-cond");
+    expect(with16.index_members?.slice(0, base16.index_members?.length)).toEqual(base16.index_members);
     const ids24 = with24.result.nominations.map(r => r.source.source_id);
     expect(ids24.indexOf("unseen-in-window-cond")).toBeGreaterThanOrEqual(18);
     expect(ids24).not.toContain("unseen-out-window-cond");

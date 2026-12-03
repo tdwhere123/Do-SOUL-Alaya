@@ -28,6 +28,7 @@ type SourcePayloadInput = Readonly<{
   readonly balanceMembershipHydration?: boolean;
   /** Admitted-condition delivery opens ordinary roots at one physical unit even without association. */
   readonly ordinaryDeliveryUnit?: boolean;
+  readonly openingSpeaker?: "user" | "assistant";
   readonly shortTurnBracket?: NonNullable<import("../conditional-field/observers/observe-ports.js").NativeSourceNomination["short_turn_bracket"]>;
   readonly manifestationFor: (objectId: string) => ManifestationState;
   readonly payloadContinuation?: PayloadContinuationRequest;
@@ -438,18 +439,11 @@ export class SourceIndexPayload {
     }
     this.consumeSourceMemory(retainedBytes, cacheKey);
     this.deliveredSpans.set(sourceEvidenceRootKey(target), deliveredSpanFromHydrate({ ...page.row, content }, offset, !truncated));
-    {
-      rememberPreview(
-        this.previews,
-        cacheKey,
-        undefined,
-        content
-      );
-      if (metadata.dimension !== undefined || metadata.scope_class !== undefined
-        || metadata.evidence_refs !== undefined || metadata.staged_warnings !== undefined
-        || metadata.source_disclosure !== undefined) {
-        rememberMetadata(this.sourceMetadata, cacheKey, undefined, { ...this.sourceMetadata[cacheKey], ...metadata });
-      }
+    rememberPreview(this.previews, cacheKey, undefined, content);
+    if (metadata.dimension !== undefined || metadata.scope_class !== undefined
+      || metadata.evidence_refs !== undefined || metadata.staged_warnings !== undefined
+      || metadata.source_disclosure !== undefined) {
+      rememberMetadata(this.sourceMetadata, cacheKey, undefined, { ...this.sourceMetadata[cacheKey], ...metadata });
     }
     return { ok: !truncated, remaining: nextRemaining, retryable: truncated };
   }

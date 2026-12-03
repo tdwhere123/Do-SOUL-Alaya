@@ -1,4 +1,5 @@
-import { indexEntryCacheKey, indexMemoryObjectId, sameSourceEvidenceRoot, sourceEvidenceRootKey, type IndexEntry } from "@do-soul/alaya-protocol";
+import { hostOccurrenceIsMessage, indexEntryCacheKey, indexMemoryObjectId, sameSourceEvidenceRoot,
+  sourceEvidenceRootKey, SourceScopeClassSchema, type IndexEntry, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
 import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage } from "../conditional-field/observers/observe-ports.js";
@@ -127,11 +128,16 @@ export class BoundedIndexPayload extends SourceIndexPayload {
           complete = false;
           continue;
         }
-        // Navigation locates a root, not its evidence. Only an explicit proof support range or a
-        // witness variant's host message narrows delivery; ordinary roots start in document order.
-        const location = this.input.readers.sourceRootPayloadRange?.(entry.target)
+        // An explicit support range takes priority over the requested speaker's opening.
+        // Roots without a bound range start in document order.
+        let location = this.input.readers.sourceRootPayloadRange?.(entry.target)
           ?? entry.navigation?.task_observation?.conditional_binding?.support_span
           ?? entry.navigation?.evidence_variant?.support_span;
+        if (position === 0 && continued === undefined && location === undefined) {
+          const opening = this.readSpeakerOpening(entry.target, remaining);
+          remaining -= opening.work;
+          location = opening.range;
+        }
         const hydrated = this.hydrateSourceTarget(entry.target, cacheKey, remaining, location, framingBytes, position);
         remaining = hydrated.remaining;
         if (hydrated.retryable) retryable = true;
@@ -170,6 +176,34 @@ export class BoundedIndexPayload extends SourceIndexPayload {
       rememberPreview(this.previews, cacheKey, objectId, createContentPreview(page.row.content, "excerpt"));
     }
     return { remaining: Math.max(0, remaining), complete, retryable: !complete && retryable };
+  }
+
+  /** The page head can open on the requested speaker's physical message when
+   * the ordinary opening belongs to a different speaker. */
+  private readSpeakerOpening(target: SourceEvidenceTarget, remaining: number):
+    { work: number; range?: { start_byte: number; end_byte: number } } {
+    const { openingSpeaker, authorizedScopes, readers, membershipTokenBudget } = this.input;
+    const readInventory = readers.sourceHostInventory;
+    if (openingSpeaker === undefined || authorizedScopes === undefined || readInventory === undefined
+      || membershipTokenBudget === undefined || target.root_kind !== "source_record") return { work: 0 };
+    const workLimit = Math.floor(remaining / 2), memoryLimit = Math.floor(this.remainingMemoryBytes / 2);
+    const read = readInventory({ workspaceId: this.input.workspaceId, rootId: target.root_id,
+      sourceVersion: target.source_version, contentDigest: target.content_digest,
+      authorizedScopes: authorizedScopes === null ? null : SourceScopeClassSchema.options.filter(scope => authorizedScopes.includes(scope)),
+      workLimit, nativeByteLimit: memoryLimit, memoryLimit });
+    this.nativeVisits += read.work;
+    this.nativeRows += read.rowsRead;
+    this.nativeBytes += read.nativeBytes;
+    if (read.status !== "captured" || read.inventory === undefined) return { work: read.work };
+    const occurrences = read.inventory.occurrences;
+    const work = read.work + occurrences.length;
+    if (work > workLimit) return { work: read.work };
+    const first = occurrences.find(hostOccurrenceIsMessage);
+    if (first === undefined || first.role === openingSpeaker) return { work };
+    const match = occurrences.find(occurrence => occurrence.role === openingSpeaker && hostOccurrenceIsMessage(occurrence));
+    if (match === undefined) return { work };
+    const [start_byte, end_byte] = match.utf8_span;
+    return end_byte - start_byte < membershipTokenBudget ? { work, range: { start_byte, end_byte } } : { work };
   }
 
   /** Called only after ordinary explanation, commit preparation and envelope fitting.

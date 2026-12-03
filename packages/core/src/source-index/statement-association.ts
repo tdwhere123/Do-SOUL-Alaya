@@ -1,8 +1,8 @@
-import { calendarLiteralPattern, parseAbsoluteTemporalWindow } from "@do-soul/alaya-graph-algorithms";
 import { EVIDENCE_CONDITION_LIMITS, sourceIndexNativeRootKey, type EvidenceCondition, type HostOccurrence,
   type QuestionTimePreference, type SourceIndexLexicalCandidate, type SourceIndexQueryVector, type SourceIndexStatementWitnessRead,
   type SourceIndexTarget, type SourceSemanticResourceBudget, type SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { sourceEmbeddingInputDigest } from "../embedding-recall/source-embedding-runtime.js";
+import { statementEventIntervals } from "./statement-event-time.js";
 import { openingRankWork } from "./statement-opening-rank.js";
 
 /** A statement key reaches its raw root once per lexical lane, like a best vector window. */
@@ -54,11 +54,7 @@ export function sessionInEvidenceWindow(session: number | null, window: Evidence
  * with none stated, a session before the window violates (a reported event precedes its session), else unknown. */
 export function keyTime(statement: string, session: number | null, window: EvidenceWindow): "satisfied" | "violated" | "unknown" {
   if (session === null) return "unknown";
-  const toUtcDay = (ms: number) => Math.floor(ms / 86_400_000) * 86_400_000;
-  const days = [...statement.matchAll(calendarLiteralPattern())].flatMap(([literal]) => {
-    const parsed = parseAbsoluteTemporalWindow(literal);
-    return parsed === null ? [] : [{ startDay: toUtcDay(parsed.startMs), endDay: toUtcDay(parsed.endMs) }];
-  });
+  const days = statementEventIntervals(statement, session);
   if (days.length > 0) return days.some(span => window.intervals.some(([from, to]) => span.startDay <= to && span.endDay >= from))
     ? "satisfied" : "violated";
   return session < window.earliest ? "violated" : "unknown";

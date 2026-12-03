@@ -123,6 +123,9 @@ export function projectFromField(
       && input.readers.sourceRootChunkByteLimit !== undefined,
     ...(payloadContinuation === undefined ? { membershipTokenBudget: deliveryBudget.max_total_tokens } : {}),
     ordinaryDeliveryUnit: (sourceDeliveryConditions(interpretation)?.length ?? 0) > 0,
+    openingSpeaker: input.continuation == null && input.task_evidence === undefined && interpretation.source_guard === undefined
+      && (input.response_view === undefined || input.response_view === "full")
+      ? interpretation.interpretation_proposal?.source_template?.asked_speaker : undefined,
     shortTurnBracket: state.native_sources?.short_turn_bracket,
     remainingMemoryBytes: state.remaining_memory_bytes, manifestationFor,
     onSourceReadFailure: work => cost.add("payload", work),
@@ -143,7 +146,12 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
   let droppedNonEmpty = false;
   let refusedMembershipFit: RecallPageFitObservation | undefined;
   let allowPageDelta = true;
-  let capRetryMessages = false;
+  // The same bounded opening policy applies when an ordinary source-template
+  // request advances to another membership page.
+  let capRetryMessages = context.input.continuation != null && context.input.task_evidence === undefined
+    && context.interpretation.source_guard === undefined
+    && (context.input.response_view === undefined || context.input.response_view === "full")
+    && context.interpretation.interpretation_proposal?.source_template !== undefined;
   for (;;) {
     let candidate = projectMembershipCandidate({ ...current,
       input: { ...current.input, budget: { ...current.input.budget, page_budget: width } } });

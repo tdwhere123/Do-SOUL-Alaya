@@ -156,7 +156,6 @@ export class AcquisitionQuery {
     }
     if (completedNomination && targetCount > 0) {
       try {
-        this.populateConditionIndexMembers();
         if (!this.nominated.timeRoute && this.native.rawVectorCandidates.length > 0 && this.native.statementVectorCandidates.length > 0) {
           this.populateThreeWayIndexMembers(targetCount);
         } else if (this.nominated.timeRoute && listing !== undefined) {
@@ -167,6 +166,8 @@ export class AcquisitionQuery {
             ...this.indexMemberAdmission()
           });
         }
+        // Condition-only discoveries can fill spare directory slots without displacing the native overflow prefix.
+        this.populateConditionIndexMembers();
       } catch {
         // Optional tail listing failures never abort completed nomination or acquisition_complete observation.
       }
@@ -236,7 +237,6 @@ export class AcquisitionQuery {
       } else {
         this.nominateConditionTail(conditions);
         this.conditionOverflow = conditions;
-        if (targetCount > 0 && this.nominations.size >= maxRoots) this.populateConditionIndexMembers();
         if (temporal || this.conditionsEnabled) this.nominatePrefix(false, cursor);
       }
     } else if (conditionRequest) {
