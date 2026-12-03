@@ -66,7 +66,7 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
   expect(selectorChat).toHaveBeenNthCalledWith(1,
     expect.stringContaining("including incidental remarks near the end"), expect.any(String), { maxOutputTokens: 220 }
   );
-  expect(selectorChat).toHaveBeenNthCalledWith(2, CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 260 });
+  expect(selectorChat).toHaveBeenNthCalledWith(2, CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 320 });
   const [system, prompt] = selectorChat.mock.calls[0]!;
   expect(system).toContain("compute the target calendar period from Current date");
   expect(system).toContain("whose recorded= date matches that period");

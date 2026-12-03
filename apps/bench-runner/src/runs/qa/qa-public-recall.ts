@@ -287,6 +287,27 @@ function describeDelivery<T extends QaDeliveredCandidate>(passage: T) {
 
 type Delivery = ReturnType<typeof describeDelivery>;
 
+function coversTruncatedByteSlice(a: Delivery, b: Delivery): boolean {
+  const left = a.passage;
+  const right = b.passage;
+  if (left.rootId !== undefined || left.isTruncated !== true || a.date === undefined || a.date !== b.date ||
+      left.speaker !== right.speaker || a.intervals.length === 0 || b.intervals.length === 0) return false;
+  const leftFragments = left.fragments ?? [];
+  const rightFragments = right.fragments ?? [];
+  if (leftFragments.length !== a.intervals.length || rightFragments.length !== b.intervals.length) return false;
+  return leftFragments.every((frag) => {
+    const fragBytes = Buffer.from(frag.text, "utf8");
+    return rightFragments.some((outer) => {
+      if (outer.startByte > frag.startByte || outer.endByte < frag.endByte ||
+          (outer.startByte === frag.startByte && outer.endByte === frag.endByte)) return false;
+      const outerBytes = Buffer.from(outer.text, "utf8");
+      const relStart = frag.startByte - outer.startByte;
+      const relEnd = frag.endByte - outer.startByte;
+      return relEnd <= outerBytes.length && outerBytes.subarray(relStart, relEnd).equals(fragBytes);
+    });
+  });
+}
+
 function coversDelivery(a: Delivery, b: Delivery): boolean {
   const left = a.passage;
   const right = b.passage;
@@ -302,6 +323,7 @@ function coversDelivery(a: Delivery, b: Delivery): boolean {
   if ((sameRoot || sameAddress) && a.intervals.length > 0 && b.intervals.length > 0) {
     return a.intervals.every(([start, end]) => b.intervals.some(([from, to]) => from <= start && to >= end));
   }
+  if (coversTruncatedByteSlice(a, b)) return true;
   if (sameAddress) return a.text === b.text && a.contentChars <= b.contentChars;
   return a.pins.size === 0 && b.pins.size === 0 &&
     !(left.rootId !== undefined && a.intervals.length > 0) &&

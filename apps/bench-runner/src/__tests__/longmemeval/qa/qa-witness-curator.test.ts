@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
-import type { QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
-import { CURATOR_SYSTEM, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
+import { deduplicateQaPassages, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
+import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
 
 const question = "Which room was booked?";
 const followup = "conference room";
@@ -12,7 +12,7 @@ function passage(id: number, fields: Partial<QaDeliveredCandidate> = {}): QaDeli
 }
 
 const pool = [
-  passage(1, { content: `first line\n${"x".repeat(450)}hidden`, label: "R01", deliveryId: "primary", recordedAt: date,
+  passage(1, { content: `first line\n${"x".repeat(580)}hidden`, label: "R01", deliveryId: "primary", recordedAt: date,
     speaker: "user", continuity: { turnOffset: -1 } }),
   passage(2, { label: "R02", deliveryId: "primary" }),
   passage(3, { label: "invalid", deliveryId: "primary" }),
@@ -38,12 +38,34 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
   });
   expect(chat).toHaveBeenCalledExactlyOnceWith(CURATOR_SYSTEM, expect.stringContaining(
     `[#1 | recorded=${date} | speaker=user | adj=-1 | can_expand] first line `
-  ), { maxOutputTokens: 260 });
+  ), { maxOutputTokens: 320 });
   const prompt = chat.mock.calls[0]![1];
   expect(prompt).toContain(`Previous queries: ${JSON.stringify([question, followup])}`);
   expect(prompt).toContain("[#2] Witness 2");
-  expect(prompt).toContain("x".repeat(409));
-  expect(prompt).not.toContain("x".repeat(410));
+  expect(prompt).toContain("x".repeat(549));
+  expect(prompt).not.toContain("x".repeat(550));
+});
+
+it("includes JSON in both curator system prompts for json_object response_format compatibility", () => {
+  expect(CURATOR_SYSTEM).toMatch(/\bjson\b/iu);
+  expect(FINAL_CURATOR_SYSTEM).toMatch(/\bjson\b/iu);
+});
+
+it("deduplicates a truncated cross-delivery passage prefix covered by an exact wider UTF-8 byte slice", () => {
+  const fullText = "User: I worked on a research paper on sentiment analysis and submitted it to ACL.";
+  const prefixText = "User: I worked on a research paper";
+  const full: QaDeliveredCandidate = {
+    objectId: "sha256:root-acl", rootId: "sha256:root-acl", deliveryId: "d1", label: "R01",
+    recordedAt: date, speaker: "user", content: fullText, isTruncated: false,
+    fragments: [{ startByte: 0, endByte: Buffer.byteLength(fullText, "utf8"), text: fullText, issuedSpanIds: [] }]
+  };
+  const truncatedFollowup: QaDeliveredCandidate = {
+    objectId: "d2:R01", deliveryId: "d2", label: "R01",
+    recordedAt: date, speaker: "user", content: prefixText, isTruncated: true,
+    fragments: [{ startByte: 0, endByte: Buffer.byteLength(prefixText, "utf8"), text: prefixText, issuedSpanIds: [] }]
+  };
+  expect(deduplicateQaPassages([full, truncatedFollowup])).toEqual([full]);
+  expect(deduplicateQaPassages([truncatedFollowup, full])).toEqual([full]);
 });
 
 it.each(["unparseable", "[]", '{"keep":[]}', '{"keep":[99],"expand_adjacent":[1],"bridge_query":"another clue"}'])(
