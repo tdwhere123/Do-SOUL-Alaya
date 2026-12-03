@@ -252,7 +252,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       checkRealEncoderFit(selected, infoById, input, interpretation, budget, params.requestDigest, allValues.length, packMeter);
     const incumbentIds = buildValidIncumbentIds(infos, maxSlots, budget.max_total_tokens);
     selectorMeter = new SourceSemanticResourceLedger({
-      work_units: Math.min(childMeter.work, 24_000),
+      work_units: Math.min(childMeter.work, 36_000),
       memory_bytes: remainingCandidateBytes
     });
     const attributionExposures = buildAttributionExposuresFromInfos(infos, input.workspace_id);

@@ -277,7 +277,7 @@ export function extractPassageWire(
 }
 
 function extractDirectoryClue(
-  entry: Pick<RecallMemberIndexLine, "label" | "line" | "statement_ids">,
+  entry: Pick<RecallMemberIndexLine, "label" | "line" | "statement_ids" | "date">,
   deliveryId: string,
   workspaceId: string,
   attribution: PassageDirectoryAttribution | undefined,
@@ -285,6 +285,7 @@ function extractDirectoryClue(
 ): DirectoryClueEntry {
   return {
     label: entry.label, line: entry.line, delivery_id: deliveryId, workspace_id: workspaceId,
+    ...(typeof entry.date === "string" && entry.date.length > 0 ? { recorded_at: entry.date } : {}),
     ...(entry.statement_ids === undefined ? {} : { statement_ids: entry.statement_ids }),
     ...(attribution?.opening_quote === undefined ? {} : { opening_quote: attribution.opening_quote }),
     ...(target === undefined ? {} : { opening: {

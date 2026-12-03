@@ -34,7 +34,10 @@ export type ComponentEvaluation = Readonly<{
 }>;
 
 /** Evaluates a grounded temporal reading against a TaskContract's UTC ISO window(s) via pure interval arithmetic. */
-export function evaluateTemporalReading(reading: TemporalReading, requirement: TaskTemporalRequirement): TemporalWindowStatus {
+export function evaluateTemporalReading(
+  reading: Readonly<{ kind: "undated" }> | Readonly<{ kind: "interval"; start_iso: string; end_iso: string }>,
+  requirement: TaskTemporalRequirement
+): TemporalWindowStatus {
   if (requirement.kind === "any") return reading.kind === "undated" ? "undated" : "within_window";
   if (reading.kind === "undated") return "undated";
   const rawWindows = requirement.intervals !== undefined && requirement.intervals.length > 0

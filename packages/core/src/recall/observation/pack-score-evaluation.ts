@@ -375,12 +375,12 @@ function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean 
   if (candidate.temporal_grounded_count !== incumbent.temporal_grounded_count) return candidate.temporal_grounded_count > incumbent.temporal_grounded_count;
   if (candidate.residual_count !== incumbent.residual_count) return candidate.residual_count < incumbent.residual_count;
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
-  if (candidate.max_distinct === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
-    return candidate.slot_count > incumbent.slot_count;
-  }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
+  if (candidate.max_distinct === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
@@ -400,12 +400,12 @@ function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK:
     }
   }
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
-  if (candCapped === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
-    return candidate.slot_count > incumbent.slot_count;
-  }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
+  if (candCapped === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;
@@ -426,12 +426,12 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
     if (candidate.residual_count !== incumbent.residual_count) return candidate.residual_count < incumbent.residual_count;
   }
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
-  if (candidate.min_distinct === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
-    return candidate.slot_count > incumbent.slot_count;
-  }
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
+  }
+  if (candidate.min_distinct === 0 && candidate.obligation_count === 0 && candidate.slot_count !== incumbent.slot_count) {
+    return candidate.slot_count > incumbent.slot_count;
   }
   if (candidate.access_position_sum !== incumbent.access_position_sum) return candidate.access_position_sum < incumbent.access_position_sum;
   return candidate.interval_union_bytes < incumbent.interval_union_bytes;

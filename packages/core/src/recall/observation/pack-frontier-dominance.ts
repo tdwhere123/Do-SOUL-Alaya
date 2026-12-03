@@ -347,10 +347,9 @@ export function evaluateSubtreeBound(params: Readonly<{
   const minExtAccess = current.length > 0 ? current.reduce((s, c) => s + c.access_position, 0) : Math.min(...remaining.map((c) => c.access_position));
   const maxOrderKey = maxCoverableOrderKey(coverableQualifyingObs, taskContext);
   const maxRetention = maxCoverableRetentionPriority(current, remaining, remainingSlots, taskContext.root_retention_priority);
-  return {
-    scalarUb,
-    canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, maxRetention, coverableQualifyingObs)
-  };
+  const usedRoots = new Set(current.map((c) => c.root_id));
+  const maxPossibleSlots = current.length + Math.min(remainingSlots, new Set(remaining.flatMap((c) => (usedRoots.has(c.root_id) ? [] : [c.root_id]))).size);
+  return { scalarUb, canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, maxRetention, maxPossibleSlots, coverableQualifyingObs) };
 }
 
 function maxCoverableRetentionPriority(
@@ -463,7 +462,7 @@ function collectCoverableMentionObservations(
 function canReachBetterScore(
   taskContext: PackTaskContext, best: PackScore, scalarUb: number, maxPossibleMax: number,
   maxObligations: number, minExtBytes: number, minExtAccess: number, maxOrderKey: string,
-  maxRetention: number, coverableObs: PackTaskContext["observations"]
+  maxRetention: number, maxPossibleSlots: number, coverableObs: PackTaskContext["observations"]
 ): boolean {
   const premiseCheck = checkPremiseGoalUpperBound(taskContext, best, coverableObs);
   if (premiseCheck !== "tie") return premiseCheck === "beat";
@@ -491,8 +490,9 @@ function canReachBetterScore(
     }
   }
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
-  if (bestUtility === 0 && best.obligation_count === 0) return true;
+  if (bestUtility === 0 && best.obligation_count === 0 && best.residual_count > 0) return true;
   if (maxOrderKey !== best.latest_order_key) return maxOrderKey > best.latest_order_key;
   if (maxRetention !== best.retention_priority_sum) return maxRetention > best.retention_priority_sum;
+  if (bestUtility === 0 && best.obligation_count === 0 && maxPossibleSlots !== best.slot_count) return maxPossibleSlots > best.slot_count;
   return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);
 }

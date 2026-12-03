@@ -2690,4 +2690,139 @@ describe("observation action safety invariants", () => {
       fitCandidate: () => true
     })).not.toThrow();
   });
+
+  it("verifies repack (>4000 work fitCandidate) with encoder_fit_verified=true and promotes acquired roots over seeds in Discovery mode", () => {
+    const mkDigest = (idx: number) => `sha256:${(500 + idx).toString(16).padStart(64, "0")}`;
+    const seedRows = Array.from({ length: 20 }, (_, i) => {
+      const content = `seed-passage-${String(i).padStart(2, "0")} ${"p".repeat(180)}`;
+      return {
+        kind: "source_record" as const, workspace_id: "ws-safety", root_id: `root-20s-${String(i).padStart(2, "0")}`,
+        revision: "v1", digest: mkDigest(i), evidence_object_id: null, scope_class: "project",
+        content, content_start: 0, content_end: content.length, content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+      };
+    });
+    const acqText = `acquired-witness-note ${"q".repeat(180)}`;
+    const acqExp = {
+      workspace_id: "ws-safety", root_id: "root-20s-acq", source_version: "v1",
+      content_digest: mkDigest(99), start_byte: 0, end_byte: acqText.length, text: acqText
+    };
+    const acqCat = issueHostSpanCatalog(acqExp, { requested_subspans: [{ rel_start: 0, rel_end: 21 }] });
+    const acqObs = admitGroundedObservation(acqCat, {
+      observation_id: "obs-20s-acq", task_revision: "rev-20s", root_id: acqExp.root_id,
+      source_version: "v1", content_digest: acqExp.content_digest,
+      mention_span_id: requireHostSpan(acqCat, "acquired-witness-note").span_id,
+      canonical_key: "key-20s-acq", compatibility_keys: ["anchor"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (acqObs.status !== "admitted") throw new Error(acqObs.reason);
+
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-20s", query_digest: DIG_C,
+      query_tokens: ["anchor"], objective: { kind: "open_qa" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-20s", scope_kind: "open_corpus" }
+    };
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 90_000, memory_bytes: 1_048_576, page_budget: 20, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 16_000, max_encoded_bytes: 65_536 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: seedRows, nativeVisits: 20, nativeBytes: 4_000, rowsRead: 20, bytesRead: 4_000, truncated: false, unavailable: false }),
+        sourceRoot: (req: SourceRootRequest) => {
+          const row = seedRows.find((r) => r.root_id === req.rootId);
+          return row === undefined ? { row: null, unavailable: true, rowsRead: 0, bytesRead: 0 } : { row, unavailable: false, rowsRead: 1, bytesRead: row.content.length };
+        }
+      }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const reqInput = {
+      workspace_id: "ws-safety", query_text: "anchor", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 90_000, memory_bytes: 1_048_576, page_budget: 20, finalization_reserve: 64, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 16_000, max_encoded_bytes: 65_536 },
+      snapshot_id: seedRun.index.snapshot_id, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {},
+      task_evidence: { mode: "select" as const, contract, observations: [acqObs.observation], max_observation_steps: 2 }
+    } as unknown as ConditionalFieldRecallRequest;
+    const pool = buildInitialPool(seedRun.index, reqInput);
+    const acqEntry = sourceIndexEntry({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: acqExp.root_id,
+      source_version: "v1", content_digest: acqExp.content_digest, evidence_object_id: null,
+      association_milligrades: 500, hypothesis_id: "h-20s", program_state: "p-20s", time_state: INTERPRETATION_CLOCK, output_binding: "b-20s"
+    });
+    pool.byRoot.set(acqExp.root_id, {
+      entry: { ...acqEntry, target: sourceRecallTarget({ workspace_id: "ws-safety", root_kind: "source_record", root_id: acqExp.root_id, source_version: "v1", content_digest: acqExp.content_digest, evidence_object_id: null, span: { content_start: 0, content_end: acqText.length, retained_extent: "body", content_complete: true, original_complete: true } }) },
+      preview: acqText, start_byte: 0, end_byte: acqText.length, retained_extent: "body", content_complete: true, original_complete: true
+    });
+    const incumbentRoots = seedRows.map((r) => r.root_id);
+
+    // 1. Heavy fitCandidate (4,500 work units > old 4,000 selectorWork & 256 fallbackReserve caps) succeeds with encoder_fit_verified=true.
+    const heavySelectorRepack = repackWithAcquiredCandidates({
+      input: reqInput, baseTask: reqInput.task_evidence!, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 16_000, max_encoded_bytes: 65_536 },
+      nonSourceEntries: pool.nonSourceEntries, cost: new RequestCostLedger(), finalizationReserve: 64,
+      addedRootIds: [acqExp.root_id], newlyCoveredBytes: acqText.length, trialAcquiredRootIds: new Set([acqExp.root_id]),
+      fitCandidate: (_trial, _roots, meter) => {
+        meter.charge(4_500, 0, "simulated 20-passage verification");
+        return true;
+      }
+    });
+    expect(heavySelectorRepack.retainIncumbentBackup).toBe(false);
+    expect(heavySelectorRepack.selectedRootIds).toContain(acqExp.root_id);
+    expect(heavySelectorRepack.diagnostics.anytime_bounds?.encoder_fit_verified).toBe(true);
+
+    // 2. Discovery mode (observations = []): both selector and incremental fallback promote acquired root (priority=2) over trailing seed (priority=1) with >4k fitCandidate cost.
+    const discoveryTask = { mode: "select" as const, contract, observations: [], max_observation_steps: 2 };
+    const discoverySelectorRepack = repackWithAcquiredCandidates({
+      input: { ...reqInput, task_evidence: discoveryTask }, baseTask: discoveryTask,
+      originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool, incumbentRoots, budget: { max_total_tokens: 16_000, max_encoded_bytes: 65_536 },
+      nonSourceEntries: pool.nonSourceEntries, cost: new RequestCostLedger(), finalizationReserve: 64,
+      addedRootIds: [acqExp.root_id], newlyCoveredBytes: acqText.length,
+      trialAcquiredRootIds: new Set([acqExp.root_id]), initialSeedRootIds: new Set(incumbentRoots),
+      fitCandidate: (_trial, _roots, meter) => {
+        meter.charge(4_200, 0, "simulated discovery 20-passage verification");
+        return true;
+      }
+    });
+    expect(discoverySelectorRepack.retainIncumbentBackup).toBe(false);
+    expect(discoverySelectorRepack.selectedRootIds).toHaveLength(20);
+    expect(discoverySelectorRepack.selectedRootIds).toContain(acqExp.root_id);
+    expect(discoverySelectorRepack.diagnostics.anytime_bounds?.encoder_fit_verified).toBe(true);
+
+    // Force selector exhaustion on full previews so tryIncrementalRepackFallback handles >4k fitCandidate using trimmed share slots.
+    const fallbackPool = buildInitialPool(seedRun.index, reqInput);
+    for (const r of seedRows) {
+      const slot = fallbackPool.byRoot.get(r.root_id)!;
+      const longText = `${r.content}${"x".repeat(200)}`;
+      fallbackPool.byRoot.set(r.root_id, { ...slot, preview: longText, end_byte: longText.length });
+    }
+    const longAcq = `${acqText}${"y".repeat(200)}`;
+    fallbackPool.byRoot.set(acqExp.root_id, {
+      ...pool.byRoot.get(acqExp.root_id)!,
+      preview: longAcq,
+      end_byte: longAcq.length
+    });
+    let fallbackFits = 0;
+    const discoveryFallbackRepack = repackWithAcquiredCandidates({
+      input: { ...reqInput, budget: { ...reqInput.budget, work_units: 20_000 }, task_evidence: discoveryTask },
+      baseTask: discoveryTask, originIndex: seedRun.index, baseIndex: seedRun.index,
+      pool: fallbackPool, incumbentRoots, budget: { max_total_tokens: 6_000, max_encoded_bytes: 65_536 },
+      nonSourceEntries: fallbackPool.nonSourceEntries, cost: new RequestCostLedger(), finalizationReserve: 64,
+      addedRootIds: [acqExp.root_id], newlyCoveredBytes: longAcq.length,
+      trialAcquiredRootIds: new Set([acqExp.root_id]), initialSeedRootIds: new Set(incumbentRoots),
+      fitCandidate: (trial, _roots, meter) => {
+        fallbackFits += 1;
+        meter.charge(4_100, 0, "simulated fallback 20-passage verification");
+        const maxPreview = Math.max(...[...trial.previews.values()].map((p) => Buffer.byteLength(p, "utf8")));
+        return maxPreview <= 320;
+      }
+    });
+    expect(fallbackFits).toBeGreaterThan(0);
+    expect(discoveryFallbackRepack.retainIncumbentBackup).toBe(false);
+    expect(discoveryFallbackRepack.selectedRootIds).toContain(acqExp.root_id);
+    expect(discoveryFallbackRepack.diagnostics.anytime_bounds?.encoder_fit_verified).toBe(true);
+  });
 });

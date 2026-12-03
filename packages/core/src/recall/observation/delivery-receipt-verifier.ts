@@ -188,7 +188,9 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     }
     if (extracted.directory_entries.length > 0) {
       meter.charge(1 + extracted.directory_entries.length, 32, "receipt directory scan");
-      const unopened = findUnopenedMatchingDirectoryClues(input.task_evidence.contract, extracted.exposures, extracted.directory_entries);
+      const unopened = findUnopenedMatchingDirectoryClues(
+        input.task_evidence.contract, extracted.exposures, extracted.directory_entries, input.workspace_id, input.task_evidence.bridge_hints
+      );
       unopenedLabels = [...new Set([...unopened.routable.map((r) => r.entry.label), ...unopened.unaddressable.map((u) => u.label)])].sort();
     }
     wireBytes ??= new RecallEnvelopeFraming(meter).measure(input.wire);

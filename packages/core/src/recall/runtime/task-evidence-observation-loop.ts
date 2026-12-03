@@ -299,7 +299,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     : { addedRootIds: [] as string[], newlyCoveredBytes: 0, hitResourceLimit: false };
   for (const id of preHydrated.addedRootIds) acquiredRootIds.add(id);
   if (preHydrated.addedRootIds.length > 0 || preHydrated.newlyCoveredBytes > 0) {
-    const preRepackBudget = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
+    const preRepackBudget = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, session.finalization_reserve)));
     const preCapN = Math.max(99, pool.byRoot.size);
     const preAnytime = {
       lower_bound_L: preCapN, upper_bound_U: preCapN, stop_reason: "budget_interrupted" as const,
@@ -381,7 +381,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     let repackWork = 0;
     let repackedAccepted = false;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
-      const maxRepackWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, session.finalization_reserve)));
+      const maxRepackWork = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, session.finalization_reserve)));
       const projectedSession = advanceTaskObservationSession(session, {
         action_key: gap.action_key, attempt_identity: actionIdentity, cost: stepOutcome.workCost + maxRepackWork,
         outcome: stepOutcome.interruptedByResourceLimit ? "resource_limited" : "observed", action_kind: gap.legal_action.kind

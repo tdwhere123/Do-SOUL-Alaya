@@ -147,11 +147,17 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     );
     fallbackIncumbent = incumbent;
     const potentialByCandidate = new Map<string, number>();
+    const compareBaseOrder = (a: PackCandidatePassage, b: PackCandidatePassage): number =>
+      (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!) || a.access_position - b.access_position;
     let ordered: PackCandidatePassage[] = [];
     let suffixIndex: ReturnType<typeof buildSuffixInteractionIndex> | undefined;
     if (!wasCancelled) {
       for (const candidate of candidates) potentialByCandidate.set(candidate.candidate_id, upperGainForCandidate(candidate, evalCtx));
-      ordered = [...candidates].sort((a, b) => (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!) || a.access_position - b.access_position);
+      ordered = [...candidates].sort((a, b) =>
+        (potentialByCandidate.get(b.candidate_id)! - potentialByCandidate.get(a.candidate_id)!) ||
+        ((evalCtx?.root_retention_priority?.get(b.root_id) ?? 0) - (evalCtx?.root_retention_priority?.get(a.root_id) ?? 0)) ||
+        a.access_position - b.access_position
+      );
       suffixIndex = input.fit_pack === undefined && allowsSharedDominance(evalCtx) ? buildSuffixInteractionIndex(ordered, evalCtx) : undefined;
       const rootBound = evaluateSubtreeBound({ current: [], currentScore: emptyScore, currentBytes: 0, ordered, startIndex: 0, maxSlots: input.max_slots, best: null, taskContext: evalCtx, potentialByCandidate });
       stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
@@ -203,10 +209,15 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           continue;
         }
         currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
-        fitsEncoder = currentScore !== null && paidFit(frame.current);
-        if (currentScore !== null && fitsEncoder &&
-          ((bestSelected.length === 0 && emptyScore === null) || isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
-          bestSelected = [...frame.current];
+        const improvesBest = currentScore !== null && ((bestSelected.length === 0 && emptyScore === null) ||
+          isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints));
+        const canonicalPack = improvesBest && evalCtx?.root_retention_priority !== undefined
+          ? [...frame.current].sort(compareBaseOrder)
+          : frame.current;
+        // Only charge paidFit when the pack can actually beat bestScore (avoids burning budget on shorter DFS prefixes).
+        fitsEncoder = !hasEncoderFit ? currentScore !== null : (improvesBest && paidFit(canonicalPack));
+        if (currentScore !== null && improvesBest && fitsEncoder) {
+          bestSelected = [...canonicalPack];
           bestScore = currentScore;
           scoreVerified = true;
           fitVerifiedForSelection = hasEncoderFit;

@@ -20,6 +20,7 @@ export type DirectoryClueLike = Readonly<{
   label: string; line: string; opening_quote?: string;
   delivery_id?: string; workspace_id?: string; tokens?: readonly string[];
   statement_ids?: readonly string[];
+  recorded_at?: string;
   // Bound by the host from the member index paired with the decoded delivery.
   opening?: Readonly<{ pin: NavigationPin; start_byte: number; end_byte?: number }>;
 }>;

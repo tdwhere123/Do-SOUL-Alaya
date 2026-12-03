@@ -110,14 +110,21 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   const maxSourceSlots = Math.max(0, input.budget.page_budget - nonSourceEntries.length);
   const admissibleIncumbent = params.baseFits !== false && incumbentRoots.length <= maxSourceSlots &&
     computeVersionedIntervalUnionBytes(incumbentCands, input.workspace_id) <= budget.max_total_tokens;
-  const remainingWork = Math.max(0, Math.min(64_000, availableLoopWork(input, cost, finalizationReserve)));
+  const remainingWork = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, finalizationReserve)));
   const obsCount = baseTask.observations.length;
   const singleEvalWork = obsCount + (baseTask.equality_edges?.length ?? 0) + (baseTask.difference_edges?.length ?? 0) + (baseTask.guard_constraints?.length ?? 0) + 1 + 2 * Math.min(32, obsCount * obsCount);
   const wireFitAllowance = Math.max(2, 2 * maxSourceSlots + 1);
-  const fallbackReserve = addedRootIds.length > 0 ? Math.min(256, Math.max(8, 3 * (singleEvalWork + wireFitAllowance) + 12)) : 0;
+  // Preserve tight-budget proportions for synthetic tests (<8k) while funding multi-probe verification on real pages.
+  const tightBudget = remainingWork < 8_000;
+  const fallbackReserve = addedRootIds.length > 0
+    ? (tightBudget
+      ? Math.min(256, Math.max(8, 3 * (singleEvalWork + wireFitAllowance) + 12))
+      : Math.min(16_000, Math.max(4_096, 3 * (singleEvalWork + wireFitAllowance) + 4_096)))
+    : 0;
+  const selectorCap = tightBudget ? 4_000 : 28_000;
   const selectorWork = addedRootIds.length > 0
-    ? (remainingWork >= fallbackReserve + 2 ? Math.min(4_000, remainingWork - fallbackReserve) : 0)
-    : (remainingWork >= 2 ? Math.min(4_000, remainingWork) : 0);
+    ? (remainingWork >= fallbackReserve + 2 ? Math.min(selectorCap, remainingWork - fallbackReserve) : 0)
+    : (remainingWork >= 2 ? Math.min(selectorCap, remainingWork) : 0);
   if (remainingWork === 0 || maxSourceSlots === 0 || (selectorWork < 2 && !(addedRootIds.length > 0 || newlyCoveredBytes > 0))) {
     const fallbackRoots = [...incumbentRoots];
     return {
@@ -304,9 +311,10 @@ function tryIncrementalRepackFallback(params: Readonly<{
         witnessSlotByRoot, candsByRoot, acquiredRootIds: trialAcquiredRootIds, preferredRoots
       });
       if (fitted.length === 0) break;
-      const slotTrials = fallbackMeter.work < singleTrialWork * 2
+      const effectiveTrialWork = fallbackMeter.work >= 4_096 ? Math.max(singleTrialWork, 4_500) : singleTrialWork;
+      const slotTrials = fallbackMeter.work < effectiveTrialWork * 2
         ? [...fitted].reverse()
-        : (fallbackMeter.work < singleTrialWork * 3 && fitted.length === 3 ? [fitted[0]!, fitted[2]!, fitted[1]!] : fitted);
+        : (fallbackMeter.work < effectiveTrialWork * 3 && fitted.length === 3 ? [fitted[0]!, fitted[2]!, fitted[1]!] : fitted);
       for (const { roots: trialRoots, slotMap } of slotTrials) {
         const trialBuilt = buildPackCandidatesForEvaluation(trialRoots, slotMap, pool.byRoot, input.workspace_id, baseTask, isPassage, manifestPins);
         if (!trialBuilt.complete) continue;

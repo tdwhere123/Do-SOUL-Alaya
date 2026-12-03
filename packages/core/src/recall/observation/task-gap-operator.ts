@@ -1,10 +1,11 @@
 import {
-  GapLegalActionSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema,
-  canonicalJson,
+  GapLegalActionSchema, QuestionTimeIntervalSchema, TaskContractSchema, TaskExecutionStatusSchema, TaskObservationGapSchema,
+  canonicalJson, normalizeObservationInstantToUtc,
   type GapLegalAction, type GroundedEqualityEdge, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget,
   type SemanticStatus, type SourceExposureDescriptor, type SourceSemanticResourceLedger, type TaskContract,
-  type TaskEvidenceReduction, type TaskExecutionStatus, type TaskExecutionStopReason, type TaskObservationGap, type TaskObservationSession
+  type TaskEvidenceReduction, type TaskExecutionStatus, type TaskExecutionStopReason, type TaskObservationGap,
+  type TaskObservationSession, type TaskTemporalRequirement
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { evaluateTemporalReading } from "./mention-component-contraction.js";
@@ -55,33 +56,79 @@ type ResidualItem = Readonly<{ obs: GroundedObservation; cited: readonly string[
 type NavigationMatch = Readonly<{ action: GapLegalAction; incidence: number; tieScore: number }>;
 type PlannedResidual = Readonly<{ item: ResidualItem; action: GapLegalAction }>;
 
+export type RoutableDirectoryClue = Readonly<{
+  entry: DirectoryClueEntry; workspace_id: string; delivery_id: string;
+  matched_tokens: readonly string[]; score: number; has_distinctive: boolean;
+  matched_via_hint?: boolean; matched_via_temporal?: boolean;
+}>;
+
+function evaluateDirectoryTemporalMatch(
+  recordedAt: string,
+  requirement: TaskTemporalRequirement
+): "within_window" | "ambiguous_overlap" | "outside_window" | "undated" {
+  if (requirement.kind !== "within_window") return "undated";
+  const utc = normalizeObservationInstantToUtc(recordedAt);
+  if (utc !== undefined) {
+    return evaluateTemporalReading({ kind: "interval", start_iso: utc, end_iso: utc }, requirement);
+  }
+  if (QuestionTimeIntervalSchema.safeParse({ start: recordedAt, end: recordedAt }).success) {
+    return evaluateTemporalReading({
+      kind: "interval", start_iso: `${recordedAt}T00:00:00.000Z`, end_iso: `${recordedAt}T23:59:59.999Z`
+    }, requirement);
+  }
+  return "undated";
+}
+
 /** Single authoritative discovery helper shared by reducer and planner for unopened matching directory clues. */
 export function findUnopenedMatchingDirectoryClues(
   contract: TaskContract, exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueEntry[],
-  defaultWorkspaceId = ""
+  defaultWorkspaceId = "", bridgeHints?: readonly BridgeRecallHint[]
 ): Readonly<{
-  routable: readonly Readonly<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; has_distinctive: boolean }>[];
+  routable: readonly RoutableDirectoryClue[];
   unaddressable: readonly UnaddressableClue[];
 }> {
-  const rawQuery = directoryQueryTokens(contract);
-  if (directoryEntries.length === 0 || rawQuery.length === 0) return { routable: [], unaddressable: [] };
+  const hasTemporalWindow = contract.temporal_requirement.kind === "within_window";
+  const hintQuery = hintDirectoryTokens(bridgeHints);
+  const rawQuery = directoryQueryTokens(contract, bridgeHints);
+  if (directoryEntries.length === 0 || (rawQuery.length === 0 && !hasTemporalWindow)) return { routable: [], unaddressable: [] };
   const effWs = defaultWorkspaceId || inferDefaultWorkspaceId([], exposures);
   const stats = buildCorpusTokenStats(exposures, directoryEntries), exposedSlots = buildExposedSlotKeySet(exposures, effWs);
   const exposureWorkspaces = [...new Set(exposures.map((e) => e.workspace_id ?? effWs).filter((w): w is string => typeof w === "string" && w.length > 0))];
   const exposuresByPin = groupBy(exposures, (e) => versionedPinKey(e, effWs));
-  const scored: Array<{ entry: DirectoryClueEntry; workspace_id: string; delivery_id: string; matched_tokens: readonly string[]; score: number; has_distinctive: boolean; index: number }> = [];
+  const scored: Array<RoutableDirectoryClue & { index: number }> = [];
   const unaddressable: UnaddressableClue[] = [];
   directoryEntries.forEach((entry, index) => {
-    const m = scoreQueryMatch(new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`)), rawQuery, stats);
-    if (m.matched.length === 0) return;
+    const entryTokens = new Set(entry.tokens ?? tokenizeNeutral(`${entry.line} ${entry.opening_quote ?? ""}`));
+    const m = rawQuery.length > 0 ? scoreQueryMatch(entryTokens, rawQuery, stats) : { matched: [], score: 0, hasDistinctive: false };
+    const hintMatch = hintQuery.length > 0 ? scoreQueryMatch(entryTokens, hintQuery, stats) : undefined;
+    const temporalStatus = hasTemporalWindow && entry.recorded_at !== undefined
+      ? evaluateDirectoryTemporalMatch(entry.recorded_at, contract.temporal_requirement)
+      : "undated";
+    const temporalHit = temporalStatus === "within_window" || temporalStatus === "ambiguous_overlap";
+    if (m.matched.length === 0 && !temporalHit) return;
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces);
     if ("reason" in resolved) { unaddressable.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
       isDirectoryOpeningExposed(entry, exposuresByPin, effWs)) return;
-    scored.push({ entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, matched_tokens: m.matched, score: m.score, has_distinctive: m.hasDistinctive, index });
+    const matchedTokens = temporalHit
+      ? [...new Set([...m.matched, entry.recorded_at!])].slice(0, 64)
+      : m.matched;
+    const temporalBonus = temporalStatus === "within_window" ? 2.0 : temporalStatus === "ambiguous_overlap" ? 1.0 : 0;
+    const matchedViaHint = hintMatch !== undefined && hintMatch.matched.length > 0 && hintMatch.hasDistinctive;
+    scored.push({
+      entry, workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id,
+      matched_tokens: matchedTokens, score: m.score + temporalBonus,
+      has_distinctive: m.hasDistinctive || temporalHit,
+      ...(matchedViaHint ? { matched_via_hint: true } : {}),
+      ...(temporalHit ? { matched_via_temporal: true } : {}),
+      index
+    });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
-  return { routable: scored.map(({ entry, workspace_id, delivery_id, matched_tokens, score, has_distinctive }) => ({ entry, workspace_id, delivery_id, matched_tokens, score, has_distinctive })), unaddressable };
+  return {
+    routable: scored.map(({ index: _index, ...clue }) => clue),
+    unaddressable
+  };
 }
 
 /** Single observation planner: preserves semantic_status verbatim and emits competing local + bridge actions. */
@@ -150,9 +197,19 @@ function planUnsettledActions(
   return rankObservationActions(contract.task_revision, [...specific, ...navigation], route, actionCost);
 }
 
-function directoryQueryTokens(contract: TaskContract): string[] {
-  return [...new Set([...(contract.query_tokens ?? []), ...(contract.premise_goals ?? []).flatMap((goal) => goal.focus_tokens ?? [])]
-    .flatMap(tokenizeNeutral))];
+function hintDirectoryTokens(bridgeHints?: readonly BridgeRecallHint[]): string[] {
+  if (bridgeHints === undefined || bridgeHints.length === 0) return [];
+  return [...new Set(
+    bridgeHints.slice(0, 8).flatMap((hint) => [...hint.bridge_tokens.slice(0, 16), hint.query_hint]).flatMap(tokenizeNeutral)
+  )].slice(0, 64);
+}
+
+function directoryQueryTokens(contract: TaskContract, bridgeHints?: readonly BridgeRecallHint[]): string[] {
+  return [...new Set([
+    ...(contract.query_tokens ?? []),
+    ...(contract.premise_goals ?? []).flatMap((goal) => goal.focus_tokens ?? []),
+    ...hintDirectoryTokens(bridgeHints)
+  ].flatMap(tokenizeNeutral))].slice(0, 256);
 }
 
 function scoreResidualActions(
@@ -302,14 +359,18 @@ function collectScoredUnreadAndDirectoryGaps(
       }
     }
   }
-  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? [], route.defaultWorkspaceId);
+  const unopened = findUnopenedMatchingDirectoryClues(contract, input.exposures, input.directory_entries ?? [], route.defaultWorkspaceId, input.bridge_hints);
   route.unaddressableClues.push(...unopened.unaddressable);
   for (const item of unopened.routable) {
     const action = GapLegalActionSchema.parse({
       kind: "open_directory_entry", label: item.entry.label, matched_tokens: item.matched_tokens,
       target: { kind: "delivery_slot", workspace_id: item.workspace_id, delivery_id: item.delivery_id, label: item.entry.label }
     });
-    candidates.push({ action, incidence: !hasTargetedProbe && item.has_distinctive ? 0.95 : 0.35, tieScore: item.score });
+    const incidence = !hasTargetedProbe && item.has_distinctive ? 0.95
+      : item.matched_via_temporal ? 0.86
+        : item.matched_via_hint && item.has_distinctive ? 0.84
+          : 0.35;
+    candidates.push({ action, incidence, tieScore: item.score });
   }
   return candidates;
 }
