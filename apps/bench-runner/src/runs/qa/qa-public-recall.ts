@@ -345,3 +345,28 @@ export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: 
   }
   return unique.map(({ passage }) => passage);
 }
+
+export function novelQaPassages(
+  known: readonly QaDeliveredCandidate[], candidates: readonly QaDeliveredCandidate[]
+): QaDeliveredCandidate[] {
+  const prior = known.map(describeDelivery);
+  return deduplicateQaPassages(candidates).filter((passage) => {
+    const delivery = describeDelivery(passage);
+    return !prior.some((other) => coversDelivery(delivery, other) &&
+      (passage.pinned !== true || other.passage.pinned === true));
+  });
+}
+
+export function limitQaWitnessPool(
+  pool: readonly QaDeliveredCandidate[], initial: readonly QaDeliveredCandidate[], limit: number
+): readonly QaDeliveredCandidate[] {
+  if (pool.length <= limit) return pool;
+  const deliveries = pool.map(describeDelivery);
+  // Reserve a slot for each initial witness's surviving representative before filling from acquisitions.
+  const required = new Set(initial.map((passage) => {
+    const delivery = describeDelivery(passage);
+    return deliveries.findIndex((candidate) => coversDelivery(delivery, candidate));
+  }).filter((index) => index >= 0));
+  let remaining = limit - required.size;
+  return pool.filter((_, index) => required.has(index) || remaining-- > 0).slice(0, limit);
+}

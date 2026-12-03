@@ -36,7 +36,7 @@ export async function ordinaryIndexedSnapshot(sourceText: readonly string[], opt
 
 /** Only embedding preparation is simulated; the selected generation, bounded
  * acquisition, worker, MCP, acknowledgment and archive paths remain real. */
-export function simulateIndexedQueryPreparation() {
+export function simulateIndexedQueryPreparation(queryVector: (text: string) => readonly number[] = () => [0, 1, 0]) {
   const prepare = SourceIndexAcquisition.prepareQuery;
   return vi.spyOn(SourceIndexAcquisition, "prepareQuery").mockImplementation(options => {
     const selection = options.selection;
@@ -44,6 +44,6 @@ export function simulateIndexedQueryPreparation() {
     return prepare({ ...options, bind: async () => ({ status: "ready", profile: selection.configuration.profile,
       profile_id: selection.profile_id, embedInputs: async inputs => inputs.map(item => ({
         status: "embedded", input_id: item.input_id, input_digest: hashContentDigest(item.text, fieldContractSha256),
-        vector: new Float32Array([0, 1, 0]), token_count: 2, truncated: false })) }) });
+        vector: new Float32Array(queryVector(item.text)), token_count: 2, truncated: false })) }) });
   });
 }

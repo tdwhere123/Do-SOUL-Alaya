@@ -298,6 +298,8 @@ async function evaluateItem(
     question_id: item.question_id,
     cohort: item.cohort,
     task_delivery_receipt: false,
+    execution_stop_reason: nav.stats.executionStopReason,
+    observation_steps_used: nav.stats.observationStepsUsed,
     stage_timings_ms: primary?.stage_timings_ms,
     resource_vector: primary?.resource_vector,
     candidate_count: primary?.candidate_count,

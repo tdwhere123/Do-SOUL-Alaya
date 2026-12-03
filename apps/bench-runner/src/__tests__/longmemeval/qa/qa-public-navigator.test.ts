@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 
 const clock = "2023-05-25T05:26:00.000Z";
 const question = "¿Qué hizo Ren ayer?";
@@ -27,7 +28,8 @@ it("falls back to the first twelve items when the selector cannot be parsed", as
   expect(result.delivered.map((p) => p.label)).toEqual(page.items.slice(0, 12).map((item) => item.label));
   expect(runRecall).toHaveBeenCalledTimes(1);
   expect(runOpenPointer).toHaveBeenCalledTimes(2);
-  expect(selectorChat).toHaveBeenCalledTimes(1);
+  expect(selectorChat).toHaveBeenCalledTimes(2);
+  expect(result.stats).toMatchObject({ observationStepsUsed: 1, executionStopReason: "curator_fallback", curatorCalls: 1 });
 });
 
 it("keeps selector previews bounded and caps opens and follow-up recalls independently", async () => {
@@ -52,7 +54,8 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
       content: { content: preview ?? `Opened note ${args.label}.`,
         source_time: { kind: "known", at: clock } } };
   });
-  const selectorChat = vi.fn(async (_system: string, _user: string, _options?: { maxOutputTokens: number }) => JSON.stringify({
+  const selectorChat = vi.fn(async (system: string, _user: string, _options?: { maxOutputTokens: number }) =>
+    system === CURATOR_SYSTEM ? JSON.stringify({ keep: [2, 15, 17], expand_adjacent: [], bridge_query: null }) : JSON.stringify({
     target_person: "Ren", relevant: [...Array.from({ length: 20 }, (_, i) => i + 1), 0, 200, "20"],
     open_directory: ["R99", "R21", "R21", "R22", "R23", "R01", "R25"], followup_query: "nota relacionada"
   }));
@@ -60,9 +63,10 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
     question, questionDate: clock, isoClock: clock, selectorChat, runRecall, runOpenPointer
   });
 
-  expect(selectorChat).toHaveBeenCalledExactlyOnceWith(
+  expect(selectorChat).toHaveBeenNthCalledWith(1,
     expect.stringContaining("including incidental remarks near the end"), expect.any(String), { maxOutputTokens: 220 }
   );
+  expect(selectorChat).toHaveBeenNthCalledWith(2, CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 260 });
   const [system, prompt] = selectorChat.mock.calls[0]!;
   expect(system).toContain("compute the target calendar period from Current date");
   expect(system).toContain("whose recorded= date matches that period");
@@ -89,12 +93,13 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
   expect(runOpenPointer.mock.calls.map(([args]) => args)).toEqual(
     ["R21", "R22", "R23", "R01", "R02", "R03"].map((label, index) => ({
       label, delivery_id: "delivery_1", response_view: "full",
-      adjacent_turns: index < 4 ? 2 : 0, byte_budget: index < 4 ? 4_096 : 8_192, include_issued_spans: true
+      adjacent_turns: index === 3 ? 2 : 0, byte_budget: index === 3 ? 4_096 : 8_192, include_issued_spans: true
     }))
   );
   expect(result.stats).toMatchObject({ openPointerAttempts: 6, openPointerCalls: 5, openPointerFailures: 1 });
   expect(result.delivered.length).toBeLessThanOrEqual(16);
-  expect(result.delivered.filter((p) => p.content === primary.items[3]!.content)).toHaveLength(1);
+  expect(result.stats.actionLog).toContainEqual({ step: 1, kind: "open_directory", status: "error", novelCount: 0,
+    detail: { deliveryId: "delivery_1", label: "R22", adjacentTurns: 0, message: "unavailable pointer" } });
   expect(result.delivered.find((p) => p.label === "R02")?.continuity?.turnOffset).toBe(0);
   expect(result.delivered.some((p) => p.content === "Distinct follow-up passage.")).toBe(true);
   expect(result.delivered.some((p) => p.label === "R25")).toBe(false);
@@ -149,7 +154,9 @@ it.each([800, 801])("includes every returned adjacent turn for a %d-character op
     : { content: { content: completed, span: span(completed) } });
   const result = await runPublicQaNavigation({
     question, questionDate: clock, runRecall: async () => ({ ...page, items }), runOpenPointer,
-    selectorChat: async () => JSON.stringify({ relevant: [1, 7], open_directory: ["R07"] })
+    selectorChat: async (system) => system === CURATOR_SYSTEM
+      ? JSON.stringify({ keep: [1, 3, 4, 2, 5, 6], expand_adjacent: [], bridge_query: null })
+      : JSON.stringify({ relevant: [1, 7], open_directory: ["R07"] })
   });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
     expect.objectContaining({ label: "R07", adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
@@ -161,7 +168,7 @@ it.each([800, 801])("includes every returned adjacent turn for a %d-character op
   expect(result.delivered.map((p) => p.continuity?.turnOffset)).toEqual([0, -2, -1, 0, 1, 2]);
 });
 
-it("reserves room for four novel follow-up passages before filling with tail primary picks", async () => {
+it("falls back to the incumbent order when curation yields no valid witnesses", async () => {
   const items = page.items.slice(3, 17);
   const followup = Array.from({ length: 6 }, (_, i) => ({ content: `Follow-up clue ${i + 1}.` }));
   const runRecall = vi.fn().mockResolvedValueOnce({ items })
@@ -173,8 +180,85 @@ it("reserves room for four novel follow-up passages before filling with tail pri
     })
   });
   expect(result.delivered.map((p) => p.content)).toEqual(
-    [...items.slice(0, 12), ...followup.slice(0, 4)].map((p) => p.content)
+    [...items, ...followup.slice(0, 2)].map((p) => p.content)
   );
+  expect(result.stats.executionStopReason).toBe("curator_fallback");
+});
+
+it("upgrades an unread body in the final step and appends adjacent and bridge witnesses without another curator call", async () => {
+  const focal = "Is my renewal ready?";
+  const reply = "The signed ledger is at the harbor office.";
+  const bridge = "The harbor office delivers renewals on Thursday.";
+  const primary = { ...page, items: page.items.slice(6, 7) };
+  const runRecall = vi.fn().mockResolvedValueOnce(primary).mockResolvedValueOnce({ items: [{ root_id: "bridge", content: bridge }] });
+  const runOpenPointer = vi.fn(async ({ adjacent_turns }: Record<string, unknown>) => ({
+    content: { content: focal },
+    adjacent_context: adjacent_turns === 2 ? [{ relation: "next_round_in_session", step: 1, content: reply }] : []
+  }));
+  const selectorChat = vi.fn(async (system: string, prompt: string) => {
+    if (system !== CURATOR_SYSTEM) return JSON.stringify({ relevant: [1], open_directory: ["R21"] });
+    expect(prompt).toContain(`[#2 | speaker=Assistant | adj=0 | can_expand] ${focal}`);
+    return JSON.stringify({ keep: [2], expand_adjacent: [2, 2], bridge_query: " harbor   office " });
+  });
+  const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
+  expect(runOpenPointer.mock.calls.flat()).toEqual([
+    expect.objectContaining({ label: "R21", adjacent_turns: 0, byte_budget: 8_192 }),
+    expect.objectContaining({ label: "R21", adjacent_turns: 2, byte_budget: 4_096 })
+  ]);
+  expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
+  expect(selectorChat).toHaveBeenCalledTimes(2);
+  expect(result.delivered.map((p) => p.content)).toEqual([focal, reply, bridge]);
+  expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
+    curatorCalls: 1, step2ExpandCount: 1, step2BridgeQuery: "harbor office", step2NovelCount: 2 });
+});
+
+it.each([true, false])("makes one final ID-only selection for overflow and keeps novel evidence (valid=%s)", async (valid) => {
+  const items = page.items.slice(3);
+  const bridged = [{ content: "A bridge witness.", root_id: "bridge" }];
+  const runRecall = vi.fn().mockResolvedValueOnce({ items }).mockResolvedValueOnce({ items: bridged });
+  const runOpenPointer = vi.fn();
+  const selectorChat = vi.fn(async (system: string, prompt: string) => {
+    if (system === FINAL_CURATOR_SYSTEM) {
+      expect(prompt).toContain("[#17] A bridge witness.");
+      return valid ? JSON.stringify({ keep: [17, 1, 18], expand_adjacent: [1], bridge_query: "ignored request" }) : "{}";
+    }
+    if (system === CURATOR_SYSTEM) {
+      return JSON.stringify({ keep: items.slice(0, 16).map((_, i) => i + 1), expand_adjacent: [], bridge_query: "bridge clue" });
+    }
+    return JSON.stringify({ relevant: [1] });
+  });
+  const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
+  expect(selectorChat).toHaveBeenCalledTimes(3);
+  expect(selectorChat).toHaveBeenNthCalledWith(3, FINAL_CURATOR_SYSTEM, expect.any(String), { maxOutputTokens: 180 });
+  expect(runRecall).toHaveBeenCalledTimes(2);
+  expect(runOpenPointer).not.toHaveBeenCalled();
+  expect(result.delivered.map((p) => p.content)).toEqual([bridged[0]!.content, ...items.slice(0, valid ? 1 : 15).map((p) => p.content)]);
+  expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
+    curatorCalls: 2, step2NovelCount: 1 });
+});
+
+it("audits a failed follow-up and bridge and stops after a focal-only repeat", async () => {
+  const body = "The ledger was filed.";
+  const runRecall = vi.fn().mockResolvedValueOnce({ ...page, items: page.items.slice(6, 7) })
+    .mockRejectedValueOnce(Object.assign(new Error("follow-up unavailable"), { code: "INTERNAL" }))
+    .mockRejectedValueOnce(Object.assign(new Error("bridge refused"), { code: "VALIDATION" }));
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall,
+    runOpenPointer: async ({ adjacent_turns }) => ({ content: { content: body, ...(adjacent_turns === 2 ? { speaker: "user" } : {}) } }),
+    selectorChat: async (system) => system === CURATOR_SYSTEM
+      ? JSON.stringify({ keep: [2], expand_adjacent: [2], bridge_query: "filed ledger" })
+      : JSON.stringify({ relevant: [1], open_directory: ["R21"], followup_query: "harbor clerk" })
+  });
+  expect(result.delivered.map((p) => p.content)).toEqual([body]);
+  expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "no_novel_evidence", step2NovelCount: 0 });
+  expect(result.stats.actionLog).toEqual(expect.arrayContaining([
+    { step: 1, kind: "followup_recall", status: "error", novelCount: 0,
+      detail: { query: "harbor clerk", message: "follow-up unavailable", code: "INTERNAL" } },
+    { step: 2, kind: "expand_adjacent", status: "ok", novelCount: 0,
+      detail: { deliveryId: "delivery_1", label: "R21", adjacentTurns: 2 } },
+    { step: 2, kind: "bridge_query", status: "error", novelCount: 0,
+      detail: { query: "filed ledger", message: "bridge refused", code: "VALIDATION" } }
+  ]));
 });
 
 it("propagates issued-span budget refusal before a primary page can reach the selector", async () => {

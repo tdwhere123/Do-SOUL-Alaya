@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } from "../../cli/manifest-qa/cache.js";
+import { buildSummary } from "../../cli/manifest-qa/summary.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 
@@ -17,6 +18,22 @@ afterEach(() => {
 });
 
 describe("manifest-qa execution", () => {
+  it("counts final observation actions without manufacturing task receipts", () => {
+    const stats = { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0,
+      prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0 };
+    const summary = buildSummary([], [
+      { task_delivery_receipt: false },
+      { task_delivery_receipt: false, observation_steps_used: 1 },
+      { task_delivery_receipt: false, observation_steps_used: 2, execution_stop_reason: "step_budget_exhausted",
+        acquisitionStats: { step2ExpandCount: 2, step2BridgeQuery: "signed ledger", step2NovelCount: 3 } },
+      { task_delivery_receipt: false, observation_steps_used: 2, execution_stop_reason: "no_novel_evidence",
+        acquisitionStats: { step2ExpandCount: 1, step2BridgeQuery: null, step2NovelCount: 0 } }
+    ], stats, { status: "aborted", plannedItems: [] });
+    expect(summary.audit).toMatchObject({ step2_exercised_count: 2, step2_expand_total: 3,
+      step2_bridge_total: 1, step2_novel_total: 3, task_evidence_exercised: false,
+      task_receipt_attached: 0, false_certified_complete: null });
+  });
+
   it("refuses paid cache misses under --usd-cap 0 before making any provider call and isolates distinct snapshot groups", async () => {
     const f1 = await nativeRecallFixture("Alpha launch date is 2023-09-10.");
     const f2 = await nativeRecallFixture("Beta launch date is 2023-09-11.");
@@ -292,10 +309,14 @@ describe("manifest-qa execution", () => {
       const warmReceipts = readFileSync(join(warmOut, "receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
       expect(warmReceipts).toHaveLength(3);
       for (const receipt of warmReceipts) {
+        const primaryStatus = receipt.delivered_count === 0 ? "empty" : "ok";
         expect(receipt).toMatchObject({
           task_delivery_receipt: false, scored: true, replay_verified: true,
+          execution_stop_reason: "sufficient_evidence", observation_steps_used: 1,
+          acquisitionStats: { actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]) },
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
-            pointer_ms: 0, followup_recall_ms: 0, reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
+            pointer_ms: 0, followup_recall_ms: 0, curator_ms: 0, step2_recall_ms: 0,
+            reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
         });
         const exposed = receipt.contextExposure.filter((entry: { includedContentChars: number }) => entry.includedContentChars > 0);
         expect(receipt.exposed_pinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => entry.pinned).length);
