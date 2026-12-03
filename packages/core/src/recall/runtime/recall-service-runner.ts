@@ -89,7 +89,7 @@ export type {
 export const DEFAULT_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 200_000, memory_bytes: 1_000_000 });
 // Task-evidence requests fund observation-loop acquisition, repack, receipt retention,
 // and issued spans on top of the initial conditional field without altering ordinary recall.
-const TASK_EVIDENCE_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 400_000, memory_bytes: 2_097_152 });
+const TASK_EVIDENCE_RECALL_REQUEST_ALLOWANCE = Object.freeze({ work_units: 800_000, memory_bytes: 4_194_304 });
 const DEFAULT_RESERVE = 100;
 const DEFAULT_MIN_ENVELOPE = 10;
 const CONTINUATION_MS = 5 * 60_000;

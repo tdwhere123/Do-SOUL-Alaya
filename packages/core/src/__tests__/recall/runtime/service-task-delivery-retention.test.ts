@@ -167,7 +167,7 @@ it("keeps ordinary default recall allowance unchanged while expanding only task_
     })).discard_delivery?.();
     expect(captured).toEqual([
       { hasTask: false, work: 200_000, memory: 1_000_000, maxEncoded: 1_000_000 },
-      { hasTask: true, work: 400_000, memory: 2_097_152, maxEncoded: 1_000_000 },
+      { hasTask: true, work: 800_000, memory: 4_194_304, maxEncoded: 1_000_000 },
       { hasTask: true, work: 80_000, memory: 512_000, maxEncoded: 512_000 }
     ]);
   } finally {

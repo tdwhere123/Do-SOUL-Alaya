@@ -123,6 +123,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let currentEnrichment = captureIndexPassageEnrichment(initialIndex);
   let selectedRootIds: readonly string[] = [];
   let currentAssemblyBytes = 0;
+  let peakVerifyWork = 0;
 
   const evaluateCandidateDelivery = (
     idx: InformationIndex,
@@ -237,6 +238,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         trialMeter.charge(verifyPool.spentWork, 0, "repack receipt verification");
         trialMeter.spentBytes += verifyPool.spentBytes;
       } else if (verifyPool.spentWork > 0 || verifyPool.spentBytes > 0) {
+        if (verifyPool.spentWork > peakVerifyWork) peakVerifyWork = verifyPool.spentWork;
         cost.add("payload", { budget_work: verifyPool.spentWork, charged_retained_bytes: verifyPool.spentBytes });
         cost.addFieldBudgetWork(verifyPool.spentWork);
       }
@@ -277,8 +279,14 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   let stoppedOnCheckpoint = false;
   const finalizationWork = (receipt: VerifiedDecodedDelivery["receipt"]) =>
     framedReceiptRepriceWork(receipt) + 1 + RecallEnvelopeFraming.workForBytes(receipt.resource_vector.wire_bytes);
+  // Deferred delivery re-verifies the issued page in executeCapturedRecall and
+  // recall-usage-handlers (base + issued-span overlay) under the same request work budget.
+  const postLoopFinalizationWork = (receipt: VerifiedDecodedDelivery["receipt"]) =>
+    pendingRequestDigest === undefined
+      ? finalizationWork(receipt)
+      : finalizationWork(receipt) + peakVerifyWork * 3 + Math.min(2_048, peakVerifyWork);
   if (initialEval.receipt.within_wire_budget) {
-    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, finalizationWork(initialEval.receipt)) };
+    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, postLoopFinalizationWork(initialEval.receipt)) };
   }
   const beforeHydration = cost.snapshot().native_bytes;
   const preHydrated = baseTask.mode === "select" && input.readers.sourceRoot !== undefined && input.cancelled !== true
@@ -341,7 +349,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     session = initializeTaskObservationSession({
       maxObservationSteps: baseTask.max_observation_steps,
       remainingWorkUnits: remainingRequestWorkUnits(input, cost),
-      finalizationReserve: Math.max(session.finalization_reserve, finalizationWork(latestEval.receipt)),
+      finalizationReserve: Math.max(session.finalization_reserve, postLoopFinalizationWork(latestEval.receipt)),
       cancelled: input.cancelled === true
     });
   }
@@ -439,7 +447,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       break;
     }
     latestEval = constructedDelivery(evaluated);
-    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, finalizationWork(latestEval.receipt)) };
+    session = { ...session, finalization_reserve: Math.max(session.finalization_reserve, postLoopFinalizationWork(latestEval.receipt)) };
     if (repackedAccepted) {
       cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
       for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);

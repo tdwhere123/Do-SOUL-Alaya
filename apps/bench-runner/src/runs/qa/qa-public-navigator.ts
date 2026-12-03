@@ -121,7 +121,13 @@ async function runTaskEvidenceRecallWithContractFallback(
     } catch (err2) {
       if (recoverableTaskCode(err2) !== "RESOURCE_EXHAUSTED") throw err2;
       const withoutBytes = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: TASK_EVIDENCE_MAX_OBSERVATION_STEPS, contract: taskEvidence.contract, ...hints });
-      return { response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...opts, taskEvidence: withoutBytes }), effective: withoutBytes, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: "RESOURCE_EXHAUSTED" } };
+      try {
+        return { response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...opts, taskEvidence: withoutBytes }), effective: withoutBytes, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: "RESOURCE_EXHAUSTED" } };
+      } catch (err3) {
+        if (recoverableTaskCode(err3) !== "RESOURCE_EXHAUSTED") throw err3;
+        const stripped = CallerTaskEvidenceRequestSchema.parse({ mode: "select", max_observation_steps: 0, contract: taskEvidence.contract });
+        return { response: await runRecallWithSpanFallback(input.runRecall, input.question, input.isoClock, 24, { ...opts, taskEvidence: stripped }), effective: stripped, recovery: { proposalRecovery: "contract_only", proposalRecoveryCode: "RESOURCE_EXHAUSTED" } };
+      }
     }
   }
 }

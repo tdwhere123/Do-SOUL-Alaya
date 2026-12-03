@@ -350,12 +350,15 @@ function collectBridgeCandidateTargets(
   }
   const availableForNom = Math.max(0, availableBeforeNom - hydrateHold);
   const remBytesForNom = remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes);
+  const BRIDGE_STEP_WORK_CAP = 131_072;
+  const BRIDGE_STEP_MEMORY_CAP = 4_194_304;
   if (input.readers.nominateSources !== undefined && input.authorized_scopes !== undefined && availableForNom > 0 && remBytesForNom >= 1) {
+    const slicedByStepCap = availableForNom > BRIDGE_STEP_WORK_CAP || remBytesForNom > BRIDGE_STEP_MEMORY_CAP;
     const nom = input.readers.nominateSources({
       workspaceId: input.workspace_id, query, authorizedScopes: input.authorized_scopes, funding: "request",
       ...coordinates,
       ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
-      budget: { work_units: Math.min(131_072, availableForNom), memory_bytes: Math.min(4_194_304, remBytesForNom) }
+      budget: { work_units: Math.min(BRIDGE_STEP_WORK_CAP, availableForNom), memory_bytes: Math.min(BRIDGE_STEP_MEMORY_CAP, remBytesForNom) }
     });
     const nomRes = nom.acquisition_resources ?? nom.result?.resources;
     const nomWork = Math.max(0, nomRes?.work ?? 0);
@@ -394,8 +397,13 @@ function collectBridgeCandidateTargets(
       }
     }
     if (nom.result !== null) {
-      resourceLimited = nom.result.accounting.resource_refused > 0 || nom.result.resource_refusals.length > 0 ||
+      const nomLimited = nom.result.accounting.resource_refused > 0 || nom.result.resource_refusals.length > 0 ||
         nom.result.lexical.reason === "read_budget" || nom.result.vector.reason === "read_budget";
+      const requestBudgetRemains = availableLoopWork(input, cost, finalizationReserve) > hydrateHold
+        && remainingLoopMemoryBytes(input, cost, releasedPreLoopNativeBytes) >= 1;
+      // Hitting only the artificial per-step bridge slice cap while request budget remains
+      // and targets were found must not permanently halt the remaining observation steps.
+      resourceLimited = nomLimited && (!slicedByStepCap || targets.length === 0 || !requestBudgetRemains);
       exhaustive = nom.result.completion === "complete";
     }
   }
