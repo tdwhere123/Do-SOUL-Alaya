@@ -1,9 +1,22 @@
+import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   decodePageSourceDisclosure,
   normalizeObservationInstantToUtc,
+  PublicIssuedSpanSchema,
+  RecallLabelSchema,
   sourceDisclosure,
   type SourceDisclosure
 } from "@do-soul/alaya-protocol";
+
+export interface QaEvidenceFragment {
+  readonly startByte: number;
+  readonly endByte: number;
+  readonly text: string;
+  readonly recordedRole?: string;
+  readonly exposureSpanId?: string;
+  readonly slicePin?: string;
+  readonly issuedSpanIds: readonly string[];
+}
 
 export interface QaDeliveredCandidate {
   readonly objectId: string;
@@ -15,12 +28,24 @@ export interface QaDeliveredCandidate {
   readonly sessionId?: string | null;
   readonly sourceId?: string;
   readonly rootId?: string;
+  readonly sourceVersion?: string;
+  readonly contentDigest?: string;
   readonly sourceRank?: number;
   readonly turnIndex?: number;
   readonly deliveryId?: string;
   readonly label?: string;
   readonly isTruncated?: boolean;
   readonly byteSpan?: readonly [start: number, end: number];
+  readonly fragments?: readonly QaEvidenceFragment[];
+  readonly pinned?: boolean;
+  readonly continuity?: Readonly<{
+    sessionAlias?: string;
+    prevLabel?: string;
+    nextLabel?: string;
+    turnOffset?: number;
+    anchorDeliveryId?: string;
+    anchorLabel?: string;
+  }>;
 }
 
 interface DirectoryEntry {
@@ -74,14 +99,57 @@ function objectKind(value: unknown): QaDeliveredCandidate["objectKind"] {
     value === "evidence_capsule" || value === "source_evidence" ? value : undefined;
 }
 
-const DIALOGUE_SPEAKER_RE = /^User:\s*([^\s:]{1,24}):\s/u;
-const GENERIC_ROLE_RE = /^(?:user|assistant|system)$/iu;
+function readFragment(
+  row: Record<string, unknown>, extent: QaDeliveredCandidate["byteSpan"], value: unknown
+): QaEvidenceFragment | undefined {
+  if (extent === undefined || typeof value !== "string" || value.length === 0 || value === "[source payload omitted]") return undefined;
+  const [startByte, endByte] = extent;
+  const bytes = Buffer.from(value, "utf8");
+  const fragment = { startByte, endByte, text: value, recordedRole: firstText(row.recorded_role) };
+  if (bytes.length !== endByte - startByte) return { ...fragment, issuedSpanIds: [] };
 
-function inferDialogueSpeaker(content: string, currentSpeaker: string | undefined): string | undefined {
-  if (currentSpeaker !== undefined && !GENERIC_ROLE_RE.test(currentSpeaker.trim())) return currentSpeaker;
-  const candidate = DIALOGUE_SPEAKER_RE.exec(content.trimStart())?.[1]?.trim();
-  if (candidate !== undefined && !GENERIC_ROLE_RE.test(candidate)) return candidate;
-  return currentSpeaker;
+  const spans = records(row.issued_spans).flatMap((raw) => {
+    const parsed = PublicIssuedSpanSchema.safeParse(raw);
+    if (!parsed.success) return [];
+    const span = parsed.data;
+    const pin = parsePinnedPublicSpanPin(span.span_id);
+    const whole = span.rel_start === 0 && span.rel_end === bytes.length;
+    if (pin === undefined || span.rel_start >= span.rel_end || span.rel_end > bytes.length ||
+        span.abs_start !== startByte + span.rel_start || span.abs_end !== startByte + span.rel_end ||
+        !bytes.subarray(span.rel_start, span.rel_end).equals(Buffer.from(span.text, "utf8")) ||
+        (span.kind === "exposure" && (!whole || span.text !== value))) return [];
+    return [{ span, pin }];
+  });
+  const exposures = spans.filter(({ span }) => span.kind === "exposure");
+  const exposure = exposures.length === 1 ? exposures[0] : undefined;
+  return {
+    ...fragment, exposureSpanId: exposure?.span.span_id, slicePin: exposure?.pin,
+    issuedSpanIds: [...new Set(spans.filter(({ pin }) => exposure === undefined || pin === exposure.pin)
+      .map(({ span }) => span.span_id))]
+  };
+}
+
+function readFragments(
+  row: Record<string, unknown>, parts: Record<string, unknown>[], span: Record<string, unknown> | undefined
+): QaEvidenceFragment[] {
+  if (row.payload_available === false) return [];
+  if (Array.isArray(row.fragments)) {
+    const fragments = parts.map((part) => readFragment(part, byteSpan(part.start_byte, part.end_byte), part.text));
+    // Preserve the whole legacy text when a row cannot be represented as physical fragments.
+    return fragments.length === row.fragments.length && fragments.every((part) => part !== undefined) ? fragments : [];
+  }
+  const fragment = readFragment(row, byteSpan(span?.content_start, span?.content_end), row.content);
+  return fragment === undefined ? [] : [fragment];
+}
+
+function readContinuity(value: unknown): QaDeliveredCandidate["continuity"] {
+  const row = asPublicRecord(value);
+  if (row === undefined) return undefined;
+  const sessionAlias = firstText(row.session_alias);
+  const prev = RecallLabelSchema.safeParse(row.prev_label);
+  const next = RecallLabelSchema.safeParse(row.next_label);
+  if (sessionAlias === undefined && !prev.success && !next.success) return undefined;
+  return { sessionAlias, prevLabel: prev.data, nextLabel: next.data };
 }
 
 function readPassage(
@@ -90,26 +158,31 @@ function readPassage(
 ): QaDeliveredCandidate {
   const target = asPublicRecord(row.source_target ?? row.target);
   const span = asPublicRecord(row.span ?? target?.span);
-  const fragments = records(row.fragments);
-  const roles = new Set(fragments.map((fragment) => firstText(fragment.recorded_role)).filter(Boolean));
-  const content = passageText(row, fragments);
-  const rawSpeaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
-  const speaker = inferDialogueSpeaker(content, rawSpeaker);
+  const parts = records(row.fragments);
+  const fragments = readFragments(row, parts, span);
+  const roles = new Set(parts.map((fragment) => firstText(fragment.recorded_role)).filter(Boolean));
+  const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passageText(row, parts);
+  const speaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
   const recordedAt = recordedTime(row.source_time ?? sourceTime, row.recorded_at);
   const sourceId = firstText(row.source_id, target?.source_id);
-  const alias = firstText(asPublicRecord(row.continuity)?.session_alias);
+  const continuity = readContinuity(row.continuity);
+  const alias = continuity?.sessionAlias;
   const sessionId = firstText(row.session_id, sourceId) ?? (alias === undefined ? undefined : `${deliveryId ?? ""}:${alias}`);
   const rootId = firstText(row.root_id, target?.root_id);
-  const extent = fragments.length === 1
-    ? byteSpan(fragments[0]!.start_byte, fragments[0]!.end_byte)
-    : fragments.length === 0 ? byteSpan(span?.content_start, span?.content_end) : undefined;
+  const single = fragments.length === 1 ? fragments[0] : undefined;
+  const extent = single === undefined
+    ? Array.isArray(row.fragments) ? undefined : byteSpan(span?.content_start, span?.content_end)
+    : byteSpan(single.startByte, single.endByte);
   const kind = objectKind(row.object_kind ?? (row.kind === "source_passage" || rootId !== undefined
     ? "source_evidence" : row.kind ?? target?.kind ?? "memory_entry"));
   return {
     objectId: firstText(row.object_id, target?.object_id, rootId) ?? `${deliveryId ?? "passage"}:${label ?? index + 1}`,
     objectKind: kind, content, sourceRank: typeof row.rank === "number" ? row.rank : index + 1,
     recordedAt, eventDate: firstText(row.event_date) ?? recordedAt, speaker, rootId, sourceId, sessionId,
-    deliveryId, label, byteSpan: extent,
+    deliveryId, label, byteSpan: extent, continuity,
+    sourceVersion: firstText(target?.source_version), contentDigest: firstText(target?.content_digest),
+    fragments: fragments.length > 0 ? fragments : undefined,
+    pinned: fragments.length > 0 && fragments.every((fragment) => fragment.exposureSpanId !== undefined),
     turnIndex: typeof row.turn_index === "number" ? row.turn_index : undefined,
     isTruncated: row.content_complete === false || span?.content_complete === false ||
       asPublicRecord(row.coverage)?.more_after === true || asPublicRecord(row.coverage)?.more_before === true
@@ -174,12 +247,18 @@ export function collectOpenedQaPassages(response: unknown, deliveryId: string, l
   const neighbors = item === undefined ? records(result.adjacent_context) : records(result.adjacent);
   const rows = focal === undefined ? neighbors : [focal, ...neighbors];
   const times = pageTimes(rows.map((row) => row.source_disclosure));
-  const passage = focal === undefined ? undefined : readPassage(focal, 0, times[0], deliveryId, label);
-  const adjacent = neighbors.map((row, index) => ({
-    offset: row.relation === "prev_round_in_session" ? -Number(row.step) : Number(row.step),
-    passage: readPassage(asPublicRecord(row.passage) ?? row, index, times[index + Number(focal !== undefined)],
-      firstText(row.delivery_id), firstText(row.label))
-  })).filter((row) => row.passage.content.trim().length > 0).sort((a, b) => a.offset - b.offset);
+  const withAnchor = (passage: QaDeliveredCandidate, turnOffset: number): QaDeliveredCandidate => ({
+    ...passage, continuity: { ...passage.continuity, turnOffset, anchorDeliveryId: deliveryId, anchorLabel: label }
+  });
+  const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, times[0], deliveryId, label), 0);
+  const adjacent = neighbors.flatMap((row, index) => {
+    if ((row.step !== 1 && row.step !== 2) ||
+        (row.relation !== "prev_round_in_session" && row.relation !== "next_round_in_session")) return [];
+    const offset = row.relation === "prev_round_in_session" ? -row.step : row.step;
+    const opened = readPassage(asPublicRecord(row.passage) ?? row, index, times[index + Number(focal !== undefined)],
+      firstText(row.delivery_id), firstText(row.label));
+    return opened.content.trim().length > 0 ? [{ offset, passage: withAnchor(opened, offset) }] : [];
+  }).sort((a, b) => a.offset - b.offset);
   return { passage: passage?.content.trim() ? passage : undefined, adjacent };
 }
 
@@ -193,35 +272,76 @@ function normalized(text: string): string {
   return text.normalize("NFC").replace(/\s+/gu, " ").trim();
 }
 
+function describeDelivery<T extends QaDeliveredCandidate>(passage: T) {
+  const fragments = passage.fragments ?? [];
+  const pins = new Set(fragments.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]));
+  const extents = fragments.length > 0 ? fragments.map(({ startByte, endByte, text }) =>
+    Buffer.byteLength(text, "utf8") === endByte - startByte ? byteSpan(startByte, endByte) : undefined)
+    : [byteSpan(passage.byteSpan?.[0], passage.byteSpan?.[1])];
+  const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
+  return {
+    passage, text: normalized(content), contentChars: content.length, date: recordedKey(passage), pins,
+    intervals: extents.every((extent) => extent !== undefined) ? extents : []
+  };
+}
+
+type Delivery = ReturnType<typeof describeDelivery>;
+
+function coversDelivery(a: Delivery, b: Delivery): boolean {
+  const left = a.passage;
+  const right = b.passage;
+  if ((left.rootId !== undefined && right.rootId !== undefined && left.rootId !== right.rootId) ||
+      (left.sourceVersion !== undefined && right.sourceVersion !== undefined && left.sourceVersion !== right.sourceVersion) ||
+      (left.contentDigest !== undefined && right.contentDigest !== undefined && left.contentDigest !== right.contentDigest)) return false;
+  if (left.pinned === true && right.pinned === true && a.pins.size > 0 &&
+      [...a.pins].every((pin) => b.pins.has(pin))) return true;
+
+  const sameRoot = left.rootId !== undefined && left.rootId === right.rootId;
+  const sameAddress = left.deliveryId !== undefined && left.label !== undefined &&
+    left.deliveryId === right.deliveryId && left.label === right.label;
+  if ((sameRoot || sameAddress) && a.intervals.length > 0 && b.intervals.length > 0) {
+    return a.intervals.every(([start, end]) => b.intervals.some(([from, to]) => from <= start && to >= end));
+  }
+  if (sameAddress) return a.text === b.text && a.contentChars <= b.contentChars;
+  return a.pins.size === 0 && b.pins.size === 0 &&
+    !(left.rootId !== undefined && a.intervals.length > 0) &&
+    !(right.rootId !== undefined && b.intervals.length > 0) &&
+    left.objectId === right.objectId && left.speaker === right.speaker && a.date === b.date && a.text === b.text;
+}
+
+function prefersDelivery(candidate: QaDeliveredCandidate, prior: QaDeliveredCandidate): boolean {
+  if (Boolean(candidate.pinned) !== Boolean(prior.pinned)) return candidate.pinned === true;
+  const anchored = ({ continuity }: QaDeliveredCandidate) => continuity?.anchorDeliveryId !== undefined &&
+    continuity.anchorLabel !== undefined && continuity.turnOffset !== undefined;
+  if (anchored(candidate) !== anchored(prior)) return anchored(candidate);
+  const metadata = (passage: QaDeliveredCandidate) => [
+    passage.rootId, passage.sourceVersion, passage.contentDigest, passage.recordedAt, passage.speaker,
+    passage.sessionId, passage.turnIndex, passage.deliveryId, passage.label,
+    passage.continuity?.prevLabel, passage.continuity?.nextLabel, passage.fragments
+  ].filter((value) => value != null).length;
+  return metadata(candidate) > metadata(prior);
+}
+
 export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: readonly T[]): T[] {
-  const unique: { passage: T; text: string; date: string | undefined }[] = [];
+  const unique: ReturnType<typeof describeDelivery<T>>[] = [];
   for (const passage of passages) {
-    const text = normalized(passage.content);
-    if (text.length === 0) continue;
-    const date = recordedKey(passage);
+    const delivery = describeDelivery(passage);
+    if (delivery.text.length === 0) continue;
     const redundant: number[] = [];
     let covered = false;
     for (const [index, other] of unique.entries()) {
-      if (other.date !== date || other.passage.speaker !== passage.speaker) continue;
-      const sameRoot = passage.rootId !== undefined && passage.rootId === other.passage.rootId;
-      const a = passage.byteSpan;
-      const b = other.passage.byteSpan;
-      const sameSpan = sameRoot && a !== undefined && b !== undefined && a[0] === b[0] && a[1] === b[1];
-      const sameContext = sameRoot || (date !== undefined && passage.sessionId === other.passage.sessionId);
-      const canCompareSubstrings = sameContext || (date !== undefined && Math.min(text.length, other.text.length) >= 40);
-      if (sameSpan || text === other.text || (canCompareSubstrings && other.text.includes(text))) {
-        if (other.text.length >= text.length) {
-          covered = true;
-          break;
-        }
-        redundant.push(index);
-      } else if (canCompareSubstrings && text.includes(other.text)) {
-        redundant.push(index);
+      const below = coversDelivery(delivery, other);
+      const above = coversDelivery(other, delivery);
+      if (below && (!above || !prefersDelivery(passage, other.passage))) {
+        covered = true;
+        break;
       }
+      if (above) redundant.push(index);
     }
     if (covered) continue;
+    const position = redundant[0] ?? unique.length;
     for (const index of redundant.reverse()) unique.splice(index, 1);
-    unique.splice(redundant.at(-1) ?? unique.length, 0, { passage, text, date });
+    unique.splice(position, 0, delivery);
   }
   return unique.map(({ passage }) => passage);
 }

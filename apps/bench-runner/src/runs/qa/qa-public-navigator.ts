@@ -69,18 +69,8 @@ function resolveDirectoryLabel(raw: unknown, page: EvidencePage, openableLabels:
   return label !== undefined && openableLabels.has(label) ? label : undefined;
 }
 
-function groundTargetPerson(raw: unknown, question: string): string | null {
-  if (typeof raw !== "string") return null;
-  const target = raw.trim().normalize("NFC");
-  if (target.toLowerCase() === "user") return target;
-  const fold = (text: string) => text.normalize("NFD").toLowerCase().replace(/\p{M}/gu, "");
-  const name = fold(target);
-  return name.length > 0 && fold(question).includes(name) ? target : null;
-}
-
-function selectPassages(raw: string, page: EvidencePage, question: string) {
+function selectPassages(raw: string, page: EvidencePage) {
   const reply = parseQaReply(raw);
-  const targetPerson = groundTargetPerson(reply?.target_person, question);
   const picks = new Set(Array.isArray(reply?.relevant) ? reply.relevant.filter(
     (pick) => Number.isInteger(pick) && pick >= 1 && pick <= page.passages.length
   ) : []);
@@ -94,13 +84,14 @@ function selectPassages(raw: string, page: EvidencePage, question: string) {
   }) : [];
   const followupQuery = typeof reply?.followup_query === "string"
     ? reply.followup_query.replace(/\s+/gu, " ").trim() : "";
-  return { targetPerson, relevant, labels: [...new Set(labels)].slice(0, 4), followupQuery };
+  return { relevant, labels: [...new Set(labels)].slice(0, 4), followupQuery };
 }
 
 function recallArgs(input: QaNavigationInput, query: string, limit: number): Record<string, unknown> {
   return {
     query, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
     max_results: limit, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
+    include_issued_spans: true,
     ...(input.isoClock === undefined ? {} : { source_observed_at: input.isoClock })
   };
 }
@@ -111,11 +102,10 @@ function equivalentQuery(left: string, right: string): boolean {
 }
 
 function orderedOpen(open: OpenedPassages, focal: QaDeliveredCandidate): QaDeliveredCandidate[] {
-  if (focal.content.length > 800) return [focal];
   return [
     ...open.adjacent.filter(({ offset }) => offset < 0).map((row) => row.passage),
     focal,
-    ...open.adjacent.filter(({ offset }) => offset >= 0).map((row) => row.passage)
+    ...open.adjacent.filter(({ offset }) => offset > 0).map((row) => row.passage)
   ];
 }
 
@@ -124,7 +114,8 @@ function expandPassage(prior: QaDeliveredCandidate, full: QaDeliveredCandidate):
     ...full, sourceRank: prior.sourceRank, turnIndex: full.turnIndex ?? prior.turnIndex,
     speaker: full.speaker ?? prior.speaker, sessionId: full.sessionId ?? prior.sessionId,
     sourceId: full.sourceId ?? prior.sourceId, rootId: full.rootId ?? prior.rootId,
-    recordedAt: full.recordedAt ?? prior.recordedAt, eventDate: full.eventDate ?? prior.eventDate
+    recordedAt: full.recordedAt ?? prior.recordedAt, eventDate: full.eventDate ?? prior.eventDate,
+    continuity: { ...prior.continuity, ...full.continuity }
   };
 }
 
@@ -139,18 +130,18 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   const page = collectPublicQaEvidence(primaryRecall);
   const raw = await timed("selector_ms", () =>
     input.selectorChat(SELECTOR_SYSTEM, selectorPrompt(input, page), { maxOutputTokens: 220 }));
-  const selection = selectPassages(raw, page, input.question);
+  const selection = selectPassages(raw, page);
 
   const attempted = new Set<string>();
   let openPointerFailures = 0;
-  const open = async (deliveryId: string, label: string, adjacentTurns: 0 | 1) => {
+  const open = async (deliveryId: string, label: string, adjacentTurns: 0 | 2) => {
     const address = JSON.stringify([deliveryId, label]);
     if (attempted.has(address)) return undefined;
     attempted.add(address);
     try {
       const response = await timed("pointer_ms", () => input.runOpenPointer({
         delivery_id: deliveryId, label, response_view: "full",
-        adjacent_turns: adjacentTurns, byte_budget: adjacentTurns === 0 ? 8_192 : 16_384
+        adjacent_turns: adjacentTurns, byte_budget: adjacentTurns === 0 ? 8_192 : 4_096, include_issued_spans: true
       }));
       return collectOpenedQaPassages(response, deliveryId, label);
     } catch {
@@ -163,7 +154,7 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
     const prior = page.passages.find((candidate) => candidate.label === label);
     const deliveryId = prior?.deliveryId ?? page.deliveryId;
     if (deliveryId === undefined) continue;
-    const opened = await open(deliveryId, label, 1);
+    const opened = await open(deliveryId, label, 2);
     if (opened?.passage === undefined) continue;
     const entry = page.directory.find((candidate) => candidate.label === label);
     const focal = prior === undefined
@@ -173,17 +164,15 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   }
 
   const primaryOpens = new Map<QaDeliveredCandidate, QaDeliveredCandidate[]>();
-  const selected = [...selection.relevant];
+  const selected = selection.relevant;
   const selectorOpenAttempts = attempted.size;
-  for (const [index, prior] of selection.relevant.entries()) {
+  for (const prior of selected) {
     if (attempted.size - selectorOpenAttempts === 2) break;
     if (!prior.isTruncated || !prior.deliveryId || !prior.label || !RecallLabelSchema.safeParse(prior.label).success) continue;
     const full = (await open(prior.deliveryId, prior.label, 0))?.passage;
     if (full === undefined) continue;
-    const expanded = expandPassage(prior, full);
-    // A bounded read can still be partial. Preserve an original window it did not recover.
-    if (full.content.includes(prior.content) || !full.isTruncated) selected[index] = expanded;
-    primaryOpens.set(selected[index]!, selected[index] === expanded ? [expanded] : [prior, expanded]);
+    // Keep every prior window until physical coverage by the bounded read is established.
+    primaryOpens.set(prior, deduplicateQaPassages([prior, expandPassage(prior, full)]));
   }
 
   const selectorOpenOrder = selectorOpens.flatMap((entry) => entry.ordered);
@@ -211,7 +200,7 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   const delivered = [...new Set([...primaryOrder, ...selectorOpenOrder, ...prioritized])]
     .filter((p) => chosen.has(p));
   return {
-    delivered, targetPerson: selection.targetPerson, primaryRecall,
+    delivered, primaryRecall,
     stats: {
       timings: timers, openPointerAttempts: attempted.size,
       openPointerCalls: attempted.size - openPointerFailures, openPointerFailures

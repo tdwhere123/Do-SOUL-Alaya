@@ -141,7 +141,7 @@ describe("manifest-qa execution", () => {
         const malformedReceipts = readFileSync(join(malformedJudgeOut, "receipts.jsonl"), "utf8")
           .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { scored?: boolean });
         expect(malformedReceipts).toHaveLength(1);
-        expect(malformedReceipts[0]?.scored).toBe(false);
+        expect(malformedReceipts[0]).toMatchObject({ scored: false, replay_verified: true });
         expect(malformedSummary.usd.api_calls).toBe(3);
         expect(malformedSummary.usd.unmetered_calls).toBe(malformedSummary.usd.api_calls);
         // Unmetered completions retain the output reservation for all three stages plus their input cost.
@@ -293,10 +293,13 @@ describe("manifest-qa execution", () => {
       expect(warmReceipts).toHaveLength(3);
       for (const receipt of warmReceipts) {
         expect(receipt).toMatchObject({
-          task_delivery_receipt: false, scored: true,
+          task_delivery_receipt: false, scored: true, replay_verified: true,
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
             pointer_ms: 0, followup_recall_ms: 0, reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
         });
+        const exposed = receipt.contextExposure.filter((entry: { includedContentChars: number }) => entry.includedContentChars > 0);
+        expect(receipt.exposed_pinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => entry.pinned).length);
+        expect(receipt.exposed_unpinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => !entry.pinned).length);
       }
 
       // Replay with zero mocks and --usd-cap 0 succeeds purely from completion cache across all 3 groups
@@ -313,7 +316,10 @@ describe("manifest-qa execution", () => {
       expect(summary.overall.correct).toBe(3);
       expect(summary.audit).toMatchObject({
         task_evidence_exercised: false, false_scope_closure: null, false_certified_complete: null,
-        open_pointer_attempts: 0, open_pointer_calls: 0, open_pointer_failures: 0
+        open_pointer_attempts: 0, open_pointer_calls: 0, open_pointer_failures: 0,
+        exposed_pinned_total: warmReceipts.reduce((total, row) => total + row.exposed_pinned_count, 0),
+        exposed_unpinned_total: warmReceipts.reduce((total, row) => total + row.exposed_unpinned_count, 0),
+        replay_verified_count: 3, replay_failed_count: 0
       });
       expect(summary.usd.api_calls).toBe(0);
       expect(summary.usd.cache_hits).toBeGreaterThanOrEqual(9);

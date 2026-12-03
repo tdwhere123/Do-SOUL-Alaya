@@ -24,7 +24,6 @@ it("falls back to the first twelve items when the selector cannot be parsed", as
   const runOpenPointer = vi.fn();
   const selectorChat = vi.fn(async () => "unparseable");
   const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
-  expect(result.targetPerson).toBeNull();
   expect(result.delivered.map((p) => p.label)).toEqual(page.items.slice(0, 12).map((item) => item.label));
   expect(runRecall).toHaveBeenCalledTimes(1);
   expect(runOpenPointer).toHaveBeenCalledTimes(2);
@@ -34,19 +33,23 @@ it("falls back to the first twelve items when the selector cannot be parsed", as
 it("keeps selector previews bounded and caps opens and follow-up recalls independently", async () => {
   const primary = {
     ...page,
-    items: page.items.map((row, i) => i === 19 ? { ...row, content: "a".repeat(600) + "hidden tail" } : row)
+    items: page.items.map((row, i) => {
+      if (i === 19) return { ...row, content: "a".repeat(600) + "hidden tail" };
+      if (i === 3) return { ...row, root_id: "same-source", span: { content_start: 0, content_end: row.content.length } };
+      return row;
+    })
   };
   const runRecall = vi.fn()
     .mockResolvedValueOnce(primary)
     .mockResolvedValueOnce({ items: [
-      { content: primary.items[3]!.content, recorded_at: clock, speaker: "User" },
+      primary.items[3],
       { content: "Distinct follow-up passage.", recorded_at: clock, speaker: "User" }
     ] });
   const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
     if (args.label === "R22") throw new Error("unavailable pointer");
     const preview = primary.items.find((item) => item.label === args.label)?.content;
     return { object_kind: "source_evidence",
-      content: { content: preview ? preview + " Full recorded text." : `Opened note ${args.label}.`,
+      content: { content: preview ?? `Opened note ${args.label}.`,
         source_time: { kind: "known", at: clock } } };
   });
   const selectorChat = vi.fn(async (_system: string, _user: string, _options?: { maxOutputTokens: number }) => JSON.stringify({
@@ -75,25 +78,24 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
     [{
       query: question, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
       max_results: 32, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
-      source_observed_at: clock
+      source_observed_at: clock, include_issued_spans: true
     }],
     [{
       query: "nota relacionada", scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
       max_results: 16, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
-      source_observed_at: clock
+      source_observed_at: clock, include_issued_spans: true
     }]
   ]);
   expect(runOpenPointer.mock.calls.map(([args]) => args)).toEqual(
     ["R21", "R22", "R23", "R01", "R02", "R03"].map((label, index) => ({
       label, delivery_id: "delivery_1", response_view: "full",
-      adjacent_turns: index < 4 ? 1 : 0, byte_budget: index < 4 ? 16_384 : 8_192
+      adjacent_turns: index < 4 ? 2 : 0, byte_budget: index < 4 ? 4_096 : 8_192, include_issued_spans: true
     }))
   );
-  expect(result.targetPerson).toBe("Ren");
   expect(result.stats).toMatchObject({ openPointerAttempts: 6, openPointerCalls: 5, openPointerFailures: 1 });
   expect(result.delivered.length).toBeLessThanOrEqual(16);
   expect(result.delivered.filter((p) => p.content === primary.items[3]!.content)).toHaveLength(1);
-  expect(result.delivered.find((p) => p.label === "R02")?.content).toContain("Full recorded text.");
+  expect(result.delivered.find((p) => p.label === "R02")?.continuity?.turnOffset).toBe(0);
   expect(result.delivered.some((p) => p.content === "Distinct follow-up passage.")).toBe(true);
   expect(result.delivered.some((p) => p.label === "R25")).toBe(false);
   expect(buildQaAnswerContextReceipt(result.delivered).context).not.toContain("Unread note");
@@ -130,30 +132,33 @@ it("accepts annotated directory labels and numbered directory references from th
   expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0 });
 });
 
-it.each([
-  { length: 800, includeAdjacent: true },
-  { length: 801, includeAdjacent: false }
-])("includes adjacent turns = $includeAdjacent for a $length-character opened focal", async ({ length, includeAdjacent }) => {
+it.each([800, 801])("includes every returned adjacent turn for a %d-character opened focal", async (length) => {
   const focal = page.items[6]!.content.padEnd(length, "x");
-  const next = "The next turn supplies the detail.";
+  const adjacent = [-2, -1, 1, 2].map((offset) => ({
+    relation: offset < 0 ? "prev_round_in_session" : "next_round_in_session", step: Math.abs(offset),
+    content: `Turn ${offset} supplies a detail.`
+  }));
   const completed = `${page.items[0]!.content} The missing ending.`;
+  const span = (content: string) => ({ content_start: 0, content_end: Buffer.byteLength(content, "utf8") });
+  const items = page.items.map((item) => ({ ...item, span: span(item.content) }));
   const runOpenPointer = vi.fn(async ({ label }: Record<string, unknown>) => label === "R07"
     ? {
-      content: { content: focal },
-      adjacent_context: [{ relation: "next_round_in_session", step: 1, content: next }]
+      content: { content: focal, span: span(focal) },
+      adjacent_context: [...adjacent].reverse()
     }
-    : { content: { content: completed } });
+    : { content: { content: completed, span: span(completed) } });
   const result = await runPublicQaNavigation({
-    question, questionDate: clock, runRecall: async () => page, runOpenPointer,
+    question, questionDate: clock, runRecall: async () => ({ ...page, items }), runOpenPointer,
     selectorChat: async () => JSON.stringify({ relevant: [1, 7], open_directory: ["R07"] })
   });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
-    expect.objectContaining({ label: "R07", adjacent_turns: 1, byte_budget: 16_384 }),
-    expect.objectContaining({ label: "R01", adjacent_turns: 0, byte_budget: 8_192 })
+    expect.objectContaining({ label: "R07", adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
+    expect.objectContaining({ label: "R01", adjacent_turns: 0, byte_budget: 8_192, include_issued_spans: true })
   ]);
   expect(result.delivered.map((p) => p.content)).toEqual([
-    completed, focal, ...(includeAdjacent ? [next] : [])
+    completed, adjacent[0]!.content, adjacent[1]!.content, focal, adjacent[2]!.content, adjacent[3]!.content
   ]);
+  expect(result.delivered.map((p) => p.continuity?.turnOffset)).toEqual([0, -2, -1, 0, 1, 2]);
 });
 
 it("reserves room for four novel follow-up passages before filling with tail primary picks", async () => {
@@ -172,16 +177,14 @@ it("reserves room for four novel follow-up passages before filling with tail pri
   );
 });
 
-it.each([
-  ["¿Qué hizo Ren ayer?", "Sam", null],
-  ["Qu’a fait E\u0301lodie hier ?", "ELODIE", "ELODIE"],
-  ["Qu’a fait elodie hier ?", "Élodie", "Élodie"],
-  ["What did I do yesterday?", "USER", "USER"]
-])("grounds the selector’s target in %s", async (question, target, expected) => {
-  const result = await runPublicQaNavigation({
-    question, questionDate: clock, runOpenPointer: vi.fn(),
-    runRecall: async () => ({ items: [{ content: "I left early.", speaker: "Sam" }] }),
-    selectorChat: async () => JSON.stringify({ target_person: target, relevant: [1] })
-  });
-  expect(result.targetPerson).toBe(expected);
+it("propagates issued-span budget refusal before a primary page can reach the selector", async () => {
+  const failure = Object.assign(new Error("Requested issued_spans exceed max_encoded_bytes for the selected recall passage"),
+    { code: "VALIDATION" });
+  const runRecall = vi.fn().mockRejectedValue(failure);
+  const selectorChat = vi.fn();
+  await expect(runPublicQaNavigation({
+    question, questionDate: clock, runRecall, selectorChat, runOpenPointer: vi.fn()
+  })).rejects.toBe(failure);
+  expect(runRecall).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ include_issued_spans: true }));
+  expect(selectorChat).not.toHaveBeenCalled();
 });

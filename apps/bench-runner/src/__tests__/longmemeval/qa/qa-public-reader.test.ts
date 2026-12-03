@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { extractReaderFinalAnswer, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
-import { collectPublicQaEvidence, deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
+import { collectOpenedQaPassages, collectPublicQaEvidence, deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -39,36 +39,160 @@ it("audits actual exposed characters at the Reader cap without splitting Unicode
   expect(clipped).toBe(true);
 });
 
-it("deduplicates exact text and replaces covered snippets while retaining distinct dates and speakers", () => {
-  const day = "2023-05-25T05:26:00.000Z";
-  const base = { rootId: "root", recordedAt: day, speaker: "User" };
-  const short = { ...base, objectId: "short", content: "A step" };
-  const complete = { ...base, objectId: "whole", content: "A step later in the walk." };
-  const differentSpeaker = { ...complete, objectId: "assistant", speaker: "Assistant" };
-  const differentDay = { ...complete, objectId: "next", recordedAt: "2023-05-26T05:26:00.000Z" };
-  const duplicate = { ...complete, objectId: "copy", rootId: "copy-root", content: "  A step later in  the walk.  " };
-  expect(deduplicateQaPassages([short, differentSpeaker, complete, duplicate, differentDay]))
-    .toEqual([complete, differentSpeaker, differentDay]);
+it("orders tied opened neighborhoods and page label chains while retaining other slots", () => {
+  const opened = (turnOffset: number) => ({ objectId: `open${turnOffset}`, content: `open${turnOffset}`,
+    continuity: { turnOffset, anchorDeliveryId: "delivery_open", anchorLabel: "R01" } });
+  const reply = { objectId: "reply", content: "Reply", deliveryId: "delivery_page", label: "R02",
+    continuity: { prevLabel: "R01" } };
+  const question = { objectId: "ask", content: "Ask", deliveryId: "delivery_page", label: "R01",
+    continuity: { nextLabel: "R02" } };
+  const unrelated = { objectId: "other", content: "Other", deliveryId: "delivery_other", label: "R02" };
+  const receipt = buildQaAnswerContextReceipt([
+    opened(2), reply, unrelated, opened(0), opened(-2), question, opened(1), opened(-1)
+  ]);
+  expect(receipt.deliveredTexts).toEqual(["open-2", "Ask", "Other", "open-1", "open0", "Reply", "open1", "open2"]);
+  expect(receipt.replayVerified).toBe(true);
 });
 
-it("deduplicates dated substring matches across deliveries in either order at the forty-character threshold", () => {
+it("keeps same-day same-speaker substrings on distinct roots in both orders", () => {
   const recordedAt = "2023-05-25T05:26:00.000Z";
+  const text = "The eastern main gate of the botanical garden opens again after noon.";
   const excerpt = {
-    objectId: "excerpt", content: "The eastern gate opens again after noon.",
-    deliveryId: "primary", sessionId: "primary:S01", recordedAt, speaker: "User"
+    objectId: "a", rootId: "a", content: text, byteSpan: [0, text.length] as const, recordedAt, speaker: "User"
   };
+  const content = `Check the posted notice. ${text}`;
   const complete = {
-    ...excerpt, objectId: "complete", content: `Check the posted notice. ${excerpt.content}`,
-    deliveryId: "followup", sessionId: "followup:S01"
+    ...excerpt, objectId: "b", rootId: "b", content, byteSpan: [0, content.length] as const
   };
-  const shortTurn = { ...excerpt, objectId: "short", content: "The eastern gate opens again after noon" };
-  const unknownDate = { ...excerpt, recordedAt: undefined };
-  const unknownDateComplete = { ...complete, recordedAt: undefined };
-  expect(deduplicateQaPassages([excerpt, complete])).toEqual([complete]);
-  expect(deduplicateQaPassages([complete, excerpt])).toEqual([complete]);
-  expect(deduplicateQaPassages([shortTurn, complete])).toEqual([shortTurn, complete]);
-  expect(deduplicateQaPassages([complete, shortTurn])).toEqual([complete, shortTurn]);
-  expect(deduplicateQaPassages([unknownDate, unknownDateComplete])).toEqual([unknownDate, unknownDateComplete]);
+  expect(deduplicateQaPassages([excerpt, complete])).toEqual([excerpt, complete]);
+  expect(deduplicateQaPassages([complete, excerpt])).toEqual([complete, excerpt]);
+});
+
+it("uses all physical intervals and keeps conflicting source versions and digests distinct", () => {
+  const base = { rootId: "root", sourceVersion: "1", contentDigest: "one" };
+  const partial = { ...base, objectId: "partial", content: "a\nz", fragments: [
+    { startByte: 0, endByte: 1, text: "a", issuedSpanIds: [] },
+    { startByte: 9, endByte: 10, text: "z", issuedSpanIds: [] }
+  ] };
+  const whole = { ...base, objectId: "whole", content: "abcdefghiz", byteSpan: [0, 10] as const };
+  const prefix = { ...whole, objectId: "prefix", content: "abcdefgh", byteSpan: [0, 8] as const };
+  const version = { ...whole, sourceVersion: "2" };
+  const digest = { ...whole, contentDigest: "two" };
+  expect(deduplicateQaPassages([partial, prefix])).toEqual([partial, prefix]);
+  expect(deduplicateQaPassages([partial, whole, version, digest])).toEqual([whole, version, digest]);
+  expect(deduplicateQaPassages([whole, partial])).toEqual([whole]);
+});
+
+it("uses exact same-address fallback if coordinates are unavailable", () => {
+  const prior = { objectId: "a", deliveryId: "delivery_1", label: "R01", content: " one   clue " };
+  const duplicate = { ...prior, objectId: "b", content: "one clue" };
+  const extra = { ...prior, objectId: "c", content: "one clue and another" };
+  expect(deduplicateQaPassages([prior, duplicate, extra])).toEqual([prior, extra]);
+});
+
+const pin = "0123456789abcdef";
+const otherPin = "fedcba9876543210";
+
+function wireFragment(text: string, startByte: number, slicePin: string, role = "user") {
+  const size = Buffer.byteLength(text, "utf8");
+  return {
+    start_byte: startByte, end_byte: startByte + size, text, recorded_role: role,
+    issued_spans: [{
+      span_id: `sp_${slicePin}_S1`, kind: "exposure", abs_start: startByte, abs_end: startByte + size,
+      rel_start: 0, rel_end: size, text
+    }]
+  };
+}
+
+it("preserves Unicode fragment coordinates, roles and slice pin containment across deliveries", () => {
+  const first = wireFragment("港口😀", 12, pin);
+  const second = wireFragment("Le port.", 70, otherPin, "assistant");
+  const subspan = { span_id: `sp_${pin}_S2`, kind: "line", abs_start: 12, abs_end: 18,
+    rel_start: 0, rel_end: 6, text: "港口" };
+  const fullFirst = { ...first, issued_spans: [...first.issued_spans, subspan] };
+  const [single] = collectPublicQaEvidence({ items: [{ fragments: [first] }] }).passages;
+  const [whole] = collectPublicQaEvidence({ items: [{ fragments: [fullFirst, second] }] }).passages;
+  expect(whole).toMatchObject({ pinned: true, content: "港口😀\nLe port.", fragments: [
+    { startByte: 12, endByte: 22, text: "港口😀", recordedRole: "user", exposureSpanId: `sp_${pin}_S1`,
+      slicePin: pin, issuedSpanIds: [`sp_${pin}_S1`, `sp_${pin}_S2`] },
+    { startByte: 70, endByte: 78, text: "Le port.", recordedRole: "assistant", slicePin: otherPin }
+  ] });
+  expect(whole?.byteSpan).toBeUndefined();
+  expect(single?.byteSpan).toEqual([12, 22]);
+  expect(deduplicateQaPassages([single!, whole!])).toEqual([whole]);
+  expect(deduplicateQaPassages([whole!, single!])).toEqual([whole]);
+  const unfurnished = { ...whole!, pinned: false, rootId: "r", fragments: whole!.fragments!.map((fragment) =>
+    ({ ...fragment, slicePin: undefined, exposureSpanId: undefined, issuedSpanIds: [] })) };
+  const pinned = { ...whole!, rootId: "r" };
+  expect(deduplicateQaPassages([unfurnished, pinned])).toEqual([pinned]);
+  const ordered = { ...pinned, continuity: { turnOffset: 0, anchorDeliveryId: "delivery_open", anchorLabel: "R01" } };
+  expect(deduplicateQaPassages([pinned, ordered])).toEqual([ordered]);
+});
+
+it("replays each exact encoded memory and records pinned bytes only for wholly included entries", () => {
+  const first = wireFragment("Same\n\n[Memory 2]\n内", 0, pin);
+  const second = wireFragment("😀", 100, otherPin);
+  const [passage] = collectPublicQaEvidence({ items: [{ fragments: [first, second], source_target: {
+    root_id: "root", source_version: "1", content_digest: "digest"
+  } }] }).passages;
+  const text = `${first.text}\n${second.text}`;
+  const repeated = { objectId: "other", content: first.text };
+  const context = buildQaAnswerContextReceipt([{ ...passage!, content: "stale flattened copy" }, repeated]);
+  expect(context.context).toBe(`[Memory 1 | speaker=user]\n${text}\n\n[Memory 2]\n${first.text}`);
+  expect(context.deliveredTexts).toEqual([text, first.text]);
+  expect(context.exposures[0]).toMatchObject({
+    pinned: true, clipped: false, spanIds: [`sp_${pin}_S1`, `sp_${otherPin}_S1`], slicePins: [pin, otherPin],
+    byteSpans: [[0, first.end_byte], [100, second.end_byte]], rootId: "root", sourceVersion: "1", contentDigest: "digest"
+  });
+  expect(context.replayVerified).toBe(true);
+
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(context.context.indexOf("😀") + 1));
+  const clipped = buildQaAnswerContextReceipt([passage!]);
+  expect(clipped.deliveredTexts).toEqual([`${first.text}\n`]);
+  expect(clipped.exposures[0]).toMatchObject({ pinned: false, clipped: true, spanIds: [], slicePins: [] });
+  expect(clipped.replayVerified).toBe(true);
+});
+
+it("reports failed replay for a claimed pin without a matching exposure handle", () => {
+  const receipt = buildQaAnswerContextReceipt([{
+    objectId: "a", content: "a", pinned: true, fragments: [
+      { startByte: 0, endByte: 1, text: "a", exposureSpanId: `sp_${pin}_S1`, slicePin: otherPin, issuedSpanIds: [] }
+    ]
+  }]);
+  expect(receipt.replayVerified).toBe(false);
+});
+
+it.each([
+  { abs_start: 3 }, { abs_end: 7 }, { rel_start: 1 }, { rel_end: 3 }, { text: "x" }, { span_id: "S1" },
+  { span_id: "sp_0123456789abcdef_S01" }, { span_id: "sp_0123456789ABCDEF_S1" }
+])("rejects an issued exposure with invalid fields %j", (mismatch) => {
+  const part = wireFragment("é", 2, pin);
+  const good = wireFragment("confirm", 6, otherPin);
+  const [candidate] = collectPublicQaEvidence({ items: [{ fragments: [
+    { ...part, issued_spans: [{ ...part.issued_spans[0], ...mismatch }] }, good
+  ] }] }).passages;
+  expect(candidate).toMatchObject({ pinned: false, fragments: [
+    { text: "é", issuedSpanIds: [] }, { text: "confirm", slicePin: otherPin }
+  ] });
+  expect(candidate?.fragments?.[0]?.exposureSpanId).toBeUndefined();
+});
+
+it("rejects clipped UTF-8 wire coordinates and extracts source version, digest and anchored offsets from full opens", () => {
+  const part = wireFragment("前の質問", 0, pin);
+  const neighbor = wireFragment("回答", 10, otherPin);
+  const target = { root_id: "before", source_version: "2", content_digest: "digest", kind: "source_evidence" };
+  const open = collectOpenedQaPassages({
+    target, content: { content: part.text, issued_spans: part.issued_spans, span: { content_start: 0, content_end: part.end_byte } },
+    adjacent_context: [{ relation: "next_round_in_session", step: 2, content: neighbor.text,
+      target: { ...target, root_id: "after" }, issued_spans: neighbor.issued_spans,
+      span: { content_start: 10, content_end: neighbor.end_byte } }]
+  }, "delivery_open", "R04");
+  expect(open.passage).toMatchObject({ rootId: "before", sourceVersion: "2", contentDigest: "digest", pinned: true,
+    continuity: { turnOffset: 0, anchorDeliveryId: "delivery_open", anchorLabel: "R04" } });
+  expect(open.adjacent).toMatchObject([{ offset: 2, passage: { rootId: "after", pinned: true,
+    continuity: { turnOffset: 2, anchorDeliveryId: "delivery_open", anchorLabel: "R04" }, fragments: [{ startByte: 10 }] } }]);
+  const [malformed] = collectPublicQaEvidence({ items: [{ fragments: [{ ...part, end_byte: part.end_byte - 1 }] }] }).passages;
+  expect(malformed).toMatchObject({ pinned: false, fragments: [{ text: part.text, issuedSpanIds: [] }] });
 });
 
 it("preserves an explicit unknown recorded time and excludes directory text from delivered passages", () => {
@@ -83,7 +207,7 @@ it("preserves an explicit unknown recorded time and excludes directory text from
   expect(page.directory).toMatchObject([{ label: "R02", line: "Unread.", speaker: "user" }]);
 });
 
-it("infers dialogue speaker names from transcript turns while keeping generic single-user roles", () => {
+it("uses recorded roles without treating transcript prefixes as attribution", () => {
   const page = collectPublicQaEvidence({
     delivery_id: "delivery_dialogue",
     items: [
@@ -91,7 +215,7 @@ it("infers dialogue speaker names from transcript turns while keeping generic si
       { label: "R02", recorded_role: "User", fragments: [{ text: "User: I went hiking last weekend." }] }
     ]
   });
-  expect(page.passages.map((p) => p.speaker)).toEqual(["Ren", "User"]);
+  expect(page.passages.map((p) => p.speaker)).toEqual(["user", "User"]);
 });
 
 const insufficient = "The provided memories do not contain enough information to answer this question.";
@@ -100,36 +224,21 @@ const reply = (holders: unknown, answer = "Around three.", missing = false) => J
   attested_holders: holders, insufficient: missing, final_answer: answer
 });
 
-it("overrides a confident answer when the selector's named subject is disjoint from the Reader's holders", () => {
-  expect(extractReaderFinalAnswer(reply(["Other person"]), "Queried person")).toBe(insufficient);
-});
-
-it.each([
-  ["named person included among multiple holders", "Ren", ["Other", "Ren"]],
-  ["third-party report with the actual holder", "Élodie", ["elodie"]],
-  ["first-person question", "user", ["Speaker"]],
-  ["generic subject", "Speaker", ["Another person"]],
-  ["unknown holder", "Ren", []],
-  ["blank holder", "Ren", [" ", null]],
-  ["no specific subject", null, ["Ren"]]
-])("preserves a direct or approximate answer for %s", (_shape, target, holders) => {
-  expect(extractReaderFinalAnswer(reply(holders), target)).toBe("Around three.");
-});
-
 it("extracts a concise answer from fenced JSON and preserves the language of an explicit insufficiency answer", () => {
-  expect(extractReaderFinalAnswer(`\`\`\`json\n${reply(["Ren"])}\n\`\`\``, "Ren")).toBe("Around three.");
+  expect(extractReaderFinalAnswer(`\`\`\`json\n${reply(["Ren"])}\n\`\`\``)).toBe("Around three.");
   const answer = "記録には十分な情報がありません。";
   expect(extractReaderFinalAnswer(reply([], answer, true))).toBe(answer);
+  expect(extractReaderFinalAnswer(reply([], "", true))).toBe(insufficient);
   expect(extractReaderFinalAnswer('{"reasoning":"internal only"}')).toBe("");
 });
 
-it("sends a label-blind reasoning-first prompt at 450 tokens and passes only the guarded answer to the official judge", async () => {
+it("passes the Reader's final answer to the judge even when holder metadata names someone else", async () => {
   const reader = vi.fn(async () => reply(["Different holder"]));
   const judge = vi.fn(async () => "yes");
   const scored = await scoreQaQuestion({
     questionId: "subject", questionType: "single-session-user", isAbstention: true,
     question: "How many does Ren have?", questionDate: "2023-05-27", goldAnswer: "PRIVATE_EXPLANATION",
-    delivered: [{ objectId: "a", content: "The count is three." }], targetPerson: "Ren"
+    delivered: [{ objectId: "a", content: "The count is three." }]
   }, reader, judge);
   expect(reader).toHaveBeenCalledWith(
     expect.stringContaining("check every memory from first to last"),
@@ -142,7 +251,7 @@ it("sends a label-blind reasoning-first prompt at 450 tokens and passes only the
   expect(reader.mock.calls[0]?.join(" ")).not.toContain("PRIVATE_EXPLANATION");
   expect(judge).toHaveBeenCalledWith(
     expect.stringContaining("strict grader"),
-    expect.stringContaining(`Model Response: ${insufficient}`)
+    expect.stringContaining("Model Response: Around three.")
   );
-  expect(scored).toMatchObject({ modelAnswer: insufficient, correct: true });
+  expect(scored).toMatchObject({ modelAnswer: "Around three.", correct: true });
 });

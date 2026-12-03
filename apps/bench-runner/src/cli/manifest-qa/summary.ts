@@ -175,7 +175,11 @@ export function buildSummary(
         false_certified_complete: taskReceiptCount > 0 ? receipts.filter(isFalseCertifiedCompleteReceipt).length : null,
         open_pointer_attempts: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerAttempts ?? 0)),
         open_pointer_calls: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerCalls ?? 0)),
-        open_pointer_failures: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerFailures ?? 0))
+        open_pointer_failures: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerFailures ?? 0)),
+        exposed_pinned_total: sum(receipts, (row) => Number(row.exposed_pinned_count ?? 0)),
+        exposed_unpinned_total: sum(receipts, (row) => Number(row.exposed_unpinned_count ?? 0)),
+        replay_verified_count: receipts.filter((row) => row.replay_verified === true).length,
+        replay_failed_count: receipts.filter((row) => row.replay_verified === false).length
       };
     })(),
     held_out_cases: 0,

@@ -306,15 +306,18 @@ async function evaluateItem(
     delivered_count: nav.delivered.length,
     exposed_pinned_count: 0,
     exposed_unpinned_count: 0,
+    replay_verified: null,
     scored: false
   };
   onReceipt(receiptRow);
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
     question: item.question, questionDate, goldAnswer: item.gold_answer,
-    delivered: nav.delivered, targetPerson: nav.targetPerson,
-    onReaderAnswered: (exposures) => {
-      receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0).length;
+    delivered: nav.delivered,
+    onReaderAnswered: (exposures, replayVerified) => {
+      receiptRow.exposed_pinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length;
+      receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length;
+      receiptRow.replay_verified = replayVerified;
       receiptRow.contextExposure = exposures;
     }
   }, timeChat("reader_ms", answerChat), timeChat("judge_ms", judgeChat));

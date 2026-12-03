@@ -16,8 +16,6 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
 ].join("\n");
 
 const INSUFFICIENT_ANSWER = "The provided memories do not contain enough information to answer this question.";
-const PERSON_COLLATOR = new Intl.Collator("und", { usage: "search", sensitivity: "base" });
-const GENERIC_SUBJECTS = ["user", "self", "speaker", "assistant"];
 
 export function parseQaReply(text: string): Record<string, unknown> | undefined {
   const body = text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/iu, "$1");
@@ -28,18 +26,8 @@ export function parseQaReply(text: string): Record<string, unknown> | undefined 
   }
 }
 
-function hasNamedSubjectConflict(targetPerson: string | null | undefined, values: unknown): boolean {
-  const target = targetPerson?.trim();
-  if (!target || GENERIC_SUBJECTS.some((generic) => PERSON_COLLATOR.compare(target, generic) === 0)) return false;
-  const holders = Array.isArray(values)
-    ? values.filter((holder): holder is string => typeof holder === "string" && holder.trim().length > 0)
-    : [];
-  return holders.length > 0 && holders.every((holder) => PERSON_COLLATOR.compare(holder.trim(), target) !== 0);
-}
-
-export function extractReaderFinalAnswer(rawReply: string, targetPerson?: string | null): string {
+export function extractReaderFinalAnswer(rawReply: string): string {
   const reply = parseQaReply(rawReply);
-  if (hasNamedSubjectConflict(targetPerson, reply?.attested_holders)) return INSUFFICIENT_ANSWER;
   if (reply === undefined) {
     const text = rawReply.trim();
     return text.startsWith("{") || text.startsWith("[") || text.startsWith("```") ? "" : text;
@@ -65,8 +53,7 @@ export interface QaQuestionInput {
   readonly questionDate: string;
   readonly goldAnswer: string;
   readonly delivered: readonly QaDeliveredCandidate[];
-  readonly targetPerson?: string | null;
-  readonly onReaderAnswered?: (exposures: readonly QaContextExposure[]) => void;
+  readonly onReaderAnswered?: (exposures: readonly QaContextExposure[], replayVerified: boolean) => void;
 }
 
 export interface QaQuestionVerdict {
@@ -253,15 +240,15 @@ export async function scoreQaQuestion(
   chat: QaChatFn,
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
-  const { context, exposures, clipped } = buildQaAnswerContextReceipt(input.delivered);
+  const { context, exposures, clipped, replayVerified } = buildQaAnswerContextReceipt(input.delivered);
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,
     question: input.question
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply, input.targetPerson);
-  input.onReaderAnswered?.(exposures);
+  const modelAnswer = extractReaderFinalAnswer(rawModelReply);
+  input.onReaderAnswered?.(exposures, replayVerified);
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,

@@ -439,3 +439,15 @@ it("keeps invalid judge results and false task-evidence closure visible in summa
     execution_stop_reason: "no_unresolved_gaps"
   })).toBe(true);
 });
+
+it("counts issued exposure totals and distinguishes failed replay from an unanswered Reader", () => {
+  const summary = buildSummary([], [
+    { exposed_pinned_count: 2, exposed_unpinned_count: 1, replay_verified: true },
+    { exposed_pinned_count: 1, exposed_unpinned_count: 2, replay_verified: false },
+    { exposed_pinned_count: 0, exposed_unpinned_count: 0 }
+  ], { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0, prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0 },
+  { status: "aborted", plannedItems: [] });
+  expect(summary.audit).toMatchObject({
+    exposed_pinned_total: 3, exposed_unpinned_total: 3, replay_verified_count: 1, replay_failed_count: 1
+  });
+});

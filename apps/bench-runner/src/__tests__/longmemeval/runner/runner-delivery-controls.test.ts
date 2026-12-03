@@ -64,15 +64,17 @@ describe("QA delivery dedup", () => {
     expect(shouldDedupQaDelivery()).toBe(false);
   });
 
-  it("drops duplicate delivered turn content while keeping distinct memories", () => {
+  it("drops normalized copies of the same object and preserves distinct objects with the same text", () => {
     expect(
       deduplicateQaPassages([
         { objectId: "m1", content: "Alice fixed the violin project." },
-        { objectId: "m2", content: " Alice   fixed  the violin project. " },
+        { objectId: "m1", content: " Alice   fixed  the violin project. " },
+        { objectId: "m2", content: "Alice fixed the violin project." },
         { objectId: "m3", content: "Bob started the mural project." }
       ])
     ).toEqual([
       { objectId: "m1", content: "Alice fixed the violin project." },
+      { objectId: "m2", content: "Alice fixed the violin project." },
       { objectId: "m3", content: "Bob started the mural project." }
     ]);
   });
@@ -88,7 +90,7 @@ describe("QA delivery dedup", () => {
             content: `${sharedPrefix} first distinct ending`
           },
           {
-            objectId: "m2",
+            objectId: "m1",
             eventDate: "2026-01-01",
             content: ` ${sharedPrefix} first distinct ending `
           },
@@ -132,7 +134,7 @@ describe("QA delivery dedup", () => {
           content: "Alice visited the museum."
         },
         {
-          objectId: "m2",
+          objectId: "m1",
           eventDate: "2026-02-01",
           content: "Alice visited the museum."
         }
@@ -144,7 +146,7 @@ describe("QA delivery dedup", () => {
         content: "Alice visited the museum."
       },
       {
-        objectId: "m2",
+        objectId: "m1",
         eventDate: "2026-02-01",
         content: "Alice visited the museum."
       }
