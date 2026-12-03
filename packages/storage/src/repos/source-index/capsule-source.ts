@@ -1,7 +1,7 @@
 import { sourceIndexTarget, SourceIndexOperationError, type SourceIndexBudget, type SourceIndexTarget } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "../../sqlite/db.js";
 import { BoundedCapsuleSourceReader, type BoundedCapsuleSource } from "../capsules/reads/bounded-capsule-source-reader.js";
-import { capsuleMetadataBytes, mapBoundedCapsule } from "../field/bounded-source-root-reader.js";
+import { capsuleMetadataBytes, mapBoundedCapsule } from "../field/source-root-read-projection.js";
 import { RETAINED_SOURCE_READ_RESERVATION } from "../field/retained-source-chunks.js";
 
 export function capsuleReadCost(read: BoundedCapsuleSource) {

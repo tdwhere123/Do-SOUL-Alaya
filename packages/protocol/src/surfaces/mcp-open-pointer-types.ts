@@ -22,6 +22,26 @@ function isPlainOwnRecord(raw: unknown): raw is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+const DirectionalAdjacentTurnCountSchema = z.number().int().min(0).max(4);
+
+export function resolveDirectionalAdjacentTurns(before: number | undefined, after: number | undefined, symmetric?: number) {
+  if (before === undefined && after === undefined) return undefined;
+  if (symmetric !== undefined) {
+    return { issue: { path: ["adjacent_turns"], message: "adjacent_turns cannot be combined with adjacent_before or adjacent_after" } };
+  }
+  const beforeSteps = before === undefined ? 0 : before;
+  const afterSteps = after === undefined ? 0 : after;
+  for (const [field, count] of [["adjacent_before", beforeSteps], ["adjacent_after", afterSteps]] as const) {
+    if (!DirectionalAdjacentTurnCountSchema.safeParse(count).success) {
+      return { issue: { path: [field], message: `${field} must be an integer from 0 to 4` } };
+    }
+  }
+  if (beforeSteps + afterSteps > 4) {
+    return { issue: { path: ["adjacent_after"], message: "adjacent_before + adjacent_after cannot exceed 4" } };
+  }
+  return { beforeSteps, afterSteps };
+}
+
 // workspace_id is intentionally omitted from source_target: the daemon binds
 // workspace from the trusted MCP call context per invariants §29 Default Scope.
 const SoulOpenPointerRequestShape = z
@@ -37,6 +57,8 @@ const SoulOpenPointerRequestShape = z
     start_offset: NonNegativeIntSchema.optional(),
     byte_budget: z.number().int().min(1).max(65536).optional(),
     adjacent_turns: z.number().int().min(0).max(2).optional(),
+    adjacent_before: DirectionalAdjacentTurnCountSchema.optional(),
+    adjacent_after: DirectionalAdjacentTurnCountSchema.optional(),
     response_view: z.enum(["full", "passage"]).optional(),
     include_issued_spans: z.boolean().optional()
   })
@@ -79,6 +101,17 @@ const SoulOpenPointerRequestShape = z
         message: "start_offset, byte_budget, and adjacent_turns require source_target or (delivery_id and label)"
       });
     }
+    const directionalField = value.adjacent_before !== undefined ? "adjacent_before"
+      : value.adjacent_after !== undefined ? "adjacent_after" : undefined;
+    if (hasObjectId && directionalField !== undefined) {
+      context.addIssue({
+        code: "custom",
+        path: [directionalField],
+        message: `${directionalField} requires source_target or (delivery_id and label)`
+      });
+    }
+    const directional = resolveDirectionalAdjacentTurns(value.adjacent_before, value.adjacent_after, value.adjacent_turns);
+    if (directional?.issue !== undefined) context.addIssue({ code: "custom", ...directional.issue });
   })
   .readonly();
 
@@ -159,7 +192,7 @@ export const SoulOpenPointerContentSchema = z
 export const SoulOpenPointerAdjacentTurnSchema = z
   .object({
     relation: z.enum(["prev_round_in_session", "next_round_in_session"]),
-    step: z.number().int().min(1).max(2),
+    step: z.number().int().min(1).max(4),
     target: RecallTargetRefSchema,
     content: BoundedContentSchema.nullable(),
     span: SourceDeliveredSpanSchema,

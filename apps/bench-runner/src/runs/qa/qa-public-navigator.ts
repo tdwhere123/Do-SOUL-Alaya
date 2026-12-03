@@ -14,7 +14,7 @@ import {
 } from "./qa-public-recall.js";
 import {
   curateFinalQaWitnesses, curateQaWitnesses, equivalentQuery, MAX_READER_PASSAGES,
-  qaPointerAddress, qaPointerKey, type QaPointerAddress
+  qaPointerAddress, qaPointerKey, type QaAdjacentDirection, type QaPointerAddress
 } from "./qa-witness-curator.js";
 
 const SELECTOR_SYSTEM = [
@@ -39,6 +39,14 @@ interface QaNavigationInput {
 type EvidencePage = ReturnType<typeof collectPublicQaEvidence>;
 type OpenedPassages = ReturnType<typeof collectOpenedQaPassages>;
 
+type QaDirectionalOpen = Readonly<{ adjacentBefore: number; adjacentAfter: number; direction?: QaAdjacentDirection }>;
+
+const ADJACENT_EXPANSION_COUNTS = {
+  before: { adjacentBefore: 4, adjacentAfter: 0 },
+  after: { adjacentBefore: 0, adjacentAfter: 4 },
+  both: { adjacentBefore: 2, adjacentAfter: 2 }
+} satisfies Record<QaAdjacentDirection, QaDirectionalOpen>;
+
 interface QaNavigationAction {
   readonly step: 0 | 1 | 2;
   readonly kind: "primary_recall" | "selector" | "open_directory" | "complete_primary" | "followup_recall" |
@@ -49,6 +57,9 @@ interface QaNavigationAction {
     deliveryId?: string;
     label?: string;
     adjacentTurns?: 0 | 2;
+    adjacentBefore?: number;
+    adjacentAfter?: number;
+    direction?: QaAdjacentDirection;
     query?: string;
     code?: string | number;
     message?: string;
@@ -184,18 +195,22 @@ function createObserver(input: QaNavigationInput) {
   };
 
   const open = async (
-    address: QaPointerAddress, adjacentTurns: 0 | 2, kind: "open_directory" | "complete_primary" | "expand_adjacent",
+    address: QaPointerAddress, adjacent: 0 | 2 | QaDirectionalOpen, kind: "open_directory" | "complete_primary" | "expand_adjacent",
     known: readonly QaDeliveredCandidate[]
   ) => {
     const key = qaPointerKey(address);
-    if ((adjacentTurns === 0 ? openedBody : openedAdjacent).has(key)) return undefined;
+    const withAdjacent = adjacent !== 0;
+    if ((withAdjacent ? openedAdjacent : openedBody).has(key)) return undefined;
     openedBody.add(key);
-    if (adjacentTurns === 2) openedAdjacent.add(key);
+    if (withAdjacent) openedAdjacent.add(key);
     const { deliveryId, label } = address;
-    return observe(kind === "expand_adjacent" ? 2 : 1, kind, { ...address, adjacentTurns }, known, async () => {
+    const detail = typeof adjacent === "number" ? { adjacentTurns: adjacent } : adjacent;
+    const adjacencyArgs = typeof adjacent === "number" ? { adjacent_turns: adjacent }
+      : { adjacent_before: adjacent.adjacentBefore, adjacent_after: adjacent.adjacentAfter };
+    return observe(kind === "expand_adjacent" ? 2 : 1, kind, { deliveryId, label, ...detail }, known, async () => {
       const response = await timed("pointer_ms", () => input.runOpenPointer({
-        delivery_id: deliveryId, label, response_view: "full", adjacent_turns: adjacentTurns,
-        byte_budget: adjacentTurns === 0 ? 8_192 : 4_096, include_issued_spans: true
+        delivery_id: deliveryId, label, response_view: "full", ...adjacencyArgs,
+        byte_budget: withAdjacent ? 4_096 : 8_192, include_issued_spans: true
       }));
       return collectOpenedQaPassages(response, deliveryId, label);
     }, orderedOpen);
@@ -302,7 +317,9 @@ async function curateObservation(
   const expandedAnchors = new Map<string, QaDeliveredCandidate>();
   const candidates: QaDeliveredCandidate[] = [];
   for (const target of curated.expandAdjacent) {
-    const opened = await observer.open(target, 2, "expand_adjacent", [...pool, ...candidates]);
+    const { direction } = target;
+    const opened = await observer.open(target, { direction, ...ADJACENT_EXPANSION_COUNTS[direction] },
+      "expand_adjacent", [...pool, ...candidates]);
     if (opened === undefined) continue;
     if (opened.passage !== undefined) expandedAnchors.set(qaPointerKey(target), opened.passage);
     candidates.push(...orderedOpen(opened));

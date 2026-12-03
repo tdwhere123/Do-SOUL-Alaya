@@ -1,6 +1,7 @@
 import {
   AlayaError,
   EvidenceTextDisclosuresSchema,
+  resolveDirectionalAdjacentTurns,
   SoulOpenPointerResponseSchema,
   sourceDisclosure,
   sourceRecallTarget,
@@ -35,7 +36,7 @@ type OpenSourceRootRow = Readonly<{
 
 type AdjacentSourceRootEntry = Readonly<{
   readonly relation: "prev_round_in_session" | "next_round_in_session";
-  readonly step: 1 | 2;
+  readonly step: 1 | 2 | 3 | 4;
   readonly row: OpenSourceRootRow;
 }>;
 
@@ -68,7 +69,9 @@ export type SourceTargetOpenPort = Readonly<{
   readAdjacentSourceTargets?(input: Readonly<{
     readonly workspaceId: string;
     readonly rootId: string;
-    readonly steps: 1 | 2;
+    readonly steps?: 0 | 1 | 2;
+    readonly beforeSteps?: number;
+    readonly afterSteps?: number;
     readonly asOf: string;
     readonly remainingByteBudget: number;
     readonly anchorScopeClass?: string | null;
@@ -119,10 +122,17 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   readonly startOffset?: number;
   readonly byteBudget?: number;
   readonly adjacentTurns?: number;
+  readonly adjacentBefore?: number;
+  readonly adjacentAfter?: number;
   readonly evaluatedAsOf: string;
   readonly onRead?: (read: SourceTargetReadStats) => void;
   readonly allowance?: SourceTargetReadAllowance;
 }>): Promise<SoulOpenPointerResponse> {
+  const directional = resolveDirectionalAdjacentTurns(input.adjacentBefore, input.adjacentAfter, input.adjacentTurns);
+  if (directional?.issue !== undefined) throw new AlayaError("VALIDATION", directional.issue.message);
+  const steps = input.adjacentTurns === 1 || input.adjacentTurns === 2 ? input.adjacentTurns : 0;
+  const adjacentSteps = directional ?? { steps } as const;
+  const totalAdjacentTurns = directional === undefined ? steps * 2 : directional.beforeSteps + directional.afterSteps;
   const byteBudget = input.byteBudget ?? DEFAULT_OPEN_SOURCE_BYTE_BUDGET;
   const startOffset = input.startOffset ?? 0;
   // Workspace scope comes strictly from the trusted context, never from caller payloads.
@@ -152,13 +162,12 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   }
   const primaryBytes = Buffer.byteLength(outcome.row.content ?? "", "utf8");
   const remainingBytes = Math.max(0, byteBudget - primaryBytes);
-  const steps = input.adjacentTurns === 1 || input.adjacentTurns === 2 ? input.adjacentTurns : 0;
   const adjacentEntries =
-    (steps === 1 || steps === 2) && remainingBytes > 0 && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
+    totalAdjacentTurns > 0 && remainingBytes > 0 && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
       ? await input.reader.readAdjacentSourceTargets({
           workspaceId: input.workspaceId,
           rootId: outcome.row.root_id,
-          steps,
+          ...adjacentSteps,
           asOf: input.evaluatedAsOf,
           remainingByteBudget: remainingBytes,
           ...(outcome.row.scope_class === undefined ? {} : { anchorScopeClass: outcome.row.scope_class }),

@@ -125,7 +125,7 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
   expect(pointerArgs).toEqual([
     expect.objectContaining({ label: directoryLabel, adjacent_turns: 0, byte_budget: 8_192, include_issued_spans: true }),
     expect.objectContaining({ label: primaryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
-    expect.objectContaining({ label: directoryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true })
+    expect.objectContaining({ label: directoryLabel, adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096, include_issued_spans: true })
   ]);
   expect(recallQueries).toEqual([question, bridgeQuery, bridgeQuery]);
   expect(result.stats.actionLog.filter(({ status }) => status === "error")).toEqual([]);

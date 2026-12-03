@@ -1,6 +1,7 @@
 import {
   compareUtcInstants,
   isRelationValidityActiveAt,
+  resolveDirectionalAdjacentTurns,
   sourceRecallTarget
 } from "@do-soul/alaya-protocol";
 import type {
@@ -21,9 +22,9 @@ const TARGET_OPEN_WORK_RESERVE = BOUNDED_SOURCE_RECORD_READ_WORK * 2 + 1;
 const TARGET_OPEN_NATIVE_BYTE_RESERVE = RETAINED_SOURCE_READ_RESERVATION + 256;
 export const ADJACENT_PROBE_MIN_BYTES = 4;
 
-type AdjacentSourceRootEntry = Readonly<{
+export type AdjacentSourceRootEntry<Step extends 1 | 2 | 3 | 4 = 1 | 2 | 3 | 4> = Readonly<{
   readonly relation: "prev_round_in_session" | "next_round_in_session";
-  readonly step: 1 | 2;
+  readonly step: Step;
   readonly row: SourceRootRow;
 }>;
 
@@ -41,7 +42,6 @@ type AdjacentWalkInput = Readonly<{
   readonly openCurrent: SqliteSourceRootRecallReader["openCurrentSourceTarget"];
   readonly workspaceId: string;
   readonly rootId: string;
-  readonly steps: 1 | 2;
   readonly asOf: string;
   readonly resolvedScopeClass: string | null;
   readonly authorizedScopes?: readonly string[] | null;
@@ -185,7 +185,9 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly openCurrent: SqliteSourceRootRecallReader["openCurrentSourceTarget"];
   readonly workspaceId: string;
   readonly rootId: string;
-  readonly steps: 1 | 2;
+  readonly steps?: 0 | 1 | 2;
+  readonly beforeSteps?: number;
+  readonly afterSteps?: number;
   readonly asOf: string;
   readonly remainingByteBudget: number;
   readonly anchorScopeClass?: string | null;
@@ -196,6 +198,11 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly allowance?: SourceRecordReadAllowance;
 }>): readonly AdjacentSourceRootEntry[] {
   const { relations, workspaceId, rootId, steps, asOf, remainingByteBudget } = input;
+  const directional = resolveDirectionalAdjacentTurns(input.beforeSteps, input.afterSteps, steps);
+  if (directional?.issue !== undefined) throw new StorageError("VALIDATION_FAILED", directional.issue.message);
+  const beforeSteps = directional?.beforeSteps ?? steps ?? 0;
+  const afterSteps = directional?.afterSteps ?? steps ?? 0;
+  if (beforeSteps + afterSteps === 0) return [];
   const state: AdjacentWalkState = {
     seen: new Set<string>([rootId]),
     remainingBytes: Math.max(0, remainingByteBudget),
@@ -238,14 +245,13 @@ export function readAdjacentSourceRoots(input: Readonly<{
     openCurrent: input.openCurrent,
     workspaceId,
     rootId,
-    steps,
     asOf,
     resolvedScopeClass: scopeResolution.scopeClass,
     authorizedScopes: input.authorizedScopes,
     onRead: recordRead
   };
-  const previous = walkAdjacentDirection(walkInput, "prev_round_in_session", steps, state).reverse();
-  const next = walkAdjacentDirection(walkInput, "next_round_in_session", 0, state);
+  const previous = walkAdjacentDirection(walkInput, "prev_round_in_session", beforeSteps, afterSteps, state).reverse();
+  const next = walkAdjacentDirection(walkInput, "next_round_in_session", afterSteps, 0, state);
   if (state.resourceLimited) input.onResourceLimited?.();
   return [...previous, ...next];
 }
@@ -331,12 +337,13 @@ function isAttestedSessionRoundEdge(
 function walkAdjacentDirection(
   input: AdjacentWalkInput,
   relation: "prev_round_in_session" | "next_round_in_session",
-  trailingSlots: number,
+  maxSteps: number,
+  reserveTurns: number,
   state: AdjacentWalkState
 ): AdjacentSourceRootEntry[] {
   const collected: AdjacentSourceRootEntry[] = [];
   let currentAnchor = input.rootId;
-  for (let step = 1; step <= input.steps; step += 1) {
+  for (let step = 1; step <= maxSteps; step += 1) {
     if (
       state.remainingBytes <= 0 ||
       state.remainingWork < TARGET_OPEN_WORK_RESERVE + 5 ||
@@ -345,7 +352,7 @@ function walkAdjacentDirection(
       state.resourceLimited = true;
       break;
     }
-    const potentialSlots = (input.steps - step + 1) + trailingSlots;
+    const potentialSlots = maxSteps - step + 1 + reserveTurns;
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
     const relWorkBudget = state.remainingWork - TARGET_OPEN_WORK_RESERVE;
@@ -441,7 +448,7 @@ function walkAdjacentDirection(
     state.remainingBytes = Math.max(0, state.remainingBytes - Buffer.byteLength(verified.row.content ?? "", "utf8"));
     state.seen.add(candidateId);
     currentAnchor = candidateId;
-    collected.push({ relation, step: step as 1 | 2, row: verified.row });
+    collected.push({ relation, step: step as AdjacentSourceRootEntry["step"], row: verified.row });
   }
   return collected;
 }

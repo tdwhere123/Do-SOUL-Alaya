@@ -34,7 +34,7 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
   }) + '\n```');
   expect(await curateQaWitnesses(input(chat))).toEqual({
     kept: [pool[6], pool[0]], usedFallback: false, bridgeQuery: "Willow room",
-    expandAdjacent: [{ deliveryId: "primary", label: "R01" }, { deliveryId: "followup", label: "R01" }]
+    expandAdjacent: [{ deliveryId: "primary", label: "R01", direction: "both" }, { deliveryId: "followup", label: "R01", direction: "both" }]
   });
   expect(chat).toHaveBeenCalledExactlyOnceWith(CURATOR_SYSTEM, expect.stringContaining(
     `[#1 | recorded=${date} | speaker=user | adj=-1 | can_expand] first line `
@@ -44,6 +44,25 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
   expect(prompt).toContain("[#2] Witness 2");
   expect(prompt).toContain("x".repeat(549));
   expect(prompt).not.toContain("x".repeat(550));
+});
+
+it.each([
+  [{ id: 1, direction: "before" }, "before"],
+  [{ id: 1, direction: "after" }, "after"],
+  [{ id: 1, direction: "both" }, "both"],
+  [{ id: 1, direction: "unknown" }, "both"],
+  [{ id: 1 }, "both"],
+  [1, "both"]
+])("parses expansion %j as %s and keeps the first direction for each address", async (entry, direction) => {
+  const curated = await curateQaWitnesses(input(async () => JSON.stringify({
+    keep: [1],
+    expand_adjacent: [null, { id: "1", direction: "after" }, 1.5, { id: 2, direction: "after" },
+      entry, { id: 5, direction: "after" }, { id: 6, direction: "before" }, 7]
+  })));
+  expect(curated.expandAdjacent).toEqual([
+    { deliveryId: "primary", label: "R01", direction },
+    { deliveryId: "followup", label: "R01", direction: "before" }
+  ]);
 });
 
 it("includes JSON in both curator system prompts for json_object response_format compatibility", () => {

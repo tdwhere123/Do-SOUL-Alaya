@@ -204,9 +204,9 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   const bridge = "The harbor office delivers renewals on Thursday.";
   const primary = { ...page, items: page.items.slice(6, 7) };
   const runRecall = vi.fn().mockResolvedValueOnce(primary).mockResolvedValueOnce({ items: [{ root_id: "bridge", content: bridge }] });
-  const runOpenPointer = vi.fn(async ({ adjacent_turns }: Record<string, unknown>) => ({
+  const runOpenPointer = vi.fn(async ({ adjacent_after }: Record<string, unknown>) => ({
     content: { content: focal, span: { content_start: 0, content_end: focal.length } },
-    adjacent_context: adjacent_turns === 2 ? [{ relation: "next_round_in_session", step: 1, content: reply }] : []
+    adjacent_context: adjacent_after === 2 ? [{ relation: "next_round_in_session", step: 1, content: reply }] : []
   }));
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
     if (system !== CURATOR_SYSTEM) return JSON.stringify({ relevant: [1], open_directory: ["R21"] });
@@ -216,7 +216,7 @@ it("upgrades an unread body in the final step and appends adjacent and bridge wi
   const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
     expect.objectContaining({ label: "R21", adjacent_turns: 0, byte_budget: 8_192 }),
-    expect.objectContaining({ label: "R21", adjacent_turns: 2, byte_budget: 4_096 })
+    expect.objectContaining({ label: "R21", adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096 })
   ]);
   expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
   expect(selectorChat).toHaveBeenCalledTimes(2);
@@ -244,7 +244,7 @@ it("preserves a kept window outside the bounded adjacent expansion", async () =>
       ? '{"keep":[1],"expand_adjacent":[1]}' : '{"relevant":[1]}'
   });
   expect(runOpenPointer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    label: "R07", adjacent_turns: 2, byte_budget: 4_096
+    label: "R07", adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096
   }));
   expect(result.delivered).toMatchObject([
     { content: "First\nSecond", fragments: [{ startByte: 0, endByte: 5 }, { startByte: 5_000, endByte: 5_006 }] },
@@ -288,8 +288,8 @@ it("audits a failed follow-up and bridge and stops after a focal-only repeat", a
     .mockRejectedValueOnce(Object.assign(new Error("bridge refused"), { code: "VALIDATION" }));
   const result = await runPublicQaNavigation({
     question, questionDate: clock, runRecall,
-    runOpenPointer: async ({ adjacent_turns }) => ({ content: { content: body,
-      span: { content_start: 0, content_end: body.length }, ...(adjacent_turns === 2 ? { speaker: "user" } : {}) } }),
+    runOpenPointer: async ({ adjacent_after }) => ({ content: { content: body,
+      span: { content_start: 0, content_end: body.length }, ...(adjacent_after === 2 ? { speaker: "user" } : {}) } }),
     selectorChat: async (system) => system === CURATOR_SYSTEM
       ? JSON.stringify({ keep: [2], expand_adjacent: [2], bridge_query: "filed ledger" })
       : JSON.stringify({ relevant: [1], open_directory: ["R21"], followup_query: "harbor clerk" })
@@ -300,10 +300,41 @@ it("audits a failed follow-up and bridge and stops after a focal-only repeat", a
     { step: 1, kind: "followup_recall", status: "error", novelCount: 0,
       detail: { query: "harbor clerk", message: "follow-up unavailable", code: "INTERNAL" } },
     { step: 2, kind: "expand_adjacent", status: "ok", novelCount: 0,
-      detail: { deliveryId: "delivery_1", label: "R21", adjacentTurns: 2 } },
+      detail: { deliveryId: "delivery_1", label: "R21", direction: "both", adjacentBefore: 2, adjacentAfter: 2 } },
     { step: 2, kind: "bridge_query", status: "error", novelCount: 0,
       detail: { query: "filed ledger", message: "bridge refused", code: "VALIDATION" } }
   ]));
+});
+
+it.each([
+  ["before", 4, 0, [-4, -3]],
+  ["after", 0, 4, [3, 4]],
+  ["both", 2, 2, [-2, 2]]
+] as const)("forwards and audits %s with the same expansion budget", async (direction, before, after, offsets) => {
+  const runOpenPointer = vi.fn(async () => ({
+    content: { ...page.items[6]! },
+    adjacent_context: [...offsets].reverse().map((offset) => ({
+      step: Math.abs(offset), relation: offset < 0 ? "prev_round_in_session" : "next_round_in_session",
+      content: `New neighbor at ${offset}`
+    }))
+  }));
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runOpenPointer,
+    runRecall: async ({ result_kind_view }) => result_kind_view === "memory_only" ? { items: [] }
+      : { ...page, items: page.items.slice(6, 8) },
+    selectorChat: async (system) => system === CURATOR_SYSTEM
+      ? JSON.stringify({ keep: [1], expand_adjacent: [{ id: 1, direction }] }) : '{"relevant":[1]}'
+  });
+  expect(runOpenPointer).toHaveBeenCalledExactlyOnceWith({
+    delivery_id: "delivery_1", label: "R07", response_view: "full", include_issued_spans: true,
+    adjacent_before: before, adjacent_after: after, byte_budget: 4_096
+  });
+  expect(result.stats.actionLog).toContainEqual({
+    kind: "expand_adjacent", step: 2, status: "ok", novelCount: 2,
+    detail: { deliveryId: "delivery_1", label: "R07", direction, adjacentBefore: before, adjacentAfter: after }
+  });
+  expect(result.delivered.filter(({ content }) => content.startsWith("New neighbor")).map(({ continuity }) => continuity?.turnOffset))
+    .toEqual(offsets);
 });
 
 it("propagates issued-span budget refusal before a primary page can reach the selector", async () => {

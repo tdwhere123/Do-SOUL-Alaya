@@ -296,7 +296,7 @@ export function collectOpenedQaPassages(response: unknown, deliveryId?: string, 
     };
   const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, disclosures[0], deliveryId, label), 0);
   const adjacent = neighbors.flatMap((row, index) => {
-    if ((row.step !== 1 && row.step !== 2) ||
+    if ((row.step !== 1 && row.step !== 2 && row.step !== 3 && row.step !== 4) ||
         (row.relation !== "prev_round_in_session" && row.relation !== "next_round_in_session")) return [];
     const offset = row.relation === "prev_round_in_session" ? -row.step : row.step;
     const opened = readPassage(asPublicRecord(row.passage) ?? row, index, disclosures[index + Number(focal !== undefined)],

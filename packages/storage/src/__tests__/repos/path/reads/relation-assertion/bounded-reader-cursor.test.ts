@@ -319,6 +319,20 @@ describe("SqliteRelationRecallReader cursor", () => {
     expect(page.resourceLimited).toBe(true);
   });
 
+  it("rejects out-of-bounds directional requests before reading adjacency", () => {
+    const database = openDatabase();
+    const sourceReader = new SqliteSourceRootRecallReader(new SqliteFieldSourceRecordRepo(database, (value) =>
+      `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`), new SqliteEvidenceCapsuleRepo(database));
+    const input = { workspaceId: "workspace-1", rootId: "anchor", asOf: "2026-02-01T00:00:00.000Z", remainingByteBudget: 2048 };
+    for (const budget of [{ beforeSteps: -1 }, { afterSteps: 1.5 }, { beforeSteps: 3, afterSteps: 2 },
+      { steps: 0 as const, afterSteps: 4 }]) {
+      expect(() => sourceReader.readAdjacentSourceTargets({ ...input, ...budget })).toThrow(
+        expect.objectContaining({ code: "VALIDATION_FAILED" })
+      );
+    }
+    expect(sourceReader.readAdjacentSourceTargets({ ...input, steps: 0 })).toEqual([]);
+  });
+
   it("invokes onResourceLimited in readAdjacentSourceTargets when work-derived limitPerPair truncates relation page", () => {
     const database = openDatabase();
     const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
