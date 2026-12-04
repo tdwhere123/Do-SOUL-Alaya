@@ -4,10 +4,7 @@ import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { runAlayaMcpStdioServer } from "@do-soul/alaya/mcp-server";
-import { fieldContractSha256 } from "@do-soul/alaya-core";
-import { initDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
 import {
-  hashContentDigest, hashSourceRecordId,
   SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, TaskDeliveryReceiptSchema,
   type CallerTaskContractInput, type TaskContract, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
@@ -15,14 +12,16 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSummary } from "../../../cli/manifest-qa/summary.js";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { buildQaAnswerContextReceipt, qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
-import { verifyAuthorizedSourceReplay } from "../../../runs/qa/qa-authoritative-replay.js";
-import { BENCH_DAEMON_DB_FILENAME } from "../../../runs/snapshot/materialize.js";
 import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { collectOpenedQaPassages, collectPublicQaEvidence, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
+import { callToolJson, withMcpClient } from "../../../../../core-daemon/src/__tests__/runtime/recall/public-issued-spans-mcp.test-support.js";
+import { CLOCK, withIndexedSources } from "../../../../../core-daemon/src/__tests__/runtime/recall/source-semantic-index-acquisition.test-support.js";
+import { linkFixtureSessionTurns } from "../../../../../core-daemon/src/__tests__/runtime/recall/task-evidence-session.test-support.js";
+import { verifyPinnedReplay } from "./qa-pinned-replay.test-support.js";
 
 const isolation = await vi.hoisted(async () => {
   const { installProviderFreeBoundary } = await import("../../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
@@ -153,10 +152,10 @@ const tasks: readonly TaskCase[] = [
 
 type Recall = (args: Record<string, unknown>) => Promise<unknown>;
 
-async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[], clock: string, recall: Recall) {
+async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[], clock: string, recall: Recall, maxObservationSteps?: number) {
   let rawReceipt: unknown;
   const result = await runQaTaskEvidence({
-    question: task.question, questionDate: clock, isoClock: clock, delivered,
+    question: task.question, questionDate: clock, isoClock: clock, delivered, maxObservationSteps,
     chat: async (_system, user, options) => {
       if (options?.maxOutputTokens === 280) {
         for (const text of documents) expect(user).not.toContain(text);
@@ -435,47 +434,65 @@ it("reduces task forms and verifies Reader delivery through SQLite and a single 
   }
 }, 60_000);
 
-async function verifyPinnedReplay(client: Client, passage: QaDeliveredCandidate, dataDir: string, workspaceId: string) {
-  const committed = buildQaAnswerContextReceipt([passage]);
-  const runOpenPointer = (args: Record<string, unknown>) => callMcpTool(client, "soul.open_pointer", args);
-  const original = await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer });
-  expect(committed.replayVerified).toBe(true);
-  expect(original).toMatchObject({ status: "verified", checkedIntervals: 1, verifiedIntervals: 1, failedIntervals: 0 });
-  const tampered = buildQaAnswerContextReceipt([{
-    ...passage, fragments: passage.fragments?.map((fragment) => ({ ...fragment, text: fragment.text.replace("swim", "skim") }))
-  }]);
-  expect(tampered.replayVerified).toBe(true);
-  expect(await verifyAuthorizedSourceReplay({ ...tampered, runOpenPointer })).toMatchObject({
-    status: "failed", failures: [{ reason: "source_bytes_mismatch" }]
-  });
-  const target = { ...passage.sourceTarget!, content_digest: hashContentDigest("different", fieldContractSha256) };
-  const mismatched = buildQaAnswerContextReceipt([{ ...passage, sourceTarget: target, contentDigest: target.content_digest }]);
-  expect(mismatched.replayVerified).toBe(true);
-  expect(await verifyAuthorizedSourceReplay({ ...mismatched, runOpenPointer })).toMatchObject({ status: "failed" });
-
-  const database = initDatabase({ filename: join(dataDir, BENCH_DAEMON_DB_FILENAME) });
-  try {
-    const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
-    const record = records.findById(workspaceId, passage.rootId!)!;
-    const publishRevision = (source_version: string, source_body: string, recorded_at: string) => {
-      const row = { ...record, source_version, source_body, recorded_at, evidence_object_id: null,
-        content_digest: hashContentDigest(source_body, fieldContractSha256) };
-      return records.insert({ ...row, record_id: hashSourceRecordId(row, fieldContractSha256) });
-    };
-    // Record IDs include the version and digest. A backfilled revision of the same
-    // logical source leaves the committed record current and independently readable.
-    const backfill = publishRevision("backfilled-revision", "An older swim schedule.", "2000-01-01T00:00:00.000Z");
-    expect(backfill.source_id).toBe(record.source_id);
-    expect(backfill.source_version).not.toBe(record.source_version);
-    expect(await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer })).toEqual(original);
-
-    publishRevision("replacing-revision", "A new swim schedule.", "2040-01-01T00:00:00.000Z");
-    expect(records.readTargetAvailability(workspaceId, record.record_id)).toBe("not_current");
-    expect(committed.replayVerified).toBe(true);
-    expect(await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer })).toMatchObject({
-      status: "failed", failedIntervals: 1, failures: [{ reason: expect.stringContaining('"code":"CONFLICT"') }]
+it("delivers a step-one adjacent pin to the Reader with the original admitted operands", async () => {
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "18000");
+  const seed = "Harbor Labs archived the initial batch voucher.";
+  const adjacent = `The voucher batch date is 2026-09-14 with finalized count confirmation. ${"Archived copy retained by the warehouse. ".repeat(22).trimEnd()}`;
+  const question = "Which batch vouchers did Harbor Labs archive?";
+  const sources = [
+    { id: "host-session:vouchers:r0", text: seed, eventTime: "2026-09-10T10:00:00Z", vector: [1, 0, 0] },
+    { id: "host-session:vouchers:r1", text: adjacent, eventTime: "2026-09-14T10:00:00Z", indexed: false as const }
+  ];
+  await withIndexedSources(sources, async (fixture) => {
+    await linkFixtureSessionTurns(fixture.database, "vouchers", sources.map(({ id }) => id));
+    await withMcpClient(fixture, async (client) => {
+      const recall: Recall = (args) => callToolJson(client, "soul.recall", args);
+      const { passages: navigation } = collectPublicQaEvidence(await recall({ query: question, response_view: "passage",
+        protocol_version: 1, supports_source_evidence: true, result_kind_view: "source_only", scope_class: "project",
+        enumeration_policy: "native_query", include_issued_spans: true, source_observed_at: CLOCK }));
+      expect(navigation.map(({ content }) => content)).toEqual([seed]);
+      const task: TaskCase = { question, contract: { objective: { kind: "enumerate" } },
+        observations: [countOn(seed, "batch voucher")], verify: () => {} };
+      const zero = await runTask(task, navigation, CLOCK, recall, 0);
+      const one = await runTask(task, navigation, CLOCK, recall, 1);
+      expect(zero.receipt.resource_vector.open_actions_taken).toBe(0);
+      expect(one.receipt.resource_vector.open_actions_taken).toBe(1);
+      expect(zero.outcome.accepted_observations).toBe(1);
+      expect(one.outcome.accepted_observations).toBe(1);
+      expect(one.receipt.operand_pins).toEqual(zero.receipt.operand_pins);
+      const acquired = one.passages.find(({ content }) => content === adjacent);
+      expect(acquired).toMatchObject({ pinned: true });
+      const pin = acquired!.fragments![0]!.slicePin;
+      expect(pin).toBeDefined();
+      const reader = (result: typeof one) => {
+        const context = prepareQaTaskReaderContext(result.contract, result.receipt, result.passages, navigation);
+        expect(context.withheldReason).toBe("no_grounded_reduction");
+        return buildQaAnswerContextReceipt(context.delivered, context.verifiedReductionBlock, context.bundleDelivery);
+      };
+      expect(reader(zero).exposures.flatMap(({ slicePins }) => slicePins)).not.toContain(pin);
+      const context = prepareQaTaskReaderContext(one.contract, one.receipt, one.passages, navigation);
+      expect(context.withheldReason).toBe("no_grounded_reduction");
+      const verdict = await scoreQaQuestion({ questionId: "vouchers", questionType: "fixture", question,
+        questionDate: CLOCK, goldAnswer: "batch voucher", ...context },
+      async (_system, prompt) => {
+        expect(prompt).toContain(adjacent);
+        return '{"final_answer":"batch voucher"}';
+      }, async () => "yes");
+      expect(verdict.contextClipped).toBe(false);
+      expect(verdict.contextExposure.some(({ slicePins, includedContentChars }) => slicePins.includes(pin!) && includedContentChars === adjacent.length)).toBe(true);
+      const cap = 256;
+      const tight = await runTask(task, navigation, CLOCK, async (args) => {
+        const page = SoulRecallPassageResponseSchema.parse(await recall({
+          ...args, task_evidence: { ...(args.task_evidence as object), max_delivery_bytes: cap }
+        }));
+        expect(page.task_delivery_receipt?.resource_vector.wire_bytes).toBe(Buffer.byteLength(JSON.stringify(page)));
+        return page;
+      }, 1);
+      expect(tight.receipt).toMatchObject({ within_wire_budget: true, resource_vector: { max_total_tokens: cap } });
+      expect(tight.receipt.resource_vector.wire_bytes).toBeLessThanOrEqual(tight.receipt.resource_vector.max_encoded_bytes);
+      expect(tight.passages.length).toBeGreaterThan(0);
+      expect(reader(tight)).toMatchObject({ clipped: false, replayVerified: true, deliveredTexts: expect.arrayContaining([seed]) });
+      expect(reader(tight).exposures.flatMap(({ slicePins }) => slicePins)).not.toContain(pin);
     });
-  } finally {
-    database.close({ optimize: false });
-  }
-}
+  });
+}, 30_000);

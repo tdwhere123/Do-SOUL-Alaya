@@ -133,13 +133,15 @@ describe("manifest-qa --jobs", () => {
         };
       });
       expect(await runCli([
-        "manifest-qa", "--manifest", manifest, "--out", warmOut, "--cache-sqlite", cacheDb, "--usd-cap", "0"
+        "manifest-qa", "--manifest", manifest, "--out", warmOut, "--cache-sqlite", cacheDb, "--usd-cap", "0",
+        "--task-observation-steps", "1", "--qa-navigator", "thin"
       ])).toBe(0);
       cacheSpy.mockRestore();
 
       const jobsOut = join(runRoot, "out-jobs");
       expect(await runCli([
-        "manifest-qa", "--manifest", manifest, "--out", jobsOut, "--cache-sqlite", cacheDb, "--usd-cap", "0", "--jobs", "2"
+        "manifest-qa", "--manifest", manifest, "--out", jobsOut, "--cache-sqlite", cacheDb, "--usd-cap", "0", "--jobs", "2",
+        "--task-observation-steps", "1", "--qa-navigator", "thin"
       ])).toBe(0);
       const verdicts = readFileSync(join(jobsOut, "verdicts.jsonl"), "utf8").trim().split("\n")
         .map((line) => JSON.parse(line) as { questionId: string; cohort: string });
@@ -147,6 +149,9 @@ describe("manifest-qa --jobs", () => {
         .map((line) => JSON.parse(line) as { question_id: string; cohort: string });
       expect(verdicts.map((row) => row.questionId)).toEqual(["q-clock-a", "q-clock-b", "q-snap-2"]);
       expect(receipts.map((row) => row.question_id)).toEqual(["q-clock-a", "q-clock-b", "q-snap-2"]);
+      for (const receipt of receipts) {
+        expect(receipt).toMatchObject({ task_observation_steps_requested: 1, qa_navigator_mode: "thin" });
+      }
       expect(existsSync(join(jobsOut, "_shards"))).toBe(false);
       expect(existsSync(join(jobsOut, "_shared_budget.sqlite"))).toBe(false);
       expect(parseManifestQaArgs(["--manifest", manifest, "--out", jobsOut, "--jobs", "2"]).jobs).toBe(2);

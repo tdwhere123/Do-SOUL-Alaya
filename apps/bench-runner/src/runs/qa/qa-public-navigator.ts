@@ -162,10 +162,35 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
   ]);
   const shouldCurate = pool.length > 0 && (pool.length > selected.length || selectorOpenOrder.length > 0 ||
     novel.length > 0 || page.passages.length > selected.length);
-  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals };
+  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals, novel, selectorOpenOrder };
 }
 
 type SelectionObservation = Awaited<ReturnType<typeof observeSelection>>;
+
+function packThinSelection(page: EvidencePage, selection: SelectionObservation) {
+  const { primaryOrder, openedFocals, novel, selectorOpenOrder, pool } = selection;
+  const omitted = new Map<QaDeliveredCandidate, { slot: boolean; chars: boolean }>();
+  const packing = packQaPassagesWithinBudget([primaryOrder, openedFocals, novel, selectorOpenOrder, page.passages], {
+    maxPassages: MAX_PACKED_READER_PASSAGES,
+    onBudgetOmission: (members, slot, chars) => {
+      for (const member of members) {
+        const prior = omitted.get(member);
+        omitted.set(member, { slot: slot || prior?.slot === true, chars: chars || prior?.chars === true });
+      }
+    }
+  }, pool);
+  const complete = packing.bundleDelivery.usedPartialFallback ? [] : packing.delivered;
+  const displaced = novelQaPassages(complete, [...omitted.keys()]);
+  const slot = displaced.some((candidate) => omitted.get(candidate)!.slot);
+  const chars = displaced.some((candidate) => omitted.get(candidate)!.chars);
+  return {
+    ...packing, executionStopReason: "thin_packed", observationStepsUsed: 1 as const,
+    step2BridgeQuery: null, step2ExpandCount: 0, step2NovelCount: 0, coverageSummary: null,
+    candidateObligations: [] as readonly QaCandidateObligation[], gapSummary: null,
+    displacedCandidateCount: displaced.length,
+    displacedByBudget: slot ? (chars ? "both" as const : "slot_cap" as const) : (chars ? "char_cap" as const : null)
+  };
+}
 
 async function observeCuration(
   curated: Awaited<ReturnType<typeof curateQaWitnesses>>, observer: Observer,
@@ -312,7 +337,8 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   observer.record({ step: 0, kind: "primary_recall", status: page.passages.length > 0 ? "ok" : "empty",
     detail: { query: input.question } }, [], page.passages);
   const selection = await observeSelection(input, page, observer);
-  const { delivered, bundleDelivery, ...execution } = await curateObservation(input, page, selection, observer);
+  const { delivered, bundleDelivery, ...execution } = input.navigatorMode === "thin"
+    ? packThinSelection(page, selection) : await curateObservation(input, page, selection, observer);
   const actionLog: readonly QaNavigationAction[] = observer.actions;
   const stepDeltas: readonly QaNavigationDelta[] = observer.stepDeltas;
   const pointerActions = actionLog.filter(({ kind }) =>

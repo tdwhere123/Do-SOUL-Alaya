@@ -176,8 +176,9 @@ export function prepareQaTaskReaderContext(
   taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false };
+  const pinnedTaskPassages = taskPassages.filter(({ pinned }) => pinned === true);
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
-    ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
+    ...packQaPassagesWithinBudget([navigation, pinnedTaskPassages], packOptions), withheldReason, withheldDependencyVerification
   });
   const verifiedReductionBlock = renderVerifiedReduction(contract, receipt);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
@@ -185,9 +186,9 @@ export function prepareQaTaskReaderContext(
 
   const maxChars = resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length;
   if (maxChars <= 0) return fallback("reduction_exceeds_reader_budget");
-  const candidates = [...navigation, ...taskPassages];
+  const candidates = [...navigation, ...pinnedTaskPassages];
   const packing = packQaBundlesWithinBudget([
-    ...buildCoreProofBundles(receipt, taskPassages, navigation),
+    ...buildCoreProofBundles(receipt, pinnedTaskPassages, navigation),
     ...buildQaCandidateBundles(candidates, candidates)
   ], { ...packOptions, maxChars });
   const packed = buildQaAnswerContextReceipt(packing.delivered, verifiedReductionBlock, packing.bundleDelivery);

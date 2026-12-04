@@ -80,6 +80,8 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
   const curated = Array.from({ length: 20 }, (_, i) => `Curated basket delivery ${i + 1}.`.padEnd(175, "."));
   const recallHits = Array.from({ length: 15 }, (_, i) => `Uncurated recall hit ${i + 1}.`.padEnd(2_000, "."));
+  const taskItems = recallHits.map((text, i) => ({ object_id: `task-${i + 1}`,
+    fragments: [fragment((i + 101).toString(16).padStart(16, "0"), 0, text)] }));
   const curatedItems = curated.map((text, i) => ({ object_id: `curated-${i + 1}`,
     fragments: [fragment((i + 1).toString(16).padStart(16, "0"), 0, text)] }));
   const navigation = collectPublicQaEvidence({ items: [...curatedItems, proof] }).passages;
@@ -118,7 +120,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
     chat: async () => '{"status":"contract","contract":{"objective":{"kind":"exact_count"}}}',
     proposalChat: async () => '{"observations":[{"mention_row":"S1","subject_match":"true","category_match":"true","realization_state":"realized_current"}]}',
     runRecall: async () => ({ delivery_id: receipt.delivery_id, task_delivery_receipt: receipt,
-      items: [...recallHits.map((content) => ({ content })), proof] })
+      items: [...taskItems, proof, { content: "Unpinned response text" }] })
   });
   expect(result.outcome.status).toBe("attached");
   const attached = result.attached!;
@@ -129,7 +131,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   const reader = buildQaAnswerContextReceipt(packed.delivered, packed.verifiedReductionBlock, packed.bundleDelivery);
   expect(reader).toMatchObject({ clipped: false, replayVerified: true,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
-  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(21);
+  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(27);
   const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[6]!]);
   const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
   expect(prefixChars).toBeLessThan(1_000);

@@ -14,6 +14,7 @@ import {
   canonicalJson,
   sourceDisclosure,
   type CallerObservationProposal,
+  type CallerTaskEvidenceRequest,
   type GroundedObservation,
   type GroundedObservationInput,
   type HostSpanCatalog,
@@ -29,11 +30,41 @@ export type StorageAccountant = Readonly<{
   onStorageRead(read: Readonly<{ nativeVisits: number; bytesRead: number }>): void;
 }>;
 
+type RequestedSpansByPin = ReadonlyMap<string, ReadonlySet<string>>;
+
+/** Collect handles before the first reopen. A pin only gains authority at the session lookup. */
+export function collectRequestedSpans(caller: CallerTaskEvidenceRequest, meter: SourceSemanticResourceLedger): RequestedSpansByPin {
+  const byPin = new Map<string, Set<string>>();
+  const add = (id: string): void => {
+    const pin = parsePinnedPublicSpanPin(id);
+    if (pin === undefined) return;
+    let ids = byPin.get(pin);
+    if (ids === undefined) {
+      meter.charge(1, 160, "proposal span pin index");
+      byPin.set(pin, ids = new Set());
+    }
+    meter.charge(1, ids.has(id) ? 0 : 32, "proposal span handle index");
+    ids.add(id);
+  };
+  for (const proposal of caller.observation_proposals ?? []) {
+    add(proposal.mention_span_id);
+    for (const id of proposal.supporting_span_ids ?? []) add(id);
+    if (proposal.temporal_reading.kind === "interval") add(proposal.temporal_reading.time_span_id);
+  }
+  for (const observation of caller.observations ?? []) {
+    for (const span of observationOperandSpans(observation)) add(span.span_id);
+  }
+  for (const proposals of [caller.equality_proposals, caller.difference_proposals]) {
+    for (const edge of proposals ?? []) for (const id of edge.supporting_span_ids ?? []) add(id);
+  }
+  return byPin;
+}
+
 export async function loadExposureCatalog(input: Readonly<{
   reader: SourceTargetOpenPort; workspaceId: string; sourceTarget: SourceOpenTarget; asOf: string;
   sliceRange: DeliveredByteSpan; deliverySlot?: { delivery_id: string; label: string };
   observationId: string; cache: Map<string, HostSpanCatalog>;
-  meter: SourceSemanticResourceLedger; account: StorageAccountant;
+  meter: SourceSemanticResourceLedger; account: StorageAccountant; requestedSpanIds: ReadonlySet<string>;
 }>): Promise<{ key: string; catalog: HostSpanCatalog }> {
   const normalizedTarget = { ...input.sourceTarget, evidence_object_id: input.sourceTarget.evidence_object_id ?? null };
   const key = canonicalJson([normalizedTarget, input.sliceRange.startByte, input.sliceRange.endByte, input.deliverySlot ?? null]);
@@ -67,18 +98,24 @@ export async function loadExposureCatalog(input: Readonly<{
     ...(opened.content.source_time?.kind === "known" ? { recorded_at: opened.content.source_time.at } : {}),
     ...(input.deliverySlot === undefined ? {} : { delivery_slot: input.deliverySlot })
   };
-  const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true }, input.meter);
+  const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true, requested_span_ids: input.requestedSpanIds }, input.meter);
   input.cache.set(key, catalog);
   return { key, catalog };
 }
 
-async function verifyAndLoadSessionPinnedSlice(input: Readonly<{
-  spanId: string; ownerLabel: string; reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
+type SessionCatalogAccess = Readonly<{
+  reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
   deliveryLabelStore?: RecallDeliveryLabelStore; cache: Map<string, HostSpanCatalog>;
   catalogByPin: Map<string, HostSpanCatalog>; meter: SourceSemanticResourceLedger; account: StorageAccountant;
+  requestedByPin: RequestedSpansByPin;
+}>;
+
+async function verifyAndLoadSessionPinnedSlice(input: SessionCatalogAccess & Readonly<{
+  spanId: string; ownerLabel: string;
 }>): Promise<{ entry: IssuedSpanEntry; catalog: HostSpanCatalog }> {
   const pin16 = parsePinnedPublicSpanPin(input.spanId);
   if (pin16 === undefined) throw new AlayaError("VALIDATION", `${input.ownerLabel} span_id ${input.spanId} must be a server-issued pinned handle`);
+  const requested = input.requestedByPin.get(pin16);
   let catalog = input.catalogByPin.get(pin16);
   if (catalog === undefined) {
     const resolved = input.deliveryLabelStore?.resolveSliceByPin(input.workspaceId, pin16, input.sessionKey);
@@ -86,24 +123,30 @@ async function verifyAndLoadSessionPinnedSlice(input: Readonly<{
     const loaded = await loadExposureCatalog({
       reader: input.reader, workspaceId: input.workspaceId, sourceTarget: resolved.sourceTarget,
       asOf: resolved.asOf, sliceRange: resolved.deliveredSpan, deliverySlot: resolved.deliverySlot,
-      observationId: input.ownerLabel, cache: input.cache, meter: input.meter, account: input.account
+      observationId: input.ownerLabel, cache: input.cache, meter: input.meter, account: input.account,
+      requestedSpanIds: requested ?? new Set([input.spanId])
     });
     catalog = loaded.catalog;
     input.catalogByPin.set(pin16, catalog);
   }
-  const entry = catalog.spans.find((s) => s.span_id === input.spanId);
+  let entry = catalog.spans.find((s) => s.span_id === input.spanId);
+  if (entry === undefined && !requested?.has(input.spanId)) {
+    // A late lookup can reuse the authenticated exposure without rereading it or rebuilding earlier rows.
+    const key = canonicalJson(["additional span", pin16, input.spanId]);
+    catalog = input.cache.get(key) ?? issueHostSpanCatalog(catalog.exposure, {
+      pin_span_ids: true, requested_span_ids: new Set([input.spanId])
+    }, input.meter);
+    entry = catalog.spans[0];
+    if (entry !== undefined) input.cache.set(key, catalog);
+  }
   if (entry === undefined) throw new AlayaError("VALIDATION", `${input.ownerLabel} span_id ${input.spanId} does not exist in delivered slice catalog`);
   return { entry, catalog };
 }
 
-export async function ensureExplicitEdgeSupportCatalogs(input: Readonly<{
-  reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
-  deliveryLabelStore?: RecallDeliveryLabelStore;
+export async function ensureExplicitEdgeSupportCatalogs(input: SessionCatalogAccess & Readonly<{
   eqProposals: readonly Readonly<{ edge_id: string; left_observation_id: string; right_observation_id: string; supporting_span_ids?: readonly string[] }>[];
   diffProposals: readonly Readonly<{ edge_id: string; left_observation_id: string; right_observation_id: string; supporting_span_ids?: readonly string[] }>[];
   allObservations: readonly GroundedObservation[];
-  cache: Map<string, HostSpanCatalog>; catalogByPin: Map<string, HostSpanCatalog>;
-  meter: SourceSemanticResourceLedger; account: StorageAccountant;
 }>): Promise<void> {
   const obsById = new Map(input.allObservations.map((obs) => [obs.observation_id, obs]));
   for (const edge of [...input.eqProposals, ...input.diffProposals]) {
@@ -114,12 +157,7 @@ export async function ensureExplicitEdgeSupportCatalogs(input: Readonly<{
     }
     if (edge.supporting_span_ids !== undefined && edge.supporting_span_ids.length > 0) continue;
     for (const spanId of [left.mention_span.span_id, right.mention_span.span_id]) {
-      await verifyAndLoadSessionPinnedSlice({
-        spanId, ownerLabel: `Edge proposal ${edge.edge_id}`,
-        reader: input.reader, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-        deliveryLabelStore: input.deliveryLabelStore, cache: input.cache,
-        catalogByPin: input.catalogByPin, meter: input.meter, account: input.account
-      });
+      await verifyAndLoadSessionPinnedSlice({ ...input, spanId, ownerLabel: `Edge proposal ${edge.edge_id}` });
     }
   }
 }
@@ -151,37 +189,24 @@ export function toObservationInput(catalog: HostSpanCatalog, proposal: CallerObs
   };
 }
 
-export async function prevalidateAllSubmittedEdges(input: Readonly<{
-  reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
-  deliveryLabelStore?: RecallDeliveryLabelStore;
+export async function prevalidateAllSubmittedEdges(input: SessionCatalogAccess & Readonly<{
   eqProposals: readonly Readonly<{ edge_id: string; left_observation_id: string; right_observation_id: string; supporting_span_ids?: readonly string[] }>[];
   diffProposals: readonly Readonly<{ edge_id: string; left_observation_id: string; right_observation_id: string; supporting_span_ids?: readonly string[] }>[];
   submittedObsIdSet: ReadonlySet<string>;
-  cache: Map<string, HostSpanCatalog>; catalogByPin: Map<string, HostSpanCatalog>;
-  meter: SourceSemanticResourceLedger; account: StorageAccountant;
 }>): Promise<void> {
   for (const edge of [...input.eqProposals, ...input.diffProposals]) {
     if (!input.submittedObsIdSet.has(edge.left_observation_id) || !input.submittedObsIdSet.has(edge.right_observation_id)) {
       throw new AlayaError("NOT_FOUND", `Edge proposal ${edge.edge_id} endpoints (${edge.left_observation_id}, ${edge.right_observation_id}) must exist`);
     }
     for (const spanId of edge.supporting_span_ids ?? []) {
-      await verifyAndLoadSessionPinnedSlice({
-        spanId, ownerLabel: `Edge proposal ${edge.edge_id}`,
-        reader: input.reader, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-        deliveryLabelStore: input.deliveryLabelStore, cache: input.cache,
-        catalogByPin: input.catalogByPin, meter: input.meter, account: input.account
-      });
+      await verifyAndLoadSessionPinnedSlice({ ...input, spanId, ownerLabel: `Edge proposal ${edge.edge_id}` });
     }
   }
 }
 
-export async function verifyCallerObservationCatalogs(input: Readonly<{
-  reader: SourceTargetOpenPort; workspaceId: string; sessionKey?: string;
-  deliveryLabelStore?: RecallDeliveryLabelStore;
+export async function verifyCallerObservationCatalogs(input: SessionCatalogAccess & Readonly<{
   observations: readonly GroundedObservation[];
   requirePinnedHandles: boolean;
-  cache: Map<string, HostSpanCatalog>; catalogByPin: Map<string, HostSpanCatalog>;
-  meter: SourceSemanticResourceLedger; account: StorageAccountant;
 }>): Promise<readonly GroundedObservation[]> {
   const verified: GroundedObservation[] = [];
   for (const obs of input.observations) {
@@ -196,10 +221,7 @@ export async function verifyCallerObservationCatalogs(input: Readonly<{
     let mentionExposure: SourceExposureDescriptor | undefined;
     for (const span of operands) {
       const { entry, catalog } = await verifyAndLoadSessionPinnedSlice({
-        spanId: span.span_id, ownerLabel: `Referenced observation ${obs.observation_id}`,
-        reader: input.reader, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-        deliveryLabelStore: input.deliveryLabelStore, cache: input.cache,
-        catalogByPin: input.catalogByPin, meter: input.meter, account: input.account
+        ...input, spanId: span.span_id, ownerLabel: `Referenced observation ${obs.observation_id}`
       });
       if (entry.root_id !== obs.root_id || entry.source_version !== obs.source_version || entry.content_digest !== obs.content_digest
         || !isDeepStrictEqual(entry, { ...span, workspace_id: span.workspace_id ?? input.workspaceId })) {

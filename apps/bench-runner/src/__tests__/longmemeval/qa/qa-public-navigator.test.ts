@@ -23,6 +23,26 @@ const page = {
   }))
 };
 
+it("keeps an omitted conv-30:25 witness and runs only the initial selector in thin navigation", async () => {
+  const omitted = { ...page.items[3], object_id: "conv-30:25", content: "A witness omitted by semantic selection." };
+  const candidatePage = { ...page, items: [...page.items.slice(0, 3), omitted] };
+  const runRecall = vi.fn().mockResolvedValueOnce(candidatePage).mockResolvedValueOnce({ items: [{ content: "Follow-up evidence." }] });
+  const runOpenPointer = vi.fn(async () => ({ object_kind: "source_evidence", content: { content: "Opened evidence." } }));
+  const selectorChat = vi.fn(async () => '{"relevant":[1],"open_directory":["R21"],"followup_query":"related witness"}');
+  const curatorChat = vi.fn();
+  const result = await runPublicQaNavigation({ question, questionDate: clock, navigatorMode: "thin", selectorChat,
+    curatorChat, finalCuratorChat: curatorChat, runRecall, runOpenPointer });
+
+  expect(result.delivered.map(({ objectId }) => objectId)).toContain("conv-30:25");
+  expect(result.stats.actionLog.map(({ kind }) => kind)).toEqual([
+    "primary_recall", "selector", "open_directory", "complete_primary", "followup_recall"
+  ]);
+  expect(result.stats).toMatchObject({ executionStopReason: "thin_packed", curatorCalls: 0,
+    displacedCandidateCount: 0, displacedByBudget: null, coverageSummary: null, gapSummary: null });
+  expect(selectorChat).toHaveBeenCalledTimes(1);
+  expect(curatorChat).not.toHaveBeenCalled();
+});
+
 it.each([
   { items: [], reason: "empty_pool" },
   { items: page.items.slice(6, 7), reason: "no_curation_needed" }

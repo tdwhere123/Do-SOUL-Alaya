@@ -143,11 +143,14 @@ function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number
   return chars;
 }
 
-type QaPackingOptions = Readonly<{ maxPassages?: number; maxChars?: number; allowPartialFallback?: boolean }>;
+type QaPackingOptions = Readonly<{
+  maxPassages?: number; maxChars?: number; allowPartialFallback?: boolean;
+  onBudgetOmission?: (members: readonly QaDeliveredCandidate[], slotCap: boolean, charCap: boolean) => void;
+}>;
 
 export function packQaBundlesWithinBudget(
   bundles: readonly QaEvidenceBundle[],
-  { maxPassages = 16, maxChars = resolveQaContextCharCap(), allowPartialFallback = true }: QaPackingOptions = {}
+  { maxPassages = 16, maxChars = resolveQaContextCharCap(), allowPartialFallback = true, onBudgetOmission }: QaPackingOptions = {}
 ) {
   let selected: QaDeliveredCandidate[] = [];
   let partialFallback: QaDeliveredCandidate | undefined;
@@ -158,8 +161,11 @@ export function packQaBundlesWithinBudget(
     const group = bundle.alternativeGroupId;
     if (group !== undefined && alternatives.has(group)) continue;
     const next = deduplicateQaPassages([...selected, ...bundle.members]);
-    const fits = next.length <= maxPassages && measureQaContextChars(orderChronologically(next)) <= maxChars;
+    const slotCap = next.length > maxPassages;
+    const charCap = (!slotCap || onBudgetOmission !== undefined) && measureQaContextChars(orderChronologically(next)) > maxChars;
+    const fits = !slotCap && !charCap;
     if (!fits || !bundleCanBeDelivered(bundle, next) || !admittedBundles.every((admitted) => bundleCanBeDelivered(admitted, next))) {
+      if (!fits) onBudgetOmission?.(bundle.members, slotCap, charCap);
       if (bundle.requiredDependencies.length > 0) omitted.push(bundle);
       if (!fits && selected.length === 0 && next.length === 1 && maxPassages >= 1 &&
           allowPartialFallback && bundle.purpose === "standalone") partialFallback ??= next[0];

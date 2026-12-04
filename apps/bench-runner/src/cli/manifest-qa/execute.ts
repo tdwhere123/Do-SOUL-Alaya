@@ -6,7 +6,7 @@ import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-
 import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { navigationDelta } from "../../runs/qa/qa-navigation-observer.js";
-import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
+import { asPublicRecord, novelQaPassages } from "../../runs/qa/qa-public-recall.js";
 import { verifyAuthorizedSourceReplay } from "../../runs/qa/qa-authoritative-replay.js";
 import { optionalQaStep, QaExitReserveProtected, QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
 import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
@@ -127,7 +127,7 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
             try {
               verdicts.push(await evaluateItem(
                 daemon, item, group.config.interpretation_clock, host, selector, answer, judge,
-                (receiptRow) => receipts.push(receiptRow)
+                rawArgs, (receiptRow) => receipts.push(receiptRow)
               ));
             } finally {
               host.releaseExit();
@@ -222,9 +222,12 @@ async function evaluateItem(
   selector: ReturnType<typeof cachedChat>,
   answer: ReturnType<typeof cachedChat>,
   judge: ReturnType<typeof cachedChat>,
+  rawArgs: Pick<ManifestQaArgs, "taskObservationSteps" | "qaNavigator">,
   onReceipt: (receiptRow: Record<string, unknown>) => void
 ) {
   const { questionDate, isoClock } = questionClock(item, configClock);
+  const taskObservationSteps = rawArgs.taskObservationSteps ?? 0;
+  const qaNavigator = rawArgs.qaNavigator ?? "legacy";
   const runRecall = observedRecall(daemon);
   const runOpenPointer = (args: Record<string, unknown>, observe?: (vector: Record<string, unknown>) => void) =>
     callMcpTool(daemon.mcpClient, "soul.open_pointer", args, undefined, (meta) => {
@@ -234,12 +237,15 @@ async function evaluateItem(
   const receiptRow: Record<string, unknown> = {
     question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: false,
     resource_vector: host.mcp.resourceVector, host_task_state: { mcp: host.mcp, provider: host.provider },
+    task_observation_steps_requested: taskObservationSteps, qa_navigator_mode: qaNavigator,
+    task_passages_returned: 0, task_novel_passages_returned: 0, task_novel_passages_reader_visible: 0, task_open_actions_taken: 0,
     exposed_pinned_count: 0, exposed_unpinned_count: 0, replay_verified: null, render_pin_consistency: null, scored: false
   };
   onReceipt(receiptRow);
   const nav = await runPublicQaNavigation({
     question: item.question,
     questionDate,
+    navigatorMode: qaNavigator,
     ...(isoClock === undefined ? {} : { isoClock }),
     selectorChat: selector(host, "selector"),
     curatorChat: selector(host, "curator"),
@@ -272,6 +278,7 @@ async function evaluateItem(
   const taskStart = performance.now();
   let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery"> = nav;
   const taskRecall = host.call("task_evidence", runRecall);
+  let novelTaskPassagePins: readonly (readonly string[])[] = [];
   let taskOutcome;
   try {
     const { outcome, attached } = nav.stats.executionStopReason === "budget_exhausted"
@@ -279,6 +286,7 @@ async function evaluateItem(
       : await runQaTaskEvidence({
         question: item.question, questionDate, isoClock, chat: selector(host, "task_contract"),
         proposalChat: selector(host, "task_proposal"), budgetGuard: optionalQaStep, delivered: nav.delivered,
+        maxObservationSteps: taskObservationSteps,
         runRecall: async (args) => {
           if (!host.canAffordOptionalStep(0).allowed) throw new QaExitReserveProtected();
           return taskRecall(args);
@@ -299,8 +307,15 @@ async function evaluateItem(
     }
     if (attached !== undefined) {
       const { receipt, contract, passages } = attached;
+      const slicePins = ({ fragments }: typeof passages[number]) => fragments?.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]) ?? [];
+      const navigationPins = new Set(nav.delivered.filter(({ pinned }) => pinned === true).flatMap(slicePins));
+      const novelPassages = novelQaPassages(nav.delivered, passages.filter(({ pinned }) => pinned === true));
+      novelTaskPassagePins = novelPassages.map((passage) => slicePins(passage).filter((pin) => !navigationPins.has(pin)));
       Object.assign(receiptRow, {
         task_delivery_receipt: true,
+        task_passages_returned: passages.length,
+        task_novel_passages_returned: novelPassages.length,
+        task_open_actions_taken: receipt.resource_vector.open_actions_taken ?? 0,
         task_receipt: receipt,
         execution_stop_reason: receipt.execution_stop_reason,
         semantic_status: receipt.semantic_status,
@@ -337,6 +352,8 @@ async function evaluateItem(
     question: item.question, questionDate, goldAnswer: item.gold_answer,
     ...readerContext,
     onReaderAnswered: (exposures, replayVerified, delivery) => {
+      const visiblePins = new Set(exposures.filter(({ includedContentChars }) => includedContentChars > 0).flatMap(({ slicePins }) => slicePins));
+      receiptRow.task_novel_passages_reader_visible = novelTaskPassagePins.filter((pins) => pins.some((pin) => visiblePins.has(pin))).length;
       taskOutcome.reader_synthesis_consumed = delivery.reductionConsumed;
       acquisitionStats.dependencyVerification = delivery.dependencyVerification;
       acquisitionStats.usedPartialFallback = delivery.usedPartialFallback;

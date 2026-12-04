@@ -33,6 +33,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { DeliveredByteSpan, RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 import {
+  collectRequestedSpans,
   ensureExplicitEdgeSupportCatalogs,
   loadExposureCatalog,
   prevalidateAllSubmittedEdges,
@@ -216,14 +217,20 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     }
     const catalogsBySliceKey = new Map<string, HostSpanCatalog>();
     const catalogByPin = new Map<string, HostSpanCatalog>();
+    const requestedByPin = collectRequestedSpans(caller, meter);
+    const catalogAccess = {
+      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
+      deliveryLabelStore: input.deliveryLabelStore, cache: catalogsBySliceKey, catalogByPin,
+      meter, account: accountSliceAndStorage, requestedByPin
+    };
     const groupedProposals = new Map<string, { catalog: HostSpanCatalog; items: Array<{ index: number; proposal: CallerObservationProposal }> }>();
     for (let index = 0; index < obsProposals.length; index += 1) {
       const proposal = obsProposals[index]!;
       const resolved = resolveVerifiedProposalSlice(proposal, input.workspaceId, input.sessionKey, input.deliveryLabelStore);
       const { key, catalog } = await loadExposureCatalog({
-        reader: input.fieldSource, workspaceId: input.workspaceId, sourceTarget: resolved.sourceTarget,
+        ...catalogAccess, sourceTarget: resolved.sourceTarget,
         asOf: resolved.asOf, sliceRange: resolved.sliceRange, deliverySlot: resolved.deliverySlot,
-        observationId: proposal.observation_id, cache: catalogsBySliceKey, meter, account: accountSliceAndStorage
+        observationId: proposal.observation_id, requestedSpanIds: requestedByPin.get(resolved.pin16) ?? new Set([proposal.mention_span_id])
       });
       catalogByPin.set(resolved.pin16, catalog);
       let group = groupedProposals.get(key);
@@ -255,10 +262,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       }
     }
     const observations = await verifyCallerObservationCatalogs({
-      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-      deliveryLabelStore: input.deliveryLabelStore,
-      observations: caller.observations ?? [], requirePinnedHandles: hasAbbreviatedProposals,
-      cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
+      ...catalogAccess, observations: caller.observations ?? [], requirePinnedHandles: hasAbbreviatedProposals
     });
     const { equality_edges, difference_edges, ...observationRequest } = caller;
     const hostExposures = [...catalogsBySliceKey.values()].map((catalog) => catalog.exposure);
@@ -272,9 +276,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       ...obsProposals.map((o) => o.observation_id)
     ]);
     await prevalidateAllSubmittedEdges({
-      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-      deliveryLabelStore: input.deliveryLabelStore, eqProposals, diffProposals, submittedObsIdSet,
-      cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
+      ...catalogAccess, eqProposals, diffProposals, submittedObsIdSet
     });
     const activeEqProposals = eqProposals.filter(
       (edge) => !rejectedObservationIds.has(edge.left_observation_id) && !rejectedObservationIds.has(edge.right_observation_id)
@@ -283,9 +285,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       (edge) => !rejectedObservationIds.has(edge.left_observation_id) && !rejectedObservationIds.has(edge.right_observation_id)
     );
     await ensureExplicitEdgeSupportCatalogs({
-      reader: input.fieldSource, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-      deliveryLabelStore: input.deliveryLabelStore, eqProposals: activeEqProposals, diffProposals: activeDiffProposals,
-      allObservations, cache: catalogsBySliceKey, catalogByPin, meter, account: accountSliceAndStorage
+      ...catalogAccess, eqProposals: activeEqProposals, diffProposals: activeDiffProposals, allObservations
     });
     const catalogs = [...catalogsBySliceKey.values()];
     const catalogIndex = activeEqProposals.length + activeDiffProposals.length > 0
@@ -314,7 +314,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
     return retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) {
-      throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal resolution exhausted resource budget (${error.phase})`);
+      throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal resolution exhausted resource budget (${error.phase})`, { cause: error });
     }
     throw error;
   }

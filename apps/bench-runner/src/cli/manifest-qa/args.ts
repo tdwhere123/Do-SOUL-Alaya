@@ -3,6 +3,7 @@ import {
   matchFlagToken,
   nextIndex,
   parsePositiveInt,
+  readFlagValue,
   readRequiredFlagValue
 } from "../options/flag-values.js";
 
@@ -15,6 +16,8 @@ export interface ManifestQaArgs {
   readonly cacheSqlite?: string;
   readonly usdCap?: number;
   readonly jobs?: number;
+  readonly taskObservationSteps?: number;
+  readonly qaNavigator?: "legacy" | "thin";
   readonly shardBudgetSqlite?: string;
 }
 
@@ -27,6 +30,8 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
   let cacheSqlite: string | undefined;
   let usdCap: number | undefined;
   let jobs: number | undefined;
+  let taskObservationSteps = 0;
+  let qaNavigator: ManifestQaArgs["qaNavigator"] = "legacy";
   let shardBudgetSqlite: string | undefined;
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
@@ -76,6 +81,22 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
       index = nextIndex(index, token);
       continue;
     }
+    if (matchFlagToken(token, "--task-observation-steps")) {
+      const message = "--task-observation-steps requires an integer from 0 to 4";
+      const value = readFlagValue(args, index, token, "--task-observation-steps");
+      if (value === undefined || !/^[0-4]$/u.test(value)) throw new AlayaError("VALIDATION", message);
+      taskObservationSteps = Number(value);
+      index = nextIndex(index, token);
+      continue;
+    }
+    if (matchFlagToken(token, "--qa-navigator")) {
+      const message = "--qa-navigator requires legacy or thin";
+      const value = readFlagValue(args, index, token, "--qa-navigator");
+      if (value !== "legacy" && value !== "thin") throw new AlayaError("VALIDATION", message);
+      qaNavigator = value;
+      index = nextIndex(index, token);
+      continue;
+    }
     if (matchFlagToken(token, "--shard-budget-sqlite")) {
       shardBudgetSqlite = readRequiredFlagValue(
         args, index, token, "--shard-budget-sqlite", "--shard-budget-sqlite requires a path"
@@ -91,6 +112,8 @@ export function parseManifestQaArgs(args: ReadonlyArray<string>): ManifestQaArgs
   return {
     manifest,
     out,
+    taskObservationSteps,
+    qaNavigator,
     ...(cohorts === undefined ? {} : { cohorts }),
     ...(questionIds === undefined ? {} : { questionIds }),
     ...(limit === undefined ? {} : { limit }),

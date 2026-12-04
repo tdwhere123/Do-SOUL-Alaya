@@ -56,6 +56,7 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
 }
 
 interface QaTaskEvidenceInput extends QuestionContractInput {
+  readonly maxObservationSteps?: number;
   readonly proposalChat?: QaChatFn;
   readonly budgetGuard?: typeof optionalQaStep;
   readonly delivered: readonly QaDeliveredCandidate[];
@@ -119,7 +120,7 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
         mode: "select", contract, observation_proposals: built.proposals,
         ...(built.equality.length === 0 ? {} : { equality_proposals: built.equality }),
         ...(built.difference.length === 0 ? {} : { difference_proposals: built.difference }),
-        max_observation_steps: 0, max_source_bytes: 65_536, max_delivery_bytes: 65_536
+        max_observation_steps: input.maxObservationSteps ?? 0, max_source_bytes: 65_536, max_delivery_bytes: 65_536
       }
     }));
   } catch (error) {

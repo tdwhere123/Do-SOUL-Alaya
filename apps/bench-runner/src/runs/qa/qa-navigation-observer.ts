@@ -12,6 +12,7 @@ export interface QaNavigationInput {
   readonly question: string;
   readonly questionDate: string;
   readonly isoClock?: string;
+  readonly navigatorMode?: "legacy" | "thin";
   readonly memoryProbeAvailable?: boolean;
   readonly selectorChat: QaChatFn;
   readonly curatorChat?: QaChatFn;

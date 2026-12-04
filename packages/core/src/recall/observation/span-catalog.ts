@@ -29,6 +29,7 @@ const validatedPublicSpanRows = new WeakMap<readonly PublicIssuedSpan[], SourceS
 export type SpanCatalogOptions = Readonly<{
   requested_subspans?: readonly Readonly<{ rel_start: number; rel_end: number; kind?: IssuedSpanKind }>[];
   pin_span_ids?: boolean;
+  requested_span_ids?: ReadonlySet<string>;
 }>;
 
 /** Computes the 16-hex slice pin binding a public span handle to its exact workspace, root, version, digest, and byte slice. */
@@ -85,7 +86,10 @@ export function issueHostSpanCatalog(
   options?: SpanCatalogOptions,
   meter?: SourceSemanticResourceLedger
 ): HostSpanCatalog {
-  return buildHostSpanCatalog(exposureInput, options, meter);
+  if (options?.requested_span_ids === undefined || meter === undefined) return buildHostSpanCatalog(exposureInput, options, meter);
+  const before = meter.bytes;
+  try { return buildHostSpanCatalog(exposureInput, options, meter); }
+  catch (error) { meter.bytes = before; throw error; }
 }
 
 function buildHostSpanCatalog(
@@ -94,21 +98,66 @@ function buildHostSpanCatalog(
   const parsed = SourceExposureDescriptorSchema.parse(exposureInput);
   const exposure: SourceExposureDescriptor = parsed;
   meter?.retain(exposure, "host span catalog exposure");
-  const bytes = Buffer.from(exposure.text, "utf8");
-  const ranges = spanRanges(exposure.text, bytes.length, options);
-  const prefix = options?.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
-  const spans = ranges.map(({ relStart, relEnd, kind }, index): IssuedSpanEntry => ({
-      ...materializeSpan(relStart, relEnd, kind, index, exposure, bytes, prefix),
-      workspace_id: exposure.workspace_id, root_id: exposure.root_id, source_version: exposure.source_version,
-      content_digest: exposure.content_digest
-  }));
-  meter?.retain(spans, "host span catalog entries");
+  const spans = options?.requested_span_ids === undefined
+    ? materializeHostSpans(exposure, options, meter)
+    : materializeReferencedSpans(exposure, options, options.requested_span_ids, meter);
   const validated = deepFreeze(HostSpanCatalogSchema.parse({ exposure, spans }));
   verifiedCatalogs.add(validated);
   return validated;
 }
 
 type SpanRange = Readonly<{ relStart: number; relEnd: number; kind: IssuedSpanKind }>;
+
+function materializeHostSpans(exposure: SourceExposureDescriptor, options?: SpanCatalogOptions, meter?: SourceSemanticResourceLedger) {
+  const bytes = Buffer.from(exposure.text, "utf8");
+  const ranges = spanRanges(exposure.text, bytes.length, options);
+  const prefix = options?.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
+  const spans = ranges.map((range, index) => hostSpan(range, index, exposure, bytes, prefix));
+  meter?.retain(spans, "host span catalog entries");
+  return spans;
+}
+
+function hostSpan({ relStart, relEnd, kind }: SpanRange, index: number, exposure: SourceExposureDescriptor,
+  bytes: Buffer, prefix: string): IssuedSpanEntry {
+  return {
+    ...materializeSpan(relStart, relEnd, kind, index, exposure, bytes, prefix),
+    workspace_id: exposure.workspace_id, root_id: exposure.root_id, source_version: exposure.source_version,
+    content_digest: exposure.content_digest
+  };
+}
+
+function materializeReferencedSpans(exposure: SourceExposureDescriptor, options: SpanCatalogOptions,
+  requested: ReadonlySet<string>, meter?: SourceSemanticResourceLedger): IssuedSpanEntry[] {
+  const before = meter?.bytes;
+  let retained = 0;
+  try {
+    const byteLength = exposure.end_byte - exposure.start_byte;
+    meter?.charge(RecallEnvelopeFraming.workForBytes(exposure.text.length), 0, "issued span sentence sizing");
+    const scanScratch = meter === undefined ? 0 : 256 + maxStructuralSentenceUnits(exposure.text) * 4;
+    meter?.charge(1 + RecallEnvelopeFraming.workForBytes(exposure.text.length * 4), scanScratch, "issued span range planning");
+    const ranges = spanRanges(exposure.text, byteLength, options, meter);
+    // The range map and sentence scratch have been discarded. Only sorted ranges survive.
+    if (meter !== undefined) meter.bytes = before! - 24 - ranges.length * 56;
+    const pinBytes = meter === undefined || options.pin_span_ids !== true ? 0
+      : new RecallEnvelopeFraming(meter).measure(exposureSlicePinInput(exposure));
+    meter?.charge(1 + ranges.length + RecallEnvelopeFraming.workForBytes(byteLength + pinBytes),
+      344 + Math.max(pinBytes * 2, byteLength), "referenced span materialization");
+    const prefix = options.pin_span_ids === true ? `sp_${computeExposureSlicePin(exposure)}_S` : "S";
+    const bytes = Buffer.from(exposure.text, "utf8");
+    const spans: IssuedSpanEntry[] = [];
+    const afterScratch = meter?.bytes;
+    for (const [index, range] of ranges.entries()) {
+      if (!requested.has(`${prefix}${index + 1}`)) continue;
+      const entry = hostSpan(range, index, exposure, bytes, prefix);
+      meter?.retain(entry, "referenced host span entry");
+      spans.push(entry);
+    }
+    meter?.charge(1, 64 + spans.length * 8, "referenced host span array");
+    // Charge entries while scratch is live, then keep just the result rows on the ledger.
+    retained = meter === undefined ? 0 : afterScratch! - meter.bytes;
+    return spans;
+  } finally { if (meter !== undefined) meter.bytes = before! - retained; }
+}
 
 function materializeSpan(relStart: number, relEnd: number, kind: IssuedSpanKind, index: number,
   exposure: SourceExposureDescriptor, bytes: Buffer, prefix: string): PublicIssuedSpan {
