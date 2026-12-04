@@ -39,7 +39,8 @@ const ADJACENT_EXPANSION_COUNTS = {
 
 const SHORT_TURN_AVG_CHARS = 450;
 const SHORT_TURN_BUDGET_CHARS = 6_000;
-const MAX_SHORT_TURN_WINDOWS = 6;
+const SHORT_TURN_ADDED_CHARS = 3_200;
+const MAX_SHORT_TURN_WINDOWS = 4;
 
 async function expandShortTurnWindows(
   pagePassages: readonly QaDeliveredCandidate[],
@@ -73,7 +74,7 @@ async function expandShortTurnWindows(
   let addedChars = 0;
   let openedCount = 0;
   for (const { passage, address, needNext } of eligible) {
-    if (openedCount >= MAX_SHORT_TURN_WINDOWS || addedChars >= SHORT_TURN_BUDGET_CHARS) break;
+    if (openedCount >= MAX_SHORT_TURN_WINDOWS || addedChars >= SHORT_TURN_ADDED_CHARS) break;
     const direction = needNext ? "after" : "before";
     const opened = await observer.open({ ...passage, ...address }, { direction, ...ADJACENT_EXPANSION_COUNTS[direction] },
       "complete_primary", [...knownSeed, ...windowed]);
@@ -208,12 +209,14 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
     ? await observer.recall(1, followupQuery, acquired) : undefined;
   const novel = novelQaPassages(acquired, followup ?? []);
   const incumbent = deduplicateQaPassages([
-    ...primaryOrder, ...openedFocals, ...shortTurnWindowed, ...novel.slice(0, 4), ...selectorOpenOrder, ...novel.slice(4)
+    ...primaryOrder, ...openedFocals, ...novel.slice(0, 4), ...selectorOpenOrder, ...shortTurnWindowed.slice(0, 4), ...novel.slice(4)
   ]).slice(0, MAX_PACKED_READER_PASSAGES);
-  const pool = deduplicateQaPassages([...primaryOrder, ...shortTurnWindowed, ...selectorOpenOrder, ...novel, ...page.passages]);
+  const pool = deduplicateQaPassages([
+    ...primaryOrder, ...selectorOpenOrder, ...novel.slice(0, 10), ...shortTurnWindowed, ...novel.slice(10), ...page.passages
+  ]);
   const shouldCurate = pool.length > 0 && (pool.length > selected.length || selectorOpenOrder.length > 0 ||
     shortTurnWindowed.length > 0 || novel.length > 0 || page.passages.length > selected.length);
-  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals, shortTurnWindowed };
+  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals };
 }
 
 type SelectionObservation = Awaited<ReturnType<typeof observeSelection>>;
@@ -263,7 +266,7 @@ function auditFinalCuration(
 async function curateObservation(
   input: QaNavigationInput, page: EvidencePage, selection: SelectionObservation, observer: Observer
 ) {
-  const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals, shortTurnWindowed } = selection;
+  const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals } = selection;
   const pack = (tiers: readonly (readonly QaDeliveredCandidate[])[], candidates = pool) =>
     packQaPassagesWithinBudget(tiers, { maxPassages: MAX_PACKED_READER_PASSAGES }, candidates);
   const stepOne = {
@@ -293,7 +296,7 @@ async function curateObservation(
   const kept = curated.usedFallback ? incumbent : curated.kept;
   if (curated.expandAdjacent.length === 0 && curated.bridgeQuery.length === 0 &&
       !(candidateObligations.length > 0 && observer.memoryProbeAvailable)) {
-    return { ...pack([kept, [...openedFocals, ...primaryOrder, ...shortTurnWindowed]]),
+    return { ...pack([kept, [...openedFocals, ...primaryOrder]]),
       executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne, ...audit };
   }
 
@@ -312,12 +315,12 @@ async function curateObservation(
     step2ExpandCount: observer.actions.filter(({ kind }) => kind === "expand_adjacent").length, step2NovelCount: novel.length
   };
   if (novel.length === 0 && anchoredCorroborated.length === 0) {
-    return { ...pack([anchoredKept, [...openedFocals, ...anchoredPrimary, ...shortTurnWindowed]], [...pool, ...candidates]),
+    return { ...pack([anchoredKept, [...openedFocals, ...anchoredPrimary]], [...pool, ...candidates]),
       executionStopReason: "no_novel_evidence", coverageSummary: null, ...stepTwo, ...audit };
   }
 
   const priorWitnesses = [...anchoredKept, ...anchoredCorroborated, ...adjacentNovel];
-  const selectorWitnesses = [...openedFocals, ...anchoredPrimary, ...shortTurnWindowed];
+  const selectorWitnesses = [...openedFocals, ...anchoredPrimary];
   const postObservationPool = deduplicateQaPassages([
     ...priorWitnesses, ...bridgeNovel, ...groundedPassages, ...selectorWitnesses
   ]);

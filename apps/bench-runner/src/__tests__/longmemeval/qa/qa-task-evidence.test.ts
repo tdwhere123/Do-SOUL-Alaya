@@ -342,6 +342,20 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
     expect(gated.withheldReason).toBe("no_grounded_reduction");
     expect(gated.verifiedReductionBlock).toBeUndefined();
   }
+  const enumerated = prepareQaTaskReaderContext({
+    ...confirmedReceipt,
+    evidence_synthesis: {
+      ...confirmedReceipt.evidence_synthesis!,
+      confirmed_component_count: 2,
+      confirmed_components: [
+        { ...candidate, qualification: "true" as const },
+        { ...candidate, component_id: "cand-2", canonical_key: "second", qualification: "true" as const }
+      ]
+    }
+  }, navigation, navigation, "enumerate");
+  expect(enumerated.verifiedReductionBlock).toContain('"confirmed_component_count":2');
+  expect(enumerated.verifiedReductionBlock).not.toContain("ordered_state_revisions");
+  expect(enumerated.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
   const counted = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, "exact_count");
   expect(counted.verifiedReductionBlock).toContain('"confirmed_component_count":1');
   expect(counted.verifiedReductionBlock).not.toContain("ordered_state_revisions");

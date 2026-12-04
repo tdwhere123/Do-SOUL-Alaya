@@ -59,7 +59,8 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: O
     (synthesis.ordered_state_revisions.length > 0 || synthesis.intensive_state_resolutions.length > 0);
   const hasGroundedCount = synthesis.confirmed_component_count > 0 &&
     (objectiveKind === undefined || objectiveKind === "exact_count" || objectiveKind === "at_least_k");
-  const hasFormalOperator = hasAlgebraicOrRelational || hasGroundedRevision || hasGroundedCount;
+  const hasGroundedEnumeration = objectiveKind === "enumerate" && synthesis.confirmed_component_count >= 2;
+  const hasFormalOperator = hasAlgebraicOrRelational || hasGroundedRevision || hasGroundedCount || hasGroundedEnumeration;
   if (!closedScope && !hasFormalOperator) return undefined;
   if (receipt.recoverable_observation_ids.length === 0 && !hasFormalOperator &&
       synthesis.candidate_unknown_component_count === 0 && synthesis.chronological_timeline.length === 0) return undefined;
