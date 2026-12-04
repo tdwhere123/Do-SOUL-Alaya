@@ -4,11 +4,12 @@ import type {
 import { sameRecallProjectionData as sameProjectionData } from "@do-soul/alaya-protocol";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
-type PassageOptions = Omit<ProjectPassageRecallOptions, "issueFragmentSpans">;
+type PassageOptions = Omit<ProjectPassageRecallOptions, "issueFragmentSpans" | "resolveFragmentAttribution">;
 type ProjectionProof = Readonly<{
   wire: SoulMemorySearchResponseWire;
   options: PassageOptions;
   issue: ProjectPassageRecallOptions["issueFragmentSpans"];
+  resolveAttribution?: ProjectPassageRecallOptions["resolveFragmentAttribution"];
   base?: SoulRecallPassageResponse;
 }>;
 
@@ -72,8 +73,9 @@ export function matchingRecallPassageProof(
   meter: SourceSemanticResourceLedger
 ): ProjectionProof | undefined {
   const proof = passageProofs.get(passage);
-  if (proof?.wire !== wire || proof.issue !== options?.issueFragmentSpans) return undefined;
-  const { issueFragmentSpans: _issue, ...data } = options ?? {};
+  if (proof?.wire !== wire || proof.issue !== options?.issueFragmentSpans ||
+      proof.resolveAttribution !== options?.resolveFragmentAttribution) return undefined;
+  const { issueFragmentSpans: _issue, resolveFragmentAttribution: _attribution, ...data } = options ?? {};
   return sameRecallProjectionData(proof.options, data, new RecallEnvelopeFraming(meter)) ? proof : undefined;
 }
 

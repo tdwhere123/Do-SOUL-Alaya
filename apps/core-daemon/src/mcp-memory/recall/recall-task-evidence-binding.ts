@@ -11,6 +11,7 @@ import {
   observationOperandSpans,
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
+  resolveDeliveredFragmentAttribution,
   type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
 import {
@@ -19,11 +20,11 @@ import {
   SourceSemanticResourceExhausted,
   SourceSemanticResourceLedger,
   type CallerObservationProposal,
-  type FragmentSpanIssuer,
   type GroundedDifferenceEdge,
   type GroundedEqualityEdge,
   type HostSpanCatalog,
   type ObservationAdmissionResult,
+  type ProjectPassageRecallOptions,
   type RecallTaskEvidenceContext,
   type SourceOpenTarget,
   type SoulMemorySearchRequest,
@@ -62,14 +63,18 @@ export function recallSessionScopeKey(context: Readonly<{
   return JSON.stringify([context.agentTarget, effectiveRunId]);
 }
 
-/** Builds a fragment-level PublicIssuedSpan issuer bound to each item's real source pin. */
-export function buildPassageSpanIssuer(workspaceId: string): FragmentSpanIssuer {
-  return (fragment, sourcePin, meter) => {
-    if (sourcePin === undefined) return [];
-    return issuePublicSpansForSlice({
-      workspaceId, rootId: sourcePin.root_id, sourceVersion: sourcePin.source_version,
-      contentDigest: sourcePin.content_digest, startByte: fragment.start_byte, endByte: fragment.end_byte, text: fragment.text
-    }, meter);
+/** Projects opt-in span handles and attribution for the exact delivered text. */
+export function buildPassageSpanOptions(workspaceId: string): Pick<ProjectPassageRecallOptions,
+  "issueFragmentSpans" | "resolveFragmentAttribution"> {
+  return {
+    resolveFragmentAttribution: resolveDeliveredFragmentAttribution,
+    issueFragmentSpans: (fragment, sourcePin, meter) => {
+      if (sourcePin === undefined) return [];
+      return issuePublicSpansForSlice({
+        workspaceId, rootId: sourcePin.root_id, sourceVersion: sourcePin.source_version,
+        contentDigest: sourcePin.content_digest, startByte: fragment.start_byte, endByte: fragment.end_byte, text: fragment.text
+      }, meter);
+    }
   };
 }
 
@@ -99,33 +104,34 @@ export function attachWireIssuedSpans(
   };
 }
 
-/** Attaches PublicIssuedSpan handles onto full-view open_pointer source_evidence content and adjacent turns. */
+/** Attaches opt-in span handles and attribution to full-view source slices. */
 export function attachOpenPointerIssuedSpans(response: SoulOpenPointerResponse, workspaceId: string): SoulOpenPointerResponse {
   if (response.object_kind !== "source_evidence") return response;
-  const contentSpans = sliceSpansForOpenTarget(workspaceId, response.target, response.content.span, response.content.content);
-  const adjacent = response.adjacent_context?.map((adj) => {
-    const adjSpans = sliceSpansForOpenTarget(workspaceId, adj.target, adj.span, adj.content);
-    return adjSpans === undefined ? adj : { ...adj, issued_spans: adjSpans };
-  });
+  const adjacent = response.adjacent_context?.map((adj) => withOpenedSliceMetadata(workspaceId, adj.target, adj));
   return {
     ...response,
-    content: contentSpans === undefined ? response.content : { ...response.content, issued_spans: contentSpans },
+    content: withOpenedSliceMetadata(workspaceId, response.target, response.content),
     ...(adjacent === undefined ? {} : { adjacent_context: adjacent })
   };
 }
 
-function sliceSpansForOpenTarget(
+function withOpenedSliceMetadata<T extends Pick<SoulOpenPointerResponse["content"], "span" | "content" | "recorded_role">>(
   workspaceId: string,
   target: SoulOpenPointerResponse["target"],
-  span: SoulOpenPointerResponse["content"]["span"],
-  text: string | null
-) {
-  if (target?.kind !== "source_evidence" || span === undefined || text === null) return undefined;
-  if (span.content_end <= span.content_start || Buffer.byteLength(text, "utf8") !== span.content_end - span.content_start) return undefined;
-  return issuePublicSpansForSlice({
+  slice: T
+): T {
+  const { span, content: text } = slice;
+  if (target?.kind !== "source_evidence" || span === undefined || text === null) return slice;
+  if (span.content_end <= span.content_start || Buffer.byteLength(text, "utf8") !== span.content_end - span.content_start) return slice;
+  const issued_spans = issuePublicSpansForSlice({
     workspaceId, rootId: target.root_id, sourceVersion: target.source_version,
     contentDigest: target.content_digest, startByte: span.content_start, endByte: span.content_end, text
   });
+  const attribution = resolveDeliveredFragmentAttribution(text);
+  return {
+    ...slice, issued_spans, ...attribution,
+    ...(slice.recorded_role === undefined ? {} : { recorded_role: slice.recorded_role })
+  };
 }
 
 function callerTaskBindOptions(input: Readonly<{ request: SoulMemorySearchRequest; now: () => string }>) {

@@ -261,6 +261,27 @@ it("rejects clipped UTF-8 wire coordinates and extracts source version, digest a
   expect(malformed).toMatchObject({ pinned: false, fragments: [{ text: part.text, issuedSpanIds: [] }] });
 });
 
+it("prefers named wire speakers and accepts byte-window offsets through 32", () => {
+  const caroline = { ...wireFragment("User: Caroline: Hello.", 0, pin), recorded_role: "user", speaker: "Caroline" };
+  const melanie = { ...wireFragment("User: Melanie: Hi.", caroline.end_byte, otherPin), recorded_role: "user", speaker: "Melanie" };
+  const { passages } = collectPublicQaEvidence({
+    items: [{ label: "R01", fragments: [caroline] }, { label: "R02", fragments: [caroline, melanie] }],
+    directory: [{ label: "R01", line: "Hello.", attribution: { recorded_role: "user" } }]
+  });
+  expect(passages[0]).toMatchObject({ speaker: "Caroline", fragments: [{ speaker: "Caroline", recordedRole: "user" }] });
+  expect(passages[1]?.speaker).toBeUndefined();
+  expect(buildQaAnswerContextReceipt(passages).context).toContain("speaker=Caroline]");
+  expect(buildQaAnswerContextReceipt(passages).context).not.toContain("speaker=user]");
+  const { passage, adjacent } = collectOpenedQaPassages({
+    content: { content: caroline.text, speaker: "Caroline", recorded_role: "user" },
+    adjacent_context: [0, 1.5, 5, 32, 33, "5"].map((step) => ({
+      step, relation: "next_round_in_session", content: melanie.text, speaker: "Melanie", recorded_role: "user"
+    }))
+  });
+  expect(passage?.speaker).toBe("Caroline");
+  expect(adjacent.map(({ offset, passage }) => [offset, passage.speaker])).toEqual([[5, "Melanie"], [32, "Melanie"]]);
+});
+
 it("preserves an unknown source clock separately from recording time and excludes directory text", () => {
   const page = collectPublicQaEvidence({
     delivery_id: "delivery_example",

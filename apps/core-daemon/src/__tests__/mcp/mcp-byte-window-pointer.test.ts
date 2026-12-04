@@ -15,6 +15,57 @@ const makeSession = (name: string, texts: readonly string[]) => texts.map((text,
   id: `host-session:${name}:r${index}`, text, eventTime: recorded
 }));
 
+it("delivers opt-in named speakers on recall fragments and both views of stdio session windows", async () => {
+  const caroline = "User: Caroline: Juniper almanac inventory.";
+  const mixed = "User: What does the saffron folio say?\nAssistant: It records an old permit.";
+  const melanie = "User: Melanie: Here is the updated inventory.";
+  const turns = makeSession("dialogue", [caroline, mixed, "One", "Two", "Three", melanie]);
+  await withSessionPointerStdio([turns], async ({ output, admitSessionRounds }) => {
+    const recall = async (query: string, include?: boolean) => SoulRecallPassageResponseSchema.parse(await output("soul.recall", {
+      ...capableRecallConsumerDeclaration(), query, scope_class: "project", max_results: 1,
+      result_kind_view: "source_only", response_view: "passage",
+      ...(include === undefined ? {} : { include_issued_spans: include })
+    }));
+    const query = "juniper almanac inventory";
+    const ordinary = await recall(query);
+    const disabled = await recall(query, false);
+    const issued = await recall(query, true);
+    const ordinaryAnchor = ordinary.items[0];
+    const disabledAnchor = disabled.items[0];
+    const anchor = issued.items[0];
+    if (ordinaryAnchor?.kind !== "source_passage" || disabledAnchor?.kind !== "source_passage" ||
+        anchor?.kind !== "source_passage" || anchor.label === undefined) throw new Error("Missing dialogue recall fragment");
+    expect(ordinaryAnchor.fragments).toEqual([{ start_byte: 0, end_byte: Buffer.byteLength(caroline), text: caroline }]);
+    expect(disabledAnchor.fragments).toEqual(ordinaryAnchor.fragments);
+    expect(anchor.fragments).toMatchObject([{ text: caroline, speaker: "Caroline", recorded_role: "user" }]);
+    const mixedRecall = (await recall("saffron folio old permit", true)).items[0];
+    if (mixedRecall?.kind !== "source_passage") throw new Error("Missing mixed recall fragment");
+    expect(mixedRecall.fragments[0]).toMatchObject({ text: mixed });
+    expect(mixedRecall.fragments[0]).not.toHaveProperty("speaker");
+
+    await admitSessionRounds();
+    const args = { delivery_id: issued.delivery_id, label: anchor.label, adjacent_window: "byte_budget", byte_budget: 2_048 };
+    const plain = SoulOpenPointerResponseSchema.parse(await output("soul.open_pointer", args));
+    expect(plain.content).not.toHaveProperty("speaker");
+    expect(plain.adjacent_context?.find(({ step }) => step === 5)).not.toHaveProperty("speaker");
+    const full = SoulOpenPointerResponseSchema.parse(await output("soul.open_pointer", { ...args, include_issued_spans: true }));
+    expect(full.content).toMatchObject({ content: caroline, speaker: "Caroline", recorded_role: "user" });
+    expect(full.adjacent_context?.[0]).toMatchObject({ content: mixed });
+    expect(full.adjacent_context?.[0]).not.toHaveProperty("speaker");
+    expect(full.adjacent_context?.find(({ step }) => step === 5)).toMatchObject({
+      relation: "next_round_in_session", content: melanie, speaker: "Melanie", recorded_role: "user"
+    });
+
+    const passage = SoulOpenPointerPassageResponseSchema.parse(await output("soul.open_pointer", {
+      ...args, response_view: "passage", include_issued_spans: true
+    }));
+    expect(passage.item).toMatchObject({ fragments: [{ text: caroline, speaker: "Caroline", recorded_role: "user" }] });
+    const neighbor = passage.adjacent?.find(({ step }) => step === 5);
+    expect(neighbor?.passage.fragments).toMatchObject([{ text: melanie, speaker: "Melanie", recorded_role: "user" }]);
+    expect(passage.adjacent?.[0]?.passage.fragments[0]).not.toHaveProperty("speaker");
+  }, [turns[0]!, turns[1]!]);
+}, 60_000);
+
 function address({ root_kind, root_id, source_version, content_digest, evidence_object_id }: Target) {
   return { source_target: { root_kind, root_id, source_version, content_digest, evidence_object_id } };
 }

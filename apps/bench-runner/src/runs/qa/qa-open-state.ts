@@ -81,7 +81,9 @@ export class QaOpenStateTracker {
       this.#coverage.get(key)?.some(([from, to]) => from <= start && to >= end));
   }
 
-  attempt(target: Target, request: OpenRequest): (result?: OpenResult) => void {
+  attempt(target: Target, open: OpenRequest | "byte_budget"): (result?: OpenResult) => void {
+    const window = open === "byte_budget";
+    const request = window ? { body: 1, before: 1, after: 1 } : open;
     const state = this.#state(target);
     this.#markAttempt(state, request);
     return (result) => {
@@ -96,12 +98,12 @@ export class QaOpenStateTracker {
       }
       const requestedVersion = physicalKey(target);
       this.#finish(state, request, requestedVersion !== undefined && version !== undefined && requestedVersion !== version
-        ? undefined : result);
+        ? undefined : result, window);
       if (version !== undefined) {
         const current = this.#state({ ...target, ...result!.passage, deliveryId: target.deliveryId, label: target.label });
         if (current !== state) {
           this.#markAttempt(current, request);
-          this.#finish(current, request, result);
+          this.#finish(current, request, result, window);
         }
       }
     };
@@ -115,7 +117,7 @@ export class QaOpenStateTracker {
     }
   }
 
-  #finish(state: TargetState, request: OpenRequest, result: OpenResult | undefined): void {
+  #finish(state: TargetState, request: OpenRequest, result: OpenResult | undefined, window: boolean): void {
     const focal = result?.passage;
     const body = state.body;
     if (request.body || focal !== undefined) {
@@ -134,9 +136,10 @@ export class QaOpenStateTracker {
       while (result?.adjacent.some(({ offset, passage }) =>
         offset === sign * (covered + 1) && passage.isTruncated !== true)) covered++;
       const hasNeighbor = result?.adjacent.some(({ offset }) => offset * sign > 0);
+      const hasWindow = window && focal !== undefined;
       state[part] = {
         attempts: prior?.attempts ?? 1, covered,
-        status: covered >= count ? "complete" : hasNeighbor || covered > 0 ? "partial" : "failed"
+        status: covered >= count ? "complete" : hasNeighbor || hasWindow || covered > 0 ? "partial" : "failed"
       };
     }
   }

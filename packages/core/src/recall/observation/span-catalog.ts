@@ -357,10 +357,47 @@ function verifySpanInIndex(span: IssuedSpanEntry, idx: VerifiedEdgeCatalogIndex,
   throw new CoreError("VALIDATION", `supporting span ${span.span_id} (${span.root_id}@${span.source_version}) is not verified in supplied HostSpanCatalogs`);
 }
 
-const ROLE_TURN_HEADER_RE = /(?:^|\r?\n)(User|Assistant|System):[^\S\r\n]*(?:([^:\r\n]{1,32}):\s)?/gu;
+// Leave the separator unconsumed so consecutive headers share a newline.
+const ROLE_TURN_HEADER_RE = /(?:^|\r?\n)(User|Assistant|System):[^\S\r\n]*(?:([^:\r\n]{1,32}):(?=\s))?/gu;
 const NON_NAMED_SPEAKER_RE = /^(?:user|assistant|system|http|https)$/iu;
-const BARE_DIALOGUE_TURN_RE = /(?:^|\r?\n)([\p{Lu}][\p{L}\p{M}'’-]{0,24}(?:[^\S\r\n]+[\p{Lu}][\p{L}\p{M}'’-]{0,24})?):\s/gu;
+const BARE_DIALOGUE_TURN_RE = /(?:^|\r?\n)([\p{Lu}][\p{L}\p{M}'’-]{0,24}(?:[^\S\r\n]+[\p{Lu}][\p{L}\p{M}'’-]{0,24})?):(?=\s)/gu;
 const STRUCTURAL_LABEL_RE = /^(?:User|Assistant|System|Note|Summary|Example|Step|Day|Week|Month|Date|Time|Question|Answer|Context|Memory|Title|Topic|Location|Source|Status|Result|Output|Input|http|https)$/iu;
+
+function roleTurnAttribution(match: RegExpMatchArray) {
+  const host_role = match[1]!.toLowerCase() as "user" | "assistant" | "system";
+  const name = match[2]?.trim();
+  const named = name !== undefined && name.length >= 1 && name.length <= 32 &&
+    /\p{L}/u.test(name) && !NON_NAMED_SPEAKER_RE.test(name);
+  return { speaker: named ? name : host_role, host_role };
+}
+
+function bareTurnSpeaker(match: RegExpMatchArray): string | undefined {
+  const candidate = match[1]!.trim();
+  return STRUCTURAL_LABEL_RE.test(candidate) ? undefined : candidate;
+}
+
+/** Projects a named speaker only when every recognized turn in the delivered slice agrees. */
+export function resolveDeliveredFragmentAttribution(
+  text: string, meter?: SourceSemanticResourceLedger
+): Readonly<{ speaker: string; recorded_role?: "user" | "assistant" | "system" }> | undefined {
+  meter?.charge(2 * RecallEnvelopeFraming.workForBytes(text.length * 2), 0, "delivered turn attribution");
+  let speaker: string | undefined;
+  let role: "user" | "assistant" | "system" | undefined;
+  for (const match of text.matchAll(ROLE_TURN_HEADER_RE)) {
+    const turn = roleTurnAttribution(match);
+    if (NON_NAMED_SPEAKER_RE.test(turn.speaker) || (speaker !== undefined && speaker !== turn.speaker)) return undefined;
+    role = speaker === undefined || role === turn.host_role ? turn.host_role : undefined;
+    speaker = turn.speaker;
+  }
+  for (const match of text.matchAll(BARE_DIALOGUE_TURN_RE)) {
+    const name = bareTurnSpeaker(match);
+    if (name === undefined) continue;
+    if (speaker !== undefined && speaker !== name) return undefined;
+    speaker = name;
+    role = undefined;
+  }
+  return speaker === undefined ? undefined : { speaker, ...(role === undefined ? {} : { recorded_role: role }) };
+}
 
 /** Resolves effective turn speaker and host_role for a grounded span from exposure metadata or transcript turn headers. */
 export function resolveSpanTurnAttribution(
@@ -378,23 +415,13 @@ export function resolveSpanTurnAttribution(
     if (match.index <= prefix.length) lastRoleMatch = match;
   }
   if (lastRoleMatch !== undefined) {
-    const role = lastRoleMatch[1]!;
-    const host_role = role.toLowerCase() as "user" | "assistant" | "system";
-    const namedRaw = lastRoleMatch[2]?.trim();
-    const namedOk = namedRaw !== undefined
-      && namedRaw.length >= 1
-      && namedRaw.length <= 32
-      && /\p{L}/u.test(namedRaw)
-      && !NON_NAMED_SPEAKER_RE.test(namedRaw);
-    const speaker = namedOk ? namedRaw : (exposure.turn_attribution?.speaker ?? host_role);
-    return { speaker, host_role };
+    return roleTurnAttribution(lastRoleMatch);
   }
 
   let lastBareSpeaker: string | undefined;
   for (const match of combined.matchAll(BARE_DIALOGUE_TURN_RE)) {
     if (match.index > prefix.length) continue;
-    const candidate = match[1]!.trim();
-    if (!STRUCTURAL_LABEL_RE.test(candidate)) lastBareSpeaker = candidate;
+    lastBareSpeaker = bareTurnSpeaker(match) ?? lastBareSpeaker;
   }
   if (lastBareSpeaker !== undefined) {
     return {

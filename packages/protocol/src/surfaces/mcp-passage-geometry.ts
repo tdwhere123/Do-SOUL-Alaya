@@ -1,6 +1,7 @@
 import type { SourceSemanticResourceLedger } from "../garden/source-semantic-resources.js";
 import type { SourceDeliveredSpan } from "../recall/conditional-field/product-identity.js";
 import type { PublicIssuedSpan } from "../recall/task-delivery-receipt.js";
+import { BoundedLabelSchema } from "../shared/schema-primitives.js";
 import type { PassageByteInterval, PassageCoverage, PassageFragment } from "./mcp-passage.js";
 
 export type PassageItemEnrichmentFragment = Readonly<{
@@ -16,6 +17,10 @@ export type FragmentSpanIssuer = (
   sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>,
   meter?: SourceSemanticResourceLedger
 ) => readonly PublicIssuedSpan[];
+
+export type FragmentAttributionResolver = (
+  text: string, meter?: SourceSemanticResourceLedger
+) => Readonly<{ speaker: string; recorded_role?: string }> | undefined;
 
 export function resolveValidOpenAt(openAt: number | undefined, coverage: PassageCoverage): number | undefined {
   if (openAt === undefined) return undefined;
@@ -64,6 +69,7 @@ export function deriveCoverageAndFragments(input: Readonly<{
   readonly sourcePin?: Readonly<{ root_id: string; source_version: string; content_digest: string }>;
   readonly extraFragments?: readonly PassageItemEnrichmentFragment[];
   readonly issueFragmentSpans?: FragmentSpanIssuer;
+  readonly resolveFragmentAttribution?: FragmentAttributionResolver;
 }>): { readonly payload_available: boolean; readonly fragments: readonly PassageFragment[]; readonly coverage: PassageCoverage } {
   const span = input.span;
   const fidelity: PassageCoverage["original_fidelity"] = span === undefined
@@ -110,7 +116,8 @@ export function deriveCoverageAndFragments(input: Readonly<{
   );
   const fragments = input.issueFragmentSpans === undefined || input.sourcePin === undefined
     ? rawFragments
-    : rawFragments.map((fragment) => withIssuedFragmentSpans(fragment, input.sourcePin!, input.issueFragmentSpans!));
+    : rawFragments.map((fragment) => withIssuedFragmentSpans(
+        fragment, input.sourcePin!, input.issueFragmentSpans!, input.resolveFragmentAttribution));
   const completeFragmentEnds = new Set<number>();
   if (input.extraFragments !== undefined) {
     for (const extra of input.extraFragments) {
@@ -159,8 +166,17 @@ export function deriveCoverageAndFragments(input: Readonly<{
 }
 
 export function withIssuedFragmentSpans(
-  fragment: PassageFragment, pin: NonNullable<Parameters<FragmentSpanIssuer>[1]>, issue: FragmentSpanIssuer
+  fragment: PassageFragment, pin: NonNullable<Parameters<FragmentSpanIssuer>[1]>, issue: FragmentSpanIssuer,
+  resolveAttribution?: FragmentAttributionResolver
 ): PassageFragment {
   const issued = issue({ start_byte: fragment.start_byte, end_byte: fragment.end_byte, text: fragment.text }, pin);
-  return issued.length === 0 ? fragment : { ...fragment, issued_spans: issued };
+  const attribution = resolveAttribution?.(fragment.text);
+  if (issued.length === 0 && attribution === undefined) return fragment;
+  const recordedRole = fragment.recorded_role === undefined ? attribution?.recorded_role : undefined;
+  return {
+    ...fragment,
+    ...(issued.length === 0 ? {} : { issued_spans: issued }),
+    ...(attribution === undefined ? {} : { speaker: BoundedLabelSchema.parse(attribution.speaker) }),
+    ...(recordedRole === undefined ? {} : { recorded_role: BoundedLabelSchema.parse(recordedRole) })
+  };
 }

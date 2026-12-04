@@ -11,6 +11,7 @@ import { PublicIssuedSpanSchema } from "../recall/task-delivery-receipt.js";
 import {
   BoundedContentSchema,
   BoundedIdSchema,
+  BoundedLabelSchema,
   NonEmptyStringSchema,
   NonNegativeIntSchema
 } from "../shared/schema-primitives.js";
@@ -200,6 +201,8 @@ export const SoulOpenPointerContentSchema = z
     source_disclosure: SourceDisclosureSchema.optional(),
     source_time: SourceDisclosedTimeSchema.optional(),
     span: SourceDeliveredSpanSchema.optional(),
+    recorded_role: BoundedLabelSchema.optional(),
+    speaker: BoundedLabelSchema.optional(),
     issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })
   .strict()
@@ -236,6 +239,8 @@ export const SoulOpenPointerAdjacentTurnSchema = z
     span: SourceDeliveredSpanSchema,
     source_disclosure: SourceDisclosureSchema,
     source_time: SourceDisclosedTimeSchema.optional(),
+    recorded_role: BoundedLabelSchema.optional(),
+    speaker: BoundedLabelSchema.optional(),
     issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })
   .strict()

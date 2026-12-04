@@ -26,7 +26,7 @@ export function projectRecallPassageWithinAllowance(
   wire: SoulMemorySearchResponseWire, options: ProjectPassageRecallOptions | undefined, meter: SourceSemanticResourceLedger,
   issuedSpanBase?: SoulRecallPassageResponse
 ): SoulRecallPassageResponse {
-  const { issueFragmentSpans, ...data } = options ?? {};
+  const { issueFragmentSpans, resolveFragmentAttribution, ...data } = options ?? {};
   const proof = issuedSpanBase === undefined ? undefined : matchingRecallPassageProof(issuedSpanBase, wire, data, meter);
   const snapshot = proof?.options ?? (canAttestRecallPassage(wire) && Object.keys(data).length > 0
     ? materializeRecallWire(data, meter, () => captureRecallData(data)) : data);
@@ -42,6 +42,9 @@ export function projectRecallPassageWithinAllowance(
     }
   }
   const issued = projectPassageRecallResponse(wire, {
+    ...(resolveFragmentAttribution === undefined ? {} : {
+      resolveFragmentAttribution: (text: string) => resolveFragmentAttribution(text, meter)
+    }),
     issueFragmentSpans: (fragment, pin) => {
       const spans = issueFragmentSpans(fragment, pin, meter);
       if (spans.length > 0 && !ownsValidatedPublicSpans(spans, meter)) {
@@ -52,7 +55,7 @@ export function projectRecallPassageWithinAllowance(
     }
   }, base, { reuseIssuedSpans: spans => ownsValidatedPublicSpans(spans, meter) });
   if (issuedSpanBase === undefined || proof !== undefined) {
-    attestRecallPassage(issued, { wire, options: snapshot, issue: issueFragmentSpans, base }, meter);
+    attestRecallPassage(issued, { wire, options: snapshot, issue: issueFragmentSpans, resolveAttribution: resolveFragmentAttribution, base }, meter);
   }
   return issued;
 }
@@ -120,7 +123,8 @@ export function materializeRecallWire<T>(
 
 function withRecallProjection<T>(
   wire: SoulMemorySearchResponseWire, meter: SourceSemanticResourceLedger, phase: string,
-  project: (beforeValidation: (projection: unknown) => void) => T, options?: Omit<ProjectPassageRecallOptions, "issueFragmentSpans">
+  project: (beforeValidation: (projection: unknown) => void) => T,
+  options?: Omit<ProjectPassageRecallOptions, "issueFragmentSpans" | "resolveFragmentAttribution">
 ): T {
   const slots = wire.results.length;
   let rawFrames = 256 + slots * 512 + (wire.member_index?.length ?? 0) * 88;

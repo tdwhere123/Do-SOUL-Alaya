@@ -65,6 +65,7 @@ export const PassageFragmentSchema = z
     end_byte: NonNegativeIntSchema,
     text: NonEmptyStringSchema,
     recorded_role: BoundedLabelSchema.optional(),
+    speaker: BoundedLabelSchema.optional(),
     opening_quote: NonEmptyStringSchema.optional(),
     issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
   })

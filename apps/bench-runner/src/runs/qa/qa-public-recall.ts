@@ -1,6 +1,7 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   decodePageSourceDisclosure,
+  MAX_BYTE_BUDGET_ADJACENT_TURNS,
   PublicIssuedSpanSchema,
   RecallLabelSchema,
   SourceEvidenceTargetSchema,
@@ -17,6 +18,7 @@ export interface QaEvidenceFragment {
   readonly startByte: number;
   readonly endByte: number;
   readonly text: string;
+  readonly speaker?: string;
   readonly recordedRole?: string;
   readonly exposureSpanId?: string;
   readonly slicePin?: string;
@@ -132,7 +134,7 @@ function readFragment(
   if (extent === undefined || typeof value !== "string" || value.length === 0 || value === "[source payload omitted]") return undefined;
   const [startByte, endByte] = extent;
   const bytes = Buffer.from(value, "utf8");
-  const fragment = { startByte, endByte, text: value, recordedRole: firstText(row.recorded_role) };
+  const fragment = { startByte, endByte, text: value, speaker: firstText(row.speaker), recordedRole: firstText(row.recorded_role) };
   if (bytes.length !== endByte - startByte) return { ...fragment, issuedSpanIds: [] };
 
   const spans = records(row.issued_spans).flatMap((raw) => {
@@ -207,7 +209,11 @@ function readPassage(
   const fragments = readFragments(row, parts, span);
   const roles = new Set(parts.map((fragment) => firstText(fragment.recorded_role)).filter(Boolean));
   const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passageText(row, parts);
-  const speaker = firstText(row.speaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined, directorySpeaker);
+  const speakers = parts.map((fragment) => firstText(fragment.speaker));
+  const fragmentSpeaker = speakers.every((name) => name === speakers[0]) ? speakers[0] : undefined;
+  const legacySpeaker = speakers.some((name) => name !== undefined) ? undefined
+    : firstText(directorySpeaker, row.recorded_role, roles.size === 1 ? [...roles][0] : undefined);
+  const speaker = firstText(row.speaker, fragmentSpeaker, legacySpeaker);
   const sourceId = firstText(row.source_id, target?.source_id);
   const continuity = readContinuity(row.continuity);
   const alias = continuity?.sessionAlias;
@@ -334,7 +340,7 @@ export function collectOpenedQaPassages(response: unknown, deliveryId?: string, 
     };
   const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, disclosures[0], deliveryId, label), 0);
   const adjacent = neighbors.flatMap((row, index) => {
-    if ((row.step !== 1 && row.step !== 2 && row.step !== 3 && row.step !== 4) ||
+    if (typeof row.step !== "number" || !Number.isInteger(row.step) || row.step < 1 || row.step > MAX_BYTE_BUDGET_ADJACENT_TURNS ||
         (row.relation !== "prev_round_in_session" && row.relation !== "next_round_in_session")) return [];
     const offset = row.relation === "prev_round_in_session" ? -row.step : row.step;
     const opened = readPassage(asPublicRecord(row.passage) ?? row, index, disclosures[index + Number(focal !== undefined)],

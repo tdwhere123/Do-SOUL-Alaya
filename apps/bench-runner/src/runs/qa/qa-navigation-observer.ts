@@ -24,6 +24,7 @@ export interface QaNavigationInput {
 
 type OpenedPassages = ReturnType<typeof collectOpenedQaPassages>;
 type QaDirectionalOpen = Readonly<{ adjacentBefore: number; adjacentAfter: number; direction?: QaAdjacentDirection }>;
+type QaByteBudgetOpen = Readonly<{ adjacentWindow: "byte_budget"; byteBudget: number }>;
 export interface QaNavigationAction {
   readonly step: 0 | 1 | 2;
   readonly kind: "primary_recall" | "selector" | "open_directory" | "complete_primary" | "followup_recall" |
@@ -36,6 +37,8 @@ export interface QaNavigationAction {
     adjacentTurns?: 0 | 2;
     adjacentBefore?: number;
     adjacentAfter?: number;
+    adjacentWindow?: QaByteBudgetOpen["adjacentWindow"];
+    byteBudget?: number;
     direction?: QaAdjacentDirection;
     query?: string;
     code?: string | number;
@@ -156,40 +159,46 @@ export function createObserver(input: QaNavigationInput) {
   };
 
   const open = async (
-    address: QaPointerAddress & Partial<QaDeliveredCandidate>, adjacent: 0 | 2 | QaDirectionalOpen,
+    address: QaPointerAddress & Partial<QaDeliveredCandidate>, adjacent: 0 | 2 | QaDirectionalOpen | QaByteBudgetOpen,
     kind: "open_directory" | "complete_primary" | "expand_adjacent",
     known: readonly QaDeliveredCandidate[]
   ) => {
+    const { deliveryId, label } = address;
+    const read = (detail: NonNullable<QaNavigationAction["detail"]>, args: Record<string, unknown>,
+      coverage: Parameters<QaOpenStateTracker["attempt"]>[1]) =>
+      observe(kind === "expand_adjacent" ? 2 : 1, kind, { deliveryId, label, ...detail }, known, async () => {
+        const finish = openState.attempt(address, coverage);
+        let result: OpenedPassages | undefined;
+        try {
+          const call = input.trackMcp?.(kind, input.runOpenPointer) ?? input.runOpenPointer;
+          const response = await timed("pointer_ms", () => call({
+            delivery_id: deliveryId, label, response_view: "full", ...args, include_issued_spans: true
+          }));
+          result = collectOpenedQaPassages(response, deliveryId, label);
+          return result;
+        } finally {
+          finish(result);
+        }
+      }, orderedOpen);
+    if (typeof adjacent !== "number" && "adjacentWindow" in adjacent) {
+      if (openState.status(address, "before") !== undefined || openState.status(address, "after") !== undefined) return undefined;
+      return read(adjacent, { adjacent_window: adjacent.adjacentWindow, byte_budget: adjacent.byteBudget }, adjacent.adjacentWindow);
+    }
     const before = typeof adjacent === "number" ? adjacent : adjacent.adjacentBefore;
     const after = typeof adjacent === "number" ? adjacent : adjacent.adjacentAfter;
     const adjacentBefore = before > 0 && openState.canOpen(address, "before", before) ? before : 0;
     const adjacentAfter = after > 0 && openState.canOpen(address, "after", after) ? after : 0;
     const withAdjacent = adjacentBefore > 0 || adjacentAfter > 0;
     if (adjacent === 0 ? !openState.canOpen(address, "body") : !withAdjacent) return undefined;
-    const { deliveryId, label } = address;
     const symmetric = typeof adjacent === "number" && adjacentBefore === adjacentAfter;
     const detail = symmetric ? { adjacentTurns: adjacent } : {
       adjacentBefore, adjacentAfter,
       ...(typeof adjacent === "number" ? {} : { direction: adjacent.direction })
     };
     const adjacencyArgs = symmetric ? { adjacent_turns: adjacent } : { adjacent_before: adjacentBefore, adjacent_after: adjacentAfter };
-    return observe(kind === "expand_adjacent" ? 2 : 1, kind, { deliveryId, label, ...detail }, known, async () => {
-      const finish = openState.attempt(address, {
-        body: Number(openState.canOpen(address, "body")), before: adjacentBefore, after: adjacentAfter
-      });
-      let result: OpenedPassages | undefined;
-      try {
-        const call = input.trackMcp?.(kind, input.runOpenPointer) ?? input.runOpenPointer;
-        const response = await timed("pointer_ms", () => call({
-          delivery_id: deliveryId, label, response_view: "full", ...adjacencyArgs,
-          byte_budget: withAdjacent ? 4_096 : 8_192, include_issued_spans: true
-        }));
-        result = collectOpenedQaPassages(response, deliveryId, label);
-        return result;
-      } finally {
-        finish(result);
-      }
-    }, orderedOpen);
+    return read(detail, { ...adjacencyArgs, byte_budget: withAdjacent ? 4_096 : 8_192 }, {
+      body: Number(openState.canOpen(address, "body")), before: adjacentBefore, after: adjacentAfter
+    });
   };
 
   const recall = async (step: 1 | 2, query: string, known: readonly QaDeliveredCandidate[]) =>

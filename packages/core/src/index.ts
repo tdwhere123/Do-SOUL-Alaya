@@ -280,6 +280,7 @@ export {
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
   requireHostSpan,
+  resolveDeliveredFragmentAttribution,
   resolveIssuedPublicSliceSource,
   verifyCatalogBoundToExposure,
   type EdgeAdmissionOptions,

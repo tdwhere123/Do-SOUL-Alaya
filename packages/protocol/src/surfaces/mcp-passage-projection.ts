@@ -34,7 +34,7 @@ import {
 
 import {
   deriveCoverageAndFragments, resolveValidOpenAt, withIssuedFragmentSpans,
-  type FragmentSpanIssuer, type PassageItemEnrichmentFragment
+  type FragmentAttributionResolver, type FragmentSpanIssuer, type PassageItemEnrichmentFragment
 } from "./mcp-passage-geometry.js";
 import {
   hoistSharedQualifiers, sanitizeDependencyExposure, sanitizeLookupReason, sanitizeWarnings, toPassageDisclosure
@@ -53,6 +53,7 @@ export type ProjectPassageRecallOptions = Readonly<{
   readonly enrichmentByEntryKey?: Readonly<Record<string, PassageItemEnrichment>>;
   readonly enrichmentByLabel?: Readonly<Record<string, PassageItemEnrichment>>;
   readonly issueFragmentSpans?: FragmentSpanIssuer;
+  readonly resolveFragmentAttribution?: FragmentAttributionResolver;
 }>;
 
 export type ProjectPassageOpenPointerOptions =
@@ -63,8 +64,14 @@ export type ProjectPassageOpenPointerOptions =
       readonly as_of?: string;
       readonly adjacent_bindings?: readonly Readonly<{ readonly delivery_id: string; readonly label: string }>[];
       readonly issueFragmentSpans?: FragmentSpanIssuer;
+      readonly resolveFragmentAttribution?: FragmentAttributionResolver;
     }>
-  | Readonly<{ readonly address_mode: "source_target" | "object_id"; readonly as_of?: string; readonly issueFragmentSpans?: FragmentSpanIssuer }>;
+  | Readonly<{
+      readonly address_mode: "source_target" | "object_id";
+      readonly as_of?: string;
+      readonly issueFragmentSpans?: FragmentSpanIssuer;
+      readonly resolveFragmentAttribution?: FragmentAttributionResolver;
+    }>;
 
 /** Lossless reading projection of a full `soul.recall` wire response into `passage` view. */
 export function projectPassageRecallResponse(
@@ -77,7 +84,7 @@ export function projectPassageRecallResponse(
   }>
 ): SoulRecallPassageResponse {
   if (issuedSpanBase !== undefined) {
-    return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options?.issueFragmentSpans, allocation?.reuseIssuedSpans);
+    return projectRecallPassageIssuedSpans(wire, issuedSpanBase, options, allocation?.reuseIssuedSpans);
   }
   const projection = buildRecallPassageProjection(wire, options);
   allocation?.beforeValidation?.(projection);
@@ -139,14 +146,15 @@ function buildRecallPassageProjection(wire: SoulMemorySearchResponseWire, option
   };
 }
 
-/** Add spans to the base already projected from this wire and the same options. */
+/** Add opt-in metadata to the base already projected from this wire and the same options. */
 function projectRecallPassageIssuedSpans(
   wire: SoulMemorySearchResponseWire,
   base: SoulRecallPassageResponse,
-  issue: FragmentSpanIssuer | undefined,
+  options: ProjectPassageRecallOptions | undefined,
   canReuse: ((spans: readonly PublicIssuedSpan[]) => boolean) | undefined
 ): SoulRecallPassageResponse {
-  if (issue === undefined) return base;
+  if (options?.issueFragmentSpans === undefined) return base;
+  const { issueFragmentSpans, resolveFragmentAttribution } = options;
   if (base.delivery_id !== wire.delivery_id || base.items.length !== wire.results.length) {
     throw new TypeError("Issued spans must be projected onto the base recall page");
   }
@@ -156,9 +164,10 @@ function projectRecallPassageIssuedSpans(
     const { root_id, source_version, content_digest } = target;
     const pin = { root_id, source_version, content_digest };
     const fragments = item.fragments.map((fragment) => {
-      const issued = withIssuedFragmentSpans(fragment, pin, issue);
+      const issued = withIssuedFragmentSpans(fragment, pin, issueFragmentSpans, resolveFragmentAttribution);
       if (issued === fragment) return fragment;
-      return canReuse?.(issued.issued_spans!) === true ? Object.freeze(issued) : PassageFragmentSchema.parse(issued);
+      return issued.issued_spans !== undefined && canReuse?.(issued.issued_spans) === true
+        ? Object.freeze(issued) : PassageFragmentSchema.parse(issued);
     });
     return Object.freeze({ ...item, fragments: Object.freeze(fragments) });
   });
@@ -198,7 +207,8 @@ export function projectPassageOpenPointerResponse(
     span: response.content.span,
     sourceTime: response.content.source_time,
     disclosure,
-    issueFragmentSpans: options?.issueFragmentSpans
+    issueFragmentSpans: options?.issueFragmentSpans,
+    resolveFragmentAttribution: options?.resolveFragmentAttribution
   });
   const adjacent = (response.adjacent_context ?? []).map((adj, idx) => {
     const binding = isLabelMode ? options.adjacent_bindings?.[idx] : undefined;
@@ -221,7 +231,8 @@ export function projectPassageOpenPointerResponse(
         span: adj.span,
         sourceTime: adj.source_time,
         disclosure: adjDisclosure,
-        issueFragmentSpans: options?.issueFragmentSpans
+        issueFragmentSpans: options?.issueFragmentSpans,
+        resolveFragmentAttribution: options?.resolveFragmentAttribution
       })
     };
   });
@@ -313,7 +324,8 @@ function projectRecallPassageItem(
     ),
     lookupReasons: row.source_lookup_reasons?.map(sanitizeLookupReason),
     evidencePointers: row.evidence_pointers,
-    issueFragmentSpans: options?.issueFragmentSpans
+    issueFragmentSpans: options?.issueFragmentSpans,
+    resolveFragmentAttribution: options?.resolveFragmentAttribution
   });
 }
 
@@ -353,6 +365,7 @@ function projectSourceSliceItem(input: Readonly<{
   readonly lookupReasons?: readonly PassageSourceLookupReason[];
   readonly evidencePointers?: readonly string[];
   readonly issueFragmentSpans?: FragmentSpanIssuer;
+  readonly resolveFragmentAttribution?: FragmentAttributionResolver;
 }>): PassageSourceItem {
   const coverageAndFragments = deriveCoverageAndFragments(input);
   const openAt = resolveValidOpenAt(input.openAt, coverageAndFragments.coverage);

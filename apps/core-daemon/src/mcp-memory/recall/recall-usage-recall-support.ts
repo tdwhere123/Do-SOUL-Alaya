@@ -33,7 +33,7 @@ import {
   type FinalRecallDeliveryVerification
 } from "@do-soul/alaya-core";
 import { resolveMcpDegradationReason, selectRecallMcpHonestyDiagnostics } from "./recall-result.js";
-import { attachWireIssuedSpans, buildPassageSpanIssuer } from "./recall-task-evidence-binding.js";
+import { attachWireIssuedSpans, buildPassageSpanOptions } from "./recall-task-evidence-binding.js";
 import type { RecallUsageHandlerDependencies } from "./recall-usage-handlers.js";
 
 type RecallServiceResult = Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>;
@@ -338,7 +338,7 @@ export function prepareFinalPassageResponse(input: RecallWirePreparation & Reado
       }
       const projectionOptions: ProjectPassageRecallOptions = {
         ...measured.baseProjectionOptions,
-        issueFragmentSpans: buildPassageSpanIssuer(workspaceId)
+        ...buildPassageSpanOptions(workspaceId)
       };
       const { passageWithSpans, receiptWithSpans } = materializeIssuedSpans(() => {
         const passageWithSpans = projectRecallPassageWithinAllowance(measured.wire, projectionOptions, meter, measured.passage);

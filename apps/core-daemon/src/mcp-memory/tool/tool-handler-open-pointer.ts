@@ -10,7 +10,7 @@ import {
 import { openWorkspaceSourceTarget, projectEvidenceRead } from "@do-soul/alaya-core";
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
 import type { RecallDeliveryLabelStore } from "../recall/recall-delivery-label-store.js";
-import { attachOpenPointerIssuedSpans, buildPassageSpanIssuer, recallSessionScopeKey } from "../recall/recall-task-evidence-binding.js";
+import { attachOpenPointerIssuedSpans, buildPassageSpanOptions, recallSessionScopeKey } from "../recall/recall-task-evidence-binding.js";
 import { ToolNotFoundError, ToolUnavailableError } from "./tool-handler-support.js";
 import type { McpMemoryToolCallContext, McpMemoryToolHandlerDependencies } from "./tool-handler-types.js";
 
@@ -49,7 +49,7 @@ export async function openPointer(
       ? projectPassageOpenPointerResponse(opened, {
           address_mode: "source_target",
           as_of: evaluatedAsOf,
-          ...(request.include_issued_spans === true ? { issueFragmentSpans: buildPassageSpanIssuer(context.workspaceId) } : {})
+          ...(request.include_issued_spans === true ? buildPassageSpanOptions(context.workspaceId) : {})
         })
       : request.include_issued_spans === true
         ? attachOpenPointerIssuedSpans(opened, context.workspaceId)
@@ -159,7 +159,7 @@ async function openLabelPointer(
         label,
         as_of: resolved.asOf,
         ...(adjacentPlan.bindings === undefined ? {} : { adjacent_bindings: adjacentPlan.bindings }),
-        ...(request.include_issued_spans === true ? { issueFragmentSpans: buildPassageSpanIssuer(context.workspaceId) } : {})
+        ...(request.include_issued_spans === true ? buildPassageSpanOptions(context.workspaceId) : {})
       });
   throwIfAborted(context.abortSignal);
   adjacentPlan.commit();

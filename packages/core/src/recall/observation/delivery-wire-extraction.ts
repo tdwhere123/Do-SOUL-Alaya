@@ -157,7 +157,7 @@ function verifyCompanionWireForPassage(
     companionWire.results.length !== passage.items.length) {
     return { ok: false, withinBudget: false };
   }
-  const { issueFragmentSpans: _issue, ...projectionData } = companionProjectionOptions ?? {};
+  const { issueFragmentSpans: _issue, resolveFragmentAttribution: _attribution, ...projectionData } = companionProjectionOptions ?? {};
   const framing = new RecallEnvelopeFraming(meter);
   const proof = matchingRecallPassageProof(passage, companionWire, companionProjectionOptions, meter);
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
