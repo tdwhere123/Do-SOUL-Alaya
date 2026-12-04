@@ -5,7 +5,6 @@ import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from 
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { parsePinnedPublicSpanPin } from "./span-catalog.js";
 import { isStateValueGrounded } from "./state-value-grounding.js";
 
 export function indexFragmentsByPin(
@@ -68,14 +67,13 @@ export function partitionObservations(
       const quote = span === obs.mention_span ? obs.verbatim_text : undefined;
       return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
-    const needsStateCheck = callerProposed && obs.state_value !== undefined &&
-      parsePinnedPublicSpanPin(obs.mention_span.span_id) === undefined;
-    if (ok && (!needsStateCheck || legacyStateMatchesDelivery(obs, byPin, defaultWorkspaceId, meter))) recoverableObs.push(obs);
+    const needsStateCheck = callerProposed && obs.state_value !== undefined;
+    if (ok && (!needsStateCheck || stateMatchesDelivery(obs, byPin, defaultWorkspaceId, meter))) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);
   }
 }
 
-function legacyStateMatchesDelivery(
+function stateMatchesDelivery(
   obs: GroundedObservation,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
   workspaceId: string,
@@ -87,11 +85,15 @@ function legacyStateMatchesDelivery(
   const available = meter.bytes;
   try {
     meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
-      "legacy state enclosing bytes");
+      "receipt state enclosing bytes");
     const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
     return runs?.some(({ start_byte, end_byte, bytes }) => {
       const cited = spans.filter(({ abs_start, abs_end }) => start_byte <= abs_start && abs_end <= end_byte);
-      return cited.length > 0 && isStateValueGrounded(obs, cited, { start_byte, text: bytes.toString("utf8") }, meter);
+      const reachesSourceEnd = end_byte === runs.at(-1)?.end_byte &&
+        fragments.some((frag) => frag.end_byte === end_byte && frag.more_after === false);
+      return cited.length > 0 && isStateValueGrounded(obs, cited, {
+        start_byte, text: bytes.toString("utf8"), ...(reachesSourceEnd ? { more_after: false } : {})
+      }, meter);
     }) ?? false;
   } finally { meter.bytes = available; }
 }

@@ -6,8 +6,9 @@ import type { ScopeValidation } from "./dred-evidence-revision.js";
 import type { ComponentEvaluation } from "./mention-component-contraction.js";
 import { emptyConflictSynthesis } from "./task-evidence-synthesis.js";
 import { identifyOperandGap, openScopeDiscoveryObligation } from "./task-operand-gaps.js";
+import type { LatestStateAnswer } from "./task-state-reduction.js";
 
-type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: string | null }>;
+type WorldAnswerEvidence = Readonly<{ canonical_set: readonly string[] | null; latest_state: LatestStateAnswer | null }>;
 
 export function hasInformativeTaskAnswerBound(objective: TaskObjective, status: SemanticStatus, bounds: TaskAnswerBounds): boolean {
   if (status === "model_conflict") return false;
@@ -127,8 +128,10 @@ function extractCommonCanonicalSet(outcomes: readonly WorldAnswerEvidence[]): re
 function extractCommonLatestState(outcomes: readonly WorldAnswerEvidence[]): string | null {
   if (outcomes.length === 0 || outcomes[0]!.latest_state === null) return null;
   const first = outcomes[0]!.latest_state;
-  for (let i = 1; i < outcomes.length; i += 1) if (outcomes[i]!.latest_state !== first) return null;
-  return first;
+  for (let i = 1; i < outcomes.length; i += 1) {
+    if (outcomes[i]!.latest_state?.comparisonKey !== first.comparisonKey) return null;
+  }
+  return first.value;
 }
 
 export function buildWorldResidual(

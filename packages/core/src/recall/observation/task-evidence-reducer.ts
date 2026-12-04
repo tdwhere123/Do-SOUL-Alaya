@@ -21,7 +21,7 @@ import {
   mergeVersionedPhysicalIntervals
 } from "./physical-interval-coverage.js";
 import { assembleEvidenceSynthesis } from "./task-evidence-synthesis.js";
-import { evaluateScopedLatest } from "./task-state-reduction.js";
+import { evaluateScopedLatest, type LatestStateAnswer } from "./task-state-reduction.js";
 import {
   buildWorldResidual, conflictReduction, dedupeConflicts, hasInformativeTaskAnswerBound,
   incompatibleConstraintsReduction, mergeResiduals, resolveObjectiveAnswer, syncScopeStatusAssumption
@@ -61,7 +61,7 @@ type WorldOutcome = Readonly<{
   clique_witness_ids: readonly string[];
   has_unresolved_tentative_conflict: boolean;
   canonical_set: readonly string[] | null;
-  latest_state: string | null;
+  latest_state: LatestStateAnswer | null;
   has_undated_or_dominant_unknown_latest: boolean;
   latest_tie_ids: readonly string[];
   residual: QualificationResidual;
@@ -276,7 +276,7 @@ function evaluateExactWorld(
     clique_witness_ids: cliqueWitnessIds,
     has_unresolved_tentative_conflict: false,
     canonical_set: canonicalSet,
-    latest_state: latest.stateValue,
+    latest_state: latest.stateAnswer,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
     latest_tie_ids: latest.tieIds,
     residual: buildWorldResidual(compEval, posIndices, deltaPairs, latest.tieIds),
@@ -337,7 +337,7 @@ function evaluateConservativeWorld(
     clique_witness_ids: holderIdentity?.witnessed.map((row) => row.observation_ids[0]!) ?? bound!.clique_witness_ids,
     has_unresolved_tentative_conflict: mustEval.some((c) => c.has_tentative_conflict),
     canonical_set: null,
-    latest_state: latest.stateValue,
+    latest_state: latest.stateAnswer,
     has_undated_or_dominant_unknown_latest: latest.blockedByUnknown,
     latest_tie_ids: latest.tieIds,
     residual: buildWorldResidual(mustEval, posIndices, deltaPairs, latest.tieIds),

@@ -154,7 +154,7 @@ describe("caller edge credibility, quotient may-eq closure, holder isolation, sc
       equalities,
       contract
     );
-    expect(scopedLatest.stateValue).toBe("matcha");
+    expect(scopedLatest.stateAnswer?.value).toBe("matcha");
   });
 
   it("emits scope_inventory_pins on closed receipts and enforces as_of_iso on exact_count", () => {

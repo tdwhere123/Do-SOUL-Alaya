@@ -147,8 +147,10 @@ function admitObservationWithVerifiedCatalog(
   const temporal = resolveTemporalReading(candidate, spanMap, options, exposure);
   if ("reason" in temporal) return temporal;
   const spans = [mentionSpan, ...supporting.spans];
-  const operandFailure = verifyExplicitNumericMeasure(candidate, spans, options)
-    ?? (options?.verify_proposal_operands === true ? verifyProposalStateValue(candidate, spans, () => exposure, options.meter) : null);
+  const verifyOperands = options?.verify_proposal_operands === true ||
+    (candidate.state_value !== undefined && candidate.measure !== undefined);
+  const operandFailure = verifyExplicitNumericMeasure(candidate, spans, verifyOperands ? { ...options, verify_proposal_operands: true } : options)
+    ?? (verifyOperands ? verifyProposalStateValue(candidate, spans, () => exposure, options?.meter) : null);
   if (operandFailure !== null) return operandFailure;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
@@ -295,16 +297,18 @@ function verifyProposalStateValue(
   meter?: SourceSemanticResourceLedger
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
   if (candidate.state_value === undefined) return null;
-  const byExposure = new Map<Readonly<{ text: string; start_byte: number }>, IssuedSpanEntry[]>();
+  const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
+  let pendingDelivery = false;
   for (const span of spans) {
     // Legacy rows are checked against their enclosing bytes when delivery is verified.
     const exposure = exposureFor(span);
-    if (exposure === null) continue;
-    const source = exposure ?? { text: span.text, start_byte: span.abs_start };
-    const group = byExposure.get(source) ?? [];
+    pendingDelivery ||= exposure === undefined;
+    if (exposure == null) continue;
+    const group = byExposure.get(exposure) ?? [];
     group.push(span);
-    byExposure.set(source, group);
+    byExposure.set(exposure, group);
   }
+  if (byExposure.size === 0 && pendingDelivery) return null;
   for (const [source, cited] of byExposure) if (isStateValueGrounded(candidate, cited, source, meter)) return null;
   return reject(candidate.observation_id, "quote_mismatch", "proposed state_value has no literal grounding in the mention or supporting spans");
 }

@@ -1,9 +1,11 @@
-import type { GroundedObservation, IssuedSpanEntry, ObservationMeasure, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
+import type {
+  GroundedObservation, IssuedSpanEntry, ObservationMeasure, SourceExposureDescriptor, SourceSemanticResourceLedger
+} from "@do-soul/alaya-protocol";
 import { canonicalDecimalLiteral, extractCompleteNumericTokens, findUnsplitQuoteCodeRanges } from "./numeric-quote-grounding.js";
 
 type StateOperand = Pick<GroundedObservation, "state_value" | "measure"> & Readonly<{ value_quote?: string }>;
 type StateSpan = Pick<IssuedSpanEntry, "text" | "abs_start" | "abs_end">;
-type StateSource = Readonly<{ text: string; start_byte: number }>;
+type StateSource = Pick<SourceExposureDescriptor, "text" | "start_byte" | "more_after">;
 type Scalar = Readonly<{ decimal: string; unit: string; position: "prefix" | "suffix" }>;
 
 const LITERAL_PART = /\\([!-/:-@\[-`{-~])|\s+|./gsu;
@@ -29,26 +31,28 @@ function normalizeUnit(unit: string): string {
   return PERCENT.test(literal) ? "%" : literal;
 }
 
-function scalarState(value: string, measure?: ObservationMeasure, meter?: SourceSemanticResourceLedger): Scalar | undefined {
+function scalarState(value: string, unit: string, meter?: SourceSemanticResourceLedger): Scalar | undefined {
   const token = extractCompleteNumericTokens(value, meter)[0];
   if (token === undefined) return undefined;
   const prefix = normalizeUnit(value.slice(0, token.start));
   const suffix = normalizeUnit(value.slice(token.end));
-  if (prefix && suffix) return undefined;
-  const unit = prefix || suffix;
-  if (unit && unit !== (measure === undefined ? "%" : normalizeUnit(measure.unit))) return undefined;
+  if (prefix && prefix !== unit && !/^(?:[\p{Sc}%]+|[A-Z]{3})$/u.test(prefix)) return undefined;
   return {
     decimal: canonicalDecimalLiteral(value.slice(token.start, token.end)),
-    unit, position: prefix ? "prefix" : "suffix"
+    unit: [prefix, suffix].filter(Boolean).join(" "), position: prefix ? "prefix" : "suffix"
   };
 }
 
 export function canonicalStateValue(value: string, measure?: ObservationMeasure): string {
   const literal = normalizeLiteral(value);
-  const scalar = scalarState(literal, measure);
-  return scalar === undefined
-    ? JSON.stringify(["text", PROSE.test(literal) ? foldProse(literal) : literal])
-    : JSON.stringify(["scalar", scalar.decimal, measure === undefined ? scalar.unit : normalizeUnit(measure.unit)]);
+  if (measure !== undefined) {
+    const unit = normalizeUnit(measure.unit);
+    const scalar = scalarState(literal, unit);
+    if (scalar !== undefined && (!scalar.unit || scalar.unit === unit)) {
+      return JSON.stringify(["scalar", scalar.decimal, unit]);
+    }
+  }
+  return JSON.stringify(["text", PROSE.test(literal) ? foldProse(literal) : literal]);
 }
 
 function normalizeSource(source: StateSource, prose: boolean, meter?: SourceSemanticResourceLedger) {
@@ -72,28 +76,36 @@ function normalizeSource(source: StateSource, prose: boolean, meter?: SourceSema
   };
 }
 
-function hasLiteralBoundaries(text: string, start: number, end: number, allowUnspacedCjk: boolean): boolean {
+function hasLiteralBoundaries(
+  text: string, start: number, end: number, source: StateSource, allowUnspacedCjk: boolean
+): boolean {
   const left = text.slice(Math.max(0, start - 3), start), right = text.slice(end, end + 3);
   const wordEdge = (ch: string) => WORD.test(ch) && !(allowUnspacedCjk && CJK.test(ch));
+  // A terminal connector may belong to a token that continues outside the retained bytes.
+  if (source.start_byte > 0 && start <= 1 && /^[.,-]?$/u.test(left)) return false;
+  if (source.more_after !== false && text.length - end <= 1 && /^[.,-]?$/u.test(right)) return false;
+  if ((/\d,$/u.test(left) && /^\d/u.test(text.slice(start, start + 1))) ||
+      (/\d$/u.test(text.slice(end - 1, end)) && /^,\d/u.test(right))) return false;
   return !wordEdge(left.match(/[\s\S]$/u)?.[0] ?? "") && !wordEdge(right.match(/^[\s\S]/u)?.[0] ?? "") &&
     !/[\p{L}\p{M}\p{N}_@][.-]$/u.test(left) && !/^[.-][\p{L}\p{M}\p{N}_@]/u.test(right);
 }
 
-function sourceScalarRange(text: string, start: number, end: number, scalar: Scalar): readonly [number, number] | undefined {
-  if (!scalar.unit) return [start, end];
-  const spellings = scalar.unit === "%" ? ["%", "percent"] : [scalar.unit];
-  const matches = (at: number, unit: string) => {
-    const sourceUnit = text.slice(at, at + unit.length);
-    return scalar.unit === "%" ? PERCENT.test(sourceUnit) : sourceUnit === unit;
+function sourceScalarRange(
+  text: string, start: number, end: number, unit: string, position: Scalar["position"]
+): readonly [number, number] | undefined {
+  const spellings = unit === "%" ? ["%", "percent"] : [unit];
+  const matches = (at: number, spelling: string) => {
+    const sourceUnit = text.slice(at, at + spelling.length);
+    return unit === "%" ? PERCENT.test(sourceUnit) : sourceUnit === spelling;
   };
-  if (scalar.position === "prefix") {
+  if (position === "prefix") {
     const unitEnd = text[start - 1] === " " ? start - 1 : start;
-    const unit = spellings.find((u) => unitEnd >= u.length && matches(unitEnd - u.length, u));
-    return unit === undefined ? undefined : [unitEnd - unit.length, end];
+    const spelling = spellings.find((u) => unitEnd >= u.length && matches(unitEnd - u.length, u));
+    return spelling === undefined ? undefined : [unitEnd - spelling.length, end];
   }
   const unitStart = text[end] === " " ? end + 1 : end;
-  const unit = spellings.find((u) => matches(unitStart, u));
-  return unit === undefined ? undefined : [start, unitStart + unit.length];
+  const spelling = spellings.find((u) => matches(unitStart, u));
+  return spelling === undefined ? undefined : [start, unitStart + spelling.length];
 }
 
 /** The enclosing text establishes token boundaries. Only a match contained in a cited span supplies evidence. */
@@ -105,8 +117,10 @@ export function isStateValueGrounded(
   const value = normalizeLiteral(operand.state_value);
   if (!value) return false;
   const measure = operand.measure;
-  const scalar = measure === undefined ? undefined : scalarState(value, measure, meter);
-  if (measure !== undefined && scalar?.decimal !== canonicalDecimalLiteral(String(measure.value))) return false;
+  const unit = measure === undefined ? "" : normalizeUnit(measure.unit);
+  const scalar = measure === undefined ? undefined : scalarState(value, unit, meter);
+  if (scalar !== undefined && (!unit || (scalar.unit && scalar.unit !== unit) ||
+      scalar.decimal !== canonicalDecimalLiteral(String(measure?.value)))) return false;
   const prose = PROSE.test(value);
   const { text, interval } = normalizeSource(source, prose, meter);
   const cited = (start: number, end: number) => {
@@ -115,18 +129,21 @@ export function isStateValueGrounded(
   };
   if (scalar === undefined) {
     return findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, prose ? foldProse(value) : value, meter).some(({ start, end }) =>
-      cited(start, end) && hasLiteralBoundaries(text, start, end, prose));
+      cited(start, end) && hasLiteralBoundaries(text, start, end, source, prose));
   }
   const quotes = operand.value_quote === undefined ? undefined
     : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, operand.value_quote, meter)
         .filter(({ relStart, relEnd }) => spans.some(({ abs_start, abs_end }) => abs_start <= relStart && relEnd <= abs_end));
   return extractCompleteNumericTokens(text, meter).some(({ start, end, value: numericValue }) => {
     if (numericValue !== measure?.value || canonicalDecimalLiteral(text.slice(start, end)) !== scalar.decimal) return false;
-    const range = scalar.unit || hasLiteralBoundaries(text, start, end, true)
-      ? sourceScalarRange(text, start, end, scalar)
-      : sourceScalarRange(text, start, end, { ...scalar, unit: normalizeUnit(measure.unit) });
     const token = interval(start, end);
-    return range !== undefined && cited(...range) && hasLiteralBoundaries(text, ...range, true) &&
-      (quotes === undefined || (token !== undefined && quotes.some(({ relStart, relEnd }) => relStart <= token.start && token.end <= relEnd)));
+    if (token === undefined || (quotes !== undefined && !quotes.some(({ relStart, relEnd }) => relStart <= token.start && token.end <= relEnd))) {
+      return false;
+    }
+    const positions = scalar.unit ? [scalar.position] : ["suffix", "prefix"] as const;
+    return positions.some((position) => {
+      const range = sourceScalarRange(text, start, end, unit, position);
+      return range !== undefined && cited(...range) && hasLiteralBoundaries(text, ...range, source, true);
+    });
   });
 }

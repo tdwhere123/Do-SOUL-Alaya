@@ -13,6 +13,7 @@ type StateEntry = Readonly<{ obs: GroundedObservation; qualification: "true" | "
 type StateGroup = Readonly<{ key: string; normDim: string; holder: string | undefined; unkeyed: boolean; entries: readonly StateEntry[] }>;
 type StateOrder = Readonly<{ ordered: readonly StateEntry[]; superseded: ReadonlySet<string>; cyclic: boolean }>;
 type OccurrenceInterval = Readonly<{ start_iso: string; end_iso: string }>;
+export type LatestStateAnswer = Readonly<{ value: string; comparisonKey: string }>;
 
 type RevisionOperand = Pick<GroundedObservation, "measure" | "bindings" | "canonical_key">
   & Partial<Pick<GroundedObservation, "observation_id" | "state_value" | "subject_match">>;
@@ -300,18 +301,19 @@ function selectActiveRevision(order: StateOrder, contract: TaskContract, equalit
       obs.supersedes_observation_id === winner.obs.observation_id
       && sameStateRevisionDomain(obs, winner.obs, contract, equalities)
       && hasUnanchoredSupersession(obs, winner.obs));
-  return { winner, ties, blocked, maximal };
+  return { winner, winnerValue, ties, blocked, maximal };
 }
 
 export function evaluateScopedLatest(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract) {
   const groups = stateGroups(entries, equalities, contract, true);
   const primary = selectPrimaryGroup(groups, contract);
-  if (primary === undefined) return { stateValue: null, blockedByUnknown: groups.length > 0, tieIds: [] };
+  if (primary === undefined) return { stateAnswer: null, blockedByUnknown: groups.length > 0, tieIds: [] };
   const order = orderRevisions(primary, contract, equalities);
-  const { winner, blocked, ties } = selectActiveRevision(order, contract, equalities);
+  const { winner, winnerValue, blocked, ties } = selectActiveRevision(order, contract, equalities);
   const undated = resolveEffectiveObservationInstant(winner.obs) === undefined;
   return {
-    stateValue: order.cyclic || blocked || undated || ties.length > 0 ? null : stateValue(winner.obs),
+    stateAnswer: order.cyclic || blocked || undated || ties.length > 0
+      ? null : { value: stateValue(winner.obs), comparisonKey: winnerValue },
     blockedByUnknown: order.cyclic || blocked || undated,
     tieIds: ties.length === 0 ? [] : [winner, ...ties].map(({ obs }) => obs.observation_id).sort()
   };

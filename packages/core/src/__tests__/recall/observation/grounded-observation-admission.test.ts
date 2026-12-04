@@ -62,27 +62,30 @@ describe("caller event time admission", () => {
 describe("caller state value admission", () => {
   function admitState(
     source: string, stateValue: string, measure?: GroundedObservationInput["measure"],
-    { mention = source, support, valueQuote }: { mention?: string; support?: string; valueQuote?: string } = {}
+    { mention = source, support, valueQuote, startByte = 0, moreAfter = false, pinned = false }:
+      { mention?: string; support?: string; valueQuote?: string; startByte?: number; moreAfter?: boolean; pinned?: boolean } = {}
   ) {
-    const exposure = makeExposure({ root_id: "state-source", text: source });
-    const catalog = catalogWithSubs(exposure, support === undefined ? [mention] : [mention, support]);
+    const exposure = makeExposure({ root_id: "state-source", text: source,
+      start_byte: startByte, end_byte: startByte + Buffer.byteLength(source), more_after: moreAfter });
+    const catalog = pinned ? issueHostSpanCatalog(exposure, { pin_span_ids: true })
+      : catalogWithSubs(exposure, support === undefined ? [mention] : [mention, support]);
     const input = {
       observation_id: "observation", root_id: exposure.root_id, source_version: exposure.source_version,
       content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, mention).span_id,
       ...(support === undefined ? {} : { supporting_span_ids: [requireHostSpan(catalog, support).span_id] }),
       subject_match: "true", category_match: "true", realization_state: "realized_current",
-      temporal_reading: { kind: "undated" }, state_value: stateValue,
-      ...(measure === undefined ? {} : { measure })
+      temporal_reading: { kind: "undated" }, state_value: stateValue
     } as const;
     const direct = admitGroundedObservation(catalog, input);
-    expect(direct).toMatchObject({ status: "admitted", observation: { state_value: stateValue } });
     if (direct.status !== "admitted") throw new Error(direct.detail);
+    // Construct the full caller row independently of both proposal admission paths.
+    const legacyRow = { ...direct.observation, ...(measure === undefined ? {} : { measure }) };
+    const proposalInput = { ...input, measure, ...(valueQuote === undefined ? {} : { value_quote: valueQuote }) };
     return {
-      proposal: admitGroundedObservation(catalog, { ...input, ...(valueQuote === undefined ? {} : { value_quote: valueQuote }) },
-        { verify_proposal_operands: true }),
-      fullCallerRow: admitFullCallerObservation(direct.observation, "rev-1", undefined, undefined, { exposures: [exposure] }),
-      legacyRow: direct.observation,
-      exposure
+      proposal: admitGroundedObservation(catalog, proposalInput, { verify_proposal_operands: true }),
+      direct: admitGroundedObservation(catalog, proposalInput),
+      fullCallerRow: admitFullCallerObservation(legacyRow, "rev-1", undefined, undefined, { exposures: [exposure] }),
+      legacyRow, exposure
     };
   }
 
@@ -189,5 +192,53 @@ describe("caller state value admission", () => {
     const { proposal } = admitState("Readings: 61% and 61.00000000000001%.", "61 percent", measure(61, "%"),
       { valueQuote: "61.00000000000001%" });
     expect(proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+  });
+
+  it.each([false, true])("rejects clipped state tokens at admission and recovery with pinned handles set to %s", (pinned) => {
+    const scenarios = [
+      { text: "Follow @example.", value: "@example", startByte: 0, moreAfter: true },
+      { text: "Value 12.", value: "12", startByte: 0, moreAfter: true },
+      { text: "shop is my handle.", value: "shop", startByte: 18, moreAfter: false },
+      { text: "12 is the number.", value: "12", startByte: 6, moreAfter: false }
+    ];
+    for (const { text, value, startByte, moreAfter } of scenarios) {
+      const { proposal, fullCallerRow, legacyRow, exposure } = admitState(text, value, undefined, { pinned, startByte, moreAfter });
+      expect(proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+      expect(fullCallerRow).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+      const recoverable: typeof legacyRow[] = [], dropped: string[] = [];
+      partitionObservations([legacyRow], new Map([[versionedPinKey(exposure, exposure.workspace_id), [exposure]]]),
+        exposure.workspace_id, new SourceSemanticResourceLedger({ work_units: 10000, memory_bytes: 100000 }), recoverable, dropped, true);
+      expect(recoverable).toEqual([]);
+      expect(dropped).toEqual([legacyRow.observation_id]);
+    }
+  });
+
+  it("admits state tokens with an in-slice delimiter or a verified source end", () => {
+    for (const [text, startByte, moreAfter] of [["Follow @example.", 0, false], [" @example is the", 12, true]] as const) {
+      const result = admitState(text, "@example", undefined, { startByte, moreAfter, pinned: true });
+      expect(result.proposal).toMatchObject({ status: "admitted" });
+      expect(result.fullCallerRow).toMatchObject({ status: "admitted" });
+    }
+  });
+
+  it("grounds the measure unit when a scalar state omits it", () => {
+    const result = admitState("Distance was 61 kilometers", "61", measure(61, "miles"), { valueQuote: "61" });
+    for (const path of [result.proposal, result.direct, result.fullCallerRow]) {
+      expect(path).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    }
+    expect(admitState("Distance was 61 kilometers", "61", measure(61, "kilometers")).proposal)
+      .toMatchObject({ status: "admitted" });
+    expect(admitState("Price was USD 61", "USD 61", measure(61, "EUR")).proposal)
+      .toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+  });
+
+  it("grounds qualitative state and numeric measure independently", () => {
+    const text = "Pump is online at 61 rpm";
+    const result = admitState(text, "online", measure(61, "rpm"), { valueQuote: "61 rpm" });
+    for (const path of [result.proposal, result.direct, result.fullCallerRow]) {
+      expect(path).toMatchObject({ status: "admitted", observation: { state_value: "online", measure: { value: 61, unit: "rpm" } } });
+    }
+    expect(admitState(text, "offline", measure(61, "rpm")).proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    expect(admitState(text, "online", measure(60, "rpm")).proposal).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
   });
 });

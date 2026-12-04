@@ -42,12 +42,14 @@ const cedar = "I collected 13 shells at Cedar beach.";
 const baked = "I baked a lemon tart.";
 const planned = "I plan to bake a plum pie.";
 const port = "The Aster boat has a solar motor.";
-const initial = "The greenhouse humidity was 40 percent.";
-const updated = "The greenhouse humidity went from 40% to 61.0%.";
+const initial = "The greenhouse humidity was 40 percent that morning.";
+const updated = "The greenhouse humidity went from 40% to 61.0% today.";
 const handle = "@jessica_poole_jewellery";
 const handleTypo = "@jessica_pole_jewellery";
-const jewellery = String.raw`Follow the jewellery shop at @jessica\_poole\_jewellery.`;
-const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery];
+const jewellery = String.raw`Follow the jewellery shop at @jessica\_poole\_jewellery for updates.`;
+const pump = "The pump is online at 61 rpm.";
+const shop = "Follow @example.shop for updates.";
+const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery, pump, shop];
 
 type Contract = Pick<CallerTaskContractInput, "objective"> & Partial<CallerTaskContractInput>;
 interface TaskCase {
@@ -181,7 +183,7 @@ async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[
 }
 
 async function openTaskWitnesses(client: Client, recall: Recall) {
-  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity jewellery", max_results: 16 }));
+  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity jewellery pump example shop", max_results: 16 }));
   const swimmingPassage = page.passages.find(({ content }) => content.endsWith(swimming));
   expect(swimmingPassage, JSON.stringify(page.passages.map(({ content }) => content))).toMatchObject({ pinned: true });
   const full = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
@@ -317,6 +319,45 @@ async function verifyStateValueGrounding(recall: Recall, navigation: readonly Qa
     expect(prepared.verifiedReductionBlock).toContain(handle);
     expect(prepared.verifiedReductionBlock).not.toContain(handleTypo);
   }
+  const mixed = await runTask({
+    question: "What is the pump state and speed?",
+    contract: { objective: { kind: "latest" } },
+    observations: [
+      countOn(pump, "pump", { state_value: "61", value_quote: "61",
+        measure: { value: 61, unit: "miles", quantity_kind: "intensive" } }),
+      countOn(pump, "pump", { state_value: "online", value_quote: "61 rpm",
+        measure: { value: 61, unit: "rpm", quantity_kind: "intensive" } })
+    ],
+    verify: () => {}
+  }, navigation, clock, recall);
+  expect(mixed.receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
+  expect(mixed.receipt.recoverable_observation_ids).toEqual(["obs-2"]);
+  expect(mixed.receipt.evidence_synthesis?.intensive_state_resolutions).toMatchObject([
+    { value: "online", numeric_value: 61, unit: "rpm" }
+  ]);
+}
+
+async function verifyClippedHandle(client: Client, recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
+  const witness = navigation.find(({ content }) => content.endsWith(shop));
+  expect(witness).toMatchObject({ deliveryId: expect.any(String), label: expect.any(String) });
+  const fragment = witness!.fragments?.find(({ text }) => text.includes(shop));
+  expect(fragment).toBeDefined();
+  const startOffset = fragment!.startByte + Buffer.byteLength(fragment!.text.slice(0, fragment!.text.indexOf(shop)));
+  const clipped = "Follow @example.";
+  const opened = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
+    delivery_id: witness!.deliveryId, label: witness!.label, start_offset: startOffset, byte_budget: Buffer.byteLength(clipped),
+    response_view: "full", include_issued_spans: true
+  }));
+  const { passage } = collectOpenedQaPassages(opened);
+  expect(passage).toMatchObject({ content: clipped, pinned: true });
+  const { receipt } = await runTask({
+    question: "What is the example shop handle?",
+    contract: { objective: { kind: "latest" } },
+    observations: [countOn(clipped, "example", { state_value: "@example" })],
+    verify: () => {}
+  }, [passage!], clock, recall);
+  expect(receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
+  expect(receipt.recoverable_observation_ids).toEqual([]);
 }
 
 it("reduces task forms and verifies Reader delivery through SQLite and a single MCP stdio session", async () => {
@@ -359,6 +400,7 @@ it("reduces task forms and verifies Reader delivery through SQLite and a single 
           false_scope_closure_rate: null, false_certified_complete_rate: null
         });
         await verifyStateValueGrounding(recall, navigation, clock);
+        await verifyClippedHandle(client, recall, navigation, clock);
         await verifyFallbacks(recall, navigation, clock);
         await verifyPinnedReplay(client, navigation[0]!, daemon.dataDir, daemon.workspaceId);
       } finally {

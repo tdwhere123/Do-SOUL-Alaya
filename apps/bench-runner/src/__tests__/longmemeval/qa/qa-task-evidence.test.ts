@@ -359,6 +359,22 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
   expect(stateless.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
   expect(stateless.verifiedReductionBlock).toContain(`"chronological_timeline":[["arrival","${clock}"],["departure","2023-09-15T00:00:00Z"]]`);
   expect(stateless.verifiedReductionBlock).toContain('"span_days_earliest_to_latest":3');
+  const datedCandidates = [
+    { ...candidate, canonical_key: "possible arrival", effective_iso: clock },
+    { ...candidate, component_id: "cand-2", observation_ids: ["obs-2"],
+      canonical_key: "possible departure", effective_iso: "2023-09-15T00:00:00Z" }
+  ];
+  const candidateChronology = prepareQaTaskReaderContext({
+    ...receipt, recoverable_observation_ids: confirmedReceipt.recoverable_observation_ids, operand_pins: confirmedReceipt.operand_pins,
+    evidence_synthesis: {
+      ...receipt.evidence_synthesis!,
+      candidate_unknown_component_count: 2, candidate_components: datedCandidates, chronological_timeline: datedCandidates,
+      span_days_earliest_to_latest: 3, identity_quotient: { sort: "entity", witnessed: [], observed_count_range: [0, 2] }
+    }
+  }, navigation, navigation);
+  expect(candidateChronology.verifiedReductionBlock).toContain("identity_quotient");
+  expect(candidateChronology.verifiedReductionBlock).not.toContain("chronological_timeline");
+  expect(candidateChronology.verifiedReductionBlock).not.toContain("span_days_earliest_to_latest");
   const withStates = prepareQaTaskReaderContext({
     ...confirmedReceipt,
     evidence_synthesis: {

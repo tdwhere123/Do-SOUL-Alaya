@@ -135,14 +135,15 @@ it("publishes qualified legacy revisions and preserves unknown alternatives and 
 });
 
 it.each([
-  [String.raw`@jessica\_poole\_jewellery`, "@jessica_poole_jewellery"],
-  ["61.0%", "61 percent"]
-])("keeps equally dated equivalent state spellings out of latest tie residuals", (left, right) => {
+  [String.raw`@jessica\_poole\_jewellery`, "@jessica_poole_jewellery", undefined],
+  ["61.0%", "61 percent", { kind: "intensive", value: 61, unit: "%" }]
+] as const)("keeps equally dated equivalent state spellings out of latest tie residuals", (left, right, measure) => {
   const contract = baseContract({ objective: { kind: "latest" } });
   const observations = [left, right].map((value, i) => {
     const text = `Current value is ${value}.`;
     const exposure = makeExposure({ root_id: `same-state-${i}`, text, recorded_at: reportedAt });
-    return mustAdmit(catalogWithSubs(exposure, []), `state-${i}`, text, { state_value: value });
+    const admitted = mustAdmit(catalogWithSubs(exposure, []), `state-${i}`, text, { state_value: value, canonical_key: "status" });
+    return measure === undefined ? admitted : { ...admitted, measure };
   });
   const result = reduceTaskEvidence({ contract, observations });
   expect(result.qualification_residual.latest_tie_observation_ids).toEqual([]);
@@ -150,6 +151,41 @@ it.each([
     status: "unique_observed", value: right,
     maximal_alternatives: [{ value: left, qualification: "true" }, { value: right, qualification: "true" }]
   }]);
+});
+
+it("retains a latest tie between distinct unmeasured numeric codes", () => {
+  const contract = baseContract({ objective: { kind: "latest" } });
+  const observations = ["0012", "12"].map((value, i) => {
+    const id = `locker-${i}`, text = `My locker code is ${value}.`;
+    const exposure = makeExposure({ root_id: id, text, recorded_at: reportedAt });
+    return mustAdmit(catalogWithSubs(exposure, []), id, text, { state_value: value });
+  });
+  const result = reduceTaskEvidence({ contract, observations });
+  expect(result.qualification_residual.latest_tie_observation_ids).toEqual(["locker-0", "locker-1"]);
+  expect(result.evidence_synthesis.intensive_state_resolutions).toMatchObject([{
+    status: "ambiguous",
+    maximal_alternatives: [{ value: "0012" }, { value: "12" }]
+  }]);
+});
+
+it("certifies a common handle across guard worlds and keeps a source spelling for display", () => {
+  const escaped = String.raw`@jessica\_poole\_jewellery`;
+  const spellings = [escaped, "@jessica_poole_jewellery"];
+  const exposures = spellings.map((value, i) => makeExposure({
+    root_id: `handle-${i}`, text: `My handle is ${value}.`, recorded_at: reportedAt
+  }));
+  const guard = { op: "var", var_id: "first_report" } as const;
+  const observations = exposures.map((exposure, i) => mustAdmit(catalogWithSubs(exposure, []), exposure.root_id, exposure.text, {
+    state_value: spellings[i]!,
+    category_match: { kind: "guarded", guard: i === 0 ? guard : { op: "not", arg: guard } }
+  }));
+  const contract = baseContract({ objective: { kind: "latest" } });
+  const scope_certificate = makeClosedCert("dom-1", "rev-1", exposures, observations,
+    { checked_through_iso: reportedAt, task_revision: "rev-1" });
+  const result = reduceTaskEvidence({ contract, observations, exposures, scope_certificate });
+  expect(result.semantic_status).toBe("certified_complete");
+  expect(spellings).toContain(result.task_answer_bounds.singleton_answer);
+  expect(result.qualification_residual.latest_tie_observation_ids).toEqual([]);
 });
 
 it("keeps unnamed intensive measures isolated on enumeration", () => {

@@ -30,6 +30,7 @@ export type DeliveredByteFragment = Readonly<{
   start_byte: number;
   end_byte: number;
   text: string;
+  more_after?: boolean;
 }>;
 
 export type ExtractedWireDelivery = Readonly<{
@@ -109,7 +110,8 @@ export function extractOrdinaryWire(
       continue;
     }
     meter.charge(0, 136, "receipt source fragment and exposure");
-    const exposure = { ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot };
+    const exposure = { ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot,
+      ...(span.content_complete && span.original_complete ? { more_after: false } : {}) };
     fragments.push(exposure);
     exposures.push(exposure);
     if (!span.content_complete || span.content_start > 0) {
@@ -250,8 +252,11 @@ export function extractPassageWire(
           disclosureInvalid = true; disclosureError = "passage_fragment_byte_mismatch"; continue;
         }
         meter.charge(0, 152, "receipt passage fragment and exposure");
+        const terminalFragment = frag === item.fragments.at(-1);
         const exposure = { ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
-          more_before: cov.more_before === true && frag === item.fragments[0], more_after: cov.more_after === true && frag === item.fragments.at(-1),
+          more_before: cov.more_before === true && frag === item.fragments[0],
+          ...(terminalFragment && cov.more_after === true ? { more_after: true } : {}),
+          ...(terminalFragment && cov.more_after === false && cov.original_fidelity === "original_body" ? { more_after: false } : {}),
           ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) };
         fragments.push(exposure);
         exposures.push(exposure);

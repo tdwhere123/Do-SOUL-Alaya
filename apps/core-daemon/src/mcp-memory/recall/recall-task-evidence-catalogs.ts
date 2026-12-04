@@ -52,6 +52,7 @@ export async function loadExposureCatalog(input: Readonly<{
     workspace_id: input.workspaceId, root_id: input.sourceTarget.root_id,
     source_version: input.sourceTarget.source_version, content_digest: input.sourceTarget.content_digest,
     start_byte: span.content_start, end_byte: span.content_end, text,
+    ...(span.content_complete && span.original_complete ? { more_after: false } : {}),
     ...(opened.content.source_time?.kind === "known" ? { recorded_at: opened.content.source_time.at } : {}),
     ...(input.deliverySlot === undefined ? {} : { delivery_slot: input.deliverySlot })
   };

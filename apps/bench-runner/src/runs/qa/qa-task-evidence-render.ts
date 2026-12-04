@@ -78,7 +78,9 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefin
   const latest = synthesis.latest_active_component?.qualification === "true" && !(confirmed.length === 1 &&
       synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id)
     ? compactComponent(synthesis.latest_active_component) : undefined;
-  const timeline = synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
+  const confirmedTimeline = synthesis.confirmed_component_count > 0 &&
+    synthesis.chronological_timeline.every(({ qualification }) => qualification === "true");
+  const timeline = confirmedTimeline && synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
     ? synthesis.chronological_timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso])
     : undefined;
 
@@ -98,7 +100,7 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefin
     latest_active_component: latest,
     intensive_state_resolutions: compactResolutions(synthesis.intensive_state_resolutions),
     chronological_timeline: timeline,
-    span_days_earliest_to_latest: synthesis.span_days_earliest_to_latest ?? undefined,
+    span_days_earliest_to_latest: confirmedTimeline ? synthesis.span_days_earliest_to_latest ?? undefined : undefined,
     relational_join: synthesis.relational_join ?? undefined,
     abstention_guard: closedScope || synthesis.abstention_guard === "grounded_evidence_present"
       ? synthesis.abstention_guard : undefined

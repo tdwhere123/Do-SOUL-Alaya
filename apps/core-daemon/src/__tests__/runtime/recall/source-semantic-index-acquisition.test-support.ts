@@ -88,6 +88,8 @@ export async function withIndexedSources(sources: readonly IndexedSource[], body
       runtimeNotifier: { notifyEntry: async () => undefined }, sha256: fieldContractSha256 });
     const admit = async (source: IndexedSource, version = "1") => (await admission.admit({
       workspace_id: WS, source_id: source.id, source_version: version, content_bytes: source.text,
+      // The fixture authors the entire body. Imported snapshots retain their own provenance.
+      source_representation: { kind: "original_body" },
       evidence_object_id: null, recorded_at: version === "1" ? CLOCK : "2026-09-18T00:00:01.000Z",
       event_time: source.eventTime ?? null, valid_from: null, valid_to: null,
       speaker: "user", scope_class: source.scope ?? "project", spans: source.spans ?? []
