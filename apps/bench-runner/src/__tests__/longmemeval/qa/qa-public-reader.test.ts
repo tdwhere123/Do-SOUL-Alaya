@@ -398,10 +398,9 @@ const reply = (holders: unknown, answer = "Around three.", missing = false) => J
   attested_holders: holders, insufficient: missing, final_answer: answer
 });
 
-it("extracts a concise answer from fenced JSON and preserves the language of an explicit insufficiency answer", () => {
+it("extracts a concise answer from fenced JSON and gives explicit insufficiency precedence", () => {
   expect(extractReaderFinalAnswer(`\`\`\`json\n${reply(["Ren"])}\n\`\`\``)).toBe("Around three.");
-  const answer = "記録には十分な情報がありません。";
-  expect(extractReaderFinalAnswer(reply([], answer, true))).toBe(answer);
+  expect(extractReaderFinalAnswer('{"insufficient":true,"final_answer":"spurious"}')).toBe(insufficient);
   expect(extractReaderFinalAnswer(reply([], "", true))).toBe(insufficient);
   expect(extractReaderFinalAnswer('{"reasoning":"internal only"}')).toBe("");
 });

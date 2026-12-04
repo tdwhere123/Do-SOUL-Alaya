@@ -116,24 +116,20 @@ it.each(["partial", "failed", "empty"])("allows body completion after an adjacen
   expect(nav.stats.openPointerFailures).toBe(outcome === "partial" ? 0 : 1);
 });
 
-it("limits session windows to four anchors and keeps unvetted windows out of the Reader fallback", async () => {
-  const neighbor = "Unvetted dialogue turn.";
-  const items = Array.from({ length: 6 }, (_, index) => ({
+it("keeps the selected primaries without speculative opens when the curator fails", async () => {
+  const items = Array.from({ length: 7 }, (_, index) => ({
     label: `R0${index + 1}`, root_id: `focal-${index}`, content: `Primary ${index} ${"mid-length ".repeat(50)}`,
     continuity: { session_alias: "S1", has_next_turn: true, ...(index === 0 ? { next_label: "R02" } : {}) }
   }));
-  const runOpenPointer = vi.fn(async ({ label }: Record<string, unknown>) => ({
-    content: { content: items.find((item) => item.label === label)?.content },
-    adjacent_context: [{ relation: "next_round_in_session", step: 1, content: neighbor }]
-  }));
+  const runOpenPointer = vi.fn();
   const nav = await runPublicQaNavigation({
     question: "What followed?", questionDate, runOpenPointer,
     runRecall: async () => ({ delivery_id: "trace", items }),
     selectorChat: async (system) => system === CURATOR_SYSTEM ? "unparseable curator reply" : '{"relevant":[1,2,3,4,5,6]}'
   });
-  expect(runOpenPointer.mock.calls.map(([args]) => args.label)).toEqual(["R02", "R03", "R04", "R05"]);
+  expect(runOpenPointer).not.toHaveBeenCalled();
   expect(nav.stats.executionStopReason).toBe("curator_fallback");
-  expect(nav.delivered.map(({ content }) => content)).toEqual(items.map(({ content }) => content));
+  expect(nav.delivered.map(({ content }) => content)).toEqual(items.slice(0, 6).map(({ content }) => content));
 });
 
 it("records the focal body and both directions of a byte window", () => {

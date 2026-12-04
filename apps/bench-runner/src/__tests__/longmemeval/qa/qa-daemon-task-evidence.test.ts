@@ -9,7 +9,7 @@ import { initDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storag
 import {
   hashContentDigest, hashSourceRecordId,
   SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, TaskDeliveryReceiptSchema,
-  type CallerTaskContractInput, type TaskDeliveryReceipt
+  type CallerTaskContractInput, type TaskContract, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSummary } from "../../../cli/manifest-qa/summary.js";
@@ -44,13 +44,13 @@ const planned = "I plan to bake a plum pie.";
 const port = "The Aster boat has a solar motor.";
 const initial = "The greenhouse humidity was 40 percent that morning.";
 const updated = "The greenhouse humidity went from 40% to 61.0% today.";
-const handle = "@jessica_poole_jewellery";
 const handleTypo = "@jessica_pole_jewellery";
 const sourceHandle = String.raw`@jessica\_poole\_jewellery`;
-const jewellery = `Follow the jewellery shop at ${sourceHandle} for updates.`;
+const jewellery = `Follow the jewellery shop at ${sourceHandle}.`;
 const pump = "The pump is online at 61 rpm this morning.";
 const shop = "Follow @example.shop for updates.";
-const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery, pump, shop];
+const novel = "I just finished a 416-page novel.";
+const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery, pump, shop, novel];
 
 type Contract = Pick<CallerTaskContractInput, "objective"> & Partial<CallerTaskContractInput>;
 interface TaskCase {
@@ -184,7 +184,17 @@ async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[
 }
 
 async function openTaskWitnesses(client: Client, recall: Recall) {
-  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity jewellery pump example shop", max_results: 16 }));
+  const response = SoulRecallPassageResponseSchema.parse(await recall({
+    query: "swim shells baked boat humidity jewellery pump example shop novel", max_results: 16
+  }));
+  const legacy = response.items.find((item) => item.kind === "source_passage" &&
+    item.fragments.some(({ text }) => text.endsWith(jewellery)));
+  if (legacy?.kind !== "source_passage") throw new Error("Missing legacy handle passage");
+  const disclosure = { ...response.shared_qualifiers?.source_disclosure, ...legacy.source_disclosure };
+  expect(disclosure).toMatchObject({ source_binding: "checked_record", proof_use: { kind: "source_only" } });
+  expect(disclosure.source_representation).toBeUndefined();
+  expect(legacy.coverage).toMatchObject({ retained_extent: "body", original_fidelity: "unknown", more_after: false });
+  const page = collectPublicQaEvidence(response);
   const swimmingPassage = page.passages.find(({ content }) => content.endsWith(swimming));
   expect(swimmingPassage, JSON.stringify(page.passages.map(({ content }) => content))).toMatchObject({ pinned: true });
   const full = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
@@ -202,20 +212,22 @@ async function openTaskWitnesses(client: Client, recall: Recall) {
   return [passage!, ...page.passages.filter((candidate) => candidate !== swimmingPassage)];
 }
 
-async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[],
+async function verifyTaskReader(question: string, contract: Pick<TaskContract, "objective" | "identity_sort" | "premise_goals">,
+  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[],
   navigation: readonly QaDeliveredCandidate[], clock: string) {
-  const prepared = prepareQaTaskReaderContext(receipt, taskPassages, navigation);
-  if (task.contract.objective.kind === "latest") {
+  const prepared = prepareQaTaskReaderContext(contract, receipt, taskPassages, navigation);
+  if (contract.objective.kind === "latest") {
     expect(prepared.verifiedReductionBlock).toContain('"qualification":"true","state_value":"61 percent"');
   }
   expect(prepared.withheldReason).toBeUndefined();
   expect(prepared.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
-  expect(prepared.verifiedReductionBlock).not.toMatch(/"abstention_guard":"abstain_/u);
+  expect(prepared.verifiedReductionBlock).not.toContain("abstention_guard");
+  expect(prepared.verifiedReductionBlock).toContain('"conditional_on_extraction":true');
   const context = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock, prepared.bundleDelivery);
   expect(context).toMatchObject({ clipped: false, replayVerified: true, usedPartialFallback: false,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
   const verdict = await scoreQaQuestion({
-    ...prepared, question: task.question, questionDate: clock,
+    ...prepared, question, questionDate: clock,
     questionId: "fixture", questionType: "fixture", isAbstention: false, goldAnswer: "fixture only"
   }, async (_system, user) => {
     expect(user).toContain(qaReductionPrefix(prepared.verifiedReductionBlock) + "Memory context:\n" + context.context);
@@ -243,9 +255,9 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
       identity_quotient: { witnessed: [], observed_count_range: [0, 0] }
     }
   });
-  expect(prepareQaTaskReaderContext(disqualified.receipt, disqualified.passages, navigation))
-    .toMatchObject({ withheldReason: "no_grounded_reduction" });
-  expect(prepareQaTaskReaderContext(disqualified.receipt, disqualified.passages, navigation).verifiedReductionBlock).toBeUndefined();
+  const disqualifiedContext = prepareQaTaskReaderContext(disqualified.contract, disqualified.receipt, disqualified.passages, navigation);
+  expect(disqualifiedContext).toMatchObject({ withheldReason: "no_grounded_reduction" });
+  expect(disqualifiedContext.verifiedReductionBlock).toBeUndefined();
   const rejected = await runTask({
     question: "How many shells did I collect at Pine beach?", contract: { objective: { kind: "open_qa" } },
     observations: [countOn(pine, "Pine", { measure: { value: 99, unit: "shells", quantity_kind: "extensive" } })],
@@ -253,16 +265,16 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   }, navigation, clock, recall);
   expect(rejected.outcome).toMatchObject({ proposals_submitted: 1, accepted_observations: 0, recoverable_observations: 0 });
   expect(rejected.receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "ungrounded_measure_operand" }]);
-  const fallback = prepareQaTaskReaderContext(rejected.receipt, rejected.passages, navigation);
+  const fallback = prepareQaTaskReaderContext(rejected.contract, rejected.receipt, rejected.passages, navigation);
   expect(fallback.withheldReason).toBe("no_grounded_reduction");
   expect(fallback.verifiedReductionBlock).toBeUndefined();
   expect(buildQaAnswerContextReceipt(fallback.delivered)).toMatchObject({ clipped: false, replayVerified: true });
 
   const task = tasks[0]!;
   const valid = await runTask(task, navigation, clock, recall);
-  const prepared = prepareQaTaskReaderContext(valid.receipt, valid.passages, navigation);
+  const prepared = prepareQaTaskReaderContext(valid.contract, valid.receipt, valid.passages, navigation);
   expect(prepared.verifiedReductionBlock).toBeDefined();
-  const guarded = prepareQaTaskReaderContext({
+  const guarded = prepareQaTaskReaderContext(valid.contract, {
     ...valid.receipt, evidence_synthesis: { ...valid.receipt.evidence_synthesis!, abstention_guard: "abstain_only_disqualified_mentions" }
   }, valid.passages, navigation);
   expect(guarded.verifiedReductionBlock).toContain('"confirmed_component_count":2');
@@ -271,19 +283,19 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   const minimum = qaReductionPrefix(prepared.verifiedReductionBlock).length + buildQaAnswerContextReceipt([operand]).context.length;
   const filler = { objectId: "budget-filler", content: "x" };
   const measured = qaReductionPrefix(prepared.verifiedReductionBlock).length + buildQaAnswerContextReceipt([operand, filler]).context.length;
-  const exactCap = prepareQaTaskReaderContext(valid.receipt, [], [operand, { ...filler, content: "x".repeat(18_001 - measured) }]);
+  const exactCap = prepareQaTaskReaderContext(valid.contract, valid.receipt, [], [operand, { ...filler, content: "x".repeat(18_001 - measured) }]);
   const atCap = buildQaAnswerContextReceipt(exactCap.delivered, exactCap.verifiedReductionBlock);
   expect(atCap.context.length + qaReductionPrefix(exactCap.verifiedReductionBlock).length).toBe(18_000);
   expect(atCap).toMatchObject({ clipped: false, replayVerified: true });
   // A single pinned witness fits at the exact combined budget and loses its slot one character below.
   vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(minimum));
-  const exact = prepareQaTaskReaderContext(valid.receipt, [], [operand]);
+  const exact = prepareQaTaskReaderContext(valid.contract, valid.receipt, [], [operand]);
   expect(exact.verifiedReductionBlock).toBeDefined();
   const exactContext = buildQaAnswerContextReceipt(exact.delivered, exact.verifiedReductionBlock);
   expect(exactContext.context.length + qaReductionPrefix(exact.verifiedReductionBlock).length).toBe(minimum);
   expect(exactContext).toMatchObject({ clipped: false, replayVerified: true });
   vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(minimum - 1));
-  const tooSmall = prepareQaTaskReaderContext(valid.receipt, [], [operand]);
+  const tooSmall = prepareQaTaskReaderContext(valid.contract, valid.receipt, [], [operand]);
   expect(tooSmall).toMatchObject({ withheldReason: "operand_pins_missing_from_reader_context", delivered: [operand] });
   expect(tooSmall.withheldDependencyVerification).toMatchObject({ allSatisfied: false, checkedBundles: 1,
     missingDependencies: expect.arrayContaining([expect.objectContaining({ dependencyId: "observation:obs-1" })]) });
@@ -291,35 +303,44 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   expect(buildQaAnswerContextReceipt(tooSmall.delivered)).toMatchObject({ clipped: false, replayVerified: true });
   vi.unstubAllEnvs();
   const oversized = { objectId: "oversized", content: "x".repeat(20_000) };
-  const onlyOversized = prepareQaTaskReaderContext(valid.receipt, [], [oversized]);
+  const onlyOversized = prepareQaTaskReaderContext(valid.contract, valid.receipt, [], [oversized]);
   expect(onlyOversized).toMatchObject({ delivered: [], bundleDelivery: { usedPartialFallback: false },
     withheldDependencyVerification: { allSatisfied: false } });
   expect(onlyOversized.verifiedReductionBlock).toBeUndefined();
 }
 
 async function verifyStateValueGrounding(recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
-  for (const kind of ["latest", "enumerate"] as const) {
-    const { receipt, passages } = await runTask({
-      question: "What is the jewellery shop's handle?",
-      contract: { objective: { kind } },
-      observations: [
-        countOn(jewellery, "jewellery", { state_value: handleTypo }),
-        countOn(jewellery, "jewellery", { state_value: handle })
-      ],
-      verify: () => {}
-    }, navigation, clock, recall);
-    expect(receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
-    expect(receipt.recoverable_observation_ids).toEqual(["obs-2"]);
-    expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: [sourceHandle] }]);
-    expect(receipt.evidence_synthesis).toMatchObject(kind === "latest" ? {
-      ordered_state_revisions: [{ state_value: sourceHandle, qualification: "true" }],
-      intensive_state_resolutions: [{ value: sourceHandle, status: "unique_observed" }]
-    } : { ordered_state_revisions: [], intensive_state_resolutions: [] });
-    const prepared = prepareQaTaskReaderContext(receipt, passages, navigation);
-    expect(prepared.withheldReason, kind).toBeUndefined();
-    expect(prepared.verifiedReductionBlock).toContain(JSON.stringify(sourceHandle));
-    expect(prepared.verifiedReductionBlock).not.toContain(handleTypo);
-  }
+  const { contract, receipt, passages } = await runTask({
+    question: "What is the jewellery shop's handle?",
+    contract: { objective: { kind: "latest" } },
+    observations: [
+      countOn(jewellery, "jewellery", { state_value: handleTypo }),
+      countOn(jewellery, "jewellery", { state_value: sourceHandle })
+    ],
+    verify: () => {}
+  }, navigation, clock, recall);
+  expect(receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
+  expect(receipt.recoverable_observation_ids).toEqual(["obs-2"]);
+  expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: [sourceHandle] }]);
+  expect(receipt.evidence_synthesis).toMatchObject({
+    ordered_state_revisions: [{ state_value: sourceHandle, qualification: "true" }],
+    intensive_state_resolutions: [{ value: sourceHandle, status: "unique_observed" }]
+  });
+  const prepared = prepareQaTaskReaderContext(contract, receipt, passages, navigation);
+  expect(prepared.withheldReason).toBeUndefined();
+  expect(prepared.verifiedReductionBlock).toContain(JSON.stringify(sourceHandle));
+  expect(prepared.verifiedReductionBlock).not.toContain(handleTypo);
+  const pages = await runTask({
+    question: "Which novel and page count did I mention?",
+    contract: { objective: { kind: "enumerate" } },
+    observations: [countOn(novel, "novel", { state_value: "416 pages" }), countOn(novel, "novel", { state_value: "416-page" })],
+    verify: () => {}
+  }, navigation, clock, recall);
+  expect(pages.receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
+  expect(pages.receipt.recoverable_observation_ids).toEqual(["obs-2"]);
+  expect(pages.receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: ["416-page"] }]);
+  expect(prepareQaTaskReaderContext(pages.contract, pages.receipt, pages.passages, navigation))
+    .toMatchObject({ withheldReason: "no_grounded_reduction" });
   const mixed = await runTask({
     question: "What is the pump state and speed?",
     contract: { objective: { kind: "latest" } },
@@ -386,7 +407,7 @@ it("reduces task forms and verifies Reader delivery through SQLite and a single 
         for (const task of tasks) {
           const result = await runTask(task, navigation, clock, recall);
           task.verify(result.receipt);
-          await verifyTaskReader(task, result.receipt, result.passages, navigation, clock);
+          await verifyTaskReader(task.question, result.contract, result.receipt, result.passages, navigation, clock);
           rows.push({ task_delivery_receipt: true, ...result.receipt, scope_kind: result.contract.declared_scope.scope_kind,
             objective_kind: result.contract.objective.kind, task_evidence_outcome: { ...result.outcome, reader_synthesis_consumed: true } });
         }

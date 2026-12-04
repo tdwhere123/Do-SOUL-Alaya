@@ -24,7 +24,6 @@ export interface QaNavigationInput {
 
 type OpenedPassages = ReturnType<typeof collectOpenedQaPassages>;
 type QaDirectionalOpen = Readonly<{ adjacentBefore: number; adjacentAfter: number; direction?: QaAdjacentDirection }>;
-type QaByteBudgetOpen = Readonly<{ adjacentWindow: "byte_budget"; byteBudget: number }>;
 export interface QaNavigationAction {
   readonly step: 0 | 1 | 2;
   readonly kind: "primary_recall" | "selector" | "open_directory" | "complete_primary" | "followup_recall" |
@@ -37,8 +36,6 @@ export interface QaNavigationAction {
     adjacentTurns?: 0 | 2;
     adjacentBefore?: number;
     adjacentAfter?: number;
-    adjacentWindow?: QaByteBudgetOpen["adjacentWindow"];
-    byteBudget?: number;
     direction?: QaAdjacentDirection;
     query?: string;
     code?: string | number;
@@ -159,7 +156,7 @@ export function createObserver(input: QaNavigationInput) {
   };
 
   const open = async (
-    address: QaPointerAddress & Partial<QaDeliveredCandidate>, adjacent: 0 | 2 | QaDirectionalOpen | QaByteBudgetOpen,
+    address: QaPointerAddress & Partial<QaDeliveredCandidate>, adjacent: 0 | 2 | QaDirectionalOpen,
     kind: "open_directory" | "complete_primary" | "expand_adjacent",
     known: readonly QaDeliveredCandidate[]
   ) => {
@@ -180,10 +177,6 @@ export function createObserver(input: QaNavigationInput) {
           finish(result);
         }
       }, orderedOpen);
-    if (typeof adjacent !== "number" && "adjacentWindow" in adjacent) {
-      if (openState.status(address, "before") !== undefined || openState.status(address, "after") !== undefined) return undefined;
-      return read(adjacent, { adjacent_window: adjacent.adjacentWindow, byte_budget: adjacent.byteBudget }, adjacent.adjacentWindow);
-    }
     const before = typeof adjacent === "number" ? adjacent : adjacent.adjacentBefore;
     const after = typeof adjacent === "number" ? adjacent : adjacent.adjacentAfter;
     const adjacentBefore = before > 0 && openState.canOpen(address, "before", before) ? before : 0;

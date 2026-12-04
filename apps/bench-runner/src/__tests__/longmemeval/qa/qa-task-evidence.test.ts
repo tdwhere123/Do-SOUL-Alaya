@@ -68,6 +68,7 @@ it("labels proposal span rows with the speaker of each pinned fragment", async (
     question: "Who counted the baskets and boxes?", questionDate: clock, delivered: passages, chat
   });
   const table = chat.mock.calls[0]![1].split("\nSpan table:\n")[1]!;
+  expect(chat.mock.calls[0]![0]).toContain("Use exact verbatim source spelling for every literal state_value");
   const rows = table.split("\n").map((line): { text: string; speaker?: string } => JSON.parse(line));
   expect(rows.filter(({ text }) => text === first).map(({ speaker }) => speaker)).toEqual(["Caroline", "Caroline"]);
   expect(rows.filter(({ text }) => text === second).map(({ speaker }) => speaker)).toEqual(["Melanie", "Melanie"]);
@@ -121,7 +122,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   });
   expect(result.outcome.status).toBe("attached");
   const attached = result.attached!;
-  const packed = prepareQaTaskReaderContext(attached.receipt, attached.passages, navigation);
+  const packed = prepareQaTaskReaderContext(attached.contract, attached.receipt, attached.passages, navigation);
   expect(packed.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
   expect(packed.bundleDelivery.admittedBundles[0]).toMatchObject({ purpose: "core_proof_closure", authoritative: true });
   expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...curated, ...recallHits.slice(0, 6)]);
@@ -133,6 +134,11 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
   expect(prefixChars).toBeLessThan(1_000);
   expect(reader.context.length + prefixChars).toBeLessThanOrEqual(18_000);
+  const threshold = prepareQaTaskReaderContext({ objective: { kind: "at_least_k", threshold_k: 1 } },
+    { ...attached.receipt, task_answer_bounds: { min: 1, max: "unbounded", singleton_answer: "true" } }, attached.passages, navigation);
+  expect(threshold.verifiedReductionBlock).toContain('"singleton_answer":"true"');
+  expect(buildQaAnswerContextReceipt(threshold.delivered, threshold.verifiedReductionBlock, threshold.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
   expect(withNextRecall.clipped).toBe(false);
   expect(withNextRecall.context.length + prefixChars).toBeGreaterThan(18_000);
 });
@@ -348,7 +354,11 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     },
     receipt_digest: "d".repeat(64)
   };
-  const withheld = prepareQaTaskReaderContext(receipt, navigation, navigation);
+  const latest = { objective: { kind: "latest" } } as const;
+  const enumerate = { objective: { kind: "enumerate" }, identity_sort: { kind: "entity" } } as const;
+  const openQa = { objective: { kind: "open_qa" } } as const;
+  const endpoints = { ...openQa, premise_goals: [{ goal_id: "start", endpoint_order: 0 }, { goal_id: "end", endpoint_order: 1 }] } as const;
+  const withheld = prepareQaTaskReaderContext(latest, receipt, navigation, navigation);
   expect(withheld.withheldReason).toBe("no_grounded_reduction");
   expect(withheld.verifiedReductionBlock).toBeUndefined();
   const confirmedReceipt = {
@@ -363,29 +373,80 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
       confirmed_components: [{ ...candidate, component_id: "confirmed-2", observation_ids: ["obs-2"], qualification: "true" as const }]
     }
   };
-  const stateless = prepareQaTaskReaderContext({
+  const datedReceipt: TaskDeliveryReceipt = {
     ...confirmedReceipt,
     evidence_synthesis: {
       ...confirmedReceipt.evidence_synthesis,
       ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null,
       chronological_timeline: [
-        { ...confirmedReceipt.evidence_synthesis.confirmed_components[0]!, canonical_key: "arrival", effective_iso: clock },
+        { ...confirmedReceipt.evidence_synthesis.confirmed_components[0]!, component_id: "confirmed-1", observation_ids: ["obs-1"],
+          canonical_key: "arrival", effective_iso: clock },
         { ...confirmedReceipt.evidence_synthesis.confirmed_components[0]!, canonical_key: "departure", effective_iso: "2023-09-15T00:00:00Z" }
       ],
       span_days_earliest_to_latest: 3
     }
-  }, navigation, navigation);
+  };
+  const stateless = prepareQaTaskReaderContext(endpoints, datedReceipt, navigation, navigation);
   expect(stateless.verifiedReductionBlock).toContain('"confirmed_component_count":1');
   expect(stateless.verifiedReductionBlock).not.toContain("ordered_state_revisions");
   expect(stateless.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
   expect(stateless.verifiedReductionBlock).toContain(`"chronological_timeline":[["arrival","${clock}"],["departure","2023-09-15T00:00:00Z"]]`);
   expect(stateless.verifiedReductionBlock).toContain('"span_days_earliest_to_latest":3');
+  expect(stateless.verifiedReductionBlock).toContain('"conditional_on_extraction":true');
+  expect(stateless.verifiedReductionBlock).not.toContain("abstention_guard");
+  expect(buildQaAnswerContextReceipt(stateless.delivered, stateless.verifiedReductionBlock, stateless.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
+  for (const [question, days, endpointCount] of [["conv-26:153", 44, 2], ["conv-26:86", 0, 1], ["conv-26:157", 0, 1]] as const) {
+    const incidentalTimeline = datedReceipt.evidence_synthesis!.chronological_timeline.slice(0, endpointCount).map((item, i) =>
+      i === 0 ? item : { ...item, effective_iso: "2023-10-27T00:00:00.000Z" });
+    const echo: TaskDeliveryReceipt = { ...datedReceipt, evidence_synthesis: {
+      ...datedReceipt.evidence_synthesis!, chronological_timeline: incidentalTimeline, span_days_earliest_to_latest: days
+    } };
+    expect(prepareQaTaskReaderContext(openQa, echo, navigation, navigation), question)
+      .toMatchObject({ withheldReason: "no_grounded_reduction", delivered: navigation });
+  }
+  const emptyJoin: TaskDeliveryReceipt = { ...receipt, evidence_synthesis: { ...receipt.evidence_synthesis!,
+    relational_join: { goal_satisfaction: [], joined_bindings: [], partial_bindings: [], goal_pair_day_delta: null, goal_pair_day_range: null }
+  } };
+  expect(prepareQaTaskReaderContext(endpoints, emptyJoin, navigation, navigation).withheldReason).toBe("no_grounded_reduction");
+  const joined: TaskDeliveryReceipt = { ...emptyJoin, evidence_synthesis: { ...emptyJoin.evidence_synthesis!,
+    relational_join: { ...emptyJoin.evidence_synthesis!.relational_join!, joined_bindings: [{ boat: "aster" }] }
+  } };
+  expect(prepareQaTaskReaderContext(openQa, joined, navigation, navigation).withheldReason).toBe("no_grounded_reduction");
+  const joinContext = prepareQaTaskReaderContext({ ...openQa, premise_goals: [{ goal_id: "boat" }] }, joined, navigation, navigation);
+  expect(joinContext.verifiedReductionBlock).toContain('"joined_bindings":[{"boat":"aster"}]');
+  expect(buildQaAnswerContextReceipt(joinContext.delivered, joinContext.verifiedReductionBlock, joinContext.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
+  const guardSpan = { ...issued(PIN_A, 1, "exposure", part.start_byte, first), workspace_id: "workspace",
+    root_id: "missing-guard-root", source_version: target.source_version, content_digest: target.content_digest };
+  const guarded = { ...datedReceipt, guard_conditions: [{ expr: { op: "var", var_id: "dated" } as const,
+    provenance: { kind: "source_witness", supporting_spans: [guardSpan] } as const }] };
+  expect(prepareQaTaskReaderContext(endpoints, guarded, navigation, navigation)).toMatchObject({
+    withheldReason: "operand_pins_missing_from_reader_context",
+    withheldDependencyVerification: { missingDependencies: [{ dependencyId: "guard:0" }] }
+  });
+  const enumeration: TaskDeliveryReceipt = { ...datedReceipt, evidence_synthesis: { ...datedReceipt.evidence_synthesis!,
+    identity_quotient: { sort: "entity", observed_count_range: [2, 2],
+      witnessed: [{ key: "arrival", observation_ids: ["obs-1"] }, { key: "departure", observation_ids: ["obs-2"] }] }
+  } };
+  const enumerated = prepareQaTaskReaderContext(enumerate, enumeration, navigation, navigation);
+  expect(enumerated.verifiedReductionBlock).toContain('"observed_count_range":[2,2]');
+  expect(buildQaAnswerContextReceipt(enumerated.delivered, enumerated.verifiedReductionBlock, enumerated.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
+  const closedEmpty = prepareQaTaskReaderContext(enumerate, {
+    ...receipt, scope_status: "exhausted_under_contract", conditional_on_extraction: false, semantic_status: "certified_complete",
+    task_answer_bounds: { min: 0, max: 0, singleton_answer: [] },
+    recoverable_observation_ids: [], operand_pins: [],
+    evidence_synthesis: { ...receipt.evidence_synthesis!, abstention_guard: "abstain_no_mentions" }
+  }, [], []);
+  expect(closedEmpty.verifiedReductionBlock).toContain('"conditional_on_extraction":false');
+  expect(closedEmpty.verifiedReductionBlock).toContain('"abstention_guard":"abstain_no_mentions"');
   const datedCandidates = [
     { ...candidate, canonical_key: "possible arrival", effective_iso: clock },
     { ...candidate, component_id: "cand-2", observation_ids: ["obs-2"],
       canonical_key: "possible departure", effective_iso: "2023-09-15T00:00:00Z" }
   ];
-  const candidateChronology = prepareQaTaskReaderContext({
+  const candidateChronology = prepareQaTaskReaderContext(endpoints, {
     ...receipt, recoverable_observation_ids: confirmedReceipt.recoverable_observation_ids, operand_pins: confirmedReceipt.operand_pins,
     evidence_synthesis: {
       ...receipt.evidence_synthesis!,
@@ -393,10 +454,8 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
       span_days_earliest_to_latest: 3, identity_quotient: { sort: "entity", witnessed: [], observed_count_range: [0, 2] }
     }
   }, navigation, navigation);
-  expect(candidateChronology.verifiedReductionBlock).toContain("identity_quotient");
-  expect(candidateChronology.verifiedReductionBlock).not.toContain("chronological_timeline");
-  expect(candidateChronology.verifiedReductionBlock).not.toContain("span_days_earliest_to_latest");
-  const withStates = prepareQaTaskReaderContext({
+  expect(candidateChronology.withheldReason).toBe("no_grounded_reduction");
+  const withStates = prepareQaTaskReaderContext(latest, {
     ...confirmedReceipt,
     evidence_synthesis: {
       ...confirmedReceipt.evidence_synthesis,
@@ -418,7 +477,7 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
   expect(withStates.verifiedReductionBlock!.length).toBeLessThan(1_000);
 
   for (const candidateOnly of [false, true]) {
-    const emptyQuotient = prepareQaTaskReaderContext({
+    const emptyQuotient = prepareQaTaskReaderContext(enumerate, {
       ...receipt, evidence_synthesis: {
         ...receipt.evidence_synthesis!,
         has_any_non_disqualified_evidence: candidateOnly,

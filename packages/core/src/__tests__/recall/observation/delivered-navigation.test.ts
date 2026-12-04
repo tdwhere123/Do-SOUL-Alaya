@@ -3,10 +3,11 @@ import {
   SoulRecallPassageResponseSchema, indexEntryCacheKey, projectPassageRecallResponse, projectUnenrichedRecallPassageGeometry, sourceRecallTarget,
   type IndexEntry,
   type MemorySearchPageResultWire, type ProjectPassageRecallOptions, type RecallMemberIndexLine,
-  type SoulMemorySearchResponseWire, type SourceOpenTarget, type TaskObservationSession
+  type SoulMemorySearchResponseWire, type SourceDisclosure, type SourceOpenTarget, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
-import { extractPassageWire } from "../../../recall/observation/delivery-wire-extraction.js";
+import { extractOrdinaryWire, extractPassageWire } from "../../../recall/observation/delivery-wire-extraction.js";
+import { indexFragmentsByPin, partitionObservations } from "../../../recall/observation/delivery-span-recovery.js";
 import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/delivery-receipt-verifier.js";
 import { navigationActionIdentity } from "../../../recall/observation/task-navigation-settlement.js";
 import {
@@ -72,6 +73,79 @@ function verifyPage(
   });
   return { passage, ...verification };
 }
+
+describe("literal grounding at the retained body end", () => {
+  const meter = () => new SourceSemanticResourceLedger({ work_units: 64_000, memory_bytes: 256_000 });
+  const handle = "@example";
+  const ending = `Follow ${handle}.`;
+  const legacy: SourceDisclosure = [1, "unknown", "checked_record", null, AT, TIME,
+    { kind: "open", from: AT }, "within_interval", { kind: "source_only", qualification: "not_current_proof" }];
+
+  function row(root: string, text = ending, complete = true, extent: "body" | "excerpt" | "gist" = "body") {
+    const base = sourceRow(source(root), text, complete);
+    if (base.target.kind !== "source_evidence" || base.target.span === undefined) throw new Error("Missing source target");
+    return {
+      ...base, source_disclosure: legacy,
+      target: { ...base.target, span: { ...base.target.span, retained_extent: extent, original_complete: false } }
+    };
+  }
+
+  it("decodes page deltas before checking the pin and classifying a stored end", () => {
+    const results: MemorySearchPageResultWire[] = [
+      row("full"),
+      { ...row("excerpt"), source_disclosure: { v: 2, 1: "retained_excerpt", 3: { kind: "retained_excerpt" } } },
+      { ...row("legacy"), source_disclosure: { v: 2 } },
+      { ...row("unbound"), source_disclosure: { v: 2, 2: "unbound", 5: null, 6: { kind: "unknown", reason: "unbound" }, 7: "unknown" } },
+      { ...row("projection"), source_disclosure: { v: 2, 1: "canonical_projection",
+        3: { kind: "canonical_projection", source_record_ids: [source("contributor").content_digest] } } },
+      row("continued", "Follow @example.", false),
+      row("dangling", "Follow @example\\", false),
+      row("gist", ending, true, "gist")
+    ];
+    const wire: SoulMemorySearchResponseWire = { delivery_id: "body-delta", total_count: results.length, results };
+    const extracted = extractOrdinaryWire(wire, WORKSPACE, meter());
+    expect(extracted.disclosure_invalid).toBe(false);
+    expect(extracted.fragments.map(({ more_after }) => more_after)).toEqual([
+      false, undefined, false, undefined, undefined, undefined, undefined, undefined
+    ]);
+    const passage = projectPassageRecallResponse(wire);
+    expect(passage.items[2]).toMatchObject({ coverage: { original_fidelity: "unknown" } });
+    expect(passage.shared_qualifiers?.source_disclosure?.proof_use).toEqual(legacy[8]);
+    const decoded = extractPassageWire(passage, wire, WORKSPACE, meter(), undefined, [], 100_000);
+    expect(decoded.disclosure_invalid).toBe(false);
+    expect(decoded.fragments.map(({ more_after }) => more_after)).toEqual([
+      false, undefined, false, undefined, undefined, true, true, undefined
+    ]);
+  });
+
+  it("carries a verified terminal fragment into a merged run without certifying an interior edge or another pin", () => {
+    const wire: SoulMemorySearchResponseWire = {
+      delivery_id: "body-passage", total_count: 1, results: [row("merged", "Follow @exa", false)]
+    };
+    const options: ProjectPassageRecallOptions = { enrichmentByLabel: { R01: { extra_fragments: [{
+      start_byte: 11, end_byte: 16, text: "mple.", content_complete: true
+    }] } } };
+    const passage = projectPassageRecallResponse(wire, options);
+    const decoded = extractPassageWire(passage, wire, WORKSPACE, meter(), options, [], 100_000);
+    expect(decoded.disclosure_invalid).toBe(false);
+    expect(decoded.fragments.map(({ end_byte, more_after }) => [end_byte, more_after])).toEqual([[11, undefined], [16, false]]);
+    const unbound = extractPassageWire(passage, undefined, WORKSPACE, meter(), undefined, [], 100_000);
+    expect(unbound.fragments.map(({ more_after }) => more_after)).toEqual([undefined, undefined]);
+
+    const joined = { ...decoded.fragments[0]!, text: ending, end_byte: 16 };
+    const obs = { ...admitObs(catWith(joined, []), "handle", ending), state_value: handle };
+    const recover = (fragments: typeof decoded.fragments) => {
+      const accepted: typeof obs[] = [], dropped: string[] = [];
+      partitionObservations([obs], indexFragmentsByPin(fragments, WORKSPACE, meter()), WORKSPACE, meter(), accepted, dropped, true);
+      return { accepted, dropped };
+    };
+    expect(recover(decoded.fragments)).toMatchObject({ accepted: [{ state_value: handle }], dropped: [] });
+    expect(recover(decoded.fragments.map((fragment) => ({ ...fragment, more_after: undefined }))))
+      .toEqual({ accepted: [], dropped: ["handle"] });
+    expect(recover([decoded.fragments[0]!, { ...decoded.fragments[1]!, content_digest: source("wrong", "v1", "b").content_digest }]))
+      .toEqual({ accepted: [], dropped: ["handle"] });
+  });
+});
 
 describe("navigation from decoded passage delivery", () => {
   it("prices the same base geometry for issued passage proofs and decoded copies at the row limit", () => {

@@ -1,15 +1,18 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  hasTaskGroundingEof,
   issueHostSpanCatalog,
   observationOperandSpans,
   openWorkspaceSourceTarget,
   parsePinnedPublicSpanPin,
+  versionedPinKey,
   type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
 import {
   AlayaError,
   SourceSemanticResourceLedger,
   canonicalJson,
+  sourceDisclosure,
   type CallerObservationProposal,
   type GroundedObservation,
   type GroundedObservationInput,
@@ -45,14 +48,22 @@ export async function loadExposureCatalog(input: Readonly<{
     onRead: (read) => input.account.onStorageRead(read)
   });
   const span = opened.content.span, text = opened.content.content;
-  if (span === undefined || text === null || span.content_start !== input.sliceRange.startByte || span.content_end !== input.sliceRange.endByte) {
+  const target = opened.target, disclosure = opened.content.source_disclosure;
+  if (span === undefined || text === null || span.content_start !== input.sliceRange.startByte || span.content_end !== input.sliceRange.endByte ||
+      target?.kind !== "source_evidence" || target.root_kind !== input.sourceTarget.root_kind ||
+      versionedPinKey(target) !== versionedPinKey(input.sourceTarget, input.workspaceId)) {
     throw new AlayaError("NOT_FOUND", `Delivered source slice [${input.sliceRange.startByte}, ${input.sliceRange.endByte}) could not be reopened verbatim for ${input.observationId}`);
   }
+  const eof = hasTaskGroundingEof(span.content_end, {
+    end_byte: span.content_end, complete: span.content_complete, retainedExtent: span.retained_extent,
+    pinnedSourceRecord: target.root_kind === "source_record", originalBody: span.original_complete,
+    disclosure: disclosure === undefined ? undefined : sourceDisclosure(disclosure)
+  });
   const exposure: SourceExposureDescriptor = {
     workspace_id: input.workspaceId, root_id: input.sourceTarget.root_id,
     source_version: input.sourceTarget.source_version, content_digest: input.sourceTarget.content_digest,
     start_byte: span.content_start, end_byte: span.content_end, text,
-    ...(span.content_complete && span.original_complete ? { more_after: false } : {}),
+    ...(eof ? { more_after: false } : {}),
     ...(opened.content.source_time?.kind === "known" ? { recorded_at: opened.content.source_time.at } : {}),
     ...(input.deliverySlot === undefined ? {} : { delivery_slot: input.deliverySlot })
   };

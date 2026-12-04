@@ -222,6 +222,12 @@ describe("caller state value admission", () => {
     }
   });
 
+  it("requires the verbatim hyphenated page count when no matching measure is supplied", () => {
+    const text = "I just finished a 416-page novel.";
+    expect(admitState(text, "416 pages").proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    expect(admitState(text, "416-page").proposal).toMatchObject({ status: "admitted", observation: { state_value: "416-page" } });
+  });
+
   it("grounds the measure unit when a scalar state omits it", () => {
     const result = admitState("Distance was 61 kilometers", "61", measure(61, "miles"), { valueQuote: "61" });
     for (const path of [result.proposal, result.direct, result.fullCallerRow]) {

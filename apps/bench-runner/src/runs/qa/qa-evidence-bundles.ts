@@ -39,6 +39,9 @@ function coreDependencies(receipt: TaskDeliveryReceipt): QaBundleDependency[] {
   const observationIds = new Set(receipt.recoverable_observation_ids);
   const edgeIds = new Set(receipt.recoverable_edge_ids);
   const guardIndices = new Set<number>();
+  receipt.guard_conditions?.forEach(({ provenance }, index) => {
+    if (provenance?.kind === "source_witness") guardIndices.add(index);
+  });
   for (const { endpoints, premises, proof_dependencies: proof } of alternatives) {
     for (const id of [...endpoints, ...(premises ?? [])]) observationIds.add(id.observation_id);
     for (const id of proof?.observation_ids ?? []) observationIds.add(id);

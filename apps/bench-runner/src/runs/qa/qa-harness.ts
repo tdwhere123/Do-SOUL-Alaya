@@ -34,9 +34,9 @@ export function extractReaderFinalAnswer(rawReply: string): string {
     const text = rawReply.trim();
     return text.startsWith("{") || text.startsWith("[") || text.startsWith("```") ? "" : text;
   }
+  if (reply.insufficient === true) return INSUFFICIENT_ANSWER;
   const answer = typeof reply.final_answer === "string" ? reply.final_answer.trim() : "";
-  return answer || (reply.insufficient === true ? INSUFFICIENT_ANSWER :
-    typeof reply.answer === "string" ? reply.answer.trim() : "");
+  return answer || (typeof reply.answer === "string" ? reply.answer.trim() : "");
 }
 
 const JUDGE_SYSTEM =

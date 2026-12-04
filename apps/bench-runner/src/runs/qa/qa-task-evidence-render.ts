@@ -1,10 +1,12 @@
-import type { SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import type { SynthesizedComponentSummary, TaskContract, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
 import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
 import { MAX_PACKED_READER_PASSAGES } from "./qa-witness-curator.js";
+
+type ReaderTaskContract = Pick<TaskContract, "objective" | "identity_sort" | "premise_goals">;
 
 function clip(text: string, max = 80): string {
   return text.length <= max ? text : `${sliceQaText(text, max - 1)}…`;
@@ -51,59 +53,96 @@ function compactResolutions(resolutions: NonNullable<TaskDeliveryReceipt["eviden
   }));
 }
 
-function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefined {
+function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt, closedScope: boolean) {
   const synthesis = receipt.evidence_synthesis;
-  const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
-  if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
-  const quotient = synthesis.identity_quotient;
-  const hasGroundedQuotient = quotient !== undefined &&
-    (closedScope || quotient.witnessed.length > 0 || quotient.observed_count_range[1] > 0);
-  const hasAlgebraicOrRelational =
-    synthesis.numeric_component_sum !== null || synthesis.extensive_sums.length > 0 ||
-    hasGroundedQuotient || synthesis.relational_join !== null;
-  const hasConfirmedState = synthesis.ordered_state_revisions.some(({ qualification }) => qualification === "true") ||
-    synthesis.intensive_state_resolutions.some(({ maximal_alternatives }) =>
-      maximal_alternatives?.some(({ qualification }) => qualification === "true"));
-  const hasGroundedReduction = synthesis.confirmed_component_count > 0 || hasAlgebraicOrRelational || hasConfirmedState;
-  if (!closedScope && !hasGroundedReduction) return undefined;
-  if (receipt.recoverable_observation_ids.length === 0 && !hasGroundedReduction &&
-      synthesis.candidate_unknown_component_count === 0 && synthesis.chronological_timeline.length === 0) return undefined;
+  if (synthesis === undefined || receipt.semantic_status === "model_conflict") return undefined;
+  const { objective, identity_sort: sort, premise_goals: goals } = contract;
+  const bounds = receipt.task_answer_bounds;
+  const closedEmpty = closedScope && receipt.semantic_status === "certified_complete" && bounds.min === 0 && bounds.max === 0;
+  const quotient = sort !== undefined && synthesis.identity_quotient?.sort === sort.kind ? synthesis.identity_quotient : undefined;
+  const witnesses = quotient?.witnessed.filter(({ observation_ids }) => observation_ids.length > 0).length ?? 0;
 
+  if (objective.kind === "exact_count" || objective.kind === "at_least_k") {
+    const informative = receipt.observed_count_bounds.min > 0 || bounds.min > 0 ||
+      (bounds.max !== "unbounded" && bounds.max > 0);
+    if (closedEmpty || witnesses > 0 || informative) return { identity_quotient: quotient };
+  } else if (objective.kind === "enumerate") {
+    const groundedEnumeration = sort === undefined &&
+      new Set(synthesis.confirmed_components.filter(({ qualification, observation_ids }) =>
+        qualification === "true" && observation_ids.length > 0).map(({ canonical_key }) => canonical_key)).size > 1;
+    if (closedEmpty || witnesses > 1 || (closedScope && witnesses === 1) || groundedEnumeration) {
+      return { identity_quotient: quotient };
+    }
+  } else if (objective.kind === "latest") {
+    if (synthesis.ordered_state_revisions.some(({ qualification }) => qualification === "true") ||
+        synthesis.intensive_state_resolutions.some(({ maximal_alternatives }) =>
+          maximal_alternatives?.some(({ qualification }) => qualification === "true"))) {
+      const latest = synthesis.latest_active_component;
+      return {
+        ordered_state_revisions: compactRevisions(synthesis.ordered_state_revisions),
+        intensive_state_resolutions: compactResolutions(synthesis.intensive_state_resolutions),
+        latest_active_component: latest?.qualification === "true" && !(synthesis.confirmed_components.length === 1 &&
+          latest.component_id === synthesis.confirmed_components[0]?.component_id) ? compactComponent(latest) : undefined
+      };
+    }
+  } else {
+    return licensedOpenQaReduction(synthesis, goals);
+  }
+  return undefined;
+}
+
+function licensedOpenQaReduction(
+  synthesis: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>, goals: TaskContract["premise_goals"]
+) {
+  const orderedEndpoints = goals?.some(({ endpoint_order }) => endpoint_order === 0) &&
+    goals.some(({ endpoint_order }) => endpoint_order === 1);
+  const timeline = synthesis.chronological_timeline;
+  const spanDays = orderedEndpoints && timeline.length > 1 &&
+    timeline.every(({ qualification, effective_iso }) => qualification === "true" && effective_iso !== null)
+    ? synthesis.span_days_earliest_to_latest ?? undefined : undefined;
+  const join = synthesis.relational_join;
+  const groundedJoin = goals?.length && join !== null && (join.joined_bindings.length > 0 ||
+    join.partial_bindings.some(({ status, bindings }) => status === "witnessed" && Object.keys(bindings).length > 0) ||
+    (orderedEndpoints && (join.goal_pair_day_range !== null || join.goal_pair_day_delta !== null ||
+      nonEmpty(join.conditional_endpoint_alternatives) !== undefined))) ? join : undefined;
+  const sums = nonEmpty(synthesis.extensive_sums);
+  const numericSum = synthesis.numeric_component_sum ?? undefined;
+  if (sums === undefined && numericSum === undefined && groundedJoin === undefined && spanDays === undefined) return undefined;
+  return {
+    extensive_sums: sums,
+    numeric_component_sum: numericSum,
+    relational_join: groundedJoin,
+    chronological_timeline: spanDays === undefined ? undefined
+      : timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso]),
+    span_days_earliest_to_latest: spanDays
+  };
+}
+
+function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt): string | undefined {
+  const synthesis = receipt.evidence_synthesis;
+  if (synthesis === undefined) return undefined;
+  const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
+  if (!closedScope && (!synthesis.has_any_non_disqualified_evidence || receipt.recoverable_observation_ids.length === 0)) return undefined;
+  const reduction = licensedReduction(contract, receipt, closedScope);
+  if (reduction === undefined) return undefined;
   const confirmed = synthesis.confirmed_components.slice(0, 8).map(compactComponent).filter((c) => c !== undefined);
   const disqualified = synthesis.disqualified_mentions.slice(0, 6).map((item) => ({
     canonical_key: clip(item.canonical_key),
     ...(item.speaker === null ? {} : { speaker: item.speaker }),
     reason: item.reason
   }));
-  const latest = synthesis.latest_active_component?.qualification === "true" && !(confirmed.length === 1 &&
-      synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id)
-    ? compactComponent(synthesis.latest_active_component) : undefined;
-  const confirmedTimeline = synthesis.confirmed_component_count > 0 &&
-    synthesis.chronological_timeline.every(({ qualification }) => qualification === "true");
-  const timeline = confirmedTimeline && synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
-    ? synthesis.chronological_timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso])
-    : undefined;
-
   return `Verified Core Evidence Reduction:\n${JSON.stringify({
     scope_status: receipt.scope_status,
     semantic_status: receipt.semantic_status,
+    conditional_on_extraction: receipt.conditional_on_extraction ?? !closedScope,
     observed_count_bounds: { min: receipt.observed_count_bounds.min, max: receipt.observed_count_bounds.max },
     task_answer_bounds: receipt.task_answer_bounds,
     target_subject: synthesis.target_subject,
     confirmed_component_count: synthesis.confirmed_component_count,
     confirmed_components: nonEmpty(confirmed),
     disqualified_mentions: nonEmpty(disqualified),
-    identity_quotient: synthesis.identity_quotient,
-    extensive_sums: nonEmpty(synthesis.extensive_sums),
-    numeric_component_sum: synthesis.numeric_component_sum ?? undefined,
-    ordered_state_revisions: compactRevisions(synthesis.ordered_state_revisions),
-    latest_active_component: latest,
-    intensive_state_resolutions: compactResolutions(synthesis.intensive_state_resolutions),
-    chronological_timeline: timeline,
-    span_days_earliest_to_latest: confirmedTimeline ? synthesis.span_days_earliest_to_latest ?? undefined : undefined,
-    relational_join: synthesis.relational_join ?? undefined,
-    abstention_guard: closedScope || synthesis.abstention_guard === "grounded_evidence_present"
-      ? synthesis.abstention_guard : undefined
+    ...reduction,
+    abstention_guard: closedScope ? synthesis.abstention_guard : undefined
   })}`;
 }
 
@@ -113,13 +152,14 @@ type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
 );
 
 export function prepareQaTaskReaderContext(
-  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
+  contract: ReaderTaskContract, receipt: TaskDeliveryReceipt,
+  taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false };
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
     ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
   });
-  const verifiedReductionBlock = renderVerifiedReduction(receipt);
+  const verifiedReductionBlock = renderVerifiedReduction(contract, receipt);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
   if (!receipt.within_wire_budget) return fallback("receipt_outside_wire_budget");
 

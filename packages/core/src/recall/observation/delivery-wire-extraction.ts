@@ -4,6 +4,7 @@ import {
   canonicalJson,
   decodePageSourceDisclosure,
   indexEntryCacheKey,
+  sourceDisclosure,
   type GroundedObservation,
   type PassageDirectoryAttribution,
   type ProjectPassageRecallOptions,
@@ -21,6 +22,7 @@ import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import type { DirectoryClueEntry, UnreadSpanHint } from "./task-gap-operator.js";
 import { directoryOpeningWindow } from "./task-gap-routing.js";
+import { hasTaskGroundingEof } from "./task-grounding-eof.js";
 
 export type DeliveredByteFragment = Readonly<{
   workspace_id: string;
@@ -71,6 +73,7 @@ export function extractOrdinaryWire(
     const row = wire.results[i]!;
     totalRowTokens += row.budget_state.token_estimate;
     maxRowTokens = Math.min(maxRowTokens, row.budget_state.max_total_tokens);
+    let decoded: SourceDisclosure | undefined;
     if (row.source_disclosure !== undefined) {
       if (!deltaAllowed && !Array.isArray(row.source_disclosure)) {
         disclosureInvalid = true;
@@ -78,7 +81,7 @@ export function extractOrdinaryWire(
         continue;
       }
       try {
-        const decoded = decodePageSourceDisclosure(row.source_disclosure, anchor);
+        decoded = decodePageSourceDisclosure(row.source_disclosure, anchor);
         anchor ??= decoded;
       } catch (err) {
         disclosureInvalid = true;
@@ -110,8 +113,13 @@ export function extractOrdinaryWire(
       continue;
     }
     meter.charge(0, 136, "receipt source fragment and exposure");
+    const eof = hasTaskGroundingEof(span.content_end, {
+      end_byte: span.content_end, complete: span.content_complete, retainedExtent: span.retained_extent,
+      pinnedSourceRecord: row.target.root_kind === "source_record", originalBody: span.original_complete,
+      disclosure: decoded === undefined ? undefined : sourceDisclosure(decoded)
+    });
     const exposure = { ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot,
-      ...(span.content_complete && span.original_complete ? { more_after: false } : {}) };
+      ...(eof ? { more_after: false } : {}) };
     fragments.push(exposure);
     exposures.push(exposure);
     if (!span.content_complete || span.content_start > 0) {
@@ -249,6 +257,14 @@ export function extractPassageWire(
     if (resolved.unpinned) unpinnedPublicPassage = true;
     const { pin } = resolved, cov = item.coverage;
     if (item.payload_available) {
+      const terminal = {
+        end_byte: cov.covered_intervals.at(-1)?.end_byte,
+        complete: cov.more_after === false,
+        retainedExtent: cov.retained_extent,
+        pinnedSourceRecord: resolved.sourceRecord === true,
+        originalBody: cov.original_fidelity === "original_body",
+        disclosure: { ...passage.shared_qualifiers?.source_disclosure, ...item.source_disclosure }
+      };
       for (const frag of item.fragments) {
         const expected = frag.end_byte - frag.start_byte;
         if (expected <= 0 || !matchesUtf8Length(frag.text, expected, meter)) {
@@ -259,7 +275,7 @@ export function extractPassageWire(
         const exposure = { ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
           more_before: cov.more_before === true && frag === item.fragments[0],
           ...(terminalFragment && cov.more_after === true ? { more_after: true } : {}),
-          ...(terminalFragment && cov.more_after === false && cov.original_fidelity === "original_body" ? { more_after: false } : {}),
+          ...(hasTaskGroundingEof(frag.end_byte, terminal) ? { more_after: false } : {}),
           ...(item.label === undefined ? {} : { delivery_slot: { delivery_id: passage.delivery_id, label: item.label } }) };
         fragments.push(exposure);
         exposures.push(exposure);
@@ -308,16 +324,19 @@ function resolvePassageItemPin(
   passage: SoulRecallPassageResponse,
   companionWire: SoulMemorySearchResponseWire | undefined,
   workspaceId: string, index: number, taskObservations: readonly GroundedObservation[], meter: SourceSemanticResourceLedger
-): Readonly<{ pin: PassagePin; unpinned?: true }> | Readonly<{ error: string }> {
+): Readonly<{ pin: PassagePin; sourceRecord?: boolean; unpinned?: true }> | Readonly<{ error: string }> {
   const compTarget = companionWire?.results[(item.rank ?? index + 1) - 1]?.target;
   if (item.source_target !== undefined) {
-    return { pin: {
+    return { sourceRecord: item.source_target.root_kind === "source_record", pin: {
       workspace_id: compTarget?.kind === "source_evidence" ? compTarget.workspace_id : workspaceId,
       root_id: item.source_target.root_id, source_version: item.source_target.source_version, content_digest: item.source_target.content_digest
     } };
   }
   if (compTarget?.kind === "source_evidence") {
-    return { pin: { workspace_id: compTarget.workspace_id, root_id: compTarget.root_id, source_version: compTarget.source_version, content_digest: compTarget.content_digest } };
+    return { sourceRecord: compTarget.root_kind === "source_record", pin: {
+      workspace_id: compTarget.workspace_id, root_id: compTarget.root_id,
+      source_version: compTarget.source_version, content_digest: compTarget.content_digest
+    } };
   }
   if (companionWire !== undefined) return { error: "passage_source_pin_unbound" };
   meter.charge(taskObservations.length, 0, "receipt unpinned observation scan");

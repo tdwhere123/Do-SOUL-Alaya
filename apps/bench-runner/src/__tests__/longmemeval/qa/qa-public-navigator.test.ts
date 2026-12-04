@@ -437,34 +437,25 @@ it("pins the typed-clock selector, candidate-gap curator, and state-aware Reader
   `);
 });
 
-it("opens Core dialogue windows in selection order and delivers only vetted neighboring turns", async () => {
-  const shortReply = "User: Caroline: Researching adoption agencies for the summer.";
-  const shortNoise = "User: Caroline: Unrelated weather chatter.";
+it("completes a selected truncated primary without opening speculative session windows", async () => {
+  const complete = "User: Caroline: Researching adoption agencies for the summer.";
   const shortPage = {
     delivery_id: "delivery_short",
     items: [
       { label: "R01", content: "User: Melanie: Summer plans came up.", recorded_at: clock, speaker: "user",
         continuity: { session_alias: "S1", has_next_turn: true } },
-      { label: "R02", content: "User: Melanie: Where did we camp?", recorded_at: clock, speaker: "user",
+      { label: "R02", content: "User: Caroline: Researching adoption", content_complete: false, recorded_at: clock, speaker: "user",
         continuity: { session_alias: "S2", has_next_turn: "unknown" } }
     ]
   };
-  const openShort = vi.fn(async ({ label }: Record<string, unknown>) => ({
+  const openShort = vi.fn(async (_args: Record<string, unknown>) => ({
     object_kind: "source_evidence",
-    content: { content: label === "R01" ? shortPage.items[0]!.content : shortPage.items[1]!.content, recorded_at: clock },
-    adjacent_context: label === "R01"
-      ? [
-        { step: 5, relation: "next_round_in_session", content: shortReply, recorded_at: clock, speaker: "Caroline" },
-        { step: 2, relation: "next_round_in_session", content: shortNoise, recorded_at: clock }
-      ] : []
+    content: { content: complete, recorded_at: clock }
   }));
   const chat = vi.fn(async (system: string, prompt: string) => {
     if (system === CURATOR_SYSTEM) {
-      expect(prompt).toContain(shortReply);
-      expect(prompt).toContain(shortNoise);
-      const replyId = Number(/^\[#(\d+)[^\n]*Researching adoption/mu.exec(prompt)?.[1]);
-      expect(replyId).toBeGreaterThan(2);
-      return JSON.stringify({ keep: [1, 2, replyId], expand_adjacent: [], bridge_query: null });
+      expect(prompt).toContain(complete);
+      return '{"keep":[1,2],"expand_adjacent":[],"bridge_query":null}';
     }
     return '{"relevant":[1,2]}';
   });
@@ -472,23 +463,9 @@ it("opens Core dialogue windows in selection order and delivers only vetted neig
     question: "What are Caroline's plans for the summer?", questionDate: clock, selectorChat: chat,
     runRecall: async () => shortPage, runOpenPointer: openShort
   });
-  expect(openShort.mock.calls.map(([args]) => args)).toEqual(["R01", "R02"].map((label) => ({
-    delivery_id: "delivery_short", label, response_view: "full", adjacent_window: "byte_budget", byte_budget: 2_048,
-    include_issued_spans: true
-  })));
-  const deliveredTexts = shortResult.delivered.map(({ content }) => content);
-  expect(deliveredTexts).toContain(shortReply);
-  expect(deliveredTexts).not.toContain(shortNoise);
-
-  const openLong = vi.fn();
-  const longPage = {
-    delivery_id: "delivery_long",
-    items: [{ label: "R01", content: "界".repeat(682) + "..", recorded_at: clock, speaker: "user",
-      continuity: { session_alias: "S1", has_next_turn: true } }]
-  };
-  await runPublicQaNavigation({
-    question: "What happened?", questionDate: clock,
-    selectorChat: async () => '{"relevant":[1]}', runRecall: async () => longPage, runOpenPointer: openLong
-  });
-  expect(openLong).not.toHaveBeenCalled();
+  expect(openShort.mock.calls).toEqual([[{
+    delivery_id: "delivery_short", label: "R02", response_view: "full", adjacent_turns: 0,
+    byte_budget: 8_192, include_issued_spans: true
+  }]]);
+  expect(shortResult.delivered.map(({ content }) => content)).toContain(complete);
 });

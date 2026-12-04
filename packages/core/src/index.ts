@@ -266,6 +266,7 @@ export {
   isBareCountNumeral,
   type ObservationAdmissionOptions
 } from "./recall/observation/grounded-observation-admission.js";
+export { hasTaskGroundingEof } from "./recall/observation/task-grounding-eof.js";
 export {
   exactNumericMatch,
   extractCompleteNumericTokens,

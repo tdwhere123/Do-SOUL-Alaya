@@ -6,6 +6,7 @@ import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { groundStateValue } from "./state-value-grounding.js";
+import { hasTaskGroundingEof } from "./task-grounding-eof.js";
 
 export function indexFragmentsByPin(
   fragments: readonly DeliveredByteFragment[],
@@ -93,11 +94,14 @@ function recoverStateDisplay(
     meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
       "receipt state enclosing bytes");
     const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
+    const finalEnd = runs?.at(-1)?.end_byte;
+    const terminalFragments = fragments.filter((frag) => frag.end_byte === finalEnd);
+    const verifiedEnd = terminalFragments.some((frag) => frag.more_after === true) ? undefined
+      : terminalFragments.find((frag) => frag.more_after === false);
     const evidence = runs?.flatMap(({ start_byte, end_byte, bytes }) => {
       const cited = spans.filter(({ abs_start, abs_end }) => start_byte <= abs_start && abs_end <= end_byte);
       if (cited.length === 0) return [];
-      const reachesSourceEnd = end_byte === runs.at(-1)?.end_byte &&
-        fragments.some((frag) => frag.end_byte === end_byte && frag.more_after === false);
+      const reachesSourceEnd = verifiedEnd !== undefined && hasTaskGroundingEof(end_byte, verifiedEnd);
       const source = { start_byte, text: bytes.toString("utf8"), ...(reachesSourceEnd ? { more_after: false } : {}) };
       return [{ source, spans: cited }];
     });
