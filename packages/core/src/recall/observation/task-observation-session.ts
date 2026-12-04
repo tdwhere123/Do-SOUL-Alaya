@@ -57,10 +57,6 @@ export function createTaskObservationSession(input: TaskObservationSessionInput)
 }
 
 /** Theorem 6(3) reservation inequality check before executing an observation action. */
-export function estimateActionWorkReserve(action: GapLegalAction): number {
-  return action.kind === "bridge_recall" ? 2 : 1;
-}
-
 export function checkObservationReservation(session: TaskObservationSession, worstCaseActionCost: number): Readonly<{ allowed: boolean; reason?: string }> {
   assertFiniteNonNegative(worstCaseActionCost, "worstCaseActionCost");
   if (session.cancelled) return { allowed: false, reason: "session_cancelled" };

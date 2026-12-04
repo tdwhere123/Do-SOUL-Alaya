@@ -1,4 +1,5 @@
 import type { QaChatFn } from "./qa-chat.js";
+import type { optionalQaStep, QaHostTaskState } from "./qa-host-task-state.js";
 import { runGroundedMemoryNavigation, type QaMemoryNavigationResult } from "./qa-memory-nav-bridge.js";
 import { mergeIntervals, physicalIntervals, physicalKey, QaOpenStateTracker, type QaAdjacentDirection, type QaPointerAddress } from "./qa-open-state.js";
 import {
@@ -13,6 +14,10 @@ export interface QaNavigationInput {
   readonly isoClock?: string;
   readonly memoryProbeAvailable?: boolean;
   readonly selectorChat: QaChatFn;
+  readonly curatorChat?: QaChatFn;
+  readonly finalCuratorChat?: QaChatFn;
+  readonly budgetGuard?: typeof optionalQaStep;
+  readonly trackMcp?: QaHostTaskState["call"];
   readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
@@ -174,7 +179,8 @@ export function createObserver(input: QaNavigationInput) {
       });
       let result: OpenedPassages | undefined;
       try {
-        const response = await timed("pointer_ms", () => input.runOpenPointer({
+        const call = input.trackMcp?.(kind, input.runOpenPointer) ?? input.runOpenPointer;
+        const response = await timed("pointer_ms", () => call({
           delivery_id: deliveryId, label, response_view: "full", ...adjacencyArgs,
           byte_budget: withAdjacent ? 4_096 : 8_192, include_issued_spans: true
         }));
@@ -188,13 +194,20 @@ export function createObserver(input: QaNavigationInput) {
 
   const recall = async (step: 1 | 2, query: string, known: readonly QaDeliveredCandidate[]) =>
     observe(step, step === 1 ? "followup_recall" : "bridge_query", { query }, known, async () => {
+      const phase = step === 1 ? "followup_recall" : "bridge_query";
+      const call = input.trackMcp?.(phase, input.runRecall) ?? input.runRecall;
       const response = await timed(step === 1 ? "followup_recall_ms" : "step2_recall_ms", () =>
-        input.runRecall(buildQaSourceRecallArgs(query, 16, input.isoClock)));
+        call(buildQaSourceRecallArgs(query, 16, input.isoClock)));
       return collectPublicQaEvidence(response).passages;
     }, (passages) => passages);
 
   const probeMemory = async (query: string, knownCovered: readonly QaDeliveredCandidate[]) => {
-    memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({ ...input, query, knownCovered }));
+    const phase = "memory_nav_probe";
+    memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({
+      ...input, query, knownCovered,
+      runRecall: input.trackMcp?.(phase, input.runRecall) ?? input.runRecall,
+      runOpenPointer: input.trackMcp?.(phase, input.runOpenPointer) ?? input.runOpenPointer
+    }));
     const { passages, corroborated, errors, ...counts } = memoryNav;
     record({
       step: 2, kind: "memory_nav_probe",

@@ -1,13 +1,14 @@
 import { closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
-import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { navigationDelta } from "../../runs/qa/qa-navigation-observer.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
+import { verifyAuthorizedSourceReplay } from "../../runs/qa/qa-authoritative-replay.js";
+import { optionalQaStep, QaExitReserveProtected, QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
 import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
 import { qaTaskEvidenceOutcome, runQaTaskEvidence } from "../../runs/qa/qa-task-evidence.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
@@ -16,14 +17,12 @@ import type { BenchDaemonHandle } from "../../harness/daemon.js";
 import type { ManifestQaArgs } from "./args.js";
 import {
   addCompletionCacheStats,
-  estimateCompletionUsd,
   openCompletionCache,
   requireQaModelPricing,
   resolveQaModelPricing,
-  type CompletionCache,
-  type CompletionCacheKey,
-  type QaModelPricing
+  type CompletionCache
 } from "./cache.js";
+import { cachedChat, estimateQaExitUsd, JUDGE_MAX_OUTPUT_TOKENS } from "./provider-chat.js";
 import { runManifestQaParallelShards } from "./parallel-shards.js";
 import { assertNotHeldOut, isKernelContainedPath, isKernelPhysicalNamedPath } from "./held-out.js";
 import type { ManifestQaItem, OpenAdmittedRegularFile } from "./items.js";
@@ -37,9 +36,6 @@ import {
 } from "./preflight.js";
 import { buildSummary, isValidEvaluatedVerdict, type SummaryRunMeta } from "./summary.js";
 
-const MAX_PAID_RETRIES = 3;
-const RETRY_DELAYS_MS = [800, 2000, 4000] as const;
-const JUDGE_MAX_OUTPUT_TOKENS = 1600;
 const SELECTOR_MODEL = "gpt-4o-mini";
 
 export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
@@ -116,13 +112,28 @@ export async function runManifestQa(rawArgs: ManifestQaArgs): Promise<number> {
         ensureContainedPhysicalDirectory(boundOut, groupSessionRoot, "group session", true);
         await withSemanticChainDaemon(group.config, groupSessionRoot, async (daemon) => {
           for (const item of group.items) {
-            const verdict = await evaluateItem(
-              daemon, item, group.config.interpretation_clock, selector, answer, judge,
-              (receiptRow) => receipts.push(receiptRow)
-            );
-            verdicts.push(verdict);
+            const { usdCap } = rawArgs;
+            const ledger = cache!;
+            const host = new QaHostTaskState(usdCap === undefined ? undefined : {
+              remainingRunUsdCap: () => usdCap - ledger.stats.estimated_usd,
+              estimateReaderExitReserveUsd: () => usdCap === 0 ? 0 : estimateQaExitUsd({
+                ...questionClock(item, group.config.interpretation_clock),
+                question: item.question, questionType: item.question_type, isAbstention: item.is_abstention,
+                goldAnswer: item.gold_answer
+              }, answerPricing!, judgePricing!),
+              tryHoldExit: (hold, headroom) => ledger.tryHoldExitUsd?.(hold, headroom) ?? "exit_and_action_available",
+              releaseExit: (hold) => ledger.releaseExitUsd?.(hold)
+            });
+            try {
+              verdicts.push(await evaluateItem(
+                daemon, item, group.config.interpretation_clock, host, selector, answer, judge,
+                (receiptRow) => receipts.push(receiptRow)
+              ));
+            } finally {
+              host.releaseExit();
+            }
           }
-        });
+        }, { sourceSemanticObservations: true });
       }
     }
     if (verdicts.some((row) => !isValidEvaluatedVerdict(row))) {
@@ -196,137 +207,86 @@ function releaseExclusiveOutLock(
   }
 }
 
-function isRetryableAttemptError(error: unknown): boolean {
-  if (error instanceof ProviderChatCompletionError) {
-    if (error.kind === "aborted") return false;
-    if (error.kind === "timeout" || error.kind === "network_error" || error.kind === "body_read_error") return true;
-    if (error.kind === "http_error" && error.httpStatus !== null) return error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus <= 504);
-  }
-  const msg = error instanceof Error ? error.message : String(error);
-  const causeMsg = error instanceof Error && error.cause !== undefined ? (error.cause instanceof Error ? error.cause.message : String(error.cause)) : "";
-  return /(?:408|429|500|502|503|504|ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu.test(`${msg}\n${causeMsg}`);
-}
-
-function delayMs(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
-
-function cachedChat(
-  config: ReturnType<typeof resolveQaChatConfig>, resolvedPricing: QaModelPricing | undefined, cache: CompletionCache,
-  usdCap: number | undefined, defaultMaxOutputTokens: number, jsonObject: boolean
-): QaChatFn {
-  return async (system, user, options) => {
-    const maxOutputTokens = options?.maxOutputTokens ?? defaultMaxOutputTokens;
-    const key: CompletionCacheKey = {
-      providerUrl: config.url, model: config.model, temperature: 0, maxTokens: maxOutputTokens, mode: "json", jsonObject,
-      messages: [{ role: "system", content: system }, { role: "user", content: user }]
-    };
-    const hit = cache.get(key);
-    if (hit !== undefined) return hit;
-    if (usdCap !== undefined && usdCap <= 0) throw new AlayaError("CONFLICT", `usd cap exhausted before paid call: ${cache.stats.estimated_usd} >= ${usdCap}`);
-    const pricing = resolvedPricing ?? requireQaModelPricing(config.url, config.model);
-    const upperInputTokens = Buffer.byteLength(JSON.stringify(key.messages), "utf8") + 256;
-    const upperAttemptUsd = estimateCompletionUsd({ prompt_tokens: upperInputTokens, completion_tokens: maxOutputTokens }, pricing);
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= MAX_PAID_RETRIES; attempt += 1) {
-      if (usdCap !== undefined && cache.stats.estimated_usd + upperAttemptUsd > usdCap) {
-        throw new AlayaError("CONFLICT", `usd cap cannot fund paid attempt (${config.model}): ${cache.stats.estimated_usd} + ${upperAttemptUsd} > ${usdCap}`);
-      }
-      cache.reserveAttemptUsd(upperAttemptUsd);
-      try {
-        const execution = await executeProviderChatCompletion({
-          providerUrl: config.url, apiKey: config.apiKey, model: config.model,
-          systemPrompt: system, userPrompt: user, temperature: 0, maxOutputTokens,
-          timeoutMs: 90_000, mode: "json", jsonObject, env: process.env
-        }, { maxRetries: 0, retryDelaysMs: [], retryHttpStatuses: [], retryNetworkErrors: false });
-        const providerUsage = execution.result.usage;
-        if (providerUsage !== undefined) {
-          const billedUsage = {
-            prompt_tokens: providerUsage.inputTokens,
-            completion_tokens: Math.max(providerUsage.outputTokens, providerUsage.totalTokens - providerUsage.inputTokens)
-          };
-          const actualUsd = estimateCompletionUsd(billedUsage, pricing);
-          cache.settleReservedAttempt(upperAttemptUsd, billedUsage, actualUsd);
-          if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
-            throw new AlayaError("CONFLICT", `usd cap exceeded after call: ${cache.stats.estimated_usd} > ${usdCap}`);
-          }
-          cache.put(key, execution.result.text, billedUsage);
-        } else {
-          // Without validated provider usage, retain the full worst-case attempt reservation without refund.
-          cache.settleUnmeteredAttempt();
-          if (usdCap !== undefined && cache.stats.estimated_usd > usdCap) {
-            throw new AlayaError("CONFLICT", `usd cap exceeded after unmetered call: ${cache.stats.estimated_usd} > ${usdCap}`);
-          }
-          cache.put(key, execution.result.text);
-        }
-        return execution.result.text;
-      } catch (error) {
-        // Keep the worst-case reservation debited on failed provider attempts so retries remain strictly bounded.
-        cache.failReservedAttempt();
-        lastError = error;
-        if (attempt >= MAX_PAID_RETRIES || !isRetryableAttemptError(error)) throw error;
-        await delayMs(RETRY_DELAYS_MS[attempt] ?? 800);
-      }
-    }
-    throw lastError;
-  };
+function questionClock(item: ManifestQaItem, configClock: string | undefined) {
+  const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
+  const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
+  const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
+  return { questionDate, isoClock };
 }
 
 async function evaluateItem(
   daemon: BenchDaemonHandle,
   item: ManifestQaItem,
   configClock: string | undefined,
-  selectorChat: QaChatFn,
-  answerChat: QaChatFn,
-  judgeChat: QaChatFn,
+  host: QaHostTaskState,
+  selector: ReturnType<typeof cachedChat>,
+  answer: ReturnType<typeof cachedChat>,
+  judge: ReturnType<typeof cachedChat>,
   onReceipt: (receiptRow: Record<string, unknown>) => void
 ) {
-  const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
-  const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
-  const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
-  const runRecall = (args: Record<string, unknown>) => callMcpTool(daemon.mcpClient, "soul.recall", args);
+  const { questionDate, isoClock } = questionClock(item, configClock);
+  const runRecall = observedRecall(daemon);
+  const runOpenPointer = (args: Record<string, unknown>, observe?: (vector: Record<string, unknown>) => void) =>
+    callMcpTool(daemon.mcpClient, "soul.open_pointer", args, undefined, (meta) => {
+      const vector = asPublicRecord(meta?.alaya_pointer_resources);
+      if (vector !== undefined) observe?.(vector);
+    });
+  const receiptRow: Record<string, unknown> = {
+    question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: false,
+    resource_vector: host.mcp.resourceVector, host_task_state: { mcp: host.mcp, provider: host.provider },
+    exposed_pinned_count: 0, exposed_unpinned_count: 0, replay_verified: null, render_pin_consistency: null, scored: false
+  };
+  onReceipt(receiptRow);
   const nav = await runPublicQaNavigation({
     question: item.question,
     questionDate,
     ...(isoClock === undefined ? {} : { isoClock }),
-    selectorChat,
+    selectorChat: selector(host, "selector"),
+    curatorChat: selector(host, "curator"),
+    finalCuratorChat: selector(host, "final_curator"),
+    budgetGuard: optionalQaStep,
+    trackMcp: host.call,
     runRecall,
-    runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
+    runOpenPointer
   });
   const primary = asPublicRecord(nav.primaryRecall);
   const acquisitionStats = { ...nav.stats, stepDeltas: [...nav.stats.stepDeltas] };
-  const timings = { ...nav.stats.timings, task_evidence_ms: 0, reader_ms: 0, judge_ms: 0 };
+  const timings = { ...nav.stats.timings, task_evidence_ms: 0, reader_ms: 0, judge_ms: 0, replay_ms: 0 };
   const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt, options) => {
     const start = performance.now();
     try { return await chat(system, prompt, options); }
     finally { timings[phase] += performance.now() - start; }
   };
-  const receiptRow: Record<string, unknown> = {
-    question_id: item.question_id,
-    cohort: item.cohort,
-    task_delivery_receipt: false,
+  Object.assign(receiptRow, {
     execution_stop_reason: nav.stats.executionStopReason,
     navigation_stop_reason: nav.stats.executionStopReason,
     observation_steps_used: nav.stats.observationStepsUsed,
     stage_timings_ms: primary?.stage_timings_ms,
-    resource_vector: primary?.resource_vector,
+    primary_resource_vector: primary?.resource_vector ?? host.primaryResourceVector,
+    resource_vector: host.mcp.callsWithResourceVector > 0 ? host.mcp.resourceVector : primary?.resource_vector,
     candidate_count: primary?.candidate_count,
     timings,
     acquisitionStats,
-    delivered_count: nav.delivered.length,
-    exposed_pinned_count: 0,
-    exposed_unpinned_count: 0,
-    replay_verified: null,
-    scored: false
-  };
-  onReceipt(receiptRow);
+    delivered_count: nav.delivered.length
+  });
   const taskStart = performance.now();
   let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery"> = nav;
+  const taskRecall = host.call("task_evidence", runRecall);
   let taskOutcome;
   try {
-    const { outcome, attached } = await runQaTaskEvidence({
-      question: item.question, questionDate, isoClock, chat: selectorChat, delivered: nav.delivered, runRecall
-    });
+    const { outcome, attached } = nav.stats.executionStopReason === "budget_exhausted"
+      ? { outcome: qaTaskEvidenceOutcome("budget_exhausted"), attached: undefined }
+      : await runQaTaskEvidence({
+        question: item.question, questionDate, isoClock, chat: selector(host, "task_contract"),
+        proposalChat: selector(host, "task_proposal"), budgetGuard: optionalQaStep, delivered: nav.delivered,
+        runRecall: async (args) => {
+          if (!host.canAffordOptionalStep(0).allowed) throw new QaExitReserveProtected();
+          return taskRecall(args);
+        }
+      });
     taskOutcome = outcome;
     receiptRow.task_evidence_outcome = outcome;
+    if (outcome.status === "budget_exhausted") receiptRow.execution_stop_reason = "budget_exhausted";
     if (outcome.attempted || outcome.rejected_before_transport > 0) {
       acquisitionStats.stepDeltas.push({
         ...navigationDelta(nav.stats.observationStepsUsed + 1, "task_evidence", nav.delivered,
@@ -368,8 +328,10 @@ async function evaluateItem(
     throw error;
   } finally {
     timings.task_evidence_ms = performance.now() - taskStart;
+    receiptRow.task_evidence_work = host.taskEvidenceWork;
   }
   receiptRow.delivered_count = readerContext.delivered.length;
+  let deliveredTexts: readonly string[] = [];
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
     question: item.question, questionDate, goldAnswer: item.gold_answer,
@@ -383,12 +345,45 @@ async function evaluateItem(
       receiptRow.exposed_pinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length;
       receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length;
       receiptRow.replay_verified = replayVerified;
+      receiptRow.render_pin_consistency = replayVerified;
       receiptRow.contextExposure = exposures;
+      deliveredTexts = delivery.deliveredTexts;
     }
-  }, timeChat("reader_ms", answerChat), timeChat("judge_ms", judgeChat));
-  const verdictRow = { ...verdict, cohort: item.cohort, category: item.category };
+  }, timeChat("reader_ms", answer(host, "reader")), timeChat("judge_ms", judge(host, "judge")));
+  const replayStart = performance.now();
+  const contextExposure = [...verdict.contextExposure];
+  receiptRow.authorized_source_replay = await verifyAuthorizedSourceReplay({
+    exposures: verdict.contextExposure, deliveredTexts, runOpenPointer: host.call("authorized_source_replay", runOpenPointer),
+    onVerifiedSourceTarget: (index, sourceTarget) => {
+      contextExposure[index] = {
+        ...contextExposure[index]!, sourceTarget, rootId: sourceTarget.root_id,
+        sourceVersion: sourceTarget.source_version, contentDigest: sourceTarget.content_digest
+      };
+    }
+  });
+  timings.replay_ms = performance.now() - replayStart;
+  receiptRow.contextExposure = contextExposure;
+  if (host.mcp.callsWithResourceVector > 0) receiptRow.resource_vector = host.mcp.resourceVector;
+  const verdictRow = { ...verdict, contextExposure, cohort: item.cohort, category: item.category };
   receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
   return verdictRow;
+}
+
+function observedRecall(daemon: BenchDaemonHandle) {
+  return async (args: Record<string, unknown>, observe?: (vector: Record<string, unknown>) => void) => {
+    const run = () => callMcpTool(daemon.mcpClient, "soul.recall", args);
+    if (daemon.observeSourceSemantics === undefined) return run();
+    const measured = await daemon.observeSourceSemantics({
+      max_events: 2048, max_bytes: 524288, capture_execution_resources: true
+    }, run);
+    for (const frame of measured.observations) {
+      const resources = frame.events.find(({ kind }) => kind === "field_execution_resources");
+      const vector = asPublicRecord(resources?.data);
+      if (vector !== undefined) observe?.(vector);
+    }
+    if (measured.outcome.status === "failure") throw measured.outcome.error;
+    return measured.outcome.value;
+  };
 }
 
 function writeOutputs(

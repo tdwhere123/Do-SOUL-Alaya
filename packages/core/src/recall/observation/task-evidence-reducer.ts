@@ -1,3 +1,4 @@
+import type { TaskEvidenceWorkCounters } from "./task-evidence-work-counters.js";
 import {
   ScopeCertificateSchema, TaskContractSchema,
   type EvidenceConflictRecord, type GroundedDifferenceEdge, type GroundedEqualityEdge,
@@ -40,6 +41,7 @@ export type ReduceTaskEvidenceInput = Readonly<{
   unread_span_count?: number;
   unopened_clue_count?: number;
   meter?: SourceSemanticResourceLedger;
+  workCounters?: TaskEvidenceWorkCounters;
 }>;
 
 type VisibleSubset = Readonly<{
@@ -75,6 +77,15 @@ export function reduceTaskEvidence(input: ReduceTaskEvidenceInput): TaskEvidence
 }
 
 export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput, proofTarget?: "receipt"): ReductionWithGrounding {
+  const { workCounters, meter } = input;
+  if (workCounters === undefined) return reduceGrounded(input, proofTarget);
+  const before = meter?.spentWork ?? 0;
+  workCounters.reduce_calls += 1;
+  try { return reduceGrounded(input, proofTarget); }
+  finally { workCounters.reduce_work_units += (meter?.spentWork ?? 0) - before; }
+}
+
+function reduceGrounded(input: ReduceTaskEvidenceInput, proofTarget?: "receipt"): ReductionWithGrounding {
   const contract = TaskContractSchema.parse(input.contract);
   const scopeCert = ScopeCertificateSchema.parse(input.scope_certificate ?? { status: "open" });
   const eqEdges = input.equality_edges ?? [];
@@ -119,9 +130,9 @@ export function reduceTaskEvidenceWithGrounding(input: ReduceTaskEvidenceInput, 
   if (input.delivered_intervals !== undefined) assumptions.push("evaluated_on_delivered_intervals");
 
   if (guardModel.mode === "exact_under_guard_model") {
-    return reduceExactGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter);
+    return reduceExactGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter, input.workCounters);
   }
-  return reduceConservativeGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter);
+  return reduceConservativeGuardModel(contract, visible, guardModel, scope, assumptions, unreadSpanCount, unopenedClueCount, input.exposures ?? [], input.meter, input.workCounters);
 }
 
 function reduceExactGuardModel(
@@ -133,7 +144,7 @@ function reduceExactGuardModel(
   unreadSpanCount: number,
   unopenedClueCount: number,
   exposures: readonly SourceExposureDescriptor[],
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger, workCounters?: TaskEvidenceWorkCounters
 ): ReductionWithGrounding {
   if (guardModel.worlds.length === 0) return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
   const allConflicts: EvidenceConflictRecord[] = [];
@@ -143,7 +154,7 @@ function reduceExactGuardModel(
     const worldConflicts: EvidenceConflictRecord[] = [];
     const activeEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard(e.guard, assignment));
     const activeDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard(d.guard, assignment));
-    const outcome = evaluateExactWorld(visible.observations, activeEq, activeDiff, contract, { kind: "exact", assignment, exposures }, worldConflicts, meter);
+    const outcome = evaluateExactWorld(visible.observations, activeEq, activeDiff, contract, { kind: "exact", assignment, exposures }, worldConflicts, meter, workCounters);
     allConflicts.push(...worldConflicts);
     if (outcome !== null) outcomes.push(outcome);
   }
@@ -160,7 +171,7 @@ function reduceConservativeGuardModel(
   unreadSpanCount: number,
   unopenedClueCount: number,
   exposures: readonly SourceExposureDescriptor[],
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger, workCounters?: TaskEvidenceWorkCounters
 ): ReductionWithGrounding {
   if (guardModel.constraintSatisfiability === "proven_unsatisfiable") {
     return incompatibleConstraintsReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions);
@@ -169,7 +180,7 @@ function reduceConservativeGuardModel(
   const mustEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard3(e.guard, guardModel.forcedLiterals) === "true");
   const mustDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard3(d.guard, guardModel.forcedLiterals) === "true");
   if (guardModel.constraintSatisfiability === "proven_satisfiable" && guardModel.forcedLiterals.size === guardModel.variables.length) {
-    const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals, exposures }, conflicts, meter);
+    const exact = evaluateExactWorld(visible.observations, mustEq, mustDiff, contract, { kind: "exact", assignment: guardModel.forcedLiterals, exposures }, conflicts, meter, workCounters);
     if (exact === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
     return assembleFinalReduction(contract, [exact], guardModel, true, scope, assumptions, dedupeConflicts(conflicts), unreadSpanCount, unopenedClueCount, true, visible, exposures, meter);
   }
@@ -184,7 +195,7 @@ function reduceConservativeGuardModel(
 
   const mayEq = visible.eqEdges.filter((e) => e.guard === undefined || evalGuard3(e.guard, guardModel.forcedLiterals) !== "false");
   const mayDiff = visible.diffEdges.filter((d) => d.guard === undefined || evalGuard3(d.guard, guardModel.forcedLiterals) !== "false");
-  const outcome = evaluateConservativeWorld(visible.observations, mustEq, mustDiff, mayEq, mayDiff, contract, ctx, conflicts, meter);
+  const outcome = evaluateConservativeWorld(visible.observations, mustEq, mustDiff, mayEq, mayDiff, contract, ctx, conflicts, meter, workCounters);
   if (outcome === null) return conflictReduction(contract.task_revision, guardModel.mode, scope.scope_status, assumptions, dedupeConflicts(conflicts));
 
   const zeroUnknownEdges = mayEq.length === mustEq.length && mayDiff.length === mustDiff.length;
@@ -202,13 +213,15 @@ function evaluateExactWorld(
   contract: TaskContract,
   ctx: WorldEvalContext,
   conflicts: EvidenceConflictRecord[],
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger, workCounters?: TaskEvidenceWorkCounters
 ): WorldOutcome | null {
+  if (workCounters !== undefined) workCounters.guard_world_evaluations += 1;
   const sortEdges = sortEdgesForWorld(observations, contract, ctx, activeEq);
   const mergedEq = sortEdges.eqEdges.length === 0 ? activeEq : [...activeEq, ...sortEdges.eqEdges];
   const mergedDiff = sortEdges.diffEdges.length === 0 ? activeDiff : [...activeDiff, ...sortEdges.diffEdges];
   meter?.charge(mergedEq.length + mergedDiff.length, 64, "world edge scan");
   if (hasStructuralSubgraphConflict(observations, mergedEq, mergedDiff, contract, ctx, conflicts)) return null;
+  if (workCounters !== undefined) workCounters.identity_partition_calls += 1;
   const groups = partitionObservationsByEquality(observations, mergedEq);
   const compEval = groups.map((group) => evaluateComponentQualifications(group, mergedEq, mergedDiff, contract, ctx, conflicts));
   if (compEval.some((c) => c.has_structural_conflict || c.has_tentative_conflict)) return null;
@@ -281,18 +294,21 @@ function evaluateConservativeWorld(
   contract: TaskContract,
   ctx: WorldEvalContext,
   conflicts: EvidenceConflictRecord[],
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger, workCounters?: TaskEvidenceWorkCounters
 ): WorldOutcome | null {
+  if (workCounters !== undefined) workCounters.guard_world_evaluations += 1;
   const sortEdges = sortEdgesForWorld(observations, contract, ctx, mustEq);
   const mergedMustEq = sortEdges.eqEdges.length === 0 ? mustEq : [...mustEq, ...sortEdges.eqEdges];
   const mergedMustDiff = sortEdges.diffEdges.length === 0 ? mustDiff : [...mustDiff, ...sortEdges.diffEdges];
   const mergedMayEq = sortEdges.eqEdges.length === 0 ? mayEq : [...mayEq, ...sortEdges.eqEdges];
   const mergedMayDiff = sortEdges.diffEdges.length === 0 ? mayDiff : [...mayDiff, ...sortEdges.diffEdges];
   meter?.charge(mergedMayEq.length + mergedMayDiff.length, 64, "conservative edge scan");
+  if (workCounters !== undefined) workCounters.identity_partition_calls += 1;
   const mustGroups = partitionObservationsByEquality(observations, mergedMustEq);
   const mustEval = mustGroups.map((group) => evaluateComponentQualifications(group, mergedMustEq, mergedMustDiff, contract, ctx, conflicts));
   if (mustEval.some((c) => c.has_structural_conflict)) return null;
 
+  if (workCounters !== undefined) workCounters.identity_partition_calls += 1;
   const mayGroups = partitionObservationsByEquality(observations, mergedMayEq);
   const deltaPairs = buildComponentDeltaPairs(mustEval, mergedMustDiff);
   const holderIdentity = contract.identity_sort?.kind === "holder_item_class"

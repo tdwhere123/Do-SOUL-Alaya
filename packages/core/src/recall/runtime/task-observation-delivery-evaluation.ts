@@ -105,6 +105,7 @@ export function evaluateCandidateDelivery(params: Readonly<{
     selected_roots: selectedRoots,
     question_time: input.interpretation_proposal?.question_time,
     acquired_roots: acquiredRoots,
+    workCounters: input.task_work_counters,
     task_evidence: { ...baseTask, session: activeSession, ...(cert === undefined ? {} : { scope_certificate: cert }) },
     ...(manifestVerified === undefined ? {} : { container_manifest_verified: manifestVerified }),
     stage_timings_ms: stageTimings,

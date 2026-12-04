@@ -1,4 +1,5 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
+import type { SourceOpenTarget } from "@do-soul/alaya-protocol";
 import {
   buildQaCandidateBundles, bundleCanBeDelivered, verifyBundleDependencies,
   type QaBundleDelivery, type QaEvidenceBundle
@@ -34,6 +35,9 @@ export interface QaContextExposure {
   readonly rootId?: string;
   readonly sourceVersion?: string;
   readonly contentDigest?: string;
+  readonly sourceTarget?: SourceOpenTarget;
+  readonly deliveryId?: string;
+  readonly label?: string;
   readonly sourceTime?: string;
   readonly recordedAt?: string;
   readonly eventDate?: string;
@@ -247,6 +251,8 @@ export function buildQaAnswerContextReceipt(
       slicePins: pinned ? fragments.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]) : [],
       byteSpans: byteSpans(passage, fragments),
       rootId: passage.rootId, sourceVersion: passage.sourceVersion, contentDigest: passage.contentDigest,
+      sourceTarget: passage.sourceTarget,
+      deliveryId: passage.deliveryId, label: passage.label,
       sourceTime: passage.sourceTime, recordedAt: passage.recordedAt, eventDate: passage.eventDate,
       sourceDisclosure: passage.sourceDisclosure
     });

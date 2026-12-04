@@ -1,3 +1,4 @@
+import type { TaskEvidenceWorkCounters } from "./task-evidence-work-counters.js";
 import {
   observationInstantOrderKey,
   type GroundedObservation,
@@ -168,7 +169,8 @@ export function evaluatePack(
   selected: readonly PackCandidatePassage[],
   taskContext: PackTaskContext | undefined,
   precomputedBytes?: number,
-  meter?: SourceSemanticResourceLedger
+  meter?: SourceSemanticResourceLedger,
+  workCounters?: TaskEvidenceWorkCounters
 ): PackScore | null {
   const obligations = new Set<string>();
   const seenRetentionRoots = new Set<string>();
@@ -209,6 +211,7 @@ export function evaluatePack(
     guard_constraints: taskContext.guard_constraints ?? [],
     ...(taskContext.scope_certificate === undefined ? {} : { scope_certificate: taskContext.scope_certificate }),
     delivered_intervals: deliveredIntervals,
+    workCounters,
     ...(scoringExposures === undefined ? {} : { exposures: scoringExposures }),
     ...(meter === undefined ? {} : { meter })
   });

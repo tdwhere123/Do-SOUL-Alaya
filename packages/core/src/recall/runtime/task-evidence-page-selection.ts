@@ -250,6 +250,7 @@ export function selectTaskEvidencePageOrder(params: Readonly<{
       },
       fit_pack: fitPack,
       meter: selectorMeter,
+      workCounters: input.task_work_counters,
       ...(input.cancelled === true ? { cancelled: () => true } : {})
     });
     const selectedSet = new Set(selection.selected_candidate_ids.map((id) => infoById.get(id)!.value));

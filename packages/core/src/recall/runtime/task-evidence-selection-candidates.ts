@@ -276,6 +276,7 @@ function checkTrialEncoderFit(
     cancelled: false
   });
   const trial = input.task_evidence === undefined ? undefined : withRecallVerificationMeter(packMeter, (meter) => verifyDecodedDeliveryWithPlan({
+    workCounters: input.task_work_counters,
     wire: passage ?? wire,
     ...(passage === undefined ? {} : { companion_wire: wire }),
     workspace_id: input.workspace_id,

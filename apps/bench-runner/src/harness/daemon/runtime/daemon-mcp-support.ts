@@ -33,11 +33,13 @@ export async function callMcpTool<TOutput>(
   client: Client,
   name: string,
   args: Record<string, unknown>,
-  capture?: (frame: BenchMcpToolCapture) => void
+  capture?: (frame: BenchMcpToolCapture) => void,
+  observeMeta?: (meta: Record<string, unknown> | undefined) => void
 ): Promise<TOutput> {
   const request = capture === undefined ? { name, arguments: args } : structuredClone({ name, arguments: args });
   const capturedRequest = capture === undefined ? undefined : structuredClone(request);
   const result = await client.callTool(request);
+  observeMeta?.(result._meta);
   // Retain failed native responses too. A required archive write failure aborts the
   // benchmark; independent copies keep capture code from changing admitted output.
   if (capture !== undefined) capture({ request: capturedRequest!, response: structuredClone(result) });

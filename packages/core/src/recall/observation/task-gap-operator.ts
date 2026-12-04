@@ -9,7 +9,8 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { evaluateTemporalReading } from "./mention-component-contraction.js";
-import { inferDefaultWorkspaceId, versionedPinKey } from "./physical-interval-coverage.js";
+import { inferDefaultWorkspaceId, mergeVersionedPhysicalIntervals, versionedPinKey } from "./physical-interval-coverage.js";
+import { quoteObservationAction, type ActionCostQuote, type ActionCostQuoteProvider } from "./task-action-cost-quote.js";
 import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
 import { scoreOperandActions, UNREAD_DISAGREEMENT, type ObservationOpportunity } from "./task-operand-actions.js";
 import { assertFiniteNonNegative, checkObservationReservation, createTaskObservationSession } from "./task-observation-session.js";
@@ -37,7 +38,7 @@ export type PlanTaskObservationsInput = Readonly<{
   contract: TaskContract; reduction: TaskEvidenceReduction; observations: readonly GroundedObservation[];
   exposures: readonly SourceExposureDescriptor[]; unread_spans?: readonly UnreadSpanHint[];
   directory_entries?: readonly DirectoryClueEntry[]; session?: TaskObservationSession;
-  action_cost_estimate?: number; meter?: SourceSemanticResourceLedger;
+  action_cost_estimate?: number; action_cost_quotes?: ActionCostQuoteProvider; meter?: SourceSemanticResourceLedger;
   equality_edges?: readonly GroundedEqualityEdge[];
   bridge_hints?: readonly BridgeRecallHint[];
   question_time?: QuestionTimePreference;
@@ -47,6 +48,7 @@ export type TaskObservationPlan = Readonly<{
   semantic_status: SemanticStatus; execution_status: TaskExecutionStatus;
   execution_stop_reason: TaskExecutionStopReason | null;
   gaps: readonly TaskObservationGap[];
+  actionCostQuotes?: ReadonlyMap<string, ActionCostQuote>;
   unaddressable_clues: readonly Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>[];
   residual_horizon: Readonly<{
     remaining_budget: number; remaining_steps: number;
@@ -146,10 +148,11 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
   const session = input.session ?? createTaskObservationSession({ total_budget: 1_000_000, max_steps: 64 });
   input.meter?.charge(input.observations.length + (input.directory_entries?.length ?? 0) + 1, 256, "task observation planning");
   const unaddressableClues: UnaddressableClue[] = [];
-  const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, actionCost, unaddressableClues) : [];
+  const quotes = new Map<string, ActionCostQuote>();
+  const gaps = reduction.semantic_status === "partial_with_bounds" ? planUnsettledActions(input, contract, session, quotes, unaddressableClues) : [];
   const minRequiredReserve = gaps.length > 0
-    ? Math.min(...gaps.map((g) => (g.legal_action.kind === "bridge_recall" ? Math.max(actionCost, 2) : actionCost)))
-    : actionCost;
+    ? Math.min(...gaps.map((g) => quotes.get(g.action_key)!.enforceable_execution_prefix))
+    : 1;
   const unresolved = reduction.semantic_status !== "certified_complete" && (
     reduction.conflicts.length > 0 || reduction.scope_status === "open" || reduction.operand_gaps.length > 0 || gaps.length > 0);
   const status = TaskExecutionStatusSchema.parse(resolveExecutionStatus(session, gaps, minRequiredReserve, unresolved));
@@ -159,6 +162,7 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
         ? "no_distinguishing_actions" : "action_exhausted";
   return {
     semantic_status: reduction.semantic_status, execution_status: status, execution_stop_reason: stopReason, gaps,
+    ...(quotes.size === 0 ? {} : { actionCostQuotes: quotes }),
     unaddressable_clues: dedupeUnaddressable(unaddressableClues),
     residual_horizon: { remaining_budget: session.remaining_budget, remaining_steps: session.remaining_steps,
       settled_action_keys: session.settled_action_keys, failed_action_keys: session.failed_action_keys }
@@ -167,7 +171,7 @@ export function planTaskObservations(input: PlanTaskObservationsInput): TaskObse
 
 function planUnsettledActions(
   input: PlanTaskObservationsInput, contract: TaskContract, session: TaskObservationSession,
-  actionCost: number, unaddressableClues: UnaddressableClue[]
+  quotes: Map<string, ActionCostQuote>, unaddressableClues: UnaddressableClue[]
 ): readonly TaskObservationGap[] {
   const queryTokens = [...new Set((contract.query_tokens ?? []).flatMap(tokenizeNeutral))];
   const directoryEntries = input.directory_entries ?? [];
@@ -199,7 +203,15 @@ function planUnsettledActions(
       action, incidence, tieScore, obligation: "unread_navigation", cited: [],
       distinction: "unread_span" as const, disagreement: UNREAD_DISAGREEMENT
     }));
-  return rankObservationActions(contract.task_revision, [...specific, ...navigation], route, actionCost);
+  const context = {
+    coverage: mergeVersionedPhysicalIntervals(input.exposures, defaultWs),
+    directoryEntries, rankingScale: input.action_cost_estimate, overrides: input.action_cost_quotes
+  };
+  return rankObservationActions(contract.task_revision, [...specific, ...navigation], route, (action) => {
+    const quote = quoteObservationAction(action, context);
+    quotes.set(computeActionKey(action), quote);
+    return quote;
+  });
 }
 
 function hintDirectoryTokens(bridgeHints?: readonly BridgeRecallHint[]): string[] {
@@ -246,7 +258,8 @@ function scoreResidualActions(
 type RankedAction = { best: ObservationOpportunity; terms: Map<string, number>; cited: Set<string>; tieScore: number };
 
 function rankObservationActions(
-  taskRevision: string, opportunities: readonly ObservationOpportunity[], route: RouteCtx, actionCost: number
+  taskRevision: string, opportunities: readonly ObservationOpportunity[], route: RouteCtx,
+  quoteAction: (action: GapLegalAction) => ActionCostQuote
 ): readonly TaskObservationGap[] {
   const byAction = new Map<string, RankedAction>();
   for (const item of opportunities) {
@@ -260,16 +273,16 @@ function rankObservationActions(
     group.tieScore = Math.max(group.tieScore, item.tieScore ?? 0);
     byAction.set(key, group);
   }
-  const cost = actionCost || 1;
   const score = (group: RankedAction): number => {
     const navFloor = group.terms.get("unread_navigation") ?? 0;
     const specificSum = [...group.terms.entries()]
       .filter(([key]) => key !== "unread_navigation")
       .reduce((sum, [, value]) => sum + value, 0);
-    return Math.max(navFloor, specificSum) / cost;
+    return Math.max(navFloor, specificSum) / Math.max(1e-6, quoteAction(group.best.action).ranking_estimate);
   };
-  return [...byAction].sort(([, a], [, b]) => score(b) - score(a) || b.tieScore - a.tieScore)
-    .map(([, { best, cited }]) => {
+  return [...byAction.values()].map((group) => ({ group, score: score(group) }))
+    .sort((a, b) => b.score - a.score || b.group.tieScore - a.group.tieScore)
+    .map(({ group: { best, cited } }) => {
       const actionKey = computeActionKey(best.action);
       return TaskObservationGapSchema.parse({
         gap_id: canonicalJson([taskRevision, best.distinction, actionKey]), action_key: actionKey, task_revision: taskRevision,

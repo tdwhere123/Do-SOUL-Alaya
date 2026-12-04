@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
+import { optionalQaStep, QaExitReserveProtected, QaHostTaskState } from "../../../runs/qa/qa-host-task-state.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 
@@ -200,7 +201,7 @@ it("falls back to the incumbent order when curation yields no valid witnesses", 
   expect(result.stats.executionStopReason).toBe("curator_fallback");
 });
 
-it("curates a small post-observation pool and restores adjacent and primary witnesses", async () => {
+it.each([false, true])("protects adjacent and primary witnesses when final curating is skipped: %s", async (skipFinal) => {
   const focal = "Is my renewal ready?";
   const reply = "The signed ledger is at the harbor office.";
   const bridge = "The harbor office delivers renewals on Thursday.";
@@ -219,12 +220,28 @@ it("curates a small post-observation pool and restores adjacent and primary witn
     expect(prompt).toContain(`[#2 | speaker=Assistant | adj=0 | can_expand=before,after] ${focal}`);
     return JSON.stringify({ keep: [2], expand_adjacent: [2, 2], bridge_query: " harbor   office " });
   });
-  const result = await runPublicQaNavigation({ question, questionDate: clock, selectorChat, runRecall, runOpenPointer });
+  const host = new QaHostTaskState({
+    remainingRunUsdCap: () => 0.5, estimateReaderExitReserveUsd: () => 0.5,
+    tryHoldExit: () => "exit_held", releaseExit: () => {}
+  });
+  const finalCuratorChat = skipFinal ? async () => {
+    if (!host.canAffordOptionalStep(0.1).allowed) throw new QaExitReserveProtected();
+    throw new Error("Expected the exit reserve to be protected");
+  } : undefined;
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, selectorChat, finalCuratorChat, budgetGuard: optionalQaStep, runRecall, runOpenPointer
+  });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
     expect.objectContaining({ label: "R21", adjacent_turns: 0, byte_budget: 8_192 }),
     expect.objectContaining({ label: "R21", adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096 })
   ]);
   expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
+  if (skipFinal) {
+    expect(selectorChat).toHaveBeenCalledTimes(2);
+    expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "budget_exhausted", curatorCalls: 1 });
+    expect(result.delivered.map((p) => p.content)).toEqual(expect.arrayContaining([focal, reply, bridge, primary.items[0]!.content]));
+    return;
+  }
   expect(selectorChat).toHaveBeenCalledTimes(3);
   expect(result.delivered.map((p) => p.content)).toEqual([focal, reply, primary.items[0]!.content]);
   expect(result.delivered[0]?.continuity).toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R21", turnOffset: 0 });

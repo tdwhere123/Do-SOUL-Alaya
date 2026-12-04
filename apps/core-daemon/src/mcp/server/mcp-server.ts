@@ -52,6 +52,8 @@ export interface AlayaMcpServerOptions {
   readonly version?: string;
   readonly toolTimeoutMs?: number;
   readonly toolTimeoutEnv?: string;
+  /** Private, opt-in diagnostics for the in-process benchmark client. */
+  readonly observePointerResources?: boolean;
 }
 
 export interface AlayaMcpStdioServer {
@@ -126,7 +128,7 @@ export function createAlayaMcpToolsResult(tools: readonly AlayaMemoryToolDefinit
 export async function callAlayaMcpMemoryTool(
   options: Pick<
     AlayaMcpServerOptions,
-    "memoryToolHandler" | "contextProvider" | "warn" | "toolTimeoutMs" | "toolTimeoutEnv"
+    "memoryToolHandler" | "contextProvider" | "warn" | "toolTimeoutMs" | "toolTimeoutEnv" | "observePointerResources"
   >,
   toolName: string,
   rawArguments: unknown
@@ -138,6 +140,9 @@ export async function callAlayaMcpMemoryTool(
     );
   let result: Awaited<ReturnType<McpMemoryToolHandler["call"]>>;
   const context = options.contextProvider();
+  const pointerResources = options.observePointerResources === true && toolName === "soul.open_pointer"
+    ? { work_units_spent: 0, native_bytes_read: 0, reads: 0 } : undefined;
+  const pointerDiagnostics = () => pointerResources?.reads ? { _meta: { alaya_pointer_resources: pointerResources } } : {};
   try {
     if (!isMemoryToolAllowedForAgentTarget(toolName, context.agentTarget)) {
       result = fail(toolName, "UNKNOWN_TOOL", `Unsupported Alaya memory tool: ${toolName}`);
@@ -146,7 +151,14 @@ export async function callAlayaMcpMemoryTool(
         return await options.memoryToolHandler.call({
           toolName,
           arguments: rawArguments,
-          context: { ...context, abortSignal: signal }
+          context: {
+            ...context, abortSignal: signal,
+            ...(pointerResources === undefined ? {} : { observePointerRead: (read) => {
+              pointerResources.work_units_spent += read.nativeVisits;
+              pointerResources.native_bytes_read += read.bytesRead;
+              pointerResources.reads += 1;
+            } })
+          }
         });
       }, timeoutMs);
     }
@@ -162,7 +174,8 @@ export async function callAlayaMcpMemoryTool(
       return {
         isError: true,
         content: [{ type: "text", text: JSON.stringify(payload) }],
-        structuredContent: payload
+        structuredContent: payload,
+        ...pointerDiagnostics()
       };
     }
     options.warn?.("MCP memory tool handler rejected", {
@@ -179,7 +192,8 @@ export async function callAlayaMcpMemoryTool(
     return {
       isError: true,
       content: [{ type: "text", text: JSON.stringify(payload) }],
-      structuredContent: payload
+      structuredContent: payload,
+      ...pointerDiagnostics()
     };
   }
 
@@ -199,7 +213,8 @@ export async function callAlayaMcpMemoryTool(
     return {
       isError: true,
       content: [{ type: "text", text: JSON.stringify(payload) }],
-      structuredContent: payload
+      structuredContent: payload,
+      ...pointerDiagnostics()
     };
   }
 
@@ -236,7 +251,8 @@ export async function callAlayaMcpMemoryTool(
     };
     return {
       content: [{ type: "text", text }],
-      structuredContent: payload
+      structuredContent: payload,
+      ...pointerDiagnostics()
     };
   } catch (error) {
     return internalPassageFailure(

@@ -23,8 +23,8 @@ describe("manifest-qa execution", () => {
     const stats = { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0,
       prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0 };
     const summary = buildSummary([], [
-      { task_delivery_receipt: false },
-      { task_delivery_receipt: false, observation_steps_used: 1 },
+      { task_delivery_receipt: false, render_pin_consistency: true, authorized_source_replay: { status: "failed" } },
+      { task_delivery_receipt: false, observation_steps_used: 1, replay_verified: true, authorized_source_replay: { status: "verified" } },
       { task_delivery_receipt: false, observation_steps_used: 2, execution_stop_reason: "step_budget_exhausted",
         acquisitionStats: { step2ExpandCount: 2, step2BridgeQuery: "signed ledger", step2NovelCount: 3,
           nav_memory_probes_total: 1, nav_memory_grounded_total: 2, nav_memory_novel_total: 1 } },
@@ -35,7 +35,11 @@ describe("manifest-qa execution", () => {
     expect(summary.audit).toMatchObject({ step2_exercised_count: 2, step2_expand_total: 3,
       step2_bridge_total: 1, step2_novel_total: 3, task_evidence_exercised: false,
       nav_memory_probes_total: 2, nav_memory_grounded_total: 2, nav_memory_novel_total: 1,
-      task_receipt_attached: 0, false_certified_complete: null });
+      task_receipt_attached: 0, false_certified_complete: null, false_scope_closure: null,
+      replay_verified_count: 2, render_pin_consistency_verified_count: 2, render_pin_consistency_failed_count: 0,
+      authorized_source_replay_verified_count: 1, authorized_source_replay_failed_count: 1,
+      certified_complete_denominator: 0, exhausted_scope_denominator: 0,
+      false_certified_complete_rate: null, false_scope_closure_rate: null });
   });
 
   it("refuses paid cache misses under --usd-cap 0 before making any provider call and isolates distinct snapshot groups", async () => {
@@ -214,6 +218,9 @@ describe("manifest-qa execution", () => {
         expect(retrySummary.complete).toBe(true);
         expect(retrySummary.overall).toMatchObject({ total: 1, correct: 1 });
         expect(retrySummary.usd.failed_attempts).toBe(1);
+        const receipt = JSON.parse(readFileSync(join(retryOut, "receipts.jsonl"), "utf8"));
+        expect(receipt.host_task_state.provider.phases.selector).toMatchObject({ coldApiCalls: 2, failedAttempts: 1, cacheHits: 0 });
+        expect(receipt.host_task_state.provider.phases.reader).toMatchObject({ coldApiCalls: 1, promptTokens: 10, completionTokens: 5 });
       } finally {
         retrySpy.mockRestore();
       }
@@ -325,6 +332,7 @@ describe("manifest-qa execution", () => {
         const taskItem = receipt.question_id === "q-clock-b";
         expect(receipt).toMatchObject({
           task_delivery_receipt: taskItem, scored: true, replay_verified: true,
+          render_pin_consistency: true, host_task_state: { provider: { phases: { reader: { cacheHits: 1, coldApiCalls: 0 } } } },
           navigation_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed",
           task_evidence_outcome: { status: taskItem ? "attached" : "ordinary", attempted: taskItem, reader_synthesis_consumed: taskItem },
           observation_steps_used: 1,
@@ -352,6 +360,23 @@ describe("manifest-qa execution", () => {
             scope_kind: "open_corpus", objective_kind: "at_least_k", threshold_k: 1,
             scope_status: "open", task_answer_bounds: { min: 1 }
           });
+          expect(receipt.task_evidence_work).toMatchObject({
+            reduce_calls: expect.any(Number), guard_world_evaluations: expect.any(Number),
+            pack_fit_calls: expect.any(Number), reduce_work_units: expect.any(Number)
+          });
+          expect(receipt.task_evidence_work.reduce_calls).toBeGreaterThan(0);
+          expect(receipt.task_evidence_work.pack_fit_calls).toBeGreaterThan(0);
+          expect(receipt.authorized_source_replay, JSON.stringify(receipt.authorized_source_replay.failures))
+            .toMatchObject({ status: "verified", failedIntervals: 0 });
+          expect(receipt.host_task_state.mcp.phases).toMatchObject({
+            primary_recall: { calls: 1, callsWithResourceVector: 1 },
+            task_evidence: { calls: 1, callsWithResourceVector: 1 },
+            authorized_source_replay: { callsWithResourceVector: receipt.authorized_source_replay.checkedIntervals + 1 }
+          });
+          expect(receipt.contextExposure.find((entry: { pinned: boolean }) => entry.pinned)?.sourceTarget)
+            .toMatchObject({ root_id: expect.any(String), source_version: expect.any(String), content_digest: expect.any(String) });
+          expect(receipt.host_task_state.mcp.phases.authorized_source_replay.resourceVector.native_bytes_read).toBeGreaterThan(0);
+          expect(receipt.resource_vector.native_bytes_read).toBeGreaterThan(receipt.task_receipt.resource_vector.native_bytes_read);
           expect(receipt.dependencyVerification.checkedBundles).toBeGreaterThan(0);
         } else {
           expect(receipt).not.toHaveProperty("semantic_status");
@@ -397,6 +422,47 @@ describe("manifest-qa execution", () => {
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
       if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
       if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
+    }
+  }, 45_000);
+
+  it("stops paid optional phases and completes the Reader and judge within a tight run cap", async () => {
+    const fixture = await ordinaryIndexedSnapshot(["The Alpha project launched on Monday.", "The Beta project launched on Tuesday."]);
+    roots.push(fixture.root);
+    const root = mkdtempSync(join(tmpdir(), "manifest-qa-exit-reserve-"));
+    roots.push(root);
+    const manifest = join(root, "manifest.json");
+    const out = join(root, "out");
+    writeFileSync(manifest, JSON.stringify({ items: [{
+      question_id: "q-exit", question: "When did the projects launch?", question_type: "single-session-user",
+      gold_answer: "Monday and Tuesday", config: fixture.config
+    }] }));
+    const queryPreparation = simulateIndexedQueryPreparation();
+    vi.stubEnv("ALAYA_QA_PROVIDER_URL", "https://api.openai.com/v1");
+    vi.stubEnv("ALAYA_QA_API_KEY", "fixture-key");
+    vi.stubEnv("ALAYA_QA_MODEL", "gpt-4o-mini");
+    vi.stubEnv("ALAYA_QA_JUDGE_MODEL", "gpt-4o-mini");
+    const paid: string[] = [];
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      const [{ content: system }] = JSON.parse(String(init?.body)).messages;
+      const phase = system.includes("open_directory") ? "selector" : system.includes("grader") ? "judge"
+        : system.includes("attested_holders") ? "reader" : "optional";
+      paid.push(phase);
+      const content = phase === "selector" ? selection : phase === "judge" ? "yes" : readerAnswer("Monday and Tuesday");
+      return Response.json({ choices: [{ message: { content } }], usage: { prompt_tokens: 50, completion_tokens: 20, total_tokens: 70 } });
+    });
+    try {
+      expect(await runCli(["manifest-qa", "--manifest", manifest, "--out", out, "--usd-cap", "0.004"])).toBe(0);
+      const receipt = JSON.parse(readFileSync(join(out, "receipts.jsonl"), "utf8"));
+      expect(paid).toEqual(["selector", "reader", "judge"]);
+      expect(receipt).toMatchObject({
+        scored: true, execution_stop_reason: "budget_exhausted", navigation_stop_reason: "budget_exhausted",
+        task_evidence_outcome: { status: "budget_exhausted", attempted: false }
+      });
+      expect(receipt.host_task_state.provider.totals.settledUsd).toBeLessThanOrEqual(0.004);
+    } finally {
+      fetch.mockRestore();
+      queryPreparation.mockRestore();
+      vi.unstubAllEnvs();
     }
   }, 45_000);
 });

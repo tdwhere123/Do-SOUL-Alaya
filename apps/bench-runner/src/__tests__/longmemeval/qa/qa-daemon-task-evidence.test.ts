@@ -4,7 +4,10 @@ import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { runAlayaMcpStdioServer } from "@do-soul/alaya/mcp-server";
+import { fieldContractSha256 } from "@do-soul/alaya-core";
+import { initDatabase, SqliteFieldSourceRecordRepo } from "@do-soul/alaya-storage";
 import {
+  hashContentDigest, hashSourceRecordId,
   SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, TaskDeliveryReceiptSchema,
   type CallerTaskContractInput, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
@@ -12,6 +15,8 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSummary } from "../../../cli/manifest-qa/summary.js";
 import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { buildQaAnswerContextReceipt, qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
+import { verifyAuthorizedSourceReplay } from "../../../runs/qa/qa-authoritative-replay.js";
+import { BENCH_DAEMON_DB_FILENAME } from "../../../runs/snapshot/materialize.js";
 import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { collectOpenedQaPassages, collectPublicQaEvidence, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
@@ -185,6 +190,7 @@ async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, ta
   const prepared = prepareQaTaskReaderContext(receipt, taskPassages, navigation);
   expect(prepared.withheldReason).toBeUndefined();
   expect(prepared.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
+  expect(prepared.verifiedReductionBlock).not.toMatch(/"abstention_guard":"abstain_/u);
   const context = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock, prepared.bundleDelivery);
   expect(context).toMatchObject({ clipped: false, replayVerified: true, usedPartialFallback: false,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
@@ -203,6 +209,19 @@ async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, ta
 }
 
 async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
+  const disqualified = await runTask({
+    question: "How many desserts did I bake?",
+    contract: { objective: { kind: "exact_count" }, allowed_realization_states: ["realized_historical"] },
+    observations: [countOn(planned, "plum pie", { realization_state: "planned_or_hypothetical" })],
+    verify: () => {}
+  }, navigation, clock, recall);
+  expect(disqualified.receipt).toMatchObject({
+    scope_status: "open", conditional_on_extraction: true,
+    evidence_synthesis: { has_any_non_disqualified_evidence: false, abstention_guard: "abstain_only_disqualified_mentions" }
+  });
+  expect(prepareQaTaskReaderContext(disqualified.receipt, disqualified.passages, navigation))
+    .toMatchObject({ withheldReason: "no_grounded_reduction" });
+  expect(prepareQaTaskReaderContext(disqualified.receipt, disqualified.passages, navigation).verifiedReductionBlock).toBeUndefined();
   const rejected = await runTask({
     question: "How many shells did I collect at Pine beach?", contract: { objective: { kind: "open_qa" } },
     observations: [countOn(pine, "Pine", { measure: { value: 99, unit: "shells", quantity_kind: "extensive" } })],
@@ -219,6 +238,11 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   const valid = await runTask(task, navigation, clock, recall);
   const prepared = prepareQaTaskReaderContext(valid.receipt, valid.passages, navigation);
   expect(prepared.verifiedReductionBlock).toBeDefined();
+  const guarded = prepareQaTaskReaderContext({
+    ...valid.receipt, evidence_synthesis: { ...valid.receipt.evidence_synthesis!, abstention_guard: "abstain_only_disqualified_mentions" }
+  }, valid.passages, navigation);
+  expect(guarded.verifiedReductionBlock).toContain('"confirmed_component_count":2');
+  expect(guarded.verifiedReductionBlock).not.toContain("abstention_guard");
   const operand = navigation.find(({ content }) => content.endsWith(swimming))!;
   const minimum = qaReductionPrefix(prepared.verifiedReductionBlock).length + buildQaAnswerContextReceipt([operand]).context.length;
   const filler = { objectId: "budget-filler", content: "x" };
@@ -284,9 +308,12 @@ it("reduces five task forms and verifies Reader delivery through SQLite and a si
           completion_tokens: 0, estimated_usd: 0 }, { status: "aborted", plannedItems: [] });
         expect(summary.audit).toMatchObject({
           task_evidence_exercised: true, task_receipt_attached: 5, task_evidence_attempted: 5, task_evidence_reader_consumed: 5,
-          certified_complete_count: 0, exhausted_scope_count: 0, false_scope_closure: 0, false_certified_complete: 0
+          certified_complete_count: 0, exhausted_scope_count: 0, false_scope_closure: 0, false_certified_complete: 0,
+          certified_complete_denominator: 0, exhausted_scope_denominator: 0,
+          false_scope_closure_rate: null, false_certified_complete_rate: null
         });
         await verifyFallbacks(recall, navigation, clock);
+        await verifyPinnedReplay(client, navigation[0]!, daemon.dataDir, daemon.workspaceId);
       } finally {
         await client.close();
         await server.close();
@@ -296,3 +323,48 @@ it("reduces five task forms and verifies Reader delivery through SQLite and a si
     rmSync(snapshot.root, { recursive: true, force: true });
   }
 }, 60_000);
+
+async function verifyPinnedReplay(client: Client, passage: QaDeliveredCandidate, dataDir: string, workspaceId: string) {
+  const committed = buildQaAnswerContextReceipt([passage]);
+  const runOpenPointer = (args: Record<string, unknown>) => callMcpTool(client, "soul.open_pointer", args);
+  const original = await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer });
+  expect(committed.replayVerified).toBe(true);
+  expect(original).toMatchObject({ status: "verified", checkedIntervals: 1, verifiedIntervals: 1, failedIntervals: 0 });
+  const tampered = buildQaAnswerContextReceipt([{
+    ...passage, fragments: passage.fragments?.map((fragment) => ({ ...fragment, text: fragment.text.replace("swim", "skim") }))
+  }]);
+  expect(tampered.replayVerified).toBe(true);
+  expect(await verifyAuthorizedSourceReplay({ ...tampered, runOpenPointer })).toMatchObject({
+    status: "failed", failures: [{ reason: "source_bytes_mismatch" }]
+  });
+  const target = { ...passage.sourceTarget!, content_digest: hashContentDigest("different", fieldContractSha256) };
+  const mismatched = buildQaAnswerContextReceipt([{ ...passage, sourceTarget: target, contentDigest: target.content_digest }]);
+  expect(mismatched.replayVerified).toBe(true);
+  expect(await verifyAuthorizedSourceReplay({ ...mismatched, runOpenPointer })).toMatchObject({ status: "failed" });
+
+  const database = initDatabase({ filename: join(dataDir, BENCH_DAEMON_DB_FILENAME) });
+  try {
+    const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
+    const record = records.findById(workspaceId, passage.rootId!)!;
+    const publishRevision = (source_version: string, source_body: string, recorded_at: string) => {
+      const row = { ...record, source_version, source_body, recorded_at, evidence_object_id: null,
+        content_digest: hashContentDigest(source_body, fieldContractSha256) };
+      return records.insert({ ...row, record_id: hashSourceRecordId(row, fieldContractSha256) });
+    };
+    // Record IDs include the version and digest. A backfilled revision of the same
+    // logical source leaves the committed record current and independently readable.
+    const backfill = publishRevision("backfilled-revision", "An older swim schedule.", "2000-01-01T00:00:00.000Z");
+    expect(backfill.source_id).toBe(record.source_id);
+    expect(backfill.source_version).not.toBe(record.source_version);
+    expect(await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer })).toEqual(original);
+
+    publishRevision("replacing-revision", "A new swim schedule.", "2040-01-01T00:00:00.000Z");
+    expect(records.readTargetAvailability(workspaceId, record.record_id)).toBe("not_current");
+    expect(committed.replayVerified).toBe(true);
+    expect(await verifyAuthorizedSourceReplay({ ...committed, runOpenPointer })).toMatchObject({
+      status: "failed", failedIntervals: 1, failures: [{ reason: expect.stringContaining('"code":"CONFLICT"') }]
+    });
+  } finally {
+    database.close({ optimize: false });
+  }
+}

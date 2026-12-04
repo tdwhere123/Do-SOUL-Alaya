@@ -3,16 +3,17 @@ import {
   type CallerTaskContractInput, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
+import type { optionalQaStep } from "./qa-host-task-state.js";
 import { parseQaReply } from "./qa-harness.js";
 import { asPublicRecord, buildQaSourceRecallArgs, collectPublicQaEvidence, type QaDeliveredCandidate } from "./qa-public-recall.js";
 import { buildQaTaskProposals } from "./qa-task-evidence-proposals.js";
 
 const CONTRACT_SYSTEM = [
-  'Interpret the Question alone. Return JSON {"status":"ordinary"} for descriptive, preference, recommendation, and other questions needing no formal evidence operation. Otherwise return {"status":"contract","contract":{...}}.',
-  'Set objective:{kind:"exact_count"|"at_least_k"|"enumerate"|"latest"|"open_qa"} and threshold_k inside an at_least_k objective. For distinct counts or lists set identity_sort:{kind:"entity"|"event_instance"}, {kind:"holder_item_class",holders:[names]}, or {kind:"recurrence_slot",projection:"weekday"} for distinct weekdays.',
+  'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract"; never "open_qa" or "latest". Return {"status":"ordinary"} when no formal evidence operation is needed. Otherwise return {"status":"contract","contract":{...}}.',
+  'Inside "contract", "objective" must be a JSON object with "kind" equal to "exact_count", "at_least_k", "enumerate", "latest", or "open_qa". Put threshold_k inside an at_least_k objective. For distinct counts or lists set identity_sort:{kind:"entity"|"event_instance"}, {kind:"holder_item_class",holders:[names]}, or {kind:"recurrence_slot",projection:"weekday"} for distinct weekdays.',
   'Use latest for a changing value or status. Leave as_of_iso unset for host clock binding. Use open_qa for extensive totals, temporal order or duration, strict named-person attribution, or linked premises. For a time window set temporal_requirement:{kind:"within_window",start_iso,end_iso,interpretation_clock} using the supplied clock. Omit if unresolved.',
-  'For a specific named person’s own facts, actions, or opinions set subject_requirement:"attributed_match" and target_subject to the exact name in the Question. For jointly required conditions use premise_goals with goal_id, predicate, and shared join_vars and output_vars. For two dated endpoints use endpoint_order 0 and 1.',
-  'Set allowed_realization_states to what the question qualifies: "realized_current", "realized_historical", and/or "planned_or_hypothetical". Completed actions exclude plans. Include plans when requested. Do not answer the question or supply evidence, scope, or revision fields.'
+  'Use subject_requirement:"attributed_match" and target_subject only for a specific named person whose exact name appears in the Question. For first-person questions ("I", "me", "my"), omit both fields. For jointly required conditions use premise_goals with goal_id, predicate, and shared join_vars and output_vars. For two dated endpoints use endpoint_order 0 and 1.',
+  '"allowed_realization_states" must always be a JSON array of 1–3 strings from ["realized_current","realized_historical","planned_or_hypothetical"], even for a single state (e.g. ["realized_current"]). Completed actions exclude plans. Include plans when requested. Do not answer the question or supply evidence, scope, or revision fields.'
 ].join("\n");
 
 interface QuestionContractInput {
@@ -39,7 +40,8 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
   const contract = parsed.data;
   if (contract.query_digest !== undefined || contract.query_tokens !== undefined ||
       (contract.subject_requirement === "attributed_match" &&
-        (contract.target_subject === undefined || !input.question.includes(contract.target_subject)))) {
+        (contract.target_subject === undefined || /^(?:i|me|my)$/iu.test(contract.target_subject) ||
+          !input.question.includes(contract.target_subject)))) {
     return { status: "invalid_contract" };
   }
   if (contract.objective.kind === "latest" && contract.objective.as_of_iso !== undefined) {
@@ -49,12 +51,14 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
 }
 
 interface QaTaskEvidenceInput extends QuestionContractInput {
+  readonly proposalChat?: QaChatFn;
+  readonly budgetGuard?: typeof optionalQaStep;
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface QaTaskEvidenceOutcome {
-  readonly status: "ordinary" | "invalid_contract" | "no_valid_proposals" | "transport_error" | "invalid_receipt" | "attached" | "chat_error";
+  readonly status: "ordinary" | "invalid_contract" | "no_valid_proposals" | "transport_error" | "invalid_receipt" | "attached" | "chat_error" | "budget_exhausted";
   readonly attempted: boolean;
   readonly proposals_submitted: number;
   readonly rejected_before_transport: number;
@@ -88,10 +92,13 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
   readonly attached?: AttachedEvidence;
 }> {
   const { question, questionDate, isoClock, chat, delivered } = input;
-  const interpreted = await interpretQaTaskContract({ question, questionDate, isoClock, chat });
+  const guard = input.budgetGuard ?? (async (run) => await run());
+  const interpreted = await guard(() => interpretQaTaskContract({ question, questionDate, isoClock, chat }));
+  if (interpreted === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(interpreted) };
   if (interpreted.status !== "contract") return { outcome: qaTaskEvidenceOutcome(interpreted.status) };
   const { contract } = interpreted;
-  const built = await buildQaTaskProposals({ contract, question, questionDate, delivered, chat });
+  const built = await guard(() => buildQaTaskProposals({ contract, question, questionDate, delivered, chat: input.proposalChat ?? chat }));
+  if (built === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(built) };
   const proposalStats = {
     rejected_before_transport: built.rejectedBeforeTransport, dropped_invalid_rows: built.droppedInvalidRows,
     downgraded_temporal_count: built.downgradedTemporalCount
@@ -101,7 +108,7 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
   const attempt = { ...proposalStats, attempted: true, proposals_submitted: built.proposals.length };
   let response: unknown;
   try {
-    response = await input.runRecall({
+    response = await guard(() => input.runRecall({
       ...buildQaSourceRecallArgs(question, 16, isoClock),
       task_evidence: {
         mode: "select", contract, observation_proposals: built.proposals,
@@ -109,12 +116,13 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
         ...(built.difference.length === 0 ? {} : { difference_proposals: built.difference }),
         max_observation_steps: 0, max_source_bytes: 65_536, max_delivery_bytes: 65_536
       }
-    });
+    }));
   } catch (error) {
     return { outcome: qaTaskEvidenceOutcome("transport_error", {
       ...attempt, error: error instanceof Error ? error.message : String(error)
     }) };
   }
+  if (response === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(response, proposalStats) };
   const page = asPublicRecord(response);
   const parsed = TaskDeliveryReceiptSchema.safeParse(page?.task_delivery_receipt);
   if (!parsed.success || parsed.data.task_revision !== contract.task_revision) {

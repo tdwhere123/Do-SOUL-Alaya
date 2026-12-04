@@ -145,7 +145,8 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
       const result = runRepackSelection({
         candidates, byCandId, maxSourceSlots, budget,
         incumbentIds: completeIncumbent && admissibleIncumbent ? incumbentCands.map((c) => c.candidate_id) : [],
-        incumbentFitVerified: admissibleIncumbent, baseTask, rootRetentionPriority, attributionExposures, repackMeter, assemble, fitCandidate
+        incumbentFitVerified: admissibleIncumbent, baseTask, rootRetentionPriority, attributionExposures, repackMeter, assemble, fitCandidate,
+        workCounters: input.task_work_counters
       });
       selection = result.selection;
       fittedAssembly = result.fittedAssembly;
@@ -278,6 +279,7 @@ function runRepackSelection(params: Readonly<{
   rootRetentionPriority: ReadonlyMap<string, number>;
   attributionExposures: readonly SourceExposureDescriptor[];
   repackMeter: SourceSemanticResourceLedger;
+  workCounters?: ConditionalFieldRecallRequest["task_work_counters"];
   assemble: (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) => RepackCandidateAssembly & { bytes: number };
   fitCandidate: RepackWithAcquiredParams["fitCandidate"];
 }>) {
@@ -285,6 +287,7 @@ function runRepackSelection(params: Readonly<{
   const fitted: { best?: Readonly<{ ids: readonly string[]; assembly: ReturnType<typeof assemble> }> } = {};
   const selection = selectJointIntervalUnionPack({
     candidates, max_slots: maxSourceSlots, max_source_bytes: budget.max_total_tokens,
+    workCounters: params.workCounters,
     ...(incumbentIds.length === 0 ? {} : { incumbent_candidate_ids: incumbentIds }),
     ...(incumbentFitVerified ? { incumbent_fit_verified: true } : {}),
     task_context: {

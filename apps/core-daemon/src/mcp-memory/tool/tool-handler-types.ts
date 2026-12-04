@@ -82,6 +82,7 @@ export interface McpMemoryToolCallContext {
   readonly sessionId: string;
   readonly surfaceId?: string | null;
   readonly abortSignal?: AbortSignal;
+  readonly observePointerRead?: NonNullable<Parameters<typeof import("@do-soul/alaya-core").openWorkspaceSourceTarget>[0]["onRead"]>;
 }
 
 export interface McpMemoryToolHandlerDependencies {

@@ -1,3 +1,4 @@
+import type { TaskEvidenceWorkCounters } from "./task-evidence-work-counters.js";
 import {
   PackCandidatePassageSchema,
   SourceSemanticResourceExhausted,
@@ -62,6 +63,7 @@ export type SelectIntervalUnionPackInput = Readonly<{
   incumbent_fit_verified?: boolean;
   task_context?: PackTaskContext;
   meter: SourceSemanticResourceLedger;
+  workCounters?: TaskEvidenceWorkCounters;
   fit_pack?: (selected: readonly PackCandidatePassage[], meter: SourceSemanticResourceLedger) => boolean;
   cancelled?: () => boolean;
 }>;
@@ -75,8 +77,17 @@ type FrontierFrame = Readonly<{
 
 /** Bounded Algorithm D branch-and-bound joint selector with shared-source dominance & anytime L <= OPT <= U bounds. */
 export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
+  const { workCounters, meter } = input;
+  if (workCounters === undefined) return selectPack(input);
+  const before = meter.spentWork;
+  try { return selectPack(input); }
+  finally { workCounters.pack_work_units += meter.spentWork - before; }
+}
+
+function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   const parsed = input.candidates.map((c) => PackCandidatePassageSchema.parse(c));
   const ctx = input.task_context;
+  const { workCounters } = input;
   const fallbackUb = computeFallbackInterruptedUb(parsed, input.max_slots, ctx);
   const preCancelled = input.cancelled?.() === true;
   if (preCancelled && (input.incumbent_candidate_ids === undefined || input.incumbent_candidate_ids.length === 0)) {
@@ -104,7 +115,11 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     if (input.fit_pack === undefined) return true;
     const key = JSON.stringify(pack.map((c) => [c.candidate_id, c.intervals]));
     const cached = paidFitCache.get(key);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      if (workCounters !== undefined) workCounters.pack_fit_cache_hits += 1;
+      return cached;
+    }
+    if (workCounters !== undefined) workCounters.pack_fit_calls += 1;
     const fits = input.fit_pack(pack, input.meter);
     paidFitCache.set(key, fits);
     return fits;
@@ -166,7 +181,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
     if (evalCtx !== undefined) {
-      emptyScore = evaluatePack([], evalCtx, 0, input.meter);
+      emptyScore = evaluatePack([], evalCtx, 0, input.meter, workCounters);
       if (emptyScore !== null) {
         bestScore = emptyScore;
         scoreVerified = true;
@@ -175,7 +190,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
       }
     }
     if (incumbent.length > 0 && input.incumbent_fit_verified === true) {
-      const incumbentScore = evaluatePack(incumbent, evalCtx, undefined, input.meter);
+      const incumbentScore = evaluatePack(incumbent, evalCtx, undefined, input.meter, workCounters);
       if (incumbentScore !== null) {
         bestSelected = incumbent;
         bestScore = incumbentScore;
@@ -183,7 +198,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
         fitVerifiedForSelection = true;
       }
     } else if (incumbent.length > 0) {
-      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter });
+      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter, workCounters });
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
         bestSelected = init.selected;
         bestScore = init.score;
@@ -208,7 +223,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
           stack.pop();
           continue;
         }
-        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter);
+        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter, workCounters);
         const improvesBest = currentScore !== null && ((bestSelected.length === 0 && emptyScore === null) ||
           isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints));
         const canonicalPack = improvesBest && evalCtx?.root_retention_priority !== undefined
@@ -293,7 +308,7 @@ export function selectJointIntervalUnionPack(input: SelectIntervalUnionPackInput
     ? widenSelectedPack(bestSelected, parsed, projected.aliasMap, input, input.cancelled,
       (trial) => {
         if (!paidFit(trial)) return false;
-        const score = evaluatePack(trial, evalCtx, undefined, input.meter);
+        const score = evaluatePack(trial, evalCtx, undefined, input.meter, workCounters);
         return score !== null && JSON.stringify({ ...score, interval_union_bytes: bestScore.interval_union_bytes }) === JSON.stringify(bestScore);
       })
     : new Set<PackCandidatePassage>();
@@ -344,8 +359,9 @@ function verifyIncumbentPrefixes(params: Readonly<{
   paidFit: (pack: readonly PackCandidatePassage[]) => boolean;
   taskContext: PackTaskContext | undefined;
   meter: SourceSemanticResourceLedger;
+  workCounters?: TaskEvidenceWorkCounters;
 }>): Readonly<{ selected: PackCandidatePassage[]; score: PackScore | null; exhausted: boolean }> {
-  const { incumbent, paidFit, taskContext, meter } = params;
+  const { incumbent, paidFit, taskContext, meter, workCounters } = params;
   const objective = taskContext?.contract.objective;
   const hasPremiseGoals = (taskContext?.contract.premise_goals?.length ?? 0) > 0;
   const explicitEndpoints = hasExplicitEndpointOrder(taskContext?.contract.premise_goals);
@@ -356,7 +372,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
     const prefix = incumbent.slice(0, len);
     try {
       if (!paidFit(prefix)) continue;
-      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter);
+      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter, workCounters);
       if (prefixScore === null) continue;
       if (score === null || isStrictlyBetter(prefixScore, score, taskContext !== undefined, objective, hasPremiseGoals, explicitEndpoints)) {
         selected = prefix;

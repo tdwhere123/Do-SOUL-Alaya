@@ -223,11 +223,15 @@ async function curateObservation(
     return { ...pack([incumbent]), executionStopReason: "no_curation_needed", ...stepOne, ...noCuration };
   }
 
-  const witnessInput = { question: input.question, questionDate: input.questionDate, chat: input.selectorChat };
-  const curated = await observer.timed("curator_ms", () => curateQaWitnesses({
-    ...witnessInput, pool, initialPassages: page.passages, openState: observer.openState,
+  const guard = input.budgetGuard ?? (async (run) => await run());
+  const witnessInput = { question: input.question, questionDate: input.questionDate };
+  const curated = await guard(() => observer.timed("curator_ms", () => curateQaWitnesses({
+    ...witnessInput, chat: input.curatorChat ?? input.selectorChat, pool, initialPassages: page.passages, openState: observer.openState,
     previousQueries: [input.question, followupQuery]
-  }));
+  })));
+  if (curated === "budget_exhausted") {
+    return { ...pack([incumbent]), executionStopReason: curated, ...stepOne, ...noCuration };
+  }
   const { gapSummary, candidateObligations } = curated;
   const audit = { gapSummary, candidateObligations };
   observer.record({ step: 2, kind: "curator", status: curated.usedFallback ? "empty" : "ok" }, [], [], {
@@ -265,17 +269,18 @@ async function curateObservation(
     ...priorWitnesses, ...bridgeNovel, ...groundedPassages, ...selectorWitnesses
   ]);
   const vettedPrior = deduplicateQaPassages([...priorWitnesses, ...selectorWitnesses]);
-  const final = postObservationPool.length > 1
-    ? await observer.timed("curator_ms", () => curateFinalQaWitnesses({
-      ...witnessInput, pool: postObservationPool, groundedPassages,
+  const finalResult = postObservationPool.length > 1
+    ? await guard(() => observer.timed("curator_ms", () => curateFinalQaWitnesses({
+      ...witnessInput, chat: input.finalCuratorChat ?? input.selectorChat, pool: postObservationPool, groundedPassages,
       protectedPassages: [...anchoredCorroborated, ...openedFocals], priorObligations: candidateObligations
-    })) : undefined;
+    }))) : undefined;
+  const final = finalResult === "budget_exhausted" ? undefined : finalResult;
   const packing = pack(final?.kept.length ? [final.kept, vettedPrior] : [postObservationPool], [...postObservationPool, ...pool]);
   const finalAudit = final === undefined ? undefined : auditFinalCuration(candidateObligations, final,
     packing.bundleDelivery.usedPartialFallback ? [] : packing.delivered, [...novel, ...anchoredCorroborated]);
   if (finalAudit !== undefined) observer.record({ step: 2, kind: "final_curator", status: final!.kept.length ? "ok" : "empty" },
     [], [], finalAudit);
-  return { ...packing, executionStopReason: "step_budget_exhausted", ...stepTwo, gapSummary,
+  return { ...packing, executionStopReason: finalResult === "budget_exhausted" ? finalResult : "step_budget_exhausted", ...stepTwo, gapSummary,
     coverageSummary: final?.coverageSummary ?? null, candidateObligations: finalAudit?.unresolved ?? candidateObligations };
 }
 
@@ -298,8 +303,9 @@ function summarizeFrontier(page: EvidencePage, pool: readonly QaDeliveredCandida
 
 export async function runPublicQaNavigation(input: QaNavigationInput) {
   const observer = createObserver(input);
+  const call = input.trackMcp?.("primary_recall", input.runRecall) ?? input.runRecall;
   const primaryRecall = await observer.timed("primary_recall_ms", () =>
-    input.runRecall(buildQaSourceRecallArgs(input.question, 32, input.isoClock)));
+    call(buildQaSourceRecallArgs(input.question, 32, input.isoClock)));
   const page = collectPublicQaEvidence(primaryRecall);
   observer.record({ step: 0, kind: "primary_recall", status: page.passages.length > 0 ? "ok" : "empty",
     detail: { query: input.question } }, [], page.passages);

@@ -14,6 +14,7 @@ import {
 import { CoreError } from "../../shared/errors.js";
 import type { SourceRootHydrateObserverPage, SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { directoryOpeningWindow, tokenizeNeutral } from "../observation/task-gap-routing.js";
+import { OBSERVATION_READ_PAGE_BYTES } from "../observation/task-action-cost-quote.js";
 import { MEMORY_PAYLOAD_READ_RESERVE } from "./index-payload.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -109,7 +110,7 @@ function executeOpenAt(
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind, rootId: gap.root_id,
     ...(rev === undefined ? {} : { revision: rev }), ...(dig === undefined ? {} : { digest: dig }),
-    offset: gap.byte_offset, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    offset: gap.byte_offset, byteLimit: Math.min(OBSERVATION_READ_PAGE_BYTES, budgetMaxTokens, remBytes),
     nativeByteLimit: remBytes,
     workLimit: available
   });
@@ -163,7 +164,7 @@ function executeAdjacentTurns(
   }
   const page = input.readers.adjacentSourceRoots({
     workspaceId: input.workspace_id, rootId: gap.root_id, steps: gap.adjacent_turns,
-    asOf: effectiveAsOf ?? input.as_of, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+    asOf: effectiveAsOf ?? input.as_of, byteLimit: Math.min(OBSERVATION_READ_PAGE_BYTES, budgetMaxTokens, remBytes),
     // The storage walk reserves native bytes for anchor, relation and neighbor reads.
     nativeByteLimit: remBytes,
     workLimit: available, authorizedScopes: input.authorized_scopes
@@ -212,7 +213,7 @@ function executeOpenDirectoryEntry(
     return noActionProgress("resource_limited", 0);
   }
   const { start_byte: offset } = directoryOpeningWindow(attribution);
-  const byteLimit = Math.min(16_384, budgetMaxTokens, remBytes);
+  const byteLimit = Math.min(OBSERVATION_READ_PAGE_BYTES, budgetMaxTokens, remBytes);
   const page = input.readers.sourceRoot({
     purpose: "payload", workspaceId: input.workspace_id, rootKind: srcTarget.root_kind, rootId: srcTarget.root_id,
     revision: srcTarget.source_version, digest: srcTarget.content_digest, evidenceObjectId: srcTarget.evidence_object_id,
@@ -328,7 +329,7 @@ function executeBridgeRecall(
     const page = input.readers.sourceRoot({
       purpose: "payload", workspaceId: input.workspace_id, rootKind: target.root_kind, rootId: target.root_id,
       revision: target.source_version, digest: target.content_digest, evidenceObjectId: target.evidence_object_id,
-      offset, byteLimit: Math.min(16_384, budgetMaxTokens, remBytes),
+      offset, byteLimit: Math.min(OBSERVATION_READ_PAGE_BYTES, budgetMaxTokens, remBytes),
       nativeByteLimit: remBytes,
       workLimit: hydrateAvail
     });

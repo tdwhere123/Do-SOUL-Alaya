@@ -2,6 +2,7 @@ import { expect, it, vi } from "vitest";
 import { CallerTaskEvidenceRequestSchema } from "@do-soul/alaya-protocol";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
+import { optionalQaStep, QaExitReserveProtected } from "../../../runs/qa/qa-host-task-state.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
@@ -77,8 +78,11 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
   });
   const result = await runQaTaskEvidence({
     question: "How many baskets?", questionDate: clock, isoClock: clock, delivered: deliveredPassages(), runRecall,
-    chat: async (_system, prompt, options) => {
+    chat: async (system, prompt, options) => {
       if (options?.maxOutputTokens === 280) {
+        expect(system).toContain('Top-level "status" must be "ordinary" or "contract"');
+        expect(system).toContain('"allowed_realization_states" must always be a JSON array');
+        expect(system).toContain('For first-person questions ("I", "me", "my"), omit both fields');
         expect(prompt).toBe(`Question: How many baskets?\nCurrent date: ${clock}\nISO clock: ${clock}`);
         return JSON.stringify({ status: "contract", contract: {
           objective: { kind: "open_qa" }, task_revision: "model-revision", declared_scope: { scope_kind: "frozen_authorized_subset" }
@@ -124,13 +128,16 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
 
 it.each([
   ['{"status":"ordinary"}', "ordinary"],
+  ['{"status":"open_qa"}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"allowed_realization_states":"realized_current"}}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"I"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"unknown"}}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"Someone else"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"latest"}}}', "no_valid_proposals"]
 ])("skips task transport when the interpreter or proposer yields no admissible task (%s)", async (contractReply, status) => {
   const runRecall = vi.fn();
   const result = await runQaTaskEvidence({
-    question: "What are the baskets?", questionDate: clock, delivered: deliveredPassages(), runRecall,
+    question: "What baskets did I count?", questionDate: clock, delivered: deliveredPassages(), runRecall,
     chat: async (_system, _user, options) => options?.maxOutputTokens === 280 ? contractReply : '{"observations":[]}'
   });
   expect(result.outcome).toMatchObject({ status, attempted: false, proposals_submitted: 0, reader_synthesis_consumed: false });
@@ -148,6 +155,19 @@ it("reports task transport errors without attaching a receipt", async () => {
   expect(result.attached).toBeUndefined();
   expect(result.outcome).toMatchObject({ status: "transport_error", attempted: true, proposals_submitted: 1,
     accepted_observations: null, recoverable_observations: null, error: "MCP offline" });
+});
+
+it("records an exit-reserve refusal before submitting a valid optional task request", async () => {
+  const result = await runQaTaskEvidence({
+    question: "What is the latest basket count?", questionDate: clock, delivered: deliveredPassages(),
+    chat: async (_system, _user, options) => options?.maxOutputTokens === 280
+      ? '{"status":"contract","contract":{"objective":{"kind":"latest"}}}'
+      : '{"observations":[{"mention_row":"S1","subject_match":"true","category_match":"true","realization_state":"realized_current"}]}',
+    budgetGuard: optionalQaStep,
+    runRecall: async () => { throw new QaExitReserveProtected(); }
+  });
+  expect(result.attached).toBeUndefined();
+  expect(result.outcome).toMatchObject({ status: "budget_exhausted", attempted: false, proposals_submitted: 0 });
 });
 
 it("gives navigation, curation, and answering distinct semantic instructions", async () => {

@@ -170,6 +170,12 @@ export function runConditionalFieldWorkerRecall(
         : capture => observer.event("field_access_order", "index", capture)),
       observe_source_association: adapters.observe_source_association ?? (observer === undefined ? undefined
         : capture => observer.associationRetention(capture)),
+      ...(observer?.capturesExecutionResources !== true || payload.task_evidence === undefined ? {} : {
+        task_work_counters: {
+          reduce_calls: 0, guard_world_evaluations: 0, identity_partition_calls: 0,
+          pack_fit_calls: 0, pack_fit_cache_hits: 0, reduce_work_units: 0, pack_work_units: 0
+        }
+      }),
       delivery_budget: payload.delivery_budget,
       delivery_context: payload.delivery_context,
       ...(payload.prepared_query === undefined ? {} : { prepared_query: payload.prepared_query }),
@@ -251,6 +257,11 @@ export function runConditionalFieldWorkerRecall(
         }
       : undefined
   );
+  if (observer?.capturesExecutionResources) observer.event("field_execution_resources", "index", () => {
+    const { actual, task_evidence_work } = executed.execution_receipt;
+    return { work_units_spent: actual?.request_work_units_spent, native_bytes_read: actual?.native_bytes,
+      memory_bytes_spent: actual?.charged_retained_bytes, worker_rss_peak_bytes: actual?.rss.peak_bytes, task_evidence_work };
+  });
   observer?.event("field_page_metadata", "index", () => ({
     entries: index.entries.map(entry => ({
       entry, metadata: source_metadata[indexEntryCacheKey(entry)] ?? null

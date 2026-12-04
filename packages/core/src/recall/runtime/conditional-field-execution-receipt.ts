@@ -26,6 +26,7 @@ export interface ConditionalFieldExecutionReceipt {
   readonly query_preparation?: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
   readonly bridge_query_preparations?: Readonly<Record<string, import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation>>;
   readonly task_delivery_receipt?: import("@do-soul/alaya-protocol").TaskDeliveryReceipt;
+  readonly task_evidence_work?: Readonly<import("../observation/task-evidence-work-counters.js").TaskEvidenceWorkCounters>;
   readonly verified_scope_certificate?: import("@do-soul/alaya-protocol").ScopeCertificate;
   readonly verified_session?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext["session"];
   /** Portion of actual.retained_bytes_current owned by the receipt and session. */

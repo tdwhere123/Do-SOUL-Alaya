@@ -44,6 +44,8 @@ export type ConditionalFieldRecallRequest = Readonly<{
   readonly observe_page_attempt?: (capture: () => import("./recall-page-fit.js").RecallPageAttempt) => void;
   /** Private diagnostics observe the completed native navigation, without choosing it. */
   readonly observe_navigation?: (capture: () => import("./native-navigation-projection.js").NativeNavigationObservation) => void;
+  /** Optional request-local measurements, excluded from retained or digested input. */
+  readonly task_work_counters?: import("../observation/task-evidence-work-counters.js").TaskEvidenceWorkCounters;
   /** Private field-admission evidence, outside retained state and request identity. */
   readonly observe_source_association?: (capture: () => StatementAssociationRetentionObservation) => void;
   readonly encode_page?: (index: import("@do-soul/alaya-protocol").InformationIndex,

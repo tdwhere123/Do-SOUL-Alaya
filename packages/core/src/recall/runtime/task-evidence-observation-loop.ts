@@ -478,6 +478,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     execution_receipt: {
       ...params.executionReceipt,
       actual: cost.snapshot(),
+      ...(input.task_work_counters === undefined ? {} : { task_evidence_work: { ...input.task_work_counters } }),
       ...(verifiedCert === undefined ? {} : { verified_scope_certificate: verifiedCert }),
       verified_session: session,
       task_delivery_retained_bytes: deliveryBytes,

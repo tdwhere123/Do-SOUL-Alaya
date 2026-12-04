@@ -35,6 +35,8 @@ import {
 } from "./physical-interval-coverage.js";
 import { indexFragmentsByPin, partitionEdges, partitionGuards, partitionObservations } from "./delivery-span-recovery.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
+import type { ActionCostQuoteProvider } from "./task-action-cost-quote.js";
+import type { TaskEvidenceWorkCounters } from "./task-evidence-work-counters.js";
 import { budgetExhaustedReduction, revokeCertifiedReduction } from "./task-answer-resolution.js";
 import {
   findUnopenedMatchingDirectoryClues,
@@ -78,6 +80,8 @@ export type VerifyDecodedDeliveryEvidenceInput = Readonly<{
   selected_roots: readonly string[];
   task_evidence: RecallTaskEvidenceContext;
   question_time?: import("@do-soul/alaya-protocol").QuestionTimePreference;
+  action_cost_quotes?: ActionCostQuoteProvider;
+  workCounters?: TaskEvidenceWorkCounters;
   acquired_roots?: ReadonlySet<string>;
   navigation_gain_proof?: NavigationGainProof;
   stage_timings_ms: DeliveryStageTimingsMs;
@@ -310,6 +314,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     exposures: certExposures,
     directory_entries: extracted.directory_entries,
     unread_span_count: extracted.unread_spans.filter((span) => span.next_offset !== null).length,
+    workCounters: input.workCounters,
     meter
   }, "receipt");
   reduction = applyPostDecodeRevocation(
@@ -325,6 +330,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     directory_entries: extracted.directory_entries,
     equality_edges: recoverableEq,
     question_time: input.question_time,
+    action_cost_quotes: input.action_cost_quotes,
     acquired_roots: input.acquired_roots,
     ...(input.task_evidence.bridge_hints === undefined ? {} : { bridge_hints: input.task_evidence.bridge_hints }),
     ...(verifiedSession === undefined ? {} : { session: verifiedSession }),

@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import Database from "better-sqlite3";
 import { AlayaError, canonicalJson } from "@do-soul/alaya-protocol";
 import { assertNotHeldOut, resolveKernelPath } from "./held-out.js";
+import type { QaExitHold } from "../../runs/qa/qa-host-task-state.js";
 
 export interface CompletionCacheUsage {
   prompt_tokens: number;
@@ -29,7 +30,9 @@ export interface CompletionCache {
   readonly stats: CompletionCacheStats;
   get(input: CompletionCacheKey): string | undefined;
   put(input: CompletionCacheKey, content: string, usage?: CompletionCacheUsage): void;
-  reserveAttemptUsd(upperUsd: number): void;
+  reserveAttemptUsd(upperUsd: number, heldCredit?: number): void;
+  tryHoldExitUsd?(holdUsd: number, headroomUsd: number): QaExitHold;
+  releaseExitUsd?(holdUsd: number): void;
   settleReservedAttempt(reservedUsd: number, usage: CompletionCacheUsage, actualUsd: number): void;
   settleUnmeteredAttempt(): void;
   failReservedAttempt(): void;
@@ -125,6 +128,7 @@ const BUDGET_SQL = `CREATE TABLE IF NOT EXISTS bench_qa_shared_budget (
 
 interface SharedBudgetLedger {
   reserve(upperUsd: number): void;
+  tryHold(holdUsd: number, headroomUsd: number): QaExitHold;
   settle(reservedUsd: number, actualUsd: number): void;
   close(): void;
 }
@@ -195,13 +199,12 @@ export function openSharedBudgetLedger(budgetSqlitePath: string, usdCap: number)
   }
   const select = db.prepare("SELECT reserved_usd FROM bench_qa_shared_budget WHERE id = 1");
   const update = db.prepare("UPDATE bench_qa_shared_budget SET reserved_usd = ? WHERE id = 1");
-  const reserveTx = db.transaction((upperUsd: number) => {
+  const holdTx = db.transaction((upperUsd: number, headroomUsd: number): QaExitHold => {
     const row = select.get() as { reserved_usd: number } | undefined;
     const current = row?.reserved_usd ?? 0;
-    if (current + upperUsd > usdCap) {
-      throw new AlayaError("CONFLICT", `usd cap cannot fund paid attempt: ${current} + ${upperUsd} > ${usdCap}`);
-    }
-    update.run(current + upperUsd);
+    if (current + upperUsd > usdCap) return "unavailable";
+    if (upperUsd > 0) update.run(current + upperUsd);
+    return current + upperUsd + headroomUsd <= usdCap ? "exit_and_action_available" : "exit_held";
   });
   const settleTx = db.transaction((reservedUsd: number, actualUsd: number) => {
     const row = select.get() as { reserved_usd: number } | undefined;
@@ -209,7 +212,10 @@ export function openSharedBudgetLedger(budgetSqlitePath: string, usdCap: number)
     update.run(Math.max(0, current - reservedUsd) + actualUsd);
   });
   return {
-    reserve(upperUsd) { reserveTx.immediate(upperUsd); },
+    reserve(upperUsd) {
+      if (holdTx.immediate(upperUsd, 0) === "unavailable") throw new AlayaError("CONFLICT", "usd cap cannot fund paid attempt in shared ledger");
+    },
+    tryHold(holdUsd, headroomUsd) { return holdTx.immediate(holdUsd, headroomUsd); },
     settle(reservedUsd, actualUsd) { settleTx.immediate(reservedUsd, actualUsd); },
     close() { db.close(); }
   };
@@ -221,10 +227,12 @@ function attachSharedBudget(cache: CompletionCache, budget: SharedBudgetLedger |
     stats: cache.stats,
     get: (input) => cache.get(input),
     put: (input, content, usage) => cache.put(input, content, usage),
-    reserveAttemptUsd(upperUsd) {
-      budget.reserve(upperUsd);
+    reserveAttemptUsd(upperUsd, heldCredit = 0) {
+      budget.reserve(upperUsd - heldCredit);
       cache.reserveAttemptUsd(upperUsd);
     },
+    tryHoldExitUsd: (holdUsd, headroomUsd) => budget.tryHold(holdUsd, headroomUsd),
+    releaseExitUsd: (holdUsd) => budget.settle(holdUsd, 0),
     settleReservedAttempt(reservedUsd, usage, actualUsd) {
       budget.settle(reservedUsd, actualUsd);
       cache.settleReservedAttempt(reservedUsd, usage, actualUsd);

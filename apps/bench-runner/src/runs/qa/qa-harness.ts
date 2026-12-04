@@ -62,6 +62,7 @@ export interface QaQuestionInput {
       readonly dependencyVerification: QaDependencyVerification;
       readonly usedPartialFallback: boolean;
       readonly reductionConsumed: boolean;
+      readonly deliveredTexts: readonly string[];
     }
   ) => void;
 }
@@ -270,7 +271,8 @@ export async function scoreQaQuestion(
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
   const modelAnswer = extractReaderFinalAnswer(rawModelReply);
   input.onReaderAnswered?.(exposures, replayVerified, {
-    dependencyVerification, usedPartialFallback, reductionConsumed: verifiedReductionBlock !== undefined
+    dependencyVerification, usedPartialFallback, reductionConsumed: verifiedReductionBlock !== undefined,
+    deliveredTexts: render.deliveredTexts
   });
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,

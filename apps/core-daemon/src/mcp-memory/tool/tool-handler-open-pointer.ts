@@ -42,6 +42,7 @@ export async function openPointer(
       ...(request.adjacent_before === undefined ? {} : { adjacentBefore: request.adjacent_before }),
       ...(request.adjacent_after === undefined ? {} : { adjacentAfter: request.adjacent_after }),
       ...(request.adjacent_window === undefined ? {} : { adjacentWindow: request.adjacent_window }),
+      ...(context.observePointerRead === undefined ? {} : { onRead: context.observePointerRead }),
       evaluatedAsOf
     });
     const projected = request.response_view === "passage"
@@ -130,6 +131,7 @@ async function openLabelPointer(
     ...(request.adjacent_before === undefined ? {} : { adjacentBefore: request.adjacent_before }),
     ...(request.adjacent_after === undefined ? {} : { adjacentAfter: request.adjacent_after }),
     ...(request.adjacent_window === undefined ? {} : { adjacentWindow: request.adjacent_window }),
+    ...(context.observePointerRead === undefined ? {} : { onRead: context.observePointerRead }),
     evaluatedAsOf: resolved.asOf
   });
   throwIfAborted(context.abortSignal);

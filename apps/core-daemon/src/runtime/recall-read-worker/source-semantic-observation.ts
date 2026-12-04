@@ -10,7 +10,8 @@ export const SourceSemanticObservationRequestSchema = z.object({
   max_bytes: z.number().int().min(0).max(524288).default(262144),
   rank_prefix: z.number().int().min(1).max(128).optional(),
   capture_query_vector: z.boolean().optional(),
-  capture_page_attempts: z.boolean().optional()
+  capture_page_attempts: z.boolean().optional(),
+  capture_execution_resources: z.boolean().optional()
 }).strict();
 export type SourceSemanticObservationOptions = z.input<typeof SourceSemanticObservationRequestSchema>;
 export type SourceSemanticObservationRequest = z.output<typeof SourceSemanticObservationRequestSchema>;
@@ -85,6 +86,7 @@ export class SourceSemanticObserver {
   private nextMeter = 1;
   readonly facts: SourceSemanticObservationFacts;
   readonly capturesPageAttempts: boolean;
+  readonly capturesExecutionResources: boolean;
   private diagnosticBytes = 0;
   private diagnosticEvents = 0;
   private compactedDiagnostics = 0;
@@ -97,6 +99,7 @@ export class SourceSemanticObserver {
   constructor(private readonly requestId: number, private readonly limits: SourceSemanticObservationRequest) {
     this.facts = new SourceSemanticObservationFacts(requestId, limits.max_bytes, work => this.safely(work));
     this.capturesPageAttempts = limits.capture_page_attempts === true;
+    this.capturesExecutionResources = limits.capture_execution_resources === true;
   }
 
   get capturesPassageFitRequest(): boolean {

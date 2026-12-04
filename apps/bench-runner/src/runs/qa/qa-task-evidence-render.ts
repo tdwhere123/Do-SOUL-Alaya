@@ -18,7 +18,9 @@ function compactComponent(component: SynthesizedComponentSummary | null) {
 
 function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefined {
   const synthesis = receipt.evidence_synthesis;
-  if (synthesis === undefined || (receipt.recoverable_observation_ids.length === 0 &&
+  const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
+  if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
+  if ((receipt.recoverable_observation_ids.length === 0 &&
       synthesis.confirmed_component_count === 0 && synthesis.candidate_unknown_component_count === 0 &&
       synthesis.disqualified_mentions.length === 0 && synthesis.extensive_sums.length === 0 &&
       synthesis.ordered_state_revisions.length === 0 && synthesis.chronological_timeline.length === 0 &&
@@ -49,7 +51,8 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefin
     consecutive_date_deltas: synthesis.consecutive_date_deltas,
     span_days_earliest_to_latest: synthesis.span_days_earliest_to_latest,
     relational_join: synthesis.relational_join,
-    abstention_guard: synthesis.abstention_guard
+    abstention_guard: closedScope || synthesis.abstention_guard === "grounded_evidence_present"
+      ? synthesis.abstention_guard : undefined
   })}`;
 }
 

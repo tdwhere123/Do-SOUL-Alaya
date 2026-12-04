@@ -1,4 +1,5 @@
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
+import { addQaMcpResources, addQaProviderResources, emptyQaProviderLedger } from "../../runs/qa/qa-host-task-state.js";
 import type { CompletionCache } from "./cache.js";
 import type { ManifestQaItem } from "./items.js";
 
@@ -167,15 +168,28 @@ export function buildSummary(
     audit: (() => {
       const attachedReceipts = receipts.filter((row) => row.task_delivery_receipt === true);
       const taskReceiptCount = attachedReceipts.length;
+      const certifiedCompleteCount = attachedReceipts.filter((row) => row.semantic_status === "certified_complete").length;
+      const exhaustedScopeCount = attachedReceipts.filter((row) => row.scope_status === "exhausted_under_contract").length;
+      const falseCertifiedComplete = attachedReceipts.filter(isFalseCertifiedCompleteReceipt).length;
+      const falseScopeClosure = attachedReceipts.filter(isFalseScopeClosureReceipt).length;
+      const renderConsistency = (row: Record<string, unknown>) =>
+        Object.hasOwn(row, "render_pin_consistency") ? row.render_pin_consistency : row.replay_verified;
+      const renderVerified = receipts.filter((row) => renderConsistency(row) === true).length;
+      const renderFailed = receipts.filter((row) => renderConsistency(row) === false).length;
+      const replayCount = (status: string) => receipts.filter((row) => asPublicRecord(row.authorized_source_replay)?.status === status).length;
       return {
         task_evidence_exercised: taskReceiptCount > 0,
         task_receipt_attached: taskReceiptCount,
         task_evidence_attempted: receipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.attempted === true).length,
         task_evidence_reader_consumed: attachedReceipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.reader_synthesis_consumed === true).length,
-        certified_complete_count: taskReceiptCount > 0 ? attachedReceipts.filter((row) => row.semantic_status === "certified_complete").length : null,
-        exhausted_scope_count: taskReceiptCount > 0 ? attachedReceipts.filter((row) => row.scope_status === "exhausted_under_contract").length : null,
-        false_scope_closure: taskReceiptCount > 0 ? attachedReceipts.filter(isFalseScopeClosureReceipt).length : null,
-        false_certified_complete: taskReceiptCount > 0 ? attachedReceipts.filter(isFalseCertifiedCompleteReceipt).length : null,
+        certified_complete_count: taskReceiptCount > 0 ? certifiedCompleteCount : null,
+        exhausted_scope_count: taskReceiptCount > 0 ? exhaustedScopeCount : null,
+        certified_complete_denominator: certifiedCompleteCount,
+        exhausted_scope_denominator: exhaustedScopeCount,
+        false_scope_closure: taskReceiptCount > 0 ? falseScopeClosure : null,
+        false_certified_complete: taskReceiptCount > 0 ? falseCertifiedComplete : null,
+        false_scope_closure_rate: exhaustedScopeCount > 0 ? falseScopeClosure / exhaustedScopeCount : null,
+        false_certified_complete_rate: certifiedCompleteCount > 0 ? falseCertifiedComplete / certifiedCompleteCount : null,
         open_pointer_attempts: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerAttempts ?? 0)),
         open_pointer_calls: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerCalls ?? 0)),
         open_pointer_failures: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerFailures ?? 0)),
@@ -188,13 +202,35 @@ export function buildSummary(
         nav_memory_novel_total: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.nav_memory_novel_total ?? 0)),
         exposed_pinned_total: sum(receipts, (row) => Number(row.exposed_pinned_count ?? 0)),
         exposed_unpinned_total: sum(receipts, (row) => Number(row.exposed_unpinned_count ?? 0)),
-        replay_verified_count: receipts.filter((row) => row.replay_verified === true).length,
-        replay_failed_count: receipts.filter((row) => row.replay_verified === false).length
+        replay_verified_count: renderVerified,
+        replay_failed_count: renderFailed,
+        render_pin_consistency_verified_count: renderVerified,
+        render_pin_consistency_failed_count: renderFailed,
+        authorized_source_replay_verified_count: replayCount("verified"),
+        authorized_source_replay_failed_count: replayCount("failed"),
+        authorized_source_replay_skipped_count: replayCount("skipped_no_pinned_exposures")
       };
     })(),
     held_out_cases: 0,
-    usd: stats
+    usd: stats,
+    host_task_totals: summarizeHostResources(receipts)
   };
+}
+
+function summarizeHostResources(receipts: readonly Record<string, unknown>[]) {
+  const mcp = { calls: 0, failures: 0, callsWithResourceVector: 0, resourceVector: {} };
+  const provider = emptyQaProviderLedger();
+  for (const row of receipts) {
+    const host = asPublicRecord(row.host_task_state);
+    const resources = asPublicRecord(host?.mcp);
+    mcp.calls += Number(resources?.calls ?? 0);
+    mcp.failures += Number(resources?.failures ?? 0);
+    mcp.callsWithResourceVector += Number(resources?.callsWithResourceVector ?? 0);
+    addQaMcpResources(mcp.resourceVector, asPublicRecord(resources?.resourceVector) ?? {});
+    const totals = asPublicRecord(asPublicRecord(host?.provider)?.totals);
+    if (totals !== undefined) addQaProviderResources(provider, totals);
+  }
+  return { mcp, provider };
 }
 
 function countPlannedByKey(

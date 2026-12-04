@@ -43,7 +43,7 @@ import {
   type DirectoryClueEntry,
   type TaskObservationPlan
 } from "./task-gap-operator.js";
-import { estimateActionWorkReserve } from "./task-observation-session.js";
+import { quoteObservationAction } from "./task-action-cost-quote.js";
 import { tokenizeNeutral } from "./task-gap-routing.js";
 import { navigationActionIdentity, navigationSettlement } from "./task-navigation-settlement.js";
 
@@ -374,7 +374,8 @@ export function pickNextObservationAction(
   const isSettled = navigationSettlement(session, identity);
   return plan.gaps.find((gap) =>
     !isSettled(gap.legal_action) &&
-    checkObservationReservation(session, estimateActionWorkReserve(gap.legal_action)).allowed
+    checkObservationReservation(session, (plan.actionCostQuotes?.get(gap.action_key) ??
+      quoteObservationAction(gap.legal_action)).enforceable_execution_prefix).allowed
   );
 }
 
