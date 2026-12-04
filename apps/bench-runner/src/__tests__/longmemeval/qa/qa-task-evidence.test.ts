@@ -301,7 +301,7 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
   };
   const resolution = {
     state_key: "default_state", active_component_id: "cand-1", value: first,
-    numeric_value: null, unit: null, effective_iso: clock, recorded_at: clock,
+    numeric_value: 61, unit: "%", effective_iso: clock, recorded_at: clock,
     representative_quote: first, status: "ambiguous" as const,
     maximal_alternatives: [{ observation_id: "obs-1", value: first, qualification: "unknown" as const, occurrence_interval: null }],
     superseded_observation_ids: []
@@ -346,15 +346,56 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     ...confirmedReceipt,
     evidence_synthesis: {
       ...confirmedReceipt.evidence_synthesis,
-      ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null
+      ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null,
+      chronological_timeline: [
+        { ...confirmedReceipt.evidence_synthesis.confirmed_components[0]!, canonical_key: "arrival", effective_iso: clock },
+        { ...confirmedReceipt.evidence_synthesis.confirmed_components[0]!, canonical_key: "departure", effective_iso: "2023-09-15T00:00:00Z" }
+      ],
+      span_days_earliest_to_latest: 3
     }
   }, navigation, navigation);
   expect(stateless.verifiedReductionBlock).toContain('"confirmed_component_count":1');
   expect(stateless.verifiedReductionBlock).not.toContain("ordered_state_revisions");
   expect(stateless.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
-  const withStates = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation);
+  expect(stateless.verifiedReductionBlock).toContain(`"chronological_timeline":[["arrival","${clock}"],["departure","2023-09-15T00:00:00Z"]]`);
+  expect(stateless.verifiedReductionBlock).toContain('"span_days_earliest_to_latest":3');
+  const withStates = prepareQaTaskReaderContext({
+    ...confirmedReceipt,
+    evidence_synthesis: {
+      ...confirmedReceipt.evidence_synthesis,
+      intensive_state_resolutions: [{
+        ...resolution, maximal_alternatives: [
+          ...resolution.maximal_alternatives,
+          { observation_id: "obs-2", value: "x".repeat(90), qualification: "true", occurrence_interval: null }
+        ]
+      }]
+    }
+  }, navigation, navigation);
   expect(withStates.verifiedReductionBlock).toContain(`"ordered_state_revisions":[{"effective_iso":"${clock}","qualification":"unknown"`);
-  expect(withStates.verifiedReductionBlock).toContain('"intensive_state_resolutions":[{"state_key":"default_state","status":"ambiguous"');
+  const rendered = JSON.parse(withStates.verifiedReductionBlock!.split("\n")[1]!);
+  expect(rendered.intensive_state_resolutions).toEqual([{
+    state_key: "default_state", status: "ambiguous",
+    maximal_alternatives: [{ value: first, qualification: "unknown" }, { value: `${"x".repeat(79)}…`, qualification: "true" }]
+  }]);
   expect(withStates.verifiedReductionBlock).not.toContain("latest_active_component");
   expect(withStates.verifiedReductionBlock!.length).toBeLessThan(1_000);
+
+  for (const candidateOnly of [false, true]) {
+    const emptyQuotient = prepareQaTaskReaderContext({
+      ...receipt, evidence_synthesis: {
+        ...receipt.evidence_synthesis!,
+        has_any_non_disqualified_evidence: candidateOnly,
+        candidate_unknown_component_count: candidateOnly ? 1 : 0,
+        candidate_components: candidateOnly ? [candidate] : [],
+        disqualified_mentions: candidateOnly ? [] : [{
+          observation_id: "obs-1", canonical_key: candidate.canonical_key, speaker: null,
+          reason: "realization_mismatch", verbatim_quote: first
+        }],
+        ordered_state_revisions: [], intensive_state_resolutions: [],
+        abstention_guard: candidateOnly ? "grounded_evidence_present" : "abstain_only_disqualified_mentions",
+        identity_quotient: { sort: "entity", witnessed: [], observed_count_range: [0, 0] }
+      }
+    }, navigation, navigation);
+    expect(emptyQuotient.withheldReason).toBe("no_grounded_reduction");
+  }
 });

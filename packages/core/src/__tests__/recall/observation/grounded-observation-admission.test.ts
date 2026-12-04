@@ -1,7 +1,9 @@
-import type { GroundedObservationInput } from "@do-soul/alaya-protocol";
+import { SourceSemanticResourceLedger, type GroundedObservationInput } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
-import { admitGroundedObservation, requireHostSpan } from "../../../index.js";
+import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
 import { admitFullCallerObservation } from "../../../recall/observation/grounded-observation-admission.js";
+import { partitionObservations } from "../../../recall/observation/delivery-span-recovery.js";
+import { versionedPinKey } from "../../../recall/observation/physical-interval-coverage.js";
 import { catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
 
 const recordedAt = "2023-06-15T19:26:00.000Z";
@@ -59,7 +61,8 @@ describe("caller event time admission", () => {
 
 describe("caller state value admission", () => {
   function admitState(
-    source: string, stateValue: string, measure?: GroundedObservationInput["measure"], mention = source, support?: string
+    source: string, stateValue: string, measure?: GroundedObservationInput["measure"],
+    { mention = source, support, valueQuote }: { mention?: string; support?: string; valueQuote?: string } = {}
   ) {
     const exposure = makeExposure({ root_id: "state-source", text: source });
     const catalog = catalogWithSubs(exposure, support === undefined ? [mention] : [mention, support]);
@@ -75,8 +78,11 @@ describe("caller state value admission", () => {
     expect(direct).toMatchObject({ status: "admitted", observation: { state_value: stateValue } });
     if (direct.status !== "admitted") throw new Error(direct.detail);
     return {
-      proposal: admitGroundedObservation(catalog, input, { verify_proposal_operands: true }),
-      fullCallerRow: admitFullCallerObservation(direct.observation, "rev-1")
+      proposal: admitGroundedObservation(catalog, { ...input, ...(valueQuote === undefined ? {} : { value_quote: valueQuote }) },
+        { verify_proposal_operands: true }),
+      fullCallerRow: admitFullCallerObservation(direct.observation, "rev-1", undefined, undefined, { exposures: [exposure] }),
+      legacyRow: direct.observation,
+      exposure
     };
   }
 
@@ -89,7 +95,9 @@ describe("caller state value admission", () => {
     ["Moved to NEW\n  YORK.", "New York", undefined],
     ["Humidity is 61%.", "61 percent", measure(61, "%")],
     ["Humidity is 40 percent.", "40%", measure(40, "%")],
-    ["The shipment weighed 1,300 kilograms.", "1300", measure(1300, "kilograms")]
+    ["The shipment weighed 1,300 kilograms.", "1300", measure(1300, "kilograms")],
+    ["The shipment weighed 1,300kg.", "1300", measure(1300, "kg")],
+    ["水溫為61.0度。", "61度", measure(61, "度")]
   ] as const)("admits a grounded state value %s / %s", (text, value, operand) => {
     const { proposal, fullCallerRow } = admitState(text, value, operand);
     for (const result of [proposal, fullCallerRow]) {
@@ -117,7 +125,69 @@ describe("caller state value admission", () => {
   it("grounds a state value in an explicitly cited supporting span", () => {
     const text = `Here is my new handle. Follow ${handle}.`;
     const value = "@jessica_poole_jewellery";
-    expect(admitState(text, value, undefined, "Here is my new handle.").proposal).toMatchObject({ status: "rejected" });
-    expect(admitState(text, value, undefined, "Here is my new handle.", handle).proposal).toMatchObject({ status: "admitted" });
+    const mention = "Here is my new handle.";
+    expect(admitState(text, value, undefined, { mention }).proposal).toMatchObject({ status: "rejected" });
+    expect(admitState(text, value, undefined, { mention, support: handle }).proposal).toMatchObject({ status: "admitted" });
+  });
+
+  it.each([
+    ["追蹤 @example.shop.", "追蹤 @example.", "@example"],
+    ["The temperature is 12.5 degrees.", "The temperature is 12.", "12"]
+  ])("rejects a partial token from a sentence-split citation in %s", (text, mention, value) => {
+    const { proposal, fullCallerRow, legacyRow, exposure } = admitState(text, value, undefined, { mention });
+    for (const result of [proposal, fullCallerRow]) expect(result).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    const recoverable: typeof legacyRow[] = [], dropped: string[] = [];
+    partitionObservations([legacyRow], new Map([[versionedPinKey(exposure, exposure.workspace_id), [exposure]]]),
+      exposure.workspace_id, new SourceSemanticResourceLedger({ work_units: 10000, memory_bytes: 100000 }), recoverable, dropped, true);
+    expect(recoverable).toEqual([]);
+    expect(dropped).toEqual([legacyRow.observation_id]);
+  });
+
+  it("checks the enclosing token even when supporting spans carry the state value", () => {
+    const text = "Check my profile. Follow @example.shop.";
+    expect(admitState(text, "@example", undefined, { mention: "Check my profile.", support: "Follow @example." }).fullCallerRow)
+      .toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    expect(admitState(text, "@example.shop", undefined, { mention: "Check my profile.", support: "@example.shop" }).proposal)
+      .toMatchObject({ status: "admitted" });
+  });
+
+  it("checks a full caller row against its issued slice when a wider overlapping exposure stops at the citation", () => {
+    const text = "Follow @example.shop.";
+    const citation = "Follow @example.";
+    const prefix = "See the account. ";
+    const exposure = makeExposure({ root_id: "handle", start_byte: prefix.length, end_byte: prefix.length + text.length, text });
+    const other = { ...exposure, start_byte: 0, end_byte: prefix.length + citation.length, text: prefix + citation };
+    const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true, requested_subspans: [{ rel_start: 0, rel_end: citation.length }] });
+    const span = requireHostSpan(catalog, citation);
+    const row = admitGroundedObservation(catalog, {
+      observation_id: "handle", root_id: exposure.root_id, source_version: exposure.source_version,
+      content_digest: exposure.content_digest, mention_span_id: span.span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, state_value: "@example"
+    });
+    if (row.status !== "admitted") throw new Error(row.detail);
+    expect(admitFullCallerObservation(row.observation, "rev-1", undefined, undefined, { exposures: [exposure, other] }))
+      .toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+  });
+
+  it("rejects a literal report of an earlier scalar and an incompatible unit for the nominated measure", () => {
+    const earlier = admitState("Humidity was 40%, now 61%.", "40%", measure(61, "%"), { valueQuote: "61%" });
+    const wrongUnit = admitState("The distance was 61 kilometers.", "61 kilometers", measure(61, "miles"));
+    for (const { proposal, fullCallerRow } of [earlier, wrongUnit]) {
+      for (const result of [proposal, fullCallerRow]) expect(result).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    }
+  });
+
+  it("accepts an exact decimal restatement of the quoted measure", () => {
+    const results = admitState("The humidity is 61.0%.", "61 percent", measure(61, "percent"), { valueQuote: "61.0%" });
+    for (const result of [results.proposal, results.fullCallerRow]) {
+      expect(result).toMatchObject({ status: "admitted", observation: { state_value: "61 percent" } });
+    }
+  });
+
+  it("requires the exact decimal in the cited value_quote even when another number rounds to it", () => {
+    const { proposal } = admitState("Readings: 61% and 61.00000000000001%.", "61 percent", measure(61, "%"),
+      { valueQuote: "61.00000000000001%" });
+    expect(proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
   });
 });

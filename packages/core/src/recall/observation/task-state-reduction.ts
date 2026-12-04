@@ -6,18 +6,29 @@ import {
 } from "@do-soul/alaya-protocol";
 import { resolveEffectiveObservationInstant, resolveExplicitObservationInterval } from "./mention-component-contraction.js";
 import { evaluatePremiseGoalRow, matchesPremiseGoal, normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
+import { canonicalStateValue } from "./state-value-grounding.js";
 import type { RelationalComponent } from "./verifiable-relational-algebra.js";
 
 type StateEntry = Readonly<{ obs: GroundedObservation; qualification: "true" | "unknown" }>;
-type StateGroup = Readonly<{ key: string; normDim: string; holder: string | undefined; entries: readonly StateEntry[] }>;
+type StateGroup = Readonly<{ key: string; normDim: string; holder: string | undefined; unkeyed: boolean; entries: readonly StateEntry[] }>;
 type StateOrder = Readonly<{ ordered: readonly StateEntry[]; superseded: ReadonlySet<string>; cyclic: boolean }>;
 type OccurrenceInterval = Readonly<{ start_iso: string; end_iso: string }>;
 
 type RevisionOperand = Pick<GroundedObservation, "measure" | "bindings" | "canonical_key">
   & Partial<Pick<GroundedObservation, "observation_id" | "state_value" | "subject_match">>;
+type RevisionContract = Pick<TaskContract, "subject_requirement"> & Partial<Pick<TaskContract, "objective">>;
 
 function explicitStateKey(obs: RevisionOperand): string | undefined {
   return obs.measure?.state_key ?? obs.bindings?.state_key;
+}
+
+function stateDimension(obs: RevisionOperand): string | undefined {
+  return explicitStateKey(obs) ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined);
+}
+
+function isUnkeyedIntensiveState(obs: RevisionOperand, contract?: RevisionContract): boolean {
+  return contract?.objective !== undefined && contract.objective.kind !== "latest" &&
+    obs.measure?.kind === "intensive" && stateDimension(obs) === undefined;
 }
 
 export function resolveStateHolderKey(
@@ -68,9 +79,10 @@ function areConnectedByEqualityEdges(leftId: string | undefined, rightId: string
 export function sameStateRevisionDomain(
   next: RevisionOperand,
   prior: RevisionOperand,
-  contract?: Pick<TaskContract, "subject_requirement">,
+  contract?: RevisionContract,
   equalities?: readonly GroundedEqualityEdge[]
 ): boolean {
+  if (isUnkeyedIntensiveState(next, contract) || isUnkeyedIntensiveState(prior, contract)) return false;
   const nextKey = explicitStateKey(next), priorKey = explicitStateKey(prior);
   if (nextKey !== undefined || priorKey !== undefined) {
     if (nextKey === undefined || priorKey === undefined || normalizeBindingValue(nextKey) !== normalizeBindingValue(priorKey)) {
@@ -100,10 +112,10 @@ function stateAtCutoff(entry: StateEntry, cutoff: string | undefined): StateEntr
 }
 
 function stateGroups(entries: readonly StateEntry[], equalities: readonly GroundedEqualityEdge[], contract: TaskContract, useObjectiveCutoff = false): StateGroup[] {
-  const byId = new Map<string, { key: string; normDim: string; holder: string | undefined; explicit: boolean; entries: StateEntry[] }>();
+  const byId = new Map<string, Omit<StateGroup, "entries" | "holder"> & { holder: string | undefined; explicit: boolean; entries: StateEntry[] }>();
   const byKey = new Map<string, NonNullable<ReturnType<typeof byId.get>>>();
   const cutoff = useObjectiveCutoff ? contract.objective.as_of_iso : undefined;
-  const parsed: Array<{ entry: StateEntry; key: string; normDim: string; holder: string | undefined; explicit: string | undefined }> = [];
+  const parsed: Array<{ entry: StateEntry; key: string; normDim: string; holder: string | undefined; unkeyed: boolean; explicit: string | undefined }> = [];
   const dimsWithGroundedHolder = new Set<string>();
   for (const original of entries) {
     if (original.obs.referent_resolution === "collective_or_deictic" && original.obs.measure === undefined) continue;
@@ -114,19 +126,21 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     const explicit = explicitStateKey(obs);
     if (explicit === undefined && obs.measure?.kind !== "intensive" && contract.objective.kind !== "latest") continue;
     // A legacy scalar task has one state dimension even when its values have distinct display keys.
-    const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
-    const normDim = normalizeBindingValue(key);
+    const dimension = stateDimension(obs);
+    const unkeyed = isUnkeyedIntensiveState(obs, contract);
+    const key = dimension ?? (unkeyed ? obs.observation_id : "default_state");
+    const normDim = unkeyed ? "" : normalizeBindingValue(key);
     const holder = resolveStateHolderKey(obs, contract);
-    if (holder !== undefined) dimsWithGroundedHolder.add(normDim);
-    parsed.push({ entry, key, normDim, holder, explicit });
+    if (holder !== undefined && !unkeyed) dimsWithGroundedHolder.add(normDim);
+    parsed.push({ entry, key, normDim, holder, explicit, unkeyed });
   }
-  for (const { entry, key, normDim, holder, explicit } of parsed) {
-    const groupKey = holder !== undefined
+  for (const { entry, key, normDim, holder, explicit, unkeyed } of parsed) {
+    const groupKey = unkeyed ? canonicalJson(["unkeyed", key]) : holder !== undefined
       ? canonicalJson(["holder", holder, normDim])
       : dimsWithGroundedHolder.has(normDim)
         ? canonicalJson(["unbound", entry.obs.observation_id, normDim])
         : canonicalJson(["scalar", normDim]);
-    const group = byKey.get(groupKey) ?? { key, normDim, holder, explicit: false, entries: [] };
+    const group = byKey.get(groupKey) ?? { key, normDim, holder, unkeyed, explicit: false, entries: [] };
     group.explicit ||= explicit !== undefined;
     group.entries.push(entry);
     byKey.set(groupKey, group);
@@ -134,7 +148,7 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
   }
   const connect = (leftId: string, rightId: string, viaEqualityEdge: boolean): void => {
     const left = byId.get(leftId), right = byId.get(rightId);
-    if (left === undefined || right === undefined || left === right) return;
+    if (left === undefined || right === undefined || left === right || left.unkeyed || right.unkeyed) return;
     if (left.explicit && right.explicit && left.normDim !== right.normDim) return;
     if (left.holder !== undefined && right.holder !== undefined && left.holder !== right.holder) return;
     if ((left.holder !== undefined) !== (right.holder !== undefined) && !viaEqualityEdge) return;
@@ -194,7 +208,7 @@ function hasUnanchoredSupersession(obs: GroundedObservation, prior: GroundedObse
 export function isEffectiveSupersession(
   obs: GroundedObservation,
   prior: GroundedObservation | undefined,
-  contract?: Pick<TaskContract, "subject_requirement">,
+  contract?: RevisionContract,
   equalities?: readonly GroundedEqualityEdge[]
 ): boolean {
   return prior !== undefined && sameStateRevisionDomain(obs, prior, contract, equalities) && !hasUnanchoredSupersession(obs, prior);
@@ -279,7 +293,8 @@ function selectActiveRevision(order: StateOrder, contract: TaskContract, equalit
     return compareStateOrder(entry, other) < 0;
   }));
   const winner = maximal.filter((entry) => entry.qualification === "true").at(-1) ?? maximal.at(-1)!;
-  const ties = maximal.filter((other) => other !== winner && stateValue(other.obs) !== stateValue(winner.obs));
+  const winnerValue = canonicalStateValue(stateValue(winner.obs), winner.obs.measure);
+  const ties = maximal.filter((other) => other !== winner && canonicalStateValue(stateValue(other.obs), other.obs.measure) !== winnerValue);
   const blocked = winner.qualification === "unknown" || ties.some((entry) => entry.qualification === "unknown") ||
     order.ordered.some(({ obs }) =>
       obs.supersedes_observation_id === winner.obs.observation_id
@@ -331,6 +346,7 @@ function escapeStateToken(raw: string): string {
 
 function formatGroupStateKey(group: StateGroup, dimGroupCount: number): string {
   const escapedKey = escapeStateToken(group.key);
+  if (group.unkeyed) return `unkeyed#${escapedKey}`;
   if (dimGroupCount <= 1) return escapedKey === group.key ? group.key : `dim#${escapedKey}`;
   if (group.holder !== undefined) return `${escapeStateToken(group.holder)}:${escapedKey}`;
   return `unbound#${escapeStateToken(group.entries[0]!.obs.observation_id)}:${escapedKey}`;
@@ -355,9 +371,10 @@ export function resolveIntensiveStates(
   const groups = stateGroups(entries, equalities, contract, true);
   const groupsByDim = new Map<string, number>();
   for (const group of groups) {
+    if (group.unkeyed) continue;
     groupsByDim.set(group.normDim, (groupsByDim.get(group.normDim) ?? 0) + 1);
   }
-  const primaryGroup = selectPrimaryGroup(groups, contract);
+  const primaryGroup = selectPrimaryGroup(groups.filter((group) => !group.unkeyed), contract);
   const revisions: StateRevisionSummary[] = [], resolutions: IntensiveStateResolution[] = [];
   let primary: SynthesizedComponentSummary | null = null;
   for (const group of groups) {

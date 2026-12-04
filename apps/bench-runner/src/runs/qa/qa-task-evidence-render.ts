@@ -36,23 +36,31 @@ function compactRevisions(revisions: NonNullable<TaskDeliveryReceipt["evidence_s
 }
 
 function compactResolutions(resolutions: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>["intensive_state_resolutions"]) {
-  return nonEmpty(resolutions.slice(0, 4).map((item) => ({
-    state_key: item.state_key,
-    status: item.status,
-    effective_iso: item.effective_iso,
-    ...(item.numeric_value === null ? {} : { numeric_value: item.numeric_value }),
-    ...(item.unit === null ? {} : { unit: item.unit }),
-    ...(item.representative_quote === null ? {} : { quote: clip(item.representative_quote) })
-  })));
+  return nonEmpty(resolutions.slice(0, 4).map((item) => {
+    const resolved = (item.status === "certified" || item.status === "unique_observed") &&
+      (item.maximal_alternatives?.some(({ qualification }) => qualification === "true") ?? true);
+    return {
+      state_key: item.state_key,
+      status: item.status,
+      effective_iso: resolved ? item.effective_iso : undefined,
+      maximal_alternatives: nonEmpty(item.maximal_alternatives?.map(({ value, qualification }) => ({ value: clip(value), qualification }))),
+      ...(resolved && item.numeric_value !== null ? { numeric_value: item.numeric_value } : {}),
+      ...(resolved && item.unit !== null ? { unit: item.unit } : {}),
+      ...(resolved && item.representative_quote !== null ? { quote: clip(item.representative_quote) } : {})
+    };
+  }));
 }
 
 function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefined {
   const synthesis = receipt.evidence_synthesis;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
-  if (synthesis === undefined) return undefined;
+  if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
+  const quotient = synthesis.identity_quotient;
+  const hasGroundedQuotient = quotient !== undefined &&
+    (closedScope || quotient.witnessed.length > 0 || quotient.observed_count_range[1] > 0);
   const hasAlgebraicOrRelational =
     synthesis.numeric_component_sum !== null || synthesis.extensive_sums.length > 0 ||
-    synthesis.identity_quotient !== undefined || synthesis.relational_join !== null;
+    hasGroundedQuotient || synthesis.relational_join !== null;
   const hasConfirmedState = synthesis.ordered_state_revisions.some(({ qualification }) => qualification === "true") ||
     synthesis.intensive_state_resolutions.some(({ maximal_alternatives }) =>
       maximal_alternatives?.some(({ qualification }) => qualification === "true"));

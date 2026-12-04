@@ -5,6 +5,8 @@ import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from 
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
+import { parsePinnedPublicSpanPin } from "./span-catalog.js";
+import { isStateValueGrounded } from "./state-value-grounding.js";
 
 export function indexFragmentsByPin(
   fragments: readonly DeliveredByteFragment[],
@@ -56,7 +58,8 @@ export function partitionObservations(
   defaultWorkspaceId: string,
   meter: SourceSemanticResourceLedger,
   recoverableObs: GroundedObservation[],
-  droppedObsIds: string[]
+  droppedObsIds: string[],
+  callerProposed: boolean
 ): void {
   for (const obs of observations) {
     meter.charge(1, 32, "receipt observation partition");
@@ -65,9 +68,32 @@ export function partitionObservations(
       const quote = span === obs.mention_span ? obs.verbatim_text : undefined;
       return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
-    if (ok) recoverableObs.push(obs);
+    const needsStateCheck = callerProposed && obs.state_value !== undefined &&
+      parsePinnedPublicSpanPin(obs.mention_span.span_id) === undefined;
+    if (ok && (!needsStateCheck || legacyStateMatchesDelivery(obs, byPin, defaultWorkspaceId, meter))) recoverableObs.push(obs);
     else droppedObsIds.push(obs.observation_id);
   }
+}
+
+function legacyStateMatchesDelivery(
+  obs: GroundedObservation,
+  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
+  workspaceId: string,
+  meter: SourceSemanticResourceLedger
+): boolean {
+  const fragments = byPin.get(versionedPinKey(obs, workspaceId));
+  if (fragments === undefined) return false;
+  const spans = [obs.mention_span, ...obs.supporting_spans];
+  const available = meter.bytes;
+  try {
+    meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
+      "legacy state enclosing bytes");
+    const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
+    return runs?.some(({ start_byte, end_byte, bytes }) => {
+      const cited = spans.filter(({ abs_start, abs_end }) => start_byte <= abs_start && abs_end <= end_byte);
+      return cited.length > 0 && isStateValueGrounded(obs, cited, { start_byte, text: bytes.toString("utf8") }, meter);
+    }) ?? false;
+  } finally { meter.bytes = available; }
 }
 
 export function partitionEdges<T extends GroundedEqualityEdge | GroundedDifferenceEdge>(

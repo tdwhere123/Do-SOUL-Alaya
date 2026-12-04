@@ -56,20 +56,15 @@ export function extractCompleteNumericTokens(text: string, meter?: SourceSemanti
   return out;
 }
 
-/** Allows equivalent scalar formatting only for an already verified measure and its source unit. */
-export function matchesGroundedScalarMeasure(
-  value: string, source: string, verifiedMeasureValue: number, meter?: SourceSemanticResourceLedger
-): boolean {
-  const token = extractCompleteNumericTokens(value, meter)[0];
-  if (token === undefined || token.start !== 0 || !exactNumericMatch(token.value, verifiedMeasureValue)) return false;
-  const suffix = value.slice(token.end).trim();
-  const percent = /^(?:%|percent)$/iu.test(suffix);
-  if (suffix !== "" && !percent) return false;
-  const digits = value.slice(0, token.end).replace(/,/gu, "");
-  return extractCompleteNumericTokens(source, meter).some((sourceToken) =>
-    source.slice(sourceToken.start, sourceToken.end).replace(/,/gu, "") === digits &&
-    (!percent || /^\s*(?:%|percent(?![\p{L}\p{M}\p{N}_]))/iu.test(source.slice(sourceToken.end)))
-  );
+/** Canonicalizes a token from the numeric lexer without rounding its digits. */
+export function canonicalDecimalLiteral(literal: string): string {
+  const [mantissa, exponent = "0"] = literal.replace(/,/gu, "").split(/[eE]/u);
+  const [integer = "", fraction = ""] = mantissa!.replace(/^[-+]/u, "").split(".");
+  const significant = (integer + fraction).replace(/^0+/u, "");
+  if (significant.length === 0) return "0";
+  const digits = significant.replace(/0+$/u, "");
+  const scale = BigInt(exponent) + BigInt(significant.length - digits.length - fraction.length);
+  return `${literal.startsWith("-") ? "-" : ""}${digits}e${scale}`;
 }
 
 /** Linear-time UTF-8-boundary-verified KMP matcher for quote substrings inside a span. */

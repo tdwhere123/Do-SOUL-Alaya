@@ -43,7 +43,7 @@ const baked = "I baked a lemon tart.";
 const planned = "I plan to bake a plum pie.";
 const port = "The Aster boat has a solar motor.";
 const initial = "The greenhouse humidity was 40 percent.";
-const updated = "The greenhouse humidity is now 61 percent.";
+const updated = "The greenhouse humidity went from 40% to 61.0%.";
 const handle = "@jessica_poole_jewellery";
 const handleTypo = "@jessica_pole_jewellery";
 const jewellery = String.raw`Follow the jewellery shop at @jessica\_poole\_jewellery.`;
@@ -125,16 +125,24 @@ const tasks: readonly TaskCase[] = [
     question: "What is the latest greenhouse humidity?",
     contract: { objective: { kind: "latest" } },
     observations: [
-      countOn(initial, "humidity", { state_value: "40 percent" }),
-      countOn(updated, "humidity", { state_value: "61 percent" })
+      countOn(initial, "humidity", { state_value: "40 percent", bindings: { state_key: "humidity" } }),
+      countOn(updated, "humidity", {
+        state_value: "61 percent", value_quote: "61.0%", bindings: { state_key: "humidity" },
+        measure: { value: 61, unit: "%", quantity_kind: "intensive" }
+      }),
+      countOn(updated, "humidity", {
+        state_value: "40%", value_quote: "61.0%", bindings: { state_key: "humidity" },
+        measure: { value: 61, unit: "%", quantity_kind: "intensive" }
+      })
     ],
-    verify: ({ evidence_synthesis }) => {
+    verify: ({ evidence_synthesis, rejected_observation_proposals }) => {
+      expect(rejected_observation_proposals).toEqual([{ observation_id: "obs-3", reason: "quote_mismatch" }]);
       expect(evidence_synthesis).toMatchObject({
         latest_active_component: { state_values: ["61 percent"] },
         ordered_state_revisions: [
           { state_value: "40 percent", qualification: "true" }, { state_value: "61 percent", qualification: "true" }
         ],
-        intensive_state_resolutions: [{ state_key: "default_state", status: "unique_observed", value: "61 percent" }]
+        intensive_state_resolutions: [{ state_key: "humidity", status: "unique_observed", value: "61 percent", numeric_value: 61, unit: "%" }]
       });
     }
   }
@@ -220,13 +228,17 @@ async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, ta
 async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
   const disqualified = await runTask({
     question: "How many desserts did I bake?",
-    contract: { objective: { kind: "exact_count" }, allowed_realization_states: ["realized_historical"] },
+    contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" }, allowed_realization_states: ["realized_historical"] },
     observations: [countOn(planned, "plum pie", { realization_state: "planned_or_hypothetical" })],
     verify: () => {}
   }, navigation, clock, recall);
   expect(disqualified.receipt).toMatchObject({
     scope_status: "open", conditional_on_extraction: true,
-    evidence_synthesis: { has_any_non_disqualified_evidence: false, abstention_guard: "abstain_only_disqualified_mentions" }
+    recoverable_observation_ids: ["obs-1"],
+    evidence_synthesis: {
+      has_any_non_disqualified_evidence: false, abstention_guard: "abstain_only_disqualified_mentions",
+      identity_quotient: { witnessed: [], observed_count_range: [0, 0] }
+    }
   });
   expect(prepareQaTaskReaderContext(disqualified.receipt, disqualified.passages, navigation))
     .toMatchObject({ withheldReason: "no_grounded_reduction" });

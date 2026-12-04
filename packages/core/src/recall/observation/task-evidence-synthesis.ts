@@ -134,13 +134,14 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     .sort((a, b) => (compareObservationInstants(a.effective_iso!, b.effective_iso!) ?? 0) || a.component_id.localeCompare(b.component_id));
   const activeTimeline = nonSuperseded.length > 0 ? timeline.filter((c) => !c.superseded) : timeline;
   const earliest = activeTimeline[0] ?? null;
+  const chronologicalLatest = activeTimeline.at(-1);
   const state = resolveIntensiveStates(components, eqEdges, contract, semanticStatus,
     (summary, obs) => ({ ...summary, ...representativeFields(obs, speakerFor(obs), quoteFor(obs)) }));
   const latestCutoffIso = contract.objective.as_of_iso;
   const latestFallback = latestCutoffIso !== undefined
     ? activeTimeline.filter((c) => c.effective_iso !== null &&
         (compareObservationInstants(c.effective_iso, latestCutoffIso) ?? 1) <= 0).at(-1) ?? null
-    : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
+    : chronologicalLatest ?? nonSuperseded[0] ?? activePool[0] ?? null;
   const latest = contract.objective.kind === "latest" && state.resolutions.length === 0 ? latestFallback : state.primary;
   const extensiveSums = groupExtensiveSums(
     components,
@@ -197,8 +198,8 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     relational_join: relation?.summary ?? null,
     numeric_component_sum: numericTerms.length >= 2 && Number.isFinite(numericTotal) ? numericTotal : null,
     numeric_component_terms: numericTerms, consecutive_date_deltas: computeConsecutiveDateDeltas(activeTimeline),
-    span_days_earliest_to_latest: earliest?.effective_iso && latest?.effective_iso
-      ? computeUtcCalendarDayDiff(earliest.effective_iso, latest.effective_iso) : null,
+    span_days_earliest_to_latest: earliest?.effective_iso && chronologicalLatest?.effective_iso
+      ? computeUtcCalendarDayDiff(earliest.effective_iso, chronologicalLatest.effective_iso) : null,
     has_any_non_disqualified_evidence: activePool.length > 0,
     abstention_guard: activePool.length > 0 ? "grounded_evidence_present"
       : disqualified.length > 0 ? "abstain_only_disqualified_mentions" : "abstain_no_mentions"

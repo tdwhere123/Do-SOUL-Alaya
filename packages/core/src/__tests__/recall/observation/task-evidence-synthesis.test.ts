@@ -133,3 +133,53 @@ it("publishes qualified legacy revisions and preserves unknown alternatives and 
     intensive_state_resolutions: [{ status: "ambiguous" }]
   });
 });
+
+it.each([
+  [String.raw`@jessica\_poole\_jewellery`, "@jessica_poole_jewellery"],
+  ["61.0%", "61 percent"]
+])("keeps equally dated equivalent state spellings out of latest tie residuals", (left, right) => {
+  const contract = baseContract({ objective: { kind: "latest" } });
+  const observations = [left, right].map((value, i) => {
+    const text = `Current value is ${value}.`;
+    const exposure = makeExposure({ root_id: `same-state-${i}`, text, recorded_at: reportedAt });
+    return mustAdmit(catalogWithSubs(exposure, []), `state-${i}`, text, { state_value: value });
+  });
+  const result = reduceTaskEvidence({ contract, observations });
+  expect(result.qualification_residual.latest_tie_observation_ids).toEqual([]);
+  expect(result.evidence_synthesis.intensive_state_resolutions).toMatchObject([{
+    status: "unique_observed", value: right,
+    maximal_alternatives: [{ value: left, qualification: "true" }, { value: right, qualification: "true" }]
+  }]);
+});
+
+it("keeps unnamed intensive measures isolated on enumeration", () => {
+  const contract = baseContract({ objective: { kind: "enumerate" } });
+  const readings = [["humidity", "40%", 40, "%"], ["temperature", "18 °C", 18, "°C"]] as const;
+  const observations = readings.map(([id, text, value, unit], i) => {
+    const exposure = makeExposure({ root_id: id, text, recorded_at: `2023-06-${16 + i}T10:00:00Z` });
+    const { canonical_key: _unused, ...unnamed } = mustAdmit(catalogWithSubs(exposure, []), id, text);
+    return { ...unnamed, measure: { kind: "intensive" as const, value, unit },
+      ...(i === 1 ? { supersedes_observation_id: readings[0][0] } : {}) };
+  });
+  const { evidence_synthesis } = reduceTaskEvidence({ contract, observations });
+  expect(evidence_synthesis.latest_active_component).toBeNull();
+  expect(evidence_synthesis.intensive_state_resolutions).toMatchObject([
+    { state_key: "unkeyed#humidity", value: "40", unit: "%" },
+    { state_key: "unkeyed#temperature", value: "18", unit: "°C" }
+  ]);
+  expect(evidence_synthesis.confirmed_components).toMatchObject([{ superseded: false }, { superseded: false }]);
+});
+
+it("computes the chronology span from dated enumeration events independently of state", () => {
+  const contract = baseContract({ objective: { kind: "enumerate" } });
+  const observations = ["A visit to the lake", "A visit to the museum"].map((text, i) => {
+    const id = `visit-${i}`;
+    const exposure = makeExposure({ root_id: id, text, recorded_at: `2023-06-${16 + i * 3}T10:00:00Z` });
+    return mustAdmit(catalogWithSubs(exposure, []), id, text);
+  });
+  const { evidence_synthesis } = reduceTaskEvidence({ contract, observations });
+  expect(evidence_synthesis).toMatchObject({
+    latest_active_component: null, ordered_state_revisions: [], span_days_earliest_to_latest: 3,
+    chronological_timeline: [{ canonical_key: "A visit to the lake" }, { canonical_key: "A visit to the museum" }]
+  });
+});

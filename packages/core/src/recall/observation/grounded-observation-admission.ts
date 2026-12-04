@@ -24,8 +24,9 @@ import {
 } from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
-import { isProposalIdentifierGroundedInExposure, isProposalStateValueGrounded, reconcileObservationBindings } from "./premise-bindings.js";
-import { verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
+import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
+import { isStateValueGrounded } from "./state-value-grounding.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 import { hasTemporalExpressionCue } from "./temporal-quote-grounding.js";
 
@@ -95,13 +96,13 @@ export function admitFullCallerObservation(
     return reject(id, "quote_mismatch", "verbatim_text must match the mention span");
   }
   const spans = [obs.mention_span, ...obs.supporting_spans];
+  const hostExposure = findExposureForObservation(obs, attribution?.exposures);
   const groundingFailure = validateMentionKind(id, obs.observation_kind, obs.mention_span.text)
     ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter })
-    ?? verifyProposalStateValue(obs, spans, meter);
+    ?? verifyProposalStateValue(obs, spans, (span) => enclosingStateExposure(obs, span, attribution?.exposures), meter);
   if (groundingFailure !== null) return groundingFailure;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
-  const hostExposure = findExposureForObservation(obs, attribution?.exposures);
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: obs.subject_match,
@@ -147,7 +148,7 @@ function admitObservationWithVerifiedCatalog(
   if ("reason" in temporal) return temporal;
   const spans = [mentionSpan, ...supporting.spans];
   const operandFailure = verifyExplicitNumericMeasure(candidate, spans, options)
-    ?? (options?.verify_proposal_operands === true ? verifyProposalStateValue(candidate, spans, options.meter) : null);
+    ?? (options?.verify_proposal_operands === true ? verifyProposalStateValue(candidate, spans, () => exposure, options.meter) : null);
   if (operandFailure !== null) return operandFailure;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
@@ -277,14 +278,34 @@ function verifyExplicitNumericMeasure(
     : reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${targetVal} is not grounded in complete numeric literal tokens`);
 }
 
+function enclosingStateExposure(
+  obs: GroundedObservation, span: IssuedSpanEntry, exposures?: readonly SourceExposureDescriptor[]
+): SourceExposureDescriptor | null | undefined {
+  const slicePin = parsePinnedPublicSpanPin(span.span_id);
+  if (slicePin === undefined) return findExposureForObservation({ ...obs, mention_span: span }, exposures);
+  const sliceStart = span.abs_start - span.rel_start;
+  return exposures?.find((exp) => exp.start_byte === sliceStart && exp.end_byte >= span.abs_end &&
+    computeExposureSlicePin(exp) === slicePin) ?? null;
+}
+
 function verifyProposalStateValue(
-  candidate: Pick<GroundedObservationInput, "observation_id" | "state_value" | "measure">,
+  candidate: Pick<GroundedObservationInput, "observation_id" | "state_value" | "measure" | "value_quote">,
   spans: readonly IssuedSpanEntry[],
+  exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
   meter?: SourceSemanticResourceLedger
 ): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (candidate.state_value === undefined || isProposalStateValueGrounded(candidate.state_value, spans, candidate.measure?.value, meter)) {
-    return null;
+  if (candidate.state_value === undefined) return null;
+  const byExposure = new Map<Readonly<{ text: string; start_byte: number }>, IssuedSpanEntry[]>();
+  for (const span of spans) {
+    // Legacy rows are checked against their enclosing bytes when delivery is verified.
+    const exposure = exposureFor(span);
+    if (exposure === null) continue;
+    const source = exposure ?? { text: span.text, start_byte: span.abs_start };
+    const group = byExposure.get(source) ?? [];
+    group.push(span);
+    byExposure.set(source, group);
   }
+  for (const [source, cited] of byExposure) if (isStateValueGrounded(candidate, cited, source, meter)) return null;
   return reject(candidate.observation_id, "quote_mismatch", "proposed state_value has no literal grounding in the mention or supporting spans");
 }
 
