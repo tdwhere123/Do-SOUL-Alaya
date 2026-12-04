@@ -2,16 +2,16 @@ import { afterEach, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt, packQaPassagesWithinBudget } from "../../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { collectPublicQaEvidence, deduplicateQaPassages, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
-import { CURATOR_SYSTEM, curateFinalQaWitnesses, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
+import { CURATOR_SYSTEM, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
 import { groupQaWitnessRuns } from "../../../runs/qa/qa-witness-runs.js";
 
 const clock = "2026-09-25T00:00:00Z";
 const promptInput = { question: "What did the two sessions record?", questionDate: clock };
 afterEach(() => vi.unstubAllEnvs());
 
-function session(name: string, count: number, focal = 1) {
+function session(name: string, count: number, focal = 1, chars = 140) {
   return collectPublicQaEvidence({ items: Array.from({ length: count }, (_, i) => {
-    const text = `Session ${name} turn ${i}. ${"Detail. ".repeat(15)}`;
+    const text = `Session ${name} turn ${i}. `.padEnd(chars, "Detail.");
     const end = Buffer.byteLength(text);
     const pin = `${name}${i.toString(16).padStart(15, "0")}`;
     return {
@@ -26,7 +26,7 @@ function session(name: string, count: number, focal = 1) {
   } }));
 }
 
-it("presents two 20-turn runs to both curators and delivers every original pinned whole fragment", async () => {
+it("keeps run-level numbering and selection for the expansion curator", async () => {
   const a = session("a", 20);
   const b = session("b", 20);
   const pool = [[...a].reverse(), [...b].reverse()].flat();
@@ -43,38 +43,19 @@ it("presents two 20-turn runs to both curators and delivers every original pinne
     chat: async (_system, prompt) => { checkRuns(prompt); return '{"keep":[2,1]}'; }
   });
   expect(first.kept).toEqual([...b, ...a]);
-  const final = await curateFinalQaWitnesses({
-    ...promptInput, pool: first.kept, groundedPassages: [],
-    chat: async (_system, prompt) => { checkRuns(prompt); return '{"keep":[2,1],"coverage":"Both sessions."}'; }
-  });
-  expect(final).toEqual([...a, ...b]);
-  const packed = packQaPassagesWithinBudget([final]);
-  expect(packed).toHaveLength(40);
-  const receipt = buildQaAnswerContextReceipt(packed);
-  expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
-  expect(final.reduce((bytes, { content }) => bytes + Buffer.byteLength(content), 0)).toBeLessThan(6_000);
-  const byId = new Map(receipt.exposures.map((exposure) => [exposure.objectId, exposure]));
-  for (const passage of final) {
-    const fragment = passage.fragments![0]!;
-    expect(byId.get(passage.objectId)).toMatchObject({ pinned: true, clipped: false, includedContentChars: passage.content.length,
-      spanIds: [fragment.exposureSpanId], slicePins: [fragment.slicePin], byteSpans: [[fragment.startByte, fragment.endByte]] });
-  }
-  for (const turns of [a, b]) expect(receipt.deliveredTexts.filter((text) => text.startsWith(turns[0]!.content.slice(0, 9))))
-    .toEqual(turns.map(({ content }) => content));
 });
 
-it("seeds distinct sessions across tiers before growing outward in round-robin order", () => {
-  const a = session("a", 4, 1);
-  const b = session("b", 4, 1);
-  const c = session("c", 4, 1);
-  // The fixture's single-line headers have equal length through six witnesses.
-  const five = [a[1]!, b[1]!, c[1]!, a[0]!, a[2]!];
-  const cap = buildQaAnswerContextReceipt(five).context.length;
-  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(cap));
-  const tiers = [a, [...b, ...c]];
-  expect(packQaPassagesWithinBudget(tiers)).toEqual(five);
-  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(cap + cap - buildQaAnswerContextReceipt(five.slice(0, 4)).context.length));
-  expect(packQaPassagesWithinBudget(tiers)).toEqual([...five, b[0]!]);
+it("packs every curated turn before spending the remaining character budget on other sessions", () => {
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", "18000");
+  const curated = session("a", 3, 1, 5_000);
+  const otherSessions = ["b", "c", "d", "e", "f"].flatMap((name) => session(name, 1, 0, 3_000));
+  const packed = packQaPassagesWithinBudget([curated, otherSessions]);
+  expect(packed).toEqual(curated);
+  const receipt = buildQaAnswerContextReceipt(packed);
+  expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
+  expect(receipt.deliveredTexts).toEqual(curated.map(({ content }) => content));
+  expect(receipt.exposures.map(({ pinned, includedContentChars }) => [pinned, includedContentChars]))
+    .toEqual([[true, 5_000], [true, 5_000], [true, 5_000]]);
 });
 
 it("seeds a curated witness before a supplemental anchor from the same run", () => {

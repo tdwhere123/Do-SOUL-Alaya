@@ -1,4 +1,4 @@
-import { qaAnchorPositions, qaVerifiedWitnessKeys, type QaDeliveredCandidate } from "./qa-public-recall.js";
+import { deduplicateQaPassages, qaAnchorPositions, qaVerifiedWitnessKeys, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
 export interface QaWitnessRun {
   readonly passages: readonly QaDeliveredCandidate[];
@@ -87,4 +87,28 @@ export function groupQaWitnessRuns(passages: readonly QaDeliveredCandidate[]): Q
     runs.push({ passages: members.map((member) => passages[member]!), focalIndex: members.indexOf(focal) });
   }
   return runs;
+}
+
+export function collectImmediateDialogueNeighbors(
+  selected: readonly QaDeliveredCandidate[], pool: readonly QaDeliveredCandidate[]
+): QaDeliveredCandidate[] {
+  const neighborsByTurn = new Map<QaDeliveredCandidate, readonly (QaDeliveredCandidate | undefined)[]>();
+  for (const { passages } of groupQaWitnessRuns(pool)) {
+    passages.forEach((passage, index) => neighborsByTurn.set(passage, [passages[index - 1], passages[index + 1]]));
+  }
+  const neighbors: QaDeliveredCandidate[] = [];
+  for (const witness of selected) {
+    const turn = neighborsByTurn.has(witness) ? witness : [...neighborsByTurn.keys()].find((candidate) =>
+      deduplicateQaPassages([candidate, witness]).length === 1);
+    if (turn === undefined) continue;
+    for (const neighbor of neighborsByTurn.get(turn)!) {
+      if (neighbor !== undefined && !selected.some((passage) =>
+        passage === neighbor || deduplicateQaPassages([passage, neighbor]).length === 1)) neighbors.push(neighbor);
+    }
+  }
+  return deduplicateQaPassages(neighbors);
+}
+
+export function extractRunFocals(passages: readonly QaDeliveredCandidate[]): QaDeliveredCandidate[] {
+  return groupQaWitnessRuns(passages).map(({ passages: turns, focalIndex }) => turns[focalIndex]!);
 }

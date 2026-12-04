@@ -195,7 +195,7 @@ it("falls back to the incumbent order when curation yields no valid witnesses", 
     })
   });
   expect(result.delivered.map((p) => p.content)).toEqual(
-    [...items, ...followup].map((p) => p.content)
+    [...items, ...followup].slice(0, 16).map((p) => p.content)
   );
   expect(result.stats.executionStopReason).toBe("curator_fallback");
 });
@@ -213,7 +213,10 @@ it("curates a small post-observation pool and restores adjacent and primary witn
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
     if (system === FINAL_CURATOR_SYSTEM) {
       expect(prompt).toContain(bridge);
-      return '{"keep":[1],"coverage":"The focal supplies the question."}';
+      const line = prompt.split("\n").find((row) => row.endsWith(reply));
+      const id = Number(/^\[#(\d+)/u.exec(line ?? "")?.[1]);
+      expect(id).toBeGreaterThan(0);
+      return JSON.stringify({ keep: [id], coverage: "The reply supplies the location." });
     }
     if (system !== CURATOR_SYSTEM) return JSON.stringify({ relevant: [1], open_directory: ["R21"] });
     expect(prompt).toContain(`[#2 | speaker=Assistant | adj=0] ${focal}`);
@@ -226,6 +229,7 @@ it("curates a small post-observation pool and restores adjacent and primary witn
   ]);
   expect(runRecall).toHaveBeenNthCalledWith(2, expect.objectContaining({ query: "harbor office", max_results: 16 }));
   expect(selectorChat).toHaveBeenCalledTimes(3);
+  expect(result.delivered[0]?.content).toBe(reply);
   expect(result.delivered.map((p) => p.content)).toEqual(expect.arrayContaining([focal, reply, primary.items[0]!.content]));
   expect(result.delivered.find(({ content }) => content === reply)?.continuity)
     .toMatchObject({ anchorDeliveryId: "delivery_1", anchorLabel: "R07", turnOffset: 1 });
@@ -283,7 +287,7 @@ it.each([true, false])("packs final choices before prior witnesses and handles a
   expect(runRecall).toHaveBeenCalledTimes(3);
   expect(runRecall).toHaveBeenNthCalledWith(3, expect.objectContaining({ result_kind_view: "memory_only", query: "bridge clue" }));
   expect(runOpenPointer).not.toHaveBeenCalled();
-  const expected = valid ? [bridged[0]!, ...items.slice(0, 16)] : items.slice(0, 16);
+  const expected = valid ? [bridged[0]!, ...items.slice(0, 15)] : items.slice(0, 16);
   expect(result.delivered.map((p) => p.content)).toEqual(expected.map(({ content }) => content));
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 2, step2NovelCount: 1 });

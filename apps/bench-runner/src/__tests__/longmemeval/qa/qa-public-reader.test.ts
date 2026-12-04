@@ -140,14 +140,14 @@ it.each([0, 1])("packs pinned fragments across the tenth header boundary (charac
   );
 });
 
-it("continues scanning at the character limit for a pinned upgrade of a selected witness", () => {
+it("continues scanning at the passage and character limits for a pinned upgrade of a selected witness", () => {
   const fragments = [wireFragment("Pinned detail", 0, pin)];
   const [pinned] = collectPublicQaEvidence({ items: [{ fragments, source_target: {
     root_id: "root", source_version: "1", content_digest: "digest"
   } }] }).passages;
   const unpinned = { ...pinned!, pinned: false, fragments: undefined };
   const unrelated = { objectId: "unrelated", content: "Other detail" };
-  const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxChars: 42 });
+  const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxPassages: 1, maxChars: 42 });
   expect(packed).toEqual([pinned]);
   expect(buildQaAnswerContextReceipt(packed)).toMatchObject({
     clipped: false, replayVerified: true, exposures: [{ pinned: true, slicePins: [pin] }]
