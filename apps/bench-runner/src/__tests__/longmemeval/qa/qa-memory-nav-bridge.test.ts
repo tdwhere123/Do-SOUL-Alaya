@@ -160,7 +160,7 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
     { step: 2, status: "ok", novelCount: 1, detail: { query, memoryHits: 1, boundStatements: 1, groundedCount: 1,
       fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, capsuleOpens: 2, sourceOpens: 1, openPointerFailures: 1, failures: 1 } }
   ]);
-  expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 15).map(({ content }) => ({ content }))]);
+  expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 16).map(({ content }) => ({ content }))]);
 });
 
 it.each([1, 14])("restores vetted witnesses after a one-passage final reply with %d unvetted bridge hits", async (bridgeCount) => {

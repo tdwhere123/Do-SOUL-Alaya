@@ -47,6 +47,32 @@ it("falls back to the first twelve items when the selector cannot be parsed", as
   expect(result.stats).toMatchObject({ observationStepsUsed: 1, executionStopReason: "curator_fallback", curatorCalls: 1 });
 });
 
+it("replays all thirty short pinned turns in chronological order when the curator budget runs out", async () => {
+  const turns = Array.from({ length: 30 }, (_, i) => {
+    const text = `Turn ${i + 1}: a distinct dialogue witness.`.padEnd(160, ".");
+    const size = Buffer.byteLength(text);
+    const pin = (i + 1).toString(16).padStart(16, "0");
+    return { object_id: `turn-${i + 1}`, session_id: "dialogue", turn_index: i, fragments: [{
+      text, start_byte: 0, end_byte: size, issued_spans: [{ span_id: `sp_${pin}_S1`, kind: "exposure", text,
+        abs_start: 0, abs_end: size, rel_start: 0, rel_end: size }]
+    }] };
+  });
+  const newestFirst = [...turns].reverse();
+  const runRecall = vi.fn().mockResolvedValueOnce({ items: newestFirst.slice(0, 14) })
+    .mockResolvedValueOnce({ items: newestFirst.slice(14) });
+  const result = await runPublicQaNavigation({
+    question, questionDate: clock, runRecall, runOpenPointer: vi.fn(), budgetGuard: async () => "budget_exhausted",
+    selectorChat: async () => JSON.stringify({ relevant: turns.slice(0, 14).map((_, i) => i + 1), followup_query: "older dialogue" })
+  });
+  expect(result.stats.executionStopReason).toBe("budget_exhausted");
+  expect(result.delivered).toHaveLength(30);
+  const reader = buildQaAnswerContextReceipt(result.delivered, undefined, result.bundleDelivery);
+  expect(reader).toMatchObject({ clipped: false, replayVerified: true });
+  expect(reader.context.length).toBeLessThan(18_000);
+  expect(reader.deliveredTexts).toEqual(turns.map(({ fragments }) => fragments[0]!.text));
+  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(30);
+});
+
 it("keeps selector previews bounded and caps opens and follow-up recalls independently", async () => {
   const primary = {
     ...page,
@@ -113,7 +139,7 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
     }))
   );
   expect(result.stats).toMatchObject({ openPointerAttempts: 6, openPointerCalls: 5, openPointerFailures: 1 });
-  expect(result.delivered.length).toBeLessThanOrEqual(16);
+  expect(result.delivered.length).toBeLessThanOrEqual(64);
   expect(result.stats.actionLog).toContainEqual({ step: 1, kind: "open_directory", status: "error", novelCount: 0,
     detail: { deliveryId: "delivery_1", label: "R22", adjacentTurns: 0, message: "unavailable pointer" } });
   expect(result.delivered.find((p) => p.label === "R02")?.continuity?.turnOffset).toBe(0);
@@ -196,7 +222,7 @@ it("falls back to the incumbent order when curation yields no valid witnesses", 
     })
   });
   expect(result.delivered.map((p) => p.content)).toEqual(
-    [...items, ...followup.slice(0, 2)].map((p) => p.content)
+    [...items, ...followup].map((p) => p.content)
   );
   expect(result.stats.executionStopReason).toBe("curator_fallback");
 });
@@ -277,9 +303,9 @@ it("preserves a kept window outside the bounded adjacent expansion", async () =>
   ]);
 });
 
-it.each([true, false])("packs final choices before prior witnesses and handles an empty final selection (valid=%s)", async (valid) => {
-  const items = page.items.slice(3);
-  const bridged = [{ content: "A bridge witness.", root_id: "bridge" }];
+it.each([true, false])("packs long final choices before prior witnesses within the Reader cap (valid=%s)", async (valid) => {
+  const items = page.items.slice(3).map((item) => ({ ...item, content: item.content.padEnd(2_000, ".") }));
+  const bridged = [{ content: "A bridge witness.".padEnd(2_000, "."), root_id: "bridge" }];
   const runRecall = vi.fn().mockResolvedValueOnce({ items }).mockResolvedValueOnce({ items: bridged });
   const runOpenPointer = vi.fn();
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
@@ -300,8 +326,11 @@ it.each([true, false])("packs final choices before prior witnesses and handles a
   expect(runRecall).toHaveBeenCalledTimes(3);
   expect(runRecall).toHaveBeenNthCalledWith(3, expect.objectContaining({ result_kind_view: "memory_only", query: "bridge clue" }));
   expect(runOpenPointer).not.toHaveBeenCalled();
-  const expected = valid ? [bridged[0]!, ...items.slice(0, 15)] : items.slice(0, 16);
+  const expected = valid ? [bridged[0]!, ...items.slice(0, 7)] : items.slice(0, 8);
   expect(result.delivered.map((p) => p.content)).toEqual(expected.map(({ content }) => content));
+  const reader = buildQaAnswerContextReceipt(result.delivered, undefined, result.bundleDelivery);
+  expect(reader).toMatchObject({ clipped: false, replayVerified: true });
+  expect(reader.context.length).toBeLessThanOrEqual(18_000);
   expect(result.stats).toMatchObject({ observationStepsUsed: 2, executionStopReason: "step_budget_exhausted",
     curatorCalls: 2, step2NovelCount: 1 });
 });

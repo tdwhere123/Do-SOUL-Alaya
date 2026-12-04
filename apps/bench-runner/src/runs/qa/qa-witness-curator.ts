@@ -5,7 +5,8 @@ import { parseQaReply } from "./qa-harness.js";
 import { qaPointerAddress, qaPointerKey, type QaAdjacentDirection, type QaOpenStateTracker, type QaPointerAddress } from "./qa-open-state.js";
 import { asPublicRecord, deduplicateQaPassages, limitQaWitnessPool, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
-export const MAX_READER_PASSAGES = 16;
+const MAX_READER_PASSAGES = 16;
+export const MAX_PACKED_READER_PASSAGES = 64;
 const MAX_CURATOR_PASSAGES = 40;
 const MAX_FINAL_POOL_PASSAGES = 36;
 const MAX_ADJACENT_EXPANSIONS = 2;

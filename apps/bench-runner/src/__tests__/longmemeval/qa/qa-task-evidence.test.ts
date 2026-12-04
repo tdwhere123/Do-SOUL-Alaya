@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import { CallerTaskEvidenceRequestSchema, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
-import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
+import { buildQaAnswerContextReceipt, qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { optionalQaStep, QaExitReserveProtected } from "../../../runs/qa/qa-host-task-state.js";
@@ -52,13 +52,15 @@ it("retains the validated same-pin public catalog and a source-only address", ()
   expect(deliveredPassages()[0]?.deliveryId).toBeUndefined();
 });
 
-it("packs attached Core proof first and keeps curated witnesses ahead of excess recall hits", async () => {
+it("packs attached Core proof first and retains more than sixteen short pinned navigation witnesses", async () => {
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
-  const curated = ["The baskets were for the market stall.", "Two more baskets were delivered on Friday."];
-  const recallHits = Array.from({ length: 15 }, (_, i) => `Uncurated recall hit ${i + 1}`);
-  const navigation = collectPublicQaEvidence({ items: [...curated.map((content) => ({ content })), proof] }).passages;
+  const curated = Array.from({ length: 20 }, (_, i) => `Curated basket delivery ${i + 1}.`.padEnd(160, "."));
+  const recallHits = Array.from({ length: 15 }, (_, i) => `Uncurated recall hit ${i + 1}.`.padEnd(2_000, "."));
+  const curatedItems = curated.map((text, i) => ({ object_id: `curated-${i + 1}`,
+    fragments: [fragment((i + 1).toString(16).padStart(16, "0"), 0, text)] }));
+  const navigation = collectPublicQaEvidence({ items: [...curatedItems, proof] }).passages;
   const component = {
     component_id: "component", canonical_key: "basket-count", qualification: "true", observation_ids: ["obs-1"],
     representative_quote: first, speaker: null, state_values: [], numeric_value: null, bindings: {}, measure: null,
@@ -101,10 +103,16 @@ it("packs attached Core proof first and keeps curated witnesses ahead of excess 
   const packed = prepareQaTaskReaderContext(attached.receipt, attached.passages, navigation);
   expect(packed.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
   expect(packed.bundleDelivery.admittedBundles[0]).toMatchObject({ purpose: "core_proof_closure", authoritative: true });
-  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...curated, ...recallHits.slice(0, 13)]);
+  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...curated, ...recallHits.slice(0, 6)]);
   const reader = buildQaAnswerContextReceipt(packed.delivered, packed.verifiedReductionBlock, packed.bundleDelivery);
   expect(reader).toMatchObject({ clipped: false, replayVerified: true,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
+  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(21);
+  const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[6]!]);
+  const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
+  expect(reader.context.length + prefixChars).toBeLessThanOrEqual(18_000);
+  expect(withNextRecall.clipped).toBe(false);
+  expect(withNextRecall.context.length + prefixChars).toBeGreaterThan(18_000);
 });
 
 it("bounds proposal addresses, removes invalid quotes, downgrades time, and preserves explicit unknown qualifications", async () => {

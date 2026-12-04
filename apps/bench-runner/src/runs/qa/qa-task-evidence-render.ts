@@ -4,7 +4,7 @@ import {
 } from "./qa-answer-context.js";
 import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
-import { MAX_READER_PASSAGES } from "./qa-witness-curator.js";
+import { MAX_PACKED_READER_PASSAGES } from "./qa-witness-curator.js";
 
 function compactComponent(component: SynthesizedComponentSummary | null) {
   if (component === null) return null;
@@ -64,7 +64,7 @@ type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
 export function prepareQaTaskReaderContext(
   receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
 ): ReaderTaskContext {
-  const packOptions = { maxPassages: MAX_READER_PASSAGES, allowPartialFallback: false };
+  const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false };
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
     ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
   });

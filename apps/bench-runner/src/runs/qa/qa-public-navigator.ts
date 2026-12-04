@@ -14,7 +14,7 @@ import {
   type QaDeliveredCandidate
 } from "./qa-public-recall.js";
 import {
-  curateFinalQaWitnesses, curateQaWitnesses, equivalentQuery, MAX_READER_PASSAGES,
+  curateFinalQaWitnesses, curateQaWitnesses, equivalentQuery, MAX_PACKED_READER_PASSAGES,
   type QaCandidateObligation
 } from "./qa-witness-curator.js";
 
@@ -156,7 +156,7 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
   const novel = novelQaPassages(acquired, followup ?? []);
   const incumbent = deduplicateQaPassages([
     ...primaryOrder, ...openedFocals, ...novel.slice(0, 4), ...selectorOpenOrder, ...novel.slice(4)
-  ]).slice(0, MAX_READER_PASSAGES);
+  ]).slice(0, MAX_PACKED_READER_PASSAGES);
   const pool = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder, ...novel, ...page.passages]);
   const shouldCurate = pool.length > 0 && (pool.length > selected.length || selectorOpenOrder.length > 0 ||
     novel.length > 0 || page.passages.length > selected.length);
@@ -212,7 +212,7 @@ async function curateObservation(
 ) {
   const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals } = selection;
   const pack = (tiers: readonly (readonly QaDeliveredCandidate[])[], candidates = pool) =>
-    packQaPassagesWithinBudget(tiers, { maxPassages: MAX_READER_PASSAGES }, candidates);
+    packQaPassagesWithinBudget(tiers, { maxPassages: MAX_PACKED_READER_PASSAGES }, candidates);
   const stepOne = {
     observationStepsUsed: 1 as const, step2BridgeQuery: null, step2ExpandCount: 0, step2NovelCount: 0,
     coverageSummary: null
