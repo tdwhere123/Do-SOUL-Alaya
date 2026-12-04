@@ -339,6 +339,7 @@ export function repackDiscovery(
       const selected = new Map<string, PoolSlot>();
       let left = Math.floor(sourceAllowance * 0.8);
       const admit = (root: string) => {
+        if (selected.has(root)) return;
         const prepared = fittedSlots.get(root);
         if (prepared === undefined || prepared.estimate > left || selected.size >= maxSlots || left < 64) return;
         left -= prepared.estimate;
@@ -349,8 +350,9 @@ export function repackDiscovery(
         admit(root);
       }
       if (selected.size === 0) continue;
-      for (const root of ordered) if (retained.has(root) && !preferred.has(root)) admit(root);
-      for (const root of ordered) if (!retained.has(root) && !preferred.has(root)) admit(root);
+      // Expanded incumbents still qualify for retention after the discovery pass fills its quota.
+      for (const root of ordered) if (retained.has(root) && !selected.has(root)) admit(root);
+      for (const root of ordered) if (!retained.has(root) && !preferred.has(root) && !selected.has(root)) admit(root);
       const selectedRootIds = [...selected.keys()];
       const assembly = assemble(selectedRootIds, selected, meter);
       fits = params.fitCandidate(assembly, selectedRootIds, meter, discoveryBaseline !== undefined);

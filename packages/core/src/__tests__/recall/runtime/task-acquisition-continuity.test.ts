@@ -76,6 +76,58 @@ it("keeps twelve recall seeds and ranks four uncovered neighbors ahead of them w
   });
 });
 
+it("retains every partially exposed seed expanded by one adjacency window", () => {
+  const anchor = row("anchor", "Do you remember the porcelain glaze?");
+  const neighbors = [-4, -3, -2, -1, 1, 2, 3, 4].map((offset) => ({
+    row: row(`neighbor-${offset}`, `Studio note ${offset}. The kiln was used on Saturday.`),
+    relation: offset < 0 ? "prev_round_in_session" as const : "next_round_in_session" as const, step: Math.abs(offset)
+  }));
+  const prefixBytes = 14;
+  const seeds = [anchor, ...neighbors.map(({ row }) => ({ ...row,
+    content: row.content!.slice(0, prefixBytes), content_end: prefixBytes, content_complete: false
+  }))];
+  const adjacentSourceRoots = vi.fn(() => ({ rows: neighbors, rowsRead: neighbors.length, bytesRead: 400, unavailable: false }));
+  const input: ConditionalFieldRecallRequest = {
+    workspace_id: WORKSPACE, query_text: "porcelain glaze", authorized_scopes: ["project"], response_view: "passage",
+    result_kind_view: "source_only", enumeration_policy: "native_query", supports_source_evidence: true,
+    snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
+    budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 16 }),
+    delivery_budget: { max_total_tokens: 12_000, max_encoded_bytes: 36_864 },
+    readers: {
+      sourceRoots: () => ({ rows: seeds, rowsRead: seeds.length, nativeVisits: seeds.length, bytesRead: 180, truncated: false, unavailable: false }),
+      sourceRoot: ({ rootId }) => ({ row: seeds.find((seed) => seed.root_id === rootId) ?? null, rowsRead: 1, bytesRead: 40, unavailable: false }),
+      adjacentSourceRoots,
+      renderMemberIndex: ({ deliveredSourceEntries }) => {
+        const label = deliveredSourceEntries?.find(({ rootId }) => rootId === anchor.root_id)?.label;
+        return { member_index: [], ...(label === undefined ? {} : { continuity_by_label: {
+          [label]: { has_prev_turn: true, has_next_turn: true }
+        } }) };
+      }
+    }
+  };
+  const initial = runConditionalFieldRecallWithReceipt(input);
+  const initialSpans = initial.index.entries.flatMap(({ target }) => target.kind === "source_evidence"
+    ? [[target.root_id, target.span?.content_end]] : []);
+  expect(initialSpans).toHaveLength(seeds.length);
+  expect(initialSpans).toEqual(expect.arrayContaining(seeds.map(({ root_id, content_end }) => [root_id, content_end])));
+
+  const result = runTaskEvidenceObservationLoop({
+    input: { ...input, snapshot_id: initial.index.snapshot_id,
+      task_evidence: { mode: "select", contract: { ...contract, query_tokens: ["porcelain", "glaze"] }, observations: [], max_observation_steps: 1 } },
+    initialIndex: initial.index, executionReceipt: initial.execution_receipt, cost: new RequestCostLedger(),
+    requestDigest: "expanded-seed-request", deliveryId: "delivery_expanded_seeds"
+  });
+  expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id, maxWindowSteps: 4 }));
+  const receipt = result.execution_receipt.task_delivery_receipt;
+  expect(receipt).toMatchObject({ within_wire_budget: true, resource_vector: { open_actions_taken: 1, delivered_slot_count: 9 } });
+  expect(receipt?.selected_roots.toSorted()).toEqual(seeds.map(({ root_id }) => root_id).sort());
+  const expandedDigests = [anchor, ...neighbors.map(({ row }) => row)].map((source) => deliveryExposureDigest({
+    workspace_id: WORKSPACE, root_id: source.root_id, source_version: source.revision, content_digest: source.digest,
+    start_byte: 0, end_byte: source.content_end!, text: source.content!
+  }));
+  expect(receipt?.exposure_digests.toSorted()).toEqual(expandedDigests.toSorted());
+});
+
 it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent source and reuses accepted packet evaluations", (acquisition) => {
   const seed = row("seed", "Glaze schedule and studio hours.");
   const anchor = { ...row("anchor", "Do you remember the porcelain glaze?"), event_time: "2026-09-05T00:00:00.000Z" };
