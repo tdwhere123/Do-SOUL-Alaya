@@ -346,6 +346,7 @@ export type ObserverReaders = Readonly<{
     readonly byteLimit: number;
     readonly adjacentWindow?: "byte_budget";
     readonly byteBudget?: number;
+    readonly maxWindowSteps?: number;
     readonly isCovered?: (target: import("@do-soul/alaya-protocol").SourceEvidenceTarget, bodyBytes: number) => boolean;
     readonly nativeByteLimit?: number;
     readonly workLimit?: number;

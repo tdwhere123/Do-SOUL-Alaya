@@ -118,7 +118,7 @@ export function computeActionKey(action: GapLegalAction): string {
 }
 
 export function byteWindowAdjacency(root_id: string, target: RoutableObservationReadTarget): GapLegalAction {
-  return GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id, adjacent_turns: 2, adjacent_window: "byte_budget", byte_budget: 2_048, target });
+  return GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id, adjacent_turns: 2, adjacent_window: "byte_budget", byte_budget: 1_536, target });
 }
 
 export function directoryActionKey(target: RoutableObservationReadTarget): string {

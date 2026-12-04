@@ -177,7 +177,7 @@ function executeAdjacentTurns(
     // The storage walk reserves native bytes for anchor, relation and neighbor reads.
     nativeByteLimit: remBytes,
     workLimit: available, authorizedScopes: input.authorized_scopes,
-    ...(gap.adjacent_window === undefined ? {} : { adjacentWindow: gap.adjacent_window, byteBudget: gap.byte_budget, isCovered })
+    ...(gap.adjacent_window === "byte_budget" ? { adjacentWindow: gap.adjacent_window, byteBudget: gap.byte_budget, maxWindowSteps: 4, isCovered } : {})
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = payloadWork(page, resourceLimited);
@@ -186,18 +186,24 @@ function executeAdjacentTurns(
   if (page.rows.length === 0) return noActionProgress(resourceLimited ? "resource_limited" : "empty", work);
   let newlyCoveredBytes = 0;
   let eligibleCount = 0;
-  const addedRootIds: string[] = [];
-  for (const adj of page.rows) {
-    if ((adj.row.content?.length ?? 0) === 0 || !hydratedSourceRowEligible(input, effectiveAsOf, adj.row)) continue;
+  const queryTokens = new Set(tokenizeNeutral(input.query_text));
+  const addedRoots: { rootId: string; matches: number; step: number; index: number }[] = [];
+  for (const [index, adj] of page.rows.entries()) {
+    const { content } = adj.row;
+    if (!content || !hydratedSourceRowEligible(input, effectiveAsOf, adj.row)) continue;
     eligibleCount += 1;
     const added = upsertHydratedRowIntoPool(input, pool, adj.row, budgetMaxTokens);
-    if (added > 0) addedRootIds.push(adj.row.root_id);
+    if (added > 0) {
+      const matches = [...new Set(tokenizeNeutral(content))].filter((token) => queryTokens.has(token)).length;
+      addedRoots.push({ rootId: adj.row.root_id, matches, step: adj.step, index });
+    }
     newlyCoveredBytes += added;
   }
   if (eligibleCount === 0) {
     return noActionProgress(resourceLimited ? "resource_limited" : "read_failed", work);
   }
-  return actionProgress(work, newlyCoveredBytes, addedRootIds, resourceLimited);
+  addedRoots.sort((a, b) => b.matches - a.matches || a.step - b.step || a.index - b.index);
+  return actionProgress(work, newlyCoveredBytes, addedRoots.map(({ rootId }) => rootId), resourceLimited);
 }
 
 function executeOpenDirectoryEntry(

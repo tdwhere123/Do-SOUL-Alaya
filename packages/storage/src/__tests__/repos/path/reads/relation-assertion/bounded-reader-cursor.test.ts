@@ -9,6 +9,7 @@ import { SqliteFieldSourceRecordRepo } from "../../../../../repos/field/source-r
 import { SqliteWorkspaceRepo } from "../../../../../repos/runtime/workspace-repo.js";
 import { WorkspaceKind, WorkspaceState, canonicalJson } from "@do-soul/alaya-protocol";
 import { createHash } from "node:crypto";
+import { CLOCK, fieldSha256, hashedOriginalRecord } from "../../../field/field-contract-fixture.js";
 
 const databases = new Set<StorageDatabase>();
 
@@ -331,6 +332,52 @@ describe("SqliteRelationRecallReader cursor", () => {
       );
     }
     expect(sourceReader.readAdjacentSourceTargets({ ...input, steps: 0 })).toEqual([]);
+  });
+
+  it("limits byte-window reads to four hops per side only when requested", () => {
+    const database = openDatabase();
+    const workspaceId = "workspace-1";
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const reader = new SqliteSourceRootRecallReader(records, new SqliteEvidenceCapsuleRepo(database), new SqliteRelationRecallReader(database));
+    const ids = Array.from({ length: 20 }, (_, index) => records.insert({
+      ...hashedOriginalRecord(workspaceId, `Short turn ${index}.`, `short-turn-${index}`), scope_class: "project"
+    }).record_id);
+    const message = database.connection.prepare(`INSERT INTO host_session_messages
+      (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity,
+       host_reported_at, content_digest, run_id, producer, admitted_at, round_index, round_root_id)
+      VALUES (?, 'short-turns', ?, ?, 'session', 'short-turns', 'user', 'complete', 'original_bytes', ?, ?, 'run', 'test', ?, ?, ?)`);
+    const edge = database.connection.prepare(`INSERT INTO relation_assertions
+      (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, admitted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const evidence = database.connection.prepare(`INSERT INTO relation_assertion_evidence
+      (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at) VALUES (?, ?, 'soul.signal.emitted', ?, ?)`);
+    for (const [index, id] of ids.entries()) {
+      message.run(workspaceId, `message-${index}`, index, CLOCK, records.findById(workspaceId, id)!.content_digest, CLOCK, index, id);
+      for (const [direction, target] of [["prev_round_in_session", ids[index - 1]], ["next_round_in_session", ids[index + 1]]] as const) {
+        if (target === undefined) continue;
+        const assertionId = `${direction}-${index}`;
+        edge.run(assertionId, workspaceId, `event-${assertionId}`, `identity-${assertionId}`, JSON.stringify({
+          source_anchor: { kind: "object", object_id: id }, target_anchor: { kind: "object", object_id: target }
+        }), direction, JSON.stringify({ kind: "open", valid_from: CLOCK }), CLOCK);
+        evidence.run(assertionId, `evidence-${assertionId}`, `event-${assertionId}`, CLOCK);
+      }
+    }
+    const read = (maxWindowSteps?: number) => {
+      let work = 0;
+      const visited: string[] = [];
+      const rows = reader.readAdjacentSourceTargets({ workspaceId, rootId: ids[9]!, asOf: CLOCK,
+        adjacentWindow: "byte_budget", ...(maxWindowSteps === undefined ? {} : { maxWindowSteps }),
+        remainingByteBudget: 1536, authorizedScopes: ["project"], onRead: ({ nativeVisits }) => { work += nativeVisits; },
+        isCovered: ({ root_id }) => { visited.push(root_id); return false; }
+      });
+      return { work, visited, roots: rows.map(({ row }) => row.root_id) };
+    };
+    const bounded = read(4);
+    const full = read();
+    expect(bounded.roots).toEqual([...ids.slice(5, 9), ...ids.slice(10, 14)]);
+    expect(bounded.visited).toEqual([ids[8], ids[10], ids[7], ids[11], ids[6], ids[12], ids[5], ids[13]]);
+    expect(full.roots).toEqual([...ids.slice(0, 9), ...ids.slice(10)]);
+    expect(bounded.work).toBeLessThan(full.work);
   });
 
   it.each([{ steps: 1 }, { adjacentWindow: "byte_budget" }] as const)(

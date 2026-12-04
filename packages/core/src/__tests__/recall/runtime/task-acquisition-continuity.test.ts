@@ -26,6 +26,56 @@ function row(rootId: string, content: string): SourceRootObserverRow {
   };
 }
 
+it("keeps twelve recall seeds and ranks four uncovered neighbors ahead of them when a walk floods the pool", () => {
+  const anchor = row("anchor", "Do you remember the porcelain glaze?");
+  const seeds = [anchor, ...Array.from({ length: 11 }, (_, index) => row(`seed-${index}`, `Glaze reference note ${index}.`))];
+  // Simulate an adapter returning the wider walk to exercise the repack cap independently of SQLite's step limit.
+  const neighbors = [...[-8, -7, -6, -5, -4, -3, -2, -1], ...[1, 2, 3, 4, 5, 6, 7, 8]].map((offset) => ({
+    row: row(`neighbor-${offset}`, offset === 4 ? "The porcelain glaze dried." : offset === -2 ? "Glaze glaze glaze." :
+      `Off-topic conversation at offset ${offset}. Dust covered the shelves and storage cabinet.`),
+    relation: offset < 0 ? "prev_round_in_session" as const : "next_round_in_session" as const, step: Math.abs(offset)
+  }));
+  const adjacentSourceRoots = vi.fn(() => ({ rows: neighbors, rowsRead: neighbors.length, bytesRead: 1_300, unavailable: false }));
+  const base: ConditionalFieldRecallRequest = {
+    workspace_id: WORKSPACE, query_text: "porcelain glaze", authorized_scopes: ["project"], response_view: "passage",
+    result_kind_view: "source_only", enumeration_policy: "native_query", supports_source_evidence: true,
+    snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK,
+    expires_at: FAR_FUTURE_EXPIRY, budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 16 }),
+    delivery_budget: { max_total_tokens: 12_000, max_encoded_bytes: 36_864 },
+    readers: {
+      sourceRoots: () => ({ rows: seeds, rowsRead: seeds.length, nativeVisits: seeds.length, bytesRead: 400, nativeBytes: 400,
+        truncated: false, unavailable: false }),
+      sourceRoot: ({ rootId }) => ({ row: seeds.find((seed) => seed.root_id === rootId) ?? null, rowsRead: 1, bytesRead: 40, unavailable: false }),
+      adjacentSourceRoots,
+      renderMemberIndex: ({ deliveredSourceEntries }) => {
+        const label = deliveredSourceEntries?.find(({ rootId }) => rootId === anchor.root_id)?.label;
+        return { member_index: [], ...(label === undefined ? {} : { continuity_by_label: {
+          [label]: { has_prev_turn: true, has_next_turn: true }
+        } }) };
+      }
+    }
+  };
+  const initial = runConditionalFieldRecallWithReceipt(base);
+  const seedIds = initial.index.entries.flatMap(({ target }) => target.kind === "source_evidence" ? [target.root_id] : []);
+  expect(seedIds).toEqual(expect.arrayContaining(seeds.map(({ root_id }) => root_id)));
+  expect(seedIds).toHaveLength(12);
+  expect(initial.execution_receipt.task_delivery_receipt).toBeUndefined();
+  expect(adjacentSourceRoots).not.toHaveBeenCalled();
+
+  const result = runTaskEvidenceObservationLoop({
+    input: { ...base, snapshot_id: initial.index.snapshot_id,
+      task_evidence: { mode: "select", contract: { ...contract, query_tokens: ["porcelain", "glaze"] }, observations: [], max_observation_steps: 1 } },
+    initialIndex: initial.index, executionReceipt: initial.execution_receipt, cost: new RequestCostLedger(),
+    requestDigest: "continuity-flood-request", deliveryId: "delivery_continuity_flood"
+  });
+  expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id,
+    adjacentWindow: "byte_budget", byteBudget: 1_536, maxWindowSteps: 4 }));
+  expect(result.execution_receipt.task_delivery_receipt).toMatchObject({
+    within_wire_budget: true, resource_vector: { open_actions_taken: 1, delivered_slot_count: 16 },
+    selected_roots: ["neighbor-4", "neighbor--2", "neighbor--1", "neighbor-1", ...seedIds]
+  });
+});
+
 it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent source and reuses accepted packet evaluations", (acquisition) => {
   const seed = row("seed", "Glaze schedule and studio hours.");
   const anchor = { ...row("anchor", "Do you remember the porcelain glaze?"), event_time: "2026-09-05T00:00:00.000Z" };

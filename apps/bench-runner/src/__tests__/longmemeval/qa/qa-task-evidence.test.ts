@@ -71,7 +71,7 @@ it("labels proposal span rows with the speaker of each pinned fragment", async (
   expect(rows.filter(({ text }) => text === second).map(({ speaker }) => speaker)).toEqual(["Melanie", "Melanie"]);
 });
 
-it("packs licensed Core proof ahead of Core passages and selected navigation", async () => {
+it("packs licensed Core proof before selected witnesses, expanded passages, and background", async () => {
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
@@ -126,11 +126,11 @@ it("packs licensed Core proof ahead of Core passages and selected navigation", a
   });
   expect(packed.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
   expect(packed.bundleDelivery.admittedBundles[0]).toMatchObject({ purpose: "core_proof_closure", authoritative: true });
-  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...recallHits.slice(0, 8), ...curated.slice(0, 2)]);
+  expect(packed.delivered.slice(0, 12).map(({ content }) => content)).toEqual([first, ...curated.slice(0, 2), ...recallHits.slice(0, 8), curated[2]]);
   const reader = buildQaAnswerContextReceipt(packed.delivered, packed.verifiedReductionBlock, packed.bundleDelivery);
   expect(reader).toMatchObject({ clipped: false, replayVerified: true,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
-  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(11);
+  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(packed.delivered.length);
   const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[8]!]);
   const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
   expect(prefixChars).toBeLessThan(1_000);

@@ -1,9 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { TaskDeliveryReceiptSchema } from "@do-soul/alaya-protocol";
 import { computeExposureSlicePin } from "@do-soul/alaya-core";
-import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
+import { buildQaAnswerContextReceipt, MAX_PACKED_READER_PASSAGES } from "../../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
-import { MAX_PACKED_READER_PASSAGES } from "../../../runs/qa/qa-answer-context.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { measureQaTaskPassageNovelty } from "../../../runs/qa/qa-task-passage-novelty.js";
@@ -31,7 +30,56 @@ it.each([
   expect(selectorChat).toHaveBeenCalledTimes(1);
 });
 
-it("admits Melanie's novel Core witness before a full navigation page when the missing operand withholds synthesis", async () => {
+function openQaReceipt(workspace_id: string, rootId: string, end_byte: number) {
+  return TaskDeliveryReceiptSchema.parse({
+    schema_version: 1, receipt_digest: "receipt", workspace_id, request_digest: "request", delivery_id: "task", snapshot_id: "snapshot",
+    program_kind: "task_evidence", task_contract_version: 1, task_revision: "task", observation_producer: "caller", selector_mode: "select",
+    encoder_id: "passage_v1", within_wire_budget: true, exposure_digests: [], candidate_count: 1, selected_roots: [rootId],
+    recoverable_observation_ids: [], recoverable_edge_ids: [], dropped_or_stale_observation_ids: [], unopened_directory_labels: [],
+    semantic_status: "partial_with_bounds", has_informative_bound: false, execution_status: "budget_exhausted", scope_status: "open",
+    certificate_assumptions: [], observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic" },
+    task_answer_bounds: { min: 0, max: "unbounded" },
+    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    resource_vector: { wire_bytes: 1, max_encoded_bytes: 65536, max_total_tokens: 65536, max_total_tokens_unit: "utf8_bytes",
+      delivered_slot_count: 1, page_budget: 2, interval_union_bytes: end_byte, work_units_spent: 0, memory_bytes_spent: 0,
+      native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0, open_actions_taken: 1 }
+  });
+}
+
+it.each([
+  { cap: 800, expanded: false, keepBackground: false },
+  { cap: 1_100, expanded: true, keepBackground: false },
+  { cap: 1_600, expanded: true, keepBackground: true }
+])("retains selected witnesses and fits Core expansion before background at $cap chars", ({ cap, expanded, keepBackground }) => {
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(cap));
+  const workspace_id = "workspace";
+  const source_target = { root_kind: "source_record", root_id: "source", source_version: "1", content_digest: `sha256:${"a".repeat(64)}` };
+  const original = "The witness trained for the race with Caroline.".padEnd(570, ".");
+  const pinned = (end_byte: number) => {
+    const text = original.slice(0, end_byte);
+    const pin = computeExposureSlicePin({ workspace_id, ...source_target, start_byte: 0, end_byte });
+    return collectPublicQaEvidence({ items: [{ source_target, fragments: [{ text, start_byte: 0, end_byte,
+      issued_spans: [{ span_id: `sp_${pin}_S1`, kind: "exposure", rel_start: 0, rel_end: end_byte, abs_start: 0, abs_end: end_byte, text }]
+    }] }] }).passages[0]!;
+  };
+  const [selected, background] = collectPublicQaEvidence({ items: [
+    { object_id: "selected", content: "Another witness was selected by the curator.".padEnd(370, ".") },
+    { object_id: "background", content: "Background conversation from the session.".padEnd(450, ".") }
+  ] }).passages;
+  const narrow = pinned(72), wide = pinned(original.length);
+  const selectedWitnesses = [narrow, selected!];
+  const backgroundPool = [background!];
+  const receipt = openQaReceipt(workspace_id, source_target.root_id, original.length);
+  const prepared = prepareQaTaskReaderContext({ objective: { kind: "open_qa" } }, receipt, [wide],
+    [...selectedWitnesses, ...backgroundPool], { selectedWitnesses, backgroundPool });
+  expect(prepared.delivered).toEqual([expanded ? wide : narrow, selected, ...(keepBackground ? backgroundPool : [])]);
+  const rendered = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock, prepared.bundleDelivery);
+  expect(rendered.replayVerified).toBe(true);
+  expect(rendered.clipped).toBe(false);
+  expect(rendered.context.length).toBeLessThanOrEqual(cap);
+});
+
+it("admits Melanie's novel Core witness before background when synthesis is withheld", async () => {
   const items = Array.from({ length: 32 }, (_, i) => ({ object_id: `background-${i}`,
     content: `Navigation turn number ${i}.`.padEnd(965, ".") }));
   const nav = await runPublicQaNavigation({ question: "Did Melanie run the race?", questionDate: "2026-01-01",
@@ -48,23 +96,11 @@ it("admits Melanie's novel Core witness before a full navigation page when the m
     text, speaker: "Melanie", start_byte: 0, end_byte,
     issued_spans: [{ span_id: `sp_${pin}_S1`, kind: "exposure", rel_start: 0, rel_end: end_byte, abs_start: 0, abs_end: end_byte, text }]
   }] }] }).passages;
-  const receipt = TaskDeliveryReceiptSchema.parse({
-    schema_version: 1, receipt_digest: "receipt", workspace_id, request_digest: "request", delivery_id: "task", snapshot_id: "snapshot",
-    program_kind: "task_evidence", task_contract_version: 1, task_revision: "task", observation_producer: "caller", selector_mode: "select",
-    encoder_id: "passage_v1", within_wire_budget: true, exposure_digests: [], candidate_count: 1, selected_roots: ["race"],
-    recoverable_observation_ids: [], recoverable_edge_ids: [], dropped_or_stale_observation_ids: [], unopened_directory_labels: [],
-    semantic_status: "partial_with_bounds", has_informative_bound: false, execution_status: "budget_exhausted", scope_status: "open",
-    certificate_assumptions: [], observed_count_bounds: { min: 0, max: 0, bound_status: "exact_chromatic" },
-    task_answer_bounds: { min: 0, max: "unbounded" },
-    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
-    resource_vector: { wire_bytes: 1, max_encoded_bytes: 65536, max_total_tokens: 65536, max_total_tokens_unit: "utf8_bytes",
-      delivered_slot_count: 1, page_budget: 2, interval_union_bytes: end_byte, work_units_spent: 0, memory_bytes_spent: 0,
-      native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0, open_actions_taken: 1 }
-  });
+  const receipt = openQaReceipt(workspace_id, source_target.root_id, end_byte);
   const contract = { objective: { kind: "open_qa" as const } };
   const prepared = prepareQaTaskReaderContext(contract, receipt, task, nav.delivered, nav);
   expect(prepared.withheldReason).toBe("no_grounded_reduction");
-  expect(prepared.delivered.map(({ objectId }) => objectId)).toEqual(["race", "background-0"]);
+  expect(prepared.delivered.map(({ objectId }) => objectId).slice(0, 3)).toEqual(["background-0", "race", "background-1"]);
   const rendered = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock, prepared.bundleDelivery);
   expect(rendered.replayVerified).toBe(true);
   expect(rendered.context).toContain("speaker=Melanie");

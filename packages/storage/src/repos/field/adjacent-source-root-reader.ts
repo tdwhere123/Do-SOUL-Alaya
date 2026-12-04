@@ -201,6 +201,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly beforeSteps?: number;
   readonly afterSteps?: number;
   readonly adjacentWindow?: "byte_budget";
+  readonly maxWindowSteps?: number;
   readonly isCovered?: AdjacentWalkInput["isCovered"];
   readonly asOf: string;
   readonly remainingByteBudget: number;
@@ -264,7 +265,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
     onRead: recordRead
   };
   if (input.adjacentWindow === "byte_budget") {
-    const window = walkByteBudgetWindow(walkInput, state);
+    const window = walkByteBudgetWindow(walkInput, state, input.maxWindowSteps);
     if (state.resourceLimited) input.onResourceLimited?.();
     return window;
   }
@@ -322,12 +323,12 @@ function walkAdjacentDirection(
   return collected;
 }
 
-function walkByteBudgetWindow(input: AdjacentWalkInput, state: AdjacentWalkState): AdjacentSourceRootEntry[] {
+function walkByteBudgetWindow(input: AdjacentWalkInput, state: AdjacentWalkState, maxSteps = MAX_BYTE_BUDGET_ADJACENT_TURNS): AdjacentSourceRootEntry[] {
   const frontiers = (["prev_round_in_session", "next_round_in_session"] as const).map((relation) => ({
     relation, rootId: input.rootId, open: true, turns: [] as AdjacentSourceRootEntry[]
   }));
   let admitted = 0;
-  for (let step = 1; frontiers.some((side) => side.open); step += 1) {
+  for (let step = 1; step <= maxSteps && frontiers.some((side) => side.open); step += 1) {
     for (const side of frontiers) {
       if (!side.open || state.resourceLimited || state.remainingBytes === 0 || admitted === MAX_BYTE_BUDGET_ADJACENT_TURNS) continue;
       const neighbor = readWindowNeighbor(input, side.relation, side.rootId, step, state);

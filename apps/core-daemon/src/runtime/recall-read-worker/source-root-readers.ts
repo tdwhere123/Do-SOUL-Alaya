@@ -142,7 +142,7 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
       : records.readHostInventory({ ...input, recordId: rootId, authorizedScopes }),
     containerInventory: ({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit, nativeByteLimit }) =>
       records.readContainerManifest({ workspaceId, domainId, authorizedScopes, proposedPins, workLimit, nativeByteLimit }),
-    adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, adjacentWindow, byteBudget, isCovered, nativeByteLimit, workLimit, authorizedScopes }) => {
+    adjacentSourceRoots: ({ workspaceId, rootId, steps, asOf, byteLimit, adjacentWindow, byteBudget, maxWindowSteps, isCovered, nativeByteLimit, workLimit, authorizedScopes }) => {
       if (authorizedScopes === undefined || authorizedScopes?.length === 0) {
         return { rows: [], rowsRead: 0, bytesRead: 0, nativeWork: 0, unavailable: true };
       }
@@ -163,7 +163,7 @@ export function sourceRootReaders(database: StorageDatabase): Pick<ObserverReade
         steps,
         asOf,
         remainingByteBudget: Math.min(byteLimit, byteBudget ?? byteLimit),
-        ...(adjacentWindow === undefined ? {} : { adjacentWindow, isCovered }),
+        ...(adjacentWindow === undefined ? {} : { adjacentWindow, maxWindowSteps, isCovered }),
         authorizedScopes,
         onRead: (read) => {
           nativeWork += read.nativeVisits;

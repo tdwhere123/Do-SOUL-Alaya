@@ -71,7 +71,7 @@ it("drops a covered opening and keeps the covered anchor's adjacent action", () 
     ]
   });
   expect(plan.gaps.map(({ legal_action }) => legal_action)).toEqual(expect.arrayContaining([
-    expect.objectContaining({ kind: "adjacent_turns", adjacent_turns: 2, adjacent_window: "byte_budget", byte_budget: 2_048 }),
+    expect.objectContaining({ kind: "adjacent_turns", adjacent_turns: 2, adjacent_window: "byte_budget", byte_budget: 1_536 }),
     expect.objectContaining({ kind: "open_directory_entry", label: "R03" })
   ]));
   expect(plan.gaps.map(({ legal_action }) => legal_action)).not.toEqual(expect.arrayContaining([

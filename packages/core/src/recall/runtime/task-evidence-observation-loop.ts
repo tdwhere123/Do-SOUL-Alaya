@@ -268,6 +268,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     let repackWork = 0;
     let repackedAccepted = false;
     let repackFit: TrialDelivery | undefined;
+    let trialContinuityRoots = continuityRoots;
     if (stepOutcome.outcome === "observed" && (stepOutcome.newlyCoveredBytes > 0 || stepOutcome.addedRootIds.length > 0)) {
       const maxRepackWork = Math.max(0, Math.min(96_000, availableLoopWork(input, cost, session.finalization_reserve)));
       const projectedSession = advanceTaskObservationSession(session, {
@@ -284,9 +285,11 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       };
       const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
       const { kind } = gap.legal_action;
-      const trialContinuityRoots = kind === "adjacent_turns" || kind === "open_directory_entry"
-        ? new Set([...continuityRoots, ...stepOutcome.addedRootIds,
-          ...(kind === "adjacent_turns" ? [gap.legal_action.root_id] : [])]) : continuityRoots;
+      if (kind === "adjacent_turns") {
+        trialContinuityRoots = new Set([...continuityRoots, gap.legal_action.root_id, ...stepOutcome.addedRootIds.slice(0, 4)]);
+      } else if (kind === "open_directory_entry") {
+        trialContinuityRoots = new Set([...continuityRoots, ...stepOutcome.addedRootIds]);
+      }
       let fitted: { index: InformationIndex; fit: TrialDelivery; surface?: ObserverMemberIndexSurface } | undefined;
       const repacked = repackWithAcquiredCandidates({
         input, baseTask, originIndex: initialIndex, baseIndex: currentIndex,
@@ -295,7 +298,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
-        continuityRoots: trialContinuityRoots, candidateCache, discoveryCache, discoveryBaseline: initialProgress?.intervals,
+        continuityRoots, trialContinuityRoots, candidateCache, discoveryCache, discoveryBaseline: initialProgress?.intervals,
         fitCandidate: (trial, selected, trialMeter, requireDiscovery) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
@@ -359,12 +362,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     if (repackedAccepted) {
       cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
       for (const id of stepOutcome.addedRootIds) acquiredRootIds.add(id);
-      if (gap.legal_action.kind === "adjacent_turns") {
-        continuityRoots.add(gap.legal_action.root_id);
-        for (const id of stepOutcome.addedRootIds) continuityRoots.add(id);
-      } else if (gap.legal_action.kind === "open_directory_entry") {
-        for (const id of stepOutcome.addedRootIds) continuityRoots.add(id);
-      }
+      continuityRoots = trialContinuityRoots;
     }
     if (outcome === "observed" || (outcome === "resource_limited" && repackedAccepted)) {
       observationAttempts.push({ action_key: gap.action_key, outcome, progress: decodedDeliveryProgress(latestEval) });

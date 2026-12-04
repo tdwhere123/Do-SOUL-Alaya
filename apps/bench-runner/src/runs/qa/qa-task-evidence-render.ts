@@ -178,9 +178,9 @@ export function prepareQaTaskReaderContext(
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false, workspaceId: receipt.workspace_id };
   const pinnedTaskPassages = taskPassages.filter(({ pinned }) => pinned === true);
   const candidates = pinnedTaskPassages.length === 0 ? navigation :
-    [...pinnedTaskPassages, ...(provenance?.selectedWitnesses ?? navigation)];
-  const pool = [...candidates, ...(provenance?.backgroundPool ?? [])];
-  const candidateBundles = buildQaCandidateBundles(candidates, pool, receipt.workspace_id);
+    provenance === undefined ? [...navigation, ...pinnedTaskPassages] :
+      [...provenance.selectedWitnesses, ...pinnedTaskPassages, ...provenance.backgroundPool];
+  const candidateBundles = buildQaCandidateBundles(candidates, candidates, receipt.workspace_id);
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
     ...packQaBundlesWithinBudget(candidateBundles, packOptions), withheldReason, withheldDependencyVerification
   });

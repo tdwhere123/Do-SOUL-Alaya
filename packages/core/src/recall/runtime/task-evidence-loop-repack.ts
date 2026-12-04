@@ -58,6 +58,7 @@ type RepackWithAcquiredParams = Readonly<{
   addedRootIds: readonly string[]; newlyCoveredBytes: number; trialAcquiredRootIds: ReadonlySet<string>;
   initialSeedRootIds?: ReadonlySet<string>;
   continuityRoots?: ReadonlySet<string>;
+  trialContinuityRoots?: ReadonlySet<string>;
   candidateCache?: RepackCandidateCache;
   discoveryCache?: DiscoveryRepackCache;
   discoveryBaseline?: MergedVersionedIntervalMap;
@@ -72,7 +73,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
   } = params;
   const isPassage = input.response_view === "passage";
   const initialSeedRootIds = params.initialSeedRootIds ?? new Set(incumbentRoots);
-  const rootRetentionPriority = buildRootRetentionPriority(trialAcquiredRootIds, initialSeedRootIds, params.continuityRoots);
+  const rootRetentionPriority = buildRootRetentionPriority(trialAcquiredRootIds, initialSeedRootIds, params.trialContinuityRoots ?? params.continuityRoots);
   const incumbentSlots = captureBaseIndexSlots(baseIndex, input.workspace_id, baseEnrichment, basePreviews, baseMetadata);
   const priorOpenAt = isPassage ? captureOpenAtByPin(incumbentSlots, baseEnrichment ?? captureIndexPassageEnrichment(baseIndex)) : undefined;
   const assemble = (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) => {
@@ -118,7 +119,7 @@ export function repackWithAcquiredCandidates(params: RepackWithAcquiredParams) {
     if (maxSourceSlots > 1 && obsCount === 0 && singleEvalWork === 1 && manifestPins === undefined &&
         (baseTask.contract.declared_scope.authorized_inventory_pins?.length ?? 0) === 0 &&
         baseTask.scope_certificate?.status !== "exhausted_under_contract") {
-      return repackDiscovery(params, maxSourceSlots, rootRetentionPriority, assemble, meter, startedAt);
+      return repackDiscovery({ ...params, initialSeedRootIds }, maxSourceSlots, assemble, meter, startedAt);
     }
     const attributionExposures = buildAttributionExposuresFromSlots([pool.byRoot.values(), incumbentSlots.values()], input.workspace_id);
     const incumbentBuilt = buildPackCandidatesForEvaluation(

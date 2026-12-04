@@ -20,15 +20,16 @@ function passageText(page: ReturnType<typeof SoulRecallPassageResponseSchema.par
 
 describe("MCP task evidence acquisition over SQLite and stdio", () => {
   it("decodes four short neighbors on both sides of a covered anchor in one native byte window", async () => {
-    const turns = Array.from({ length: 9 }, (_, index) => ({
-      id: `host-session:window:r${index}`, text: index === 4 ? "User: What happened at the Tamarind observatory?"
-        : `User: The witness at offset ${index - 4} confirms a detail.`,
-      eventTime: "2026-09-14T10:00:00Z", vector: [1, 0, 0], ...(index === 4 ? {} : { indexed: false as const })
+    const turns = Array.from({ length: 20 }, (_, index) => ({
+      id: `host-session:window:r${index}`, text: index === 9 ? "User: What happened at the Tamarind observatory?"
+        : index === 13 ? "User: At offset 4, the Tamarind observatory reopened."
+          : `User: The witness at offset ${index - 9} confirms a detail.`,
+      eventTime: "2026-09-14T10:00:00Z", vector: [1, 0, 0], ...(index === 9 ? {} : { indexed: false as const })
     }));
     await withIndexedSources(turns, async (fixture) => {
       await linkFixtureSessionTurns(fixture.database, "window", turns.map(({ id }) => id));
       await withMcpClient(fixture.database, await fixture.openClient(), async (client, lastError) => {
-        const args = { ...discoveryRequest, query: "Tamarind observatory", max_results: 12 };
+        const args = { ...discoveryRequest, query: "Tamarind observatory", max_results: 16 };
         const initial = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client,
           { ...args, task_evidence: { ...args.task_evidence, max_observation_steps: 0 } }, lastError));
         expect(passageText(initial)).toContain("Tamarind observatory");
@@ -36,6 +37,9 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
         const anchor = initial.items.find((item) => item.kind === "source_passage");
         if (anchor?.label === undefined) throw new Error("Missing pinned anchor");
         const anchorSlot = { delivery_id: initial.delivery_id, label: anchor.label };
+        const discovered = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client, args, lastError));
+        expect(passageText(discovered)).toContain(turns[13]!.text);
+        expect(passageText(discovered)).not.toMatch(/offset -?[5-9]\b/u);
         const opened = await client.callTool({ name: "soul.open_pointer", arguments: { ...anchorSlot, adjacent_turns: 2 } });
         expect(opened.isError).toBeUndefined();
         const aroundAnchor = SoulOpenPointerResponseSchema.parse((opened.structuredContent as { output: unknown }).output);
@@ -46,6 +50,12 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
             exposure_start_byte: span.content_start, exposure_end_byte: span.content_end }];
         }) ?? [];
         expect(knownTurns).toHaveLength(4);
+        const fullWindow = await client.callTool({ name: "soul.open_pointer", arguments: {
+          ...anchorSlot, adjacent_window: "byte_budget", byte_budget: 1_536
+        } });
+        expect(fullWindow.isError).toBeUndefined();
+        const full = SoulOpenPointerResponseSchema.parse((fullWindow.structuredContent as { output: unknown }).output);
+        expect(full.adjacent_context).toHaveLength(19);
         const page = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client, {
           ...args, task_evidence: { ...args.task_evidence, caller_coverage: [anchorSlot, ...knownTurns] }
         }, lastError));
