@@ -1,6 +1,7 @@
 import {
   compareUtcInstants,
   isRelationValidityActiveAt,
+  MAX_BYTE_BUDGET_ADJACENT_TURNS,
   resolveDirectionalAdjacentTurns,
   sourceRecallTarget
 } from "@do-soul/alaya-protocol";
@@ -9,11 +10,14 @@ import type {
   RelationReadResult,
   SqliteRelationRecallReader
 } from "../path/reads/relation-assertion/bounded-reader.js";
+import { selectUnambiguousAdjacentCandidate } from "./adjacent-session-edge.js";
 import { StorageError } from "../../shared/errors.js";
 import { BOUNDED_SOURCE_RECORD_READ_WORK, type BoundedSourceRecordRead, type SqliteFieldSourceRecordRepo } from "./source-repo.js";
 import type { SourceRootRow, SqliteSourceRootRecallReader } from "./bounded-source-root-reader.js";
 import { RETAINED_SOURCE_READ_RESERVATION } from "./retained-source-chunks.js";
 import type { SourceRecordReadAllowance } from "./source-representation-read.js";
+
+export { selectUnambiguousAdjacentCandidate } from "./adjacent-session-edge.js";
 
 const NO_TIMELESS_POLICIES = new Set<string>();
 const RELATION_READ_LIMIT = 8;
@@ -22,7 +26,7 @@ const TARGET_OPEN_WORK_RESERVE = BOUNDED_SOURCE_RECORD_READ_WORK * 2 + 1;
 const TARGET_OPEN_NATIVE_BYTE_RESERVE = RETAINED_SOURCE_READ_RESERVATION + 256;
 export const ADJACENT_PROBE_MIN_BYTES = 4;
 
-export type AdjacentSourceRootEntry<Step extends 1 | 2 | 3 | 4 = 1 | 2 | 3 | 4> = Readonly<{
+export type AdjacentSourceRootEntry<Step extends number = number> = Readonly<{
   readonly relation: "prev_round_in_session" | "next_round_in_session";
   readonly step: Step;
   readonly row: SourceRootRow;
@@ -35,6 +39,13 @@ type AdjacentWalkState = {
   remainingNativeBytes: number;
   resourceLimited: boolean;
 };
+
+function remainingReadAllowance(state: AdjacentWalkState): SourceRecordReadAllowance {
+  return {
+    ...(Number.isFinite(state.remainingWork) ? { workLimit: state.remainingWork } : {}),
+    ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
+  };
+}
 
 type AdjacentWalkInput = Readonly<{
   readonly records: SqliteFieldSourceRecordRepo;
@@ -188,6 +199,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly steps?: 0 | 1 | 2;
   readonly beforeSteps?: number;
   readonly afterSteps?: number;
+  readonly adjacentWindow?: "byte_budget";
   readonly asOf: string;
   readonly remainingByteBudget: number;
   readonly anchorScopeClass?: string | null;
@@ -202,7 +214,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   if (directional?.issue !== undefined) throw new StorageError("VALIDATION_FAILED", directional.issue.message);
   const beforeSteps = directional?.beforeSteps ?? steps ?? 0;
   const afterSteps = directional?.afterSteps ?? steps ?? 0;
-  if (beforeSteps + afterSteps === 0) return [];
+  if (input.adjacentWindow === undefined && beforeSteps + afterSteps === 0) return [];
   const state: AdjacentWalkState = {
     seen: new Set<string>([rootId]),
     remainingBytes: Math.max(0, remainingByteBudget),
@@ -223,10 +235,8 @@ export function readAdjacentSourceRoots(input: Readonly<{
     state.remainingNativeBytes = Math.max(0, state.remainingNativeBytes - read.bytesRead);
     input.onRead?.(read);
   };
-  const scopeResolution = resolveAnchorScopeClass(input.records, workspaceId, rootId, input.anchorScopeClass, recordRead, {
-    ...(Number.isFinite(state.remainingWork) ? { workLimit: state.remainingWork } : {}),
-    ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
-  });
+  const scopeResolution = resolveAnchorScopeClass(input.records, workspaceId, rootId, input.anchorScopeClass, recordRead,
+    remainingReadAllowance(state));
   if (!scopeResolution.ok) {
     if (scopeResolution.resourceLimited) input.onResourceLimited?.();
     else input.onUnavailable?.();
@@ -250,88 +260,15 @@ export function readAdjacentSourceRoots(input: Readonly<{
     authorizedScopes: input.authorizedScopes,
     onRead: recordRead
   };
+  if (input.adjacentWindow === "byte_budget") {
+    const window = walkByteBudgetWindow(walkInput, state);
+    if (state.resourceLimited) input.onResourceLimited?.();
+    return window;
+  }
   const previous = walkAdjacentDirection(walkInput, "prev_round_in_session", beforeSteps, afterSteps, state).reverse();
   const next = walkAdjacentDirection(walkInput, "next_round_in_session", afterSteps, 0, state);
   if (state.resourceLimited) input.onResourceLimited?.();
   return [...previous, ...next];
-}
-
-export function selectUnambiguousAdjacentCandidate(input: Readonly<{
-  readonly workspaceId: string;
-  readonly read: RelationReadResult | undefined;
-  readonly direction: "prev_round_in_session" | "next_round_in_session";
-  readonly sourceRootId: string;
-  readonly asOf: string;
-  readonly hasConsecutiveHostSessionRounds: (sourceRootId: string, targetRootId: string, direction: "prev_round_in_session" | "next_round_in_session") => boolean;
-  readonly canAttestFallback?: (obs: RecallAssertionObservation) => boolean;
-}>): RecallAssertionObservation | null {
-  const { read, sourceRootId, asOf } = input;
-  if (read === undefined || read.truncated || read.observations.length === 0) return null;
-  const rawByAssertionId = new Map<string, Record<string, unknown>>();
-  for (const row of read.rawRows) {
-    const id = String(row.assertion_id);
-    if (!rawByAssertionId.has(id)) rawByAssertionId.set(id, row);
-  }
-  const byTarget = new Map<string, RecallAssertionObservation>();
-  for (const obs of read.observations) {
-    if (obs.targetObjectId === sourceRootId) continue;
-    if (
-      obs.resolvedAt !== null ||
-      obs.resolutionKind !== null ||
-      !isRelationValidityActiveAt(obs.validity, asOf, NO_TIMELESS_POLICIES)
-    ) {
-      continue;
-    }
-    if (byTarget.has(obs.targetObjectId)) continue;
-    const attestation = isAttestedSessionRoundEdge(input, obs, rawByAssertionId.get(obs.assertionId));
-    if (attestation === "indeterminate") return null;
-    if (attestation === "unattested") continue;
-    byTarget.set(obs.targetObjectId, obs);
-  }
-  if (byTarget.size !== 1) return null;
-  return byTarget.values().next().value ?? null;
-}
-
-function isAttestedSessionRoundEdge(
-  input: Readonly<{
-    readonly direction: "prev_round_in_session" | "next_round_in_session";
-    readonly hasConsecutiveHostSessionRounds: (sourceRootId: string, targetRootId: string, direction: "prev_round_in_session" | "next_round_in_session") => boolean;
-    readonly canAttestFallback?: (obs: RecallAssertionObservation) => boolean;
-  }>,
-  obs: RecallAssertionObservation,
-  rawRow: Record<string, unknown> | undefined
-): "attested" | "unattested" | "indeterminate" {
-  const rawReceipt = rawRow?.formation_receipt_json;
-  if (rawReceipt !== null && rawReceipt !== undefined) {
-    try {
-      const parsed = JSON.parse(String(rawReceipt)) as {
-        readonly operator_id?: unknown;
-        readonly parameters?: { readonly container_key?: unknown; readonly prev_round?: unknown; readonly next_round?: unknown };
-        readonly decision?: { readonly relation_kind?: unknown; readonly source_object_id?: unknown; readonly target_object_id?: unknown };
-      };
-      if (parsed.operator_id === "session_structural_relation_v1") {
-        const params = parsed.parameters;
-        const decision = parsed.decision;
-        const valid =
-          typeof params?.container_key === "string" &&
-          params.container_key.length > 0 &&
-          Number.isSafeInteger(params.prev_round) &&
-          Number.isSafeInteger(params.next_round) &&
-          Number(params.next_round) === Number(params.prev_round) + 1 &&
-          decision?.relation_kind === input.direction &&
-          decision?.source_object_id === obs.sourceObjectId &&
-          decision?.target_object_id === obs.targetObjectId &&
-          obs.sourceObservations.length > 0;
-        return valid ? "attested" : "unattested";
-      }
-    } catch {
-      return "unattested";
-    }
-  }
-  if (input.canAttestFallback !== undefined && !input.canAttestFallback(obs)) return "indeterminate";
-  return input.hasConsecutiveHostSessionRounds(obs.sourceObjectId, obs.targetObjectId, input.direction)
-    ? "attested"
-    : "unattested";
 }
 
 function walkAdjacentDirection(
@@ -344,85 +281,17 @@ function walkAdjacentDirection(
   const collected: AdjacentSourceRootEntry[] = [];
   let currentAnchor = input.rootId;
   for (let step = 1; step <= maxSteps; step += 1) {
-    if (
-      state.remainingBytes <= 0 ||
-      state.remainingWork < TARGET_OPEN_WORK_RESERVE + 5 ||
-      state.remainingNativeBytes < TARGET_OPEN_NATIVE_BYTE_RESERVE + 512
-    ) {
+    if (state.remainingBytes <= 0 || !canOpenNeighbor(state, 5, 512)) {
       state.resourceLimited = true;
       break;
     }
     const potentialSlots = maxSteps - step + 1 + reserveTurns;
     const turnBudget = Math.min(MAX_ADJACENT_BYTES_PER_TURN, state.remainingBytes,
       Math.max(1, Math.floor(state.remainingBytes / Math.max(1, potentialSlots))));
-    const relWorkBudget = state.remainingWork - TARGET_OPEN_WORK_RESERVE;
-    const relByteBudget = state.remainingNativeBytes - TARGET_OPEN_NATIVE_BYTE_RESERVE;
-    const limitPerPair = Number.isFinite(relWorkBudget)
-      ? Math.min(RELATION_READ_LIMIT, Math.max(1, Math.floor((relWorkBudget - 1) / 4)))
-      : RELATION_READ_LIMIT;
-    const maxRelBytes = Number.isFinite(relByteBudget)
-      ? Math.min(262_144, Math.max(256, Math.floor(relByteBudget / 2)))
-      : 262_144;
-    let page: RelationReadResult | undefined;
-    const batchReads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
-    try {
-      page = input.relations
-        .readBatchBySubjects(input.workspaceId, [currentAnchor], [relation], limitPerPair, input.asOf, {
-          maxBytes: maxRelBytes,
-          onRead: (stats) => batchReads.push(stats)
-        })
-        .get(currentAnchor)
-        ?.get(relation);
-      for (const stats of batchReads) {
-        input.onRead?.({ nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead });
-      }
-      if (page?.truncated === true && limitPerPair < RELATION_READ_LIMIT) {
-        state.resourceLimited = true;
-        break;
-      }
-    } catch (error) {
-      if (error instanceof StorageError && error.code === "RESOURCE_LIMIT") {
-        const preflight = batchReads[0];
-        const visits = preflight?.nativeVisits ?? 1;
-        const locatorBytes = Math.min(Math.max(128, Math.trunc(relByteBudget)), Math.max(128, visits * 256));
-        input.onRead?.({ nativeVisits: visits, bytesRead: locatorBytes, rowVisits: preflight?.rowsRead ?? 0 });
-        state.resourceLimited = true;
-        break;
-      }
-      throw error;
-    }
-    let attestationLimited = false;
-    const obs = selectUnambiguousAdjacentCandidate({
-      workspaceId: input.workspaceId,
-      read: page,
-      direction: relation,
-      sourceRootId: currentAnchor,
-      asOf: input.asOf,
-      canAttestFallback: () => {
-        const allowed = state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 2 &&
-          state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 128;
-        if (!allowed) attestationLimited = true;
-        return allowed;
-      },
-      hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
-        input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir, (stats) => {
-          input.onRead?.({
-            nativeVisits: Math.max(2, stats.nativeVisits),
-            bytesRead: Math.max(128, stats.nativeBytes),
-            rowVisits: Math.max(1, stats.rowsRead)
-          });
-        })
-    });
-    if (obs === null) {
-      if (attestationLimited) state.resourceLimited = true;
-      break;
-    }
+    const obs = readAdjacentObservation(input, relation, currentAnchor, state);
+    if (obs === null) break;
     const candidateId = obs.targetObjectId;
-    if (state.seen.has(candidateId)) break;
-    if (
-      state.remainingWork < TARGET_OPEN_WORK_RESERVE ||
-      state.remainingNativeBytes < TARGET_OPEN_NATIVE_BYTE_RESERVE
-    ) {
+    if (!canOpenNeighbor(state)) {
       state.resourceLimited = true;
       break;
     }
@@ -436,10 +305,7 @@ function walkAdjacentDirection(
       authorizedScopes: input.authorizedScopes,
       byteBudget: turnBudget,
       onRead: input.onRead,
-      allowance: {
-        ...(Number.isFinite(state.remainingWork) ? { workLimit: state.remainingWork } : {}),
-        ...(Number.isFinite(state.remainingNativeBytes) ? { nativeByteLimit: state.remainingNativeBytes } : {})
-      }
+      allowance: remainingReadAllowance(state)
     });
     if (verified.status !== "eligible") {
       if (verified.status === "budget_exhausted") state.resourceLimited = true;
@@ -448,7 +314,129 @@ function walkAdjacentDirection(
     state.remainingBytes = Math.max(0, state.remainingBytes - Buffer.byteLength(verified.row.content ?? "", "utf8"));
     state.seen.add(candidateId);
     currentAnchor = candidateId;
-    collected.push({ relation, step: step as AdjacentSourceRootEntry["step"], row: verified.row });
+    collected.push({ relation, step, row: verified.row });
   }
   return collected;
+}
+
+function walkByteBudgetWindow(input: AdjacentWalkInput, state: AdjacentWalkState): AdjacentSourceRootEntry[] {
+  const frontiers = (["prev_round_in_session", "next_round_in_session"] as const).map((relation) => ({
+    relation, rootId: input.rootId, open: true, turns: [] as AdjacentSourceRootEntry[]
+  }));
+  let admitted = 0;
+  for (let step = 1; frontiers.some((side) => side.open); step += 1) {
+    for (const side of frontiers) {
+      if (!side.open || state.resourceLimited || state.remainingBytes === 0 || admitted === MAX_BYTE_BUDGET_ADJACENT_TURNS) continue;
+      const row = readWindowNeighbor(input, side.relation, side.rootId, step, state);
+      side.open = row?.content_complete === true;
+      if (row === undefined) continue;
+      state.remainingBytes -= Buffer.byteLength(row.content ?? "", "utf8");
+      state.seen.add(row.root_id);
+      side.rootId = row.root_id;
+      side.turns.push({ relation: side.relation, step, row });
+      admitted += 1;
+    }
+    if (state.resourceLimited || state.remainingBytes === 0 || admitted === MAX_BYTE_BUDGET_ADJACENT_TURNS) break;
+  }
+  return [...frontiers[0]!.turns.reverse(), ...frontiers[1]!.turns];
+}
+
+function readWindowNeighbor(
+  input: AdjacentWalkInput, relation: AdjacentSourceRootEntry["relation"], rootId: string, step: number, state: AdjacentWalkState
+): SourceRootRow | undefined {
+  if (!canOpenNeighbor(state, 5, 512)) {
+    state.resourceLimited = true;
+    return undefined;
+  }
+  const observation = readAdjacentObservation(input, relation, rootId, state);
+  if (observation === null) return undefined;
+  if (!canOpenNeighbor(state)) {
+    state.resourceLimited = true;
+    return undefined;
+  }
+  const identity = verifyAdjacentTargetIdentity({
+    records: input.records, workspaceId: input.workspaceId, observation, asOf: input.asOf,
+    anchorScopeClass: input.resolvedScopeClass, authorizedScopes: input.authorizedScopes, onRead: input.onRead,
+    allowance: remainingReadAllowance(state)
+  });
+  if (identity.status === "budget_exhausted") state.resourceLimited = true;
+  if (identity.status !== "eligible") return undefined;
+  const whole = identity.bodyBytes <= state.remainingBytes;
+  if (!whole && step > 1) return undefined;
+  const opened = input.openCurrent(input.workspaceId, identity.target, state.remainingBytes, 0, input.onRead,
+    identity.openAllowance, "byte_budget");
+  if (opened.status === "unavailable" && opened.reason === "resource_limited") state.resourceLimited = true;
+  if (opened.status !== "ok") return undefined;
+  const { row } = opened;
+  return row.content_complete === whole && (whole || row.content_end > 0) ? row : undefined;
+}
+
+function canOpenNeighbor(state: AdjacentWalkState, workReserve = 0, byteReserve = 0): boolean {
+  return state.remainingWork >= TARGET_OPEN_WORK_RESERVE + workReserve &&
+    state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + byteReserve;
+}
+
+function readAdjacentObservation(
+  input: AdjacentWalkInput, relation: AdjacentSourceRootEntry["relation"], currentAnchor: string, state: AdjacentWalkState
+): RecallAssertionObservation | null {
+  const relWorkBudget = state.remainingWork - TARGET_OPEN_WORK_RESERVE;
+  const relByteBudget = state.remainingNativeBytes - TARGET_OPEN_NATIVE_BYTE_RESERVE;
+  const limitPerPair = Number.isFinite(relWorkBudget)
+    ? Math.min(RELATION_READ_LIMIT, Math.max(1, Math.floor((relWorkBudget - 1) / 4)))
+    : RELATION_READ_LIMIT;
+  const maxRelBytes = Number.isFinite(relByteBudget)
+    ? Math.min(262_144, Math.max(256, Math.floor(relByteBudget / 2)))
+    : 262_144;
+  let page: RelationReadResult | undefined;
+  const batchReads: { nativeVisits: number; nativeBytes: number; rowsRead: number }[] = [];
+  try {
+    page = input.relations
+      .readBatchBySubjects(input.workspaceId, [currentAnchor], [relation], limitPerPair, input.asOf, {
+        maxBytes: maxRelBytes,
+        onRead: (stats) => batchReads.push(stats)
+      })
+      .get(currentAnchor)
+      ?.get(relation);
+    for (const stats of batchReads) {
+      input.onRead?.({ nativeVisits: stats.nativeVisits, bytesRead: stats.nativeBytes, rowVisits: stats.rowsRead });
+    }
+    if (page?.truncated === true && limitPerPair < RELATION_READ_LIMIT) {
+      state.resourceLimited = true;
+      return null;
+    }
+  } catch (error) {
+    if (error instanceof StorageError && error.code === "RESOURCE_LIMIT") {
+      const preflight = batchReads[0];
+      const visits = preflight?.nativeVisits ?? 1;
+      const locatorBytes = Math.min(Math.max(128, Math.trunc(relByteBudget)), Math.max(128, visits * 256));
+      input.onRead?.({ nativeVisits: visits, bytesRead: locatorBytes, rowVisits: preflight?.rowsRead ?? 0 });
+      state.resourceLimited = true;
+      return null;
+    }
+    throw error;
+  }
+  let attestationLimited = false;
+  const obs = selectUnambiguousAdjacentCandidate({
+    workspaceId: input.workspaceId,
+    read: page,
+    direction: relation,
+    sourceRootId: currentAnchor,
+    asOf: input.asOf,
+    canAttestFallback: () => {
+      const allowed = state.remainingWork >= TARGET_OPEN_WORK_RESERVE + 2 &&
+        state.remainingNativeBytes >= TARGET_OPEN_NATIVE_BYTE_RESERVE + 128;
+      if (!allowed) attestationLimited = true;
+      return allowed;
+    },
+    hasConsecutiveHostSessionRounds: (src, tgt, dir) =>
+      input.relations.hasConsecutiveHostSessionRounds(input.workspaceId, src, tgt, dir, (stats) => {
+        input.onRead?.({
+          nativeVisits: Math.max(2, stats.nativeVisits),
+          bytesRead: Math.max(128, stats.nativeBytes),
+          rowVisits: Math.max(1, stats.rowsRead)
+        });
+      })
+  });
+  if (attestationLimited) state.resourceLimited = true;
+  return obs !== null && !state.seen.has(obs.targetObjectId) ? obs : null;
 }

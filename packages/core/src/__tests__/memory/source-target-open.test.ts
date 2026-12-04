@@ -52,3 +52,21 @@ it.each([{ adjacentBefore: NaN }, { adjacentAfter: 5 }, { adjacentBefore: 2, adj
   expect(open).not.toHaveBeenCalled();
   expect(adjacent).not.toHaveBeenCalled();
 });
+
+it("shares the native allowance with the anchor and surfaces resource interruption", async () => {
+  const { input, open, adjacent } = fixture();
+  const initial = open.getMockImplementation()!;
+  open.mockImplementation((...args) => {
+    args[4]?.({ nativeVisits: 7, bytesRead: 409, rowVisits: 1 });
+    return initial(...args);
+  });
+  adjacent.mockImplementation(({ allowance, remainingByteBudget, adjacentWindow, onResourceLimited }) => {
+    expect(allowance).toEqual({ workLimit: 43, nativeByteLimit: 65_127 });
+    expect(remainingByteBudget).toBe(8);
+    expect(adjacentWindow).toBe("byte_budget");
+    onResourceLimited?.();
+    return [];
+  });
+  await expect(openWorkspaceSourceTarget({ ...input, byteBudget: 11, adjacentWindow: "byte_budget",
+    allowance: { workLimit: 50, nativeByteLimit: 65_536 } })).rejects.toMatchObject({ code: "RESOURCE_EXHAUSTED" });
+});

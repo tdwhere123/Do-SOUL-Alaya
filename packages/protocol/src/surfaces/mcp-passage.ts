@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { MAX_BYTE_BUDGET_ADJACENT_TURNS } from "./mcp-open-pointer-types.js";
 import { StagedWarningArraySchema } from "../governance/staged-warning.js";
 import { PublicIssuedSpanSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
 import {
@@ -379,7 +380,7 @@ export const SoulRecallPassageResponseSchema = z
 export const PassageAdjacentItemSchema = z
   .object({
     relation: z.enum(["prev_round_in_session", "next_round_in_session"]),
-    step: z.union([z.literal(1), z.literal(2), z.literal(3), z.literal(4)]),
+    step: z.number().int().min(1).max(MAX_BYTE_BUDGET_ADJACENT_TURNS),
     delivery_id: NonEmptyStringSchema.optional(),
     label: RecallLabelSchema.optional(),
     passage: PassageSourceItemSchema
@@ -396,7 +397,7 @@ export const SoulOpenPointerPassageResponseSchema = z
     label: RecallLabelSchema.optional(),
     as_of: NonEmptyStringSchema.optional(),
     item: PassageItemSchema,
-    adjacent: z.array(PassageAdjacentItemSchema).max(4).readonly().optional()
+    adjacent: z.array(PassageAdjacentItemSchema).max(MAX_BYTE_BUDGET_ADJACENT_TURNS).readonly().optional()
   })
   .strict()
   .superRefine(validateOpenPointerPassageResponse)

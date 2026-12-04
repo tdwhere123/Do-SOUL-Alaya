@@ -6,8 +6,24 @@ import { soulToolDefs } from "../../provider/soul-tool-specs.js";
 import sidecar from "./semver-tool-surface.sidecar.json" with { type: "json" };
 
 describe("semver-tool-surface", () => {
+  it("advertises the byte-window contract and uses the public open-pointer validator", () => {
+    const tool = soulToolDefs.find(({ name }) => name === "soul.open_pointer")!;
+    expect(tool.description).toContain('adjacent_window: "byte_budget"');
+    const request = { delivery_id: "delivery-1", label: "R01", adjacent_window: "byte_budget", byte_budget: 6_144 };
+    expect(tool.parametersSchema.parse(request)).toEqual(request);
+    for (const invalid of [
+      { ...request, adjacent_turns: 0 }, { ...request, adjacent_before: 0 }, { ...request, adjacent_after: 0 },
+      { ...request, start_offset: 1 }, { ...request, byte_budget: undefined }, { ...request, byte_budget: 6_145 },
+      { object_id: "object", adjacent_window: "byte_budget", byte_budget: 1 }
+    ]) expect(() => tool.parametersSchema.parse(invalid)).toThrow();
+  });
+
   it("snapshots the public MCP tool names and description hashes", () => {
     expect(surfaceSource()).toMatchSnapshot();
+  });
+
+  it("pins the current package version and computed tool surface", () => {
+    expect(sidecar).toEqual({ version: readPackageVersion(), surfaceHash: sha256(surfaceSource()) });
   });
 
   // A surface change with no package.json version bump must FAIL. The sidecar

@@ -41,6 +41,7 @@ export async function openPointer(
       ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
       ...(request.adjacent_before === undefined ? {} : { adjacentBefore: request.adjacent_before }),
       ...(request.adjacent_after === undefined ? {} : { adjacentAfter: request.adjacent_after }),
+      ...(request.adjacent_window === undefined ? {} : { adjacentWindow: request.adjacent_window }),
       evaluatedAsOf
     });
     const projected = request.response_view === "passage"
@@ -128,6 +129,7 @@ async function openLabelPointer(
     ...(request.adjacent_turns === undefined ? {} : { adjacentTurns: request.adjacent_turns }),
     ...(request.adjacent_before === undefined ? {} : { adjacentBefore: request.adjacent_before }),
     ...(request.adjacent_after === undefined ? {} : { adjacentAfter: request.adjacent_after }),
+    ...(request.adjacent_window === undefined ? {} : { adjacentWindow: request.adjacent_window }),
     evaluatedAsOf: resolved.asOf
   });
   throwIfAborted(context.abortSignal);
@@ -140,10 +142,15 @@ async function openLabelPointer(
     generateId,
     deliveryLabelStore
   });
+  const addressed = request.response_view !== "passage" && request.adjacent_window === "byte_budget" && adjacentPlan.bindings !== undefined
+    ? SoulOpenPointerResponseSchema.parse({ ...opened, adjacent_context: opened.adjacent_context?.map((turn, index) => ({
+        ...turn, ...adjacentPlan.bindings?.[index]
+      })) })
+    : opened;
   const projected = request.response_view !== "passage"
     ? (request.include_issued_spans === true
-        ? attachOpenPointerIssuedSpans(opened, context.workspaceId)
-        : opened)
+        ? attachOpenPointerIssuedSpans(addressed, context.workspaceId)
+        : addressed)
     : projectPassageOpenPointerResponse(opened, {
         address_mode: "label",
         delivery_id: deliveryId,

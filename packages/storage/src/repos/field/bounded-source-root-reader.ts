@@ -134,7 +134,7 @@ export class SqliteSourceRootRecallReader {
   }
 
   public readAdjacentSourceTargets(
-    input: ReadAdjacentSourceTargetsInput & { readonly beforeSteps?: never; readonly afterSteps?: never }
+    input: ReadAdjacentSourceTargetsInput & { readonly beforeSteps?: never; readonly afterSteps?: never; readonly adjacentWindow?: never }
   ): readonly AdjacentSourceRootEntry<1 | 2>[];
   public readAdjacentSourceTargets(input: ReadAdjacentSourceTargetsInput): readonly AdjacentSourceRootEntry[];
   public readAdjacentSourceTargets(input: ReadAdjacentSourceTargetsInput): readonly AdjacentSourceRootEntry[] {
@@ -148,7 +148,8 @@ export class SqliteSourceRootRecallReader {
     byteLimit = DEFAULT_BYTE_LIMIT,
     offset = 0,
     onRead?: (read: Readonly<{ readonly nativeVisits: number; readonly bytesRead: number; readonly rowVisits: number }>) => void,
-    allowance?: SourceRecordReadAllowance
+    allowance?: SourceRecordReadAllowance,
+    adjacentWindow?: "byte_budget"
   ):
     | { readonly status: "ok"; readonly row: SourceRootRow }
     | { readonly status: "not_found" }
@@ -181,12 +182,31 @@ export class SqliteSourceRootRecallReader {
     if (nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION || workLimit < BOUNDED_SOURCE_RECORD_READ_WORK) {
       return { status: "unavailable", reason: "resource_limited" };
     }
-    const page = this.hydrate(workspaceId, target, byteLimit, offset, nativeByteLimit, workLimit);
-    onRead?.({
-      nativeVisits: Math.max(1, page.nativeWork ?? page.rowsRead),
-      bytesRead: page.bytesRead + (page.metadataBytes ?? 0),
-      rowVisits: page.rowsRead
-    });
+    const windowed = adjacentWindow === "byte_budget" && target.root_kind === "source_record";
+    const hydrate = (limit: number, start: number) => {
+      const page = this.hydrate(workspaceId, target, limit, start, nativeByteLimit, workLimit, false, windowed);
+      const nativeVisits = Math.max(1, page.nativeWork ?? page.rowsRead);
+      const bytesRead = page.bytesRead + (page.metadataBytes ?? 0);
+      workLimit -= nativeVisits;
+      nativeByteLimit -= bytesRead;
+      onRead?.({ nativeVisits, bytesRead, rowVisits: page.rowsRead });
+      return page;
+    };
+    const page = hydrate(byteLimit, offset);
+    if (windowed && page.row !== null && !page.unavailable) {
+      let row = page.row;
+      // Retained source is stored in UTF-8-aligned chunks. A window can cross a chunk boundary.
+      while (!row.content_complete && row.content_end === row.delivery_fallback_end && row.content_end - offset < byteLimit) {
+        const tail = hydrate(byteLimit - (row.content_end - offset), row.content_end);
+        if (tail.resourceLimited && tail.row === null) return { status: "unavailable", reason: "resource_limited" };
+        if (tail.unavailable || tail.row === null) return { status: "conflict", reason: "identity_or_dependency_unavailable" };
+        if (tail.row.content_end === row.content_end) break;
+        row = { ...row, content: (row.content ?? "") + (tail.row.content ?? ""),
+          content_end: tail.row.content_end, content_complete: tail.row.content_complete,
+          delivery_fallback_end: tail.row.delivery_fallback_end };
+      }
+      return { status: "ok", row };
+    }
     if (page.row !== null && !page.unavailable) return { status: "ok", row: page.row };
     if (page.resourceLimited && !page.unavailable) return { status: "unavailable", reason: "resource_limited" };
     return { status: "conflict", reason: "identity_or_dependency_unavailable" };

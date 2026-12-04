@@ -1,7 +1,7 @@
 import {
   AlayaError,
   EvidenceTextDisclosuresSchema,
-  resolveDirectionalAdjacentTurns,
+  resolveOpenPointerAdjacency,
   SoulOpenPointerResponseSchema,
   sourceDisclosure,
   sourceRecallTarget,
@@ -36,7 +36,7 @@ type OpenSourceRootRow = Readonly<{
 
 type AdjacentSourceRootEntry = Readonly<{
   readonly relation: "prev_round_in_session" | "next_round_in_session";
-  readonly step: 1 | 2 | 3 | 4;
+  readonly step: number;
   readonly row: OpenSourceRootRow;
 }>;
 
@@ -64,7 +64,8 @@ export type SourceTargetOpenPort = Readonly<{
     byteLimit?: number,
     offset?: number,
     onRead?: (read: SourceTargetReadStats) => void,
-    allowance?: SourceTargetReadAllowance
+    allowance?: SourceTargetReadAllowance,
+    adjacentWindow?: "byte_budget"
   ): OpenCurrentSourceTargetResult | Promise<OpenCurrentSourceTargetResult>;
   readAdjacentSourceTargets?(input: Readonly<{
     readonly workspaceId: string;
@@ -72,10 +73,12 @@ export type SourceTargetOpenPort = Readonly<{
     readonly steps?: 0 | 1 | 2;
     readonly beforeSteps?: number;
     readonly afterSteps?: number;
+    readonly adjacentWindow?: "byte_budget";
     readonly asOf: string;
     readonly remainingByteBudget: number;
     readonly anchorScopeClass?: string | null;
     readonly onRead?: (read: SourceTargetReadStats) => void;
+    readonly onResourceLimited?: () => void;
     readonly allowance?: SourceTargetReadAllowance;
   }>): readonly AdjacentSourceRootEntry[] | Promise<readonly AdjacentSourceRootEntry[]>;
   isCurrentTarget(
@@ -110,6 +113,8 @@ export type SourceTargetOpenPort = Readonly<{
 
 const DEFAULT_OPEN_SOURCE_BYTE_BUDGET = 65_536;
 const SOURCE_OPEN_NATIVE_RESERVATION = 32_768;
+// One allowance covers the anchor and all inspected edges, source heads, and chunks.
+const BYTE_WINDOW_READ_ALLOWANCE = { workLimit: 4_096, nativeByteLimit: 10 * 1024 * 1024 };
 
 /**
  * Shared workspace-scoped owner for opening `source_target` handles via
@@ -124,17 +129,34 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
   readonly adjacentTurns?: number;
   readonly adjacentBefore?: number;
   readonly adjacentAfter?: number;
+  readonly adjacentWindow?: "byte_budget";
   readonly evaluatedAsOf: string;
   readonly onRead?: (read: SourceTargetReadStats) => void;
   readonly allowance?: SourceTargetReadAllowance;
 }>): Promise<SoulOpenPointerResponse> {
-  const directional = resolveDirectionalAdjacentTurns(input.adjacentBefore, input.adjacentAfter, input.adjacentTurns);
-  if (directional?.issue !== undefined) throw new AlayaError("VALIDATION", directional.issue.message);
+  const adjacency = resolveOpenPointerAdjacency({
+    adjacent_window: input.adjacentWindow, adjacent_turns: input.adjacentTurns,
+    adjacent_before: input.adjacentBefore, adjacent_after: input.adjacentAfter,
+    start_offset: input.startOffset, byte_budget: input.byteBudget
+  });
+  if (adjacency !== undefined && "issue" in adjacency && adjacency.issue !== undefined) {
+    throw new AlayaError("VALIDATION", adjacency.issue.message);
+  }
+  const window = adjacency !== undefined && "adjacentWindow" in adjacency ? adjacency.adjacentWindow : undefined;
   const steps = input.adjacentTurns === 1 || input.adjacentTurns === 2 ? input.adjacentTurns : 0;
+  const directional = adjacency !== undefined && "beforeSteps" in adjacency && adjacency.beforeSteps !== undefined ? adjacency : undefined;
   const adjacentSteps = directional ?? { steps } as const;
-  const totalAdjacentTurns = directional === undefined ? steps * 2 : directional.beforeSteps + directional.afterSteps;
   const byteBudget = input.byteBudget ?? DEFAULT_OPEN_SOURCE_BYTE_BUDGET;
   const startOffset = input.startOffset ?? 0;
+  const remainingAllowance = window === undefined ? undefined : {
+    workLimit: Math.min(input.allowance?.workLimit ?? Infinity, BYTE_WINDOW_READ_ALLOWANCE.workLimit),
+    nativeByteLimit: Math.min(input.allowance?.nativeByteLimit ?? Infinity, BYTE_WINDOW_READ_ALLOWANCE.nativeByteLimit)
+  };
+  const reportAnchorRead = remainingAllowance === undefined ? input.onRead : (read: SourceTargetReadStats) => {
+    remainingAllowance.workLimit = Math.max(0, remainingAllowance.workLimit - read.nativeVisits);
+    remainingAllowance.nativeByteLimit = Math.max(0, remainingAllowance.nativeByteLimit - read.bytesRead);
+    input.onRead?.(read);
+  };
   // Workspace scope comes strictly from the trusted context, never from caller payloads.
   const scopedTarget = sourceRecallTarget({
     workspace_id: input.workspaceId,
@@ -145,7 +167,8 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
     evidence_object_id: input.sourceTarget.evidence_object_id ?? null
   });
   const outcome = await readCurrentTarget(
-    input.reader, input.workspaceId, scopedTarget, byteBudget, startOffset, input.onRead, input.allowance
+    input.reader, input.workspaceId, scopedTarget, byteBudget, startOffset,
+    reportAnchorRead, remainingAllowance ?? input.allowance, window
   );
   if (outcome.status === "not_found") {
     throw new CoreError("NOT_FOUND", `Pointer source target not found: ${scopedTarget.root_id}`);
@@ -157,25 +180,32 @@ export async function openWorkspaceSourceTarget(input: Readonly<{
     const code = outcome.reason === "resource_limited" ? "RESOURCE_EXHAUSTED" : "UNAVAILABLE";
     throw new AlayaError(code, `Pointer source target read could not complete: ${outcome.reason}`);
   }
-  if (!outcome.row.content_complete && outcome.row.content_end === startOffset) {
+  if (window === undefined && !outcome.row.content_complete && outcome.row.content_end === startOffset) {
     throw new AlayaError("VALIDATION", "byte_budget cannot fit the UTF-8 character at start_offset.");
   }
   const primaryBytes = Buffer.byteLength(outcome.row.content ?? "", "utf8");
   const remainingBytes = Math.max(0, byteBudget - primaryBytes);
+  const wantsNeighbors = window === undefined
+    ? (directional === undefined ? steps > 0 : directional.beforeSteps + directional.afterSteps > 0)
+    : outcome.row.content_complete;
+  const allowance = remainingAllowance ?? input.allowance;
   const adjacentEntries =
-    totalAdjacentTurns > 0 && remainingBytes > 0 && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
+    wantsNeighbors && remainingBytes > 0 && outcome.row.kind === "source_record" && input.reader.readAdjacentSourceTargets !== undefined
       ? await input.reader.readAdjacentSourceTargets({
           workspaceId: input.workspaceId,
           rootId: outcome.row.root_id,
-          ...adjacentSteps,
+          ...(window === undefined ? adjacentSteps : {
+            adjacentWindow: window,
+            onResourceLimited: () => { throw new AlayaError("RESOURCE_EXHAUSTED", "Source window storage allowance exhausted."); }
+          }),
           asOf: input.evaluatedAsOf,
           remainingByteBudget: remainingBytes,
           ...(outcome.row.scope_class === undefined ? {} : { anchorScopeClass: outcome.row.scope_class }),
           ...(input.onRead === undefined ? {} : { onRead: input.onRead }),
-          ...(input.allowance === undefined ? {} : { allowance: input.allowance })
+          ...(allowance === undefined ? {} : { allowance })
         })
       : [];
-  return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf, adjacentEntries);
+  return buildSourceOpenPointerResponse(outcome.row, input.workspaceId, input.evaluatedAsOf, adjacentEntries, window !== undefined);
 }
 
 async function readCurrentTarget(
@@ -185,10 +215,12 @@ async function readCurrentTarget(
   byteBudget: number,
   startOffset: number,
   onRead?: (read: SourceTargetReadStats) => void,
-  allowance?: SourceTargetReadAllowance
+  allowance?: SourceTargetReadAllowance,
+  adjacentWindow?: "byte_budget"
 ): Promise<OpenCurrentSourceTargetResult> {
   if (reader.openCurrentSourceTarget !== undefined) {
-    return await reader.openCurrentSourceTarget(workspaceId, target, byteBudget, startOffset, onRead, allowance);
+    return await reader.openCurrentSourceTarget(workspaceId, target, byteBudget, startOffset, onRead, allowance,
+      ...(adjacentWindow === undefined ? [] as const : [adjacentWindow] as const));
   }
   if (reader.hydrate === undefined) {
     throw new AlayaError("UNAVAILABLE", "Source target reader is not available.");
@@ -227,7 +259,8 @@ function buildSourceOpenPointerResponse(
   row: OpenSourceRootRow,
   workspaceId: string,
   evaluatedAsOf: string,
-  adjacentEntries: readonly AdjacentSourceRootEntry[]
+  adjacentEntries: readonly AdjacentSourceRootEntry[],
+  includeEmptyAdjacentContext: boolean
 ): SoulOpenPointerResponse {
   const { target, ...projection } = projectOpenedRow(row, workspaceId, evaluatedAsOf);
   const textDisclosures = buildTextDisclosures(row, projection.source_disclosure, evaluatedAsOf);
@@ -241,7 +274,7 @@ function buildSourceOpenPointerResponse(
       object_kind: "source_evidence", schema_version: 1, domain_tags: [], evidence_refs: [],
       text_disclosures: textDisclosures, ...projection
     },
-    ...(adjacentContext.length === 0 ? {} : { adjacent_context: adjacentContext })
+    ...(adjacentContext.length === 0 && !includeEmptyAdjacentContext ? {} : { adjacent_context: adjacentContext })
   });
 }
 

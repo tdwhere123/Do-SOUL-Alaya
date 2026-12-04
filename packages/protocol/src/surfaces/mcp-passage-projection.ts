@@ -208,7 +208,7 @@ export function projectPassageOpenPointerResponse(
       : undefined;
     return {
       relation: adj.relation,
-      step: adj.step as 1 | 2 | 3 | 4,
+      step: adj.step,
       ...(binding === undefined ? {} : { delivery_id: binding.delivery_id, label: binding.label }),
       passage: projectSourceSliceItem({
         label: binding?.label,

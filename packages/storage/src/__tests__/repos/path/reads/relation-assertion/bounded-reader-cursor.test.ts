@@ -333,7 +333,8 @@ describe("SqliteRelationRecallReader cursor", () => {
     expect(sourceReader.readAdjacentSourceTargets({ ...input, steps: 0 })).toEqual([]);
   });
 
-  it("invokes onResourceLimited in readAdjacentSourceTargets when work-derived limitPerPair truncates relation page", () => {
+  it.each([{ steps: 1 }, { adjacentWindow: "byte_budget" }] as const)(
+    "reports resource interruption when the work allowance truncates the relation page for %j", (adjacency) => {
     const database = openDatabase();
     const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
     const records = new SqliteFieldSourceRecordRepo(database, sha);
@@ -370,7 +371,7 @@ describe("SqliteRelationRecallReader cursor", () => {
     const adjacent = sourceReader.readAdjacentSourceTargets({
       workspaceId: "workspace-1",
       rootId: "rec-a",
-      steps: 1,
+      ...adjacency,
       asOf: "2026-02-01T00:00:00.000Z",
       remainingByteBudget: 2048,
       anchorScopeClass: "project",

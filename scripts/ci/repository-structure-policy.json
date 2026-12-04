@@ -1115,8 +1115,8 @@
     {
       "specifier": "@do-soul/alaya-protocol",
       "path": "packages/protocol/src/index.ts",
-      "expected_count": 3398,
-      "expected_sha256": "abf663f7812e05ce0d6f9ea0b25e82f7ecbbeecf3e4df76ee34eea29df1b8060"
+      "expected_count": 3401,
+      "expected_sha256": "ca621f700d664f6b24d92944ca9b6773a5a24f64b92c16a62eb390601568e758"
     },
     {
       "specifier": "@do-soul/alaya-graph-algorithms",

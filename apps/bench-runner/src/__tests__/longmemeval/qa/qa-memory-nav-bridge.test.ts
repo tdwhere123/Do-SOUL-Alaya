@@ -160,10 +160,11 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
     { step: 2, status: "ok", novelCount: 1, detail: { query, memoryHits: 1, boundStatements: 1, groundedCount: 1,
       fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, capsuleOpens: 2, sourceOpens: 1, openPointerFailures: 1, failures: 1 } }
   ]);
-  expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 15).map(({ content }) => ({ content }))]);
+  expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 16).map(({ content }) => ({ content }))]);
 });
 
-it.each([1, 14])("restores vetted witnesses after a one-passage final reply with %d unvetted bridge hits", async (bridgeCount) => {
+it.each([[1, true], [14, true], [1, false]] as const)(
+  "restores vetted witnesses with %d unvetted bridge hits and a valid final selection=%s", async (bridgeCount, finalKeep) => {
   const primary = "The beacon was inspected this week.";
   const kept = "Which inspection interval does the log cover?";
   const focal = "The directory labels the entry as a routine inspection.";
@@ -186,13 +187,13 @@ it.each([1, 14])("restores vetted witnesses after a one-passage final reply with
   const selectorChat = vi.fn(async (system: string, prompt: string) => {
     if (system === CURATOR_SYSTEM) return JSON.stringify({ keep: [4], expand_adjacent: [4], bridge_query: query });
     if (system === FINAL_CURATOR_SYSTEM) {
-      expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(bridgeCount + 6);
+      expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(bridgeCount + 5);
       expect(prompt).toContain(kept);
       expect(prompt).toContain(focal);
       expect(prompt).toContain(text);
       expect(prompt).toContain(bridges[0]!.content);
       expect(prompt).toContain(unvetted.content.content);
-      return '{"keep":[1],"coverage":"The log identifies the interval."}';
+      return JSON.stringify({ keep: finalKeep ? [1] : [], coverage: "The log identifies the interval." });
     }
     return '{"relevant":[1],"open_directory":["R04"]}';
   });
@@ -200,15 +201,15 @@ it.each([1, 14])("restores vetted witnesses after a one-passage final reply with
     question: "When was the beacon inspected?", questionDate: clock, runRecall, runOpenPointer, selectorChat
   });
   expect(result.stats).toMatchObject({ executionStopReason: "step_budget_exhausted", curatorCalls: 2 });
-  expect(result.stats.actionLog).toContainEqual({ step: 2, kind: "final_curator", status: "ok", novelCount: 0 });
+  expect(result.stats.actionLog).toContainEqual({ step: 2, kind: "final_curator", status: finalKeep ? "ok" : "empty", novelCount: 0 });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
-    expect.objectContaining({ label: "R04", adjacent_turns: 0 }),
-    expect.objectContaining({ label: "R03", adjacent_before: 2, adjacent_after: 2 }),
+    expect.objectContaining({ label: "R04", adjacent_window: "byte_budget" }),
+    expect.objectContaining({ label: "R03", adjacent_window: "byte_budget" }),
     { object_id: "known", response_view: "full" },
     { object_id: "unvetted", response_view: "full" },
     expect.objectContaining({ source_target: openTarget, start_offset: 100 })
   ]);
-  expect(result.delivered.map(({ content }) => content)).toEqual([kept, text, adjacent, focal, primary]);
+  expect(result.delivered.map(({ content }) => content)).toEqual([kept, text, focal, primary, adjacent]);
   expect(result.delivered[0]?.continuity?.turnOffset).toBe(0);
   const receipt = buildQaAnswerContextReceipt(result.delivered);
   expect(receipt).toMatchObject({ clipped: false, replayVerified: true });

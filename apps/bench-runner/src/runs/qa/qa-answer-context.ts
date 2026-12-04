@@ -1,8 +1,9 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import {
-  deduplicateQaPassages, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
+  deduplicateQaPassages, qaAnchorPositions, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
 } from "./qa-public-recall.js";
+import { groupQaWitnessRuns } from "./qa-witness-runs.js";
 
 export const MAX_QA_CONTEXT_CHARS = 18_000;
 const MEMORY_SEPARATOR = "\n\n";
@@ -88,10 +89,10 @@ function orderTiedPassages(passages: readonly QaDeliveredCandidate[]): QaDeliver
   const groups = new Map<string, { index: number; position: number }[]>();
   const labels = new Map<string, number>();
   for (const [index, passage] of passages.entries()) {
-    const { deliveryId, label, sessionId, turnIndex, continuity } = passage;
+    const { deliveryId, label, sessionId, turnIndex } = passage;
     if (sessionId != null && turnIndex !== undefined) connectTurnPositions(groups, ["session", sessionId], index, turnIndex);
-    if (continuity?.anchorDeliveryId !== undefined && continuity.anchorLabel !== undefined && continuity.turnOffset !== undefined) {
-      connectTurnPositions(groups, ["anchor", continuity.anchorDeliveryId, continuity.anchorLabel], index, continuity.turnOffset);
+    for (const { anchorDeliveryId, anchorLabel, turnOffset } of qaAnchorPositions(passage)) {
+      connectTurnPositions(groups, ["anchor", anchorDeliveryId, anchorLabel], index, turnOffset);
     }
     if (deliveryId !== undefined && label !== undefined) labels.set(JSON.stringify([deliveryId, label]), index);
   }
@@ -162,19 +163,40 @@ function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number
 
 export function packQaPassagesWithinBudget(
   tiers: readonly (readonly QaDeliveredCandidate[])[],
-  { maxPassages = 16, maxChars = resolveQaContextCharCap() }: { readonly maxPassages?: number; readonly maxChars?: number } = {}
+  { maxChars = resolveQaContextCharCap() }: { readonly maxChars?: number } = {}
 ): QaDeliveredCandidate[] {
-  let selected: QaDeliveredCandidate[] = [];
-  for (const tier of tiers) {
-    for (const candidate of tier) {
-      const next = deduplicateQaPassages([...selected, candidate]);
-      if (next.length === selected.length && next.every((passage, index) => passage === selected[index])) continue;
-      if (next.length > maxPassages) continue;
-      // Preserve a best-effort witness even when it alone exceeds the Reader budget.
-      if (selected.length === 0 || measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
+  const priorities = new Map<QaDeliveredCandidate, number>();
+  for (const [tier, passages] of tiers.entries()) {
+    for (const passage of passages) {
+      if (!priorities.has(passage) && passageRenderContent(passage).trim().length > 0) priorities.set(passage, tier);
     }
   }
-  return selected;
+  const candidates = [...priorities.keys()];
+  const runs = groupQaWitnessRuns(candidates).map(({ passages, focalIndex }) => ({
+    passages,
+    // An anchor from a supplemental tier cannot displace a curated focal witness.
+    focalIndex: passages.reduce((focal, passage, i) =>
+      priorities.get(passage)! < priorities.get(passages[focal]!)! ? i : focal, focalIndex)
+  }));
+  let selected: QaDeliveredCandidate[] = [];
+  const admit = (candidate: QaDeliveredCandidate | undefined) => {
+    if (candidate === undefined) return false;
+    if (selected.includes(candidate)) return true;
+    const next = deduplicateQaPassages([...selected, candidate]);
+    if (measureQaContextChars(orderChronologically(next)) > maxChars) return false;
+    selected = next;
+    return true;
+  };
+  const seeded = runs.filter(({ passages, focalIndex }) => admit(passages[focalIndex]));
+  const radius = Math.max(0, ...seeded.map(({ passages, focalIndex }) => Math.max(focalIndex, passages.length - 1 - focalIndex)));
+  for (let distance = 1; distance <= radius; distance += 1) {
+    for (const { passages, focalIndex } of seeded) {
+      admit(passages[focalIndex - distance]);
+      admit(passages[focalIndex + distance]);
+    }
+  }
+  for (const candidate of candidates) admit(candidate);
+  return selected.length > 0 ? selected : candidates.slice(0, 1);
 }
 
 function byteSpans(passage: QaDeliveredCandidate, fragments: readonly QaEvidenceFragment[]): QaContextExposure["byteSpans"] {

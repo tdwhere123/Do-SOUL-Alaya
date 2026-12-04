@@ -34,7 +34,7 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
   }) + '\n```');
   expect(await curateQaWitnesses(input(chat))).toEqual({
     kept: [pool[6], pool[0]], usedFallback: false, bridgeQuery: "Willow room",
-    expandAdjacent: [{ deliveryId: "primary", label: "R01", direction: "both" }, { deliveryId: "followup", label: "R01", direction: "both" }]
+    expandAdjacent: [{ deliveryId: "primary", label: "R01" }, { deliveryId: "followup", label: "R01" }]
   });
   expect(chat).toHaveBeenCalledExactlyOnceWith(CURATOR_SYSTEM, expect.stringContaining(
     `[#1 | recorded=${date} | speaker=user | adj=-1 | can_expand] first line `
@@ -47,21 +47,17 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
 });
 
 it.each([
-  [{ id: 1, direction: "before" }, "before"],
-  [{ id: 1, direction: "after" }, "after"],
-  [{ id: 1, direction: "both" }, "both"],
-  [{ id: 1, direction: "unknown" }, "both"],
-  [{ id: 1 }, "both"],
-  [1, "both"]
-])("parses expansion %j as %s and keeps the first direction for each address", async (entry, direction) => {
+  { id: 1, direction: "before" }, { id: 1, direction: "after" }, { id: 1, direction: "both" },
+  { id: 1, direction: "unknown" }, { id: 1 }, 1
+])("accepts expansion %j as a window address", async (entry) => {
   const curated = await curateQaWitnesses(input(async () => JSON.stringify({
     keep: [1],
     expand_adjacent: [null, { id: "1", direction: "after" }, 1.5, { id: 2, direction: "after" },
       entry, { id: 5, direction: "after" }, { id: 6, direction: "before" }, 7]
   })));
   expect(curated.expandAdjacent).toEqual([
-    { deliveryId: "primary", label: "R01", direction },
-    { deliveryId: "followup", label: "R01", direction: "before" }
+    { deliveryId: "primary", label: "R01" },
+    { deliveryId: "followup", label: "R01" }
   ]);
 });
 
@@ -74,9 +70,9 @@ it("presents grounded witnesses to the final curator even when earlier acquisiti
   const earlier = Array.from({ length: 40 }, (_, index) => passage(index + 1));
   const grounded = passage(41, { pinned: true, objectKind: "source_evidence" });
   const chat = vi.fn<QaChatFn>(async (_system, prompt) => {
-    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(36);
-    expect(prompt).toContain("[#36] Witness 41");
-    return '{"keep":[36],"coverage":"The grounded witness fills the earlier gap."}';
+    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(32);
+    expect(prompt).toContain("[#32] Witness 41");
+    return '{"keep":[32],"coverage":"The grounded witness fills the earlier gap."}';
   });
   expect(await curateFinalQaWitnesses({ ...input(chat), pool: [...earlier, grounded], groundedPassages: [grounded] }))
     .toEqual([grounded]);
@@ -88,11 +84,11 @@ it("reserves prompt slots for grounded, corroborated, and Selector-opened witnes
   const corroborated = passage(42);
   const focal = passage(43);
   const chat = vi.fn<QaChatFn>(async (_system, prompt) => {
-    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(36);
-    expect(prompt).toContain("[#34] Witness 41");
-    expect(prompt).toContain("[#35] Witness 42");
-    expect(prompt).toContain("[#36] Witness 43");
-    return '{"keep":[36,34,35],"coverage":"The witnesses cover the earlier gap."}';
+    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(32);
+    expect(prompt).toContain("[#30] Witness 41");
+    expect(prompt).toContain("[#31] Witness 42");
+    expect(prompt).toContain("[#32] Witness 43");
+    return '{"keep":[32,30,31],"coverage":"The witnesses cover the earlier gap."}';
   });
   expect(await curateFinalQaWitnesses({
     ...input(chat), pool: [...earlier, grounded, corroborated, focal],
