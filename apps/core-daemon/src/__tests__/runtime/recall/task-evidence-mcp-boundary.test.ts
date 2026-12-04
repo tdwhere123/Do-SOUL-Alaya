@@ -585,11 +585,13 @@ describe("MCP task_evidence real SQLite + worker + stdio boundary acceptance", (
     const s1Text = "Deployment mode during 2026-09-10..2026-09-15 is staging.";
     const s2Text = "Deployment mode during 2026-09-12..2026-09-18 is production.";
     const s3Text = "Deployment mode during 2026-09-16..2026-09-20 is production.";
+    // Latest-state replay needs a verified source boundary for these sentence-final values.
+    const sourceRepresentation = { kind: "original_body" } as const;
     await withIndexedSources([
-      { id: "state-domain:s1", text: s1Text, vector: [1, 0, 0] },
-      { id: "state-domain:s2", text: s2Text, vector: [0.95, 0.05, 0] },
-      { id: "total-domain:t1", text: s1Text, vector: [1, 0, 0] },
-      { id: "total-domain:t2", text: s3Text, vector: [0.95, 0.05, 0] }
+      { id: "state-domain:s1", text: s1Text, vector: [1, 0, 0], sourceRepresentation },
+      { id: "state-domain:s2", text: s2Text, vector: [0.95, 0.05, 0], sourceRepresentation },
+      { id: "total-domain:t1", text: s1Text, vector: [1, 0, 0], sourceRepresentation },
+      { id: "total-domain:t2", text: s3Text, vector: [0.95, 0.05, 0], sourceRepresentation }
     ], async (fixture) => {
       const targetS1 = fixture.targets.find((t) => t.source_id === "state-domain:s1")!;
       const targetS2 = fixture.targets.find((t) => t.source_id === "state-domain:s2")!;

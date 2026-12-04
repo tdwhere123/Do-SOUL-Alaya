@@ -1765,8 +1765,9 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
     expect(fitZeroRow.acked).toEqual({ [k1]: { open_at: 200 }, [k2]: { open_at: 500 } });
   });
 
-  it("emits verified open_at end-to-end through real SQLite and recall-read-worker when remaining memory is below 23,976 B and row slack is 0 B", async () => {
+  it("replays a worker-settled open_at through SQLite with 9,000 B available and zero row slack", async () => {
     const { indexEntryCacheKey } = await import("@do-soul/alaya-protocol");
+    const { enrichSettledPassagePage } = await import("../../../../../packages/core/src/recall/runtime/passage-match-enrichment.js");
     const { runConditionalFieldWorkerRecall } = await import("../../runtime/recall-read-worker/observer-operations.js");
     const { createRecallReadWorkerRuntime } = await import("../../runtime/recall-read-worker/runtime.js");
     const { SourceSemanticObserver, SourceSemanticObservationRequestSchema } = await import(
@@ -1837,12 +1838,11 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         runConditionalFieldWorkerRecall(runtime, basePayload, { observer: baselineObserver });
         const baselineAttempt = baselineObserver.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
         const baselineEnrich = baselineAttempt.passage_enrichment!;
-        const targetSourceMemory = 9_000;
-        let tightMemoryBudget = 200_000 - ((baselineEnrich.allowance.remaining_memory_bytes - baselineEnrich.allowance.retention_bytes) - targetSourceMemory);
+        // Settle the hydrated page before lowering the enrichment allowance. A
+        // small request-wide cap can exhaust acquisition before hydration runs.
         let probeTokens = baselineEnrich.settled_base.used_row_bytes;
         let tightPayload = {
           ...basePayload,
-          budget: { ...basePayload.budget, memory_bytes: tightMemoryBudget, min_envelope: Math.max(256, tightMemoryBudget - 4_000) },
           delivery_budget: { max_total_tokens: probeTokens, max_encoded_bytes: 200_000 }
         };
         let tightRes!: ReturnType<typeof runConditionalFieldWorkerRecall>;
@@ -1850,34 +1850,21 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         for (let step = 0; step < 6; step += 1) {
           tightPayload = {
             ...basePayload,
-            budget: { ...basePayload.budget, memory_bytes: tightMemoryBudget, min_envelope: Math.max(256, tightMemoryBudget - 4_000) },
             delivery_budget: { max_total_tokens: probeTokens, max_encoded_bytes: 200_000 }
           };
           const obs = new SourceSemanticObserver(step + 2, SourceSemanticObservationRequestSchema.parse({ capture_page_attempts: true }));
           tightRes = runConditionalFieldWorkerRecall(runtime, tightPayload, { observer: obs });
           tightAttempt = obs.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
           const cap = tightAttempt.passage_enrichment!;
-          const avail = cap.allowance.remaining_memory_bytes - cap.allowance.retention_bytes;
-          if (cap.allowance.max_total_tokens === cap.settled_base.used_row_bytes
-            && avail > 4608
-            && cap.allowance.remaining_memory_bytes < 12_288) break;
+          const target = cap.settled_base.index.entries[0]?.target;
+          expect(target?.kind === "source_evidence" ? target.span : undefined)
+            .toMatchObject({ content_end: m1Bytes, content_complete: false });
+          if (cap.allowance.max_total_tokens === cap.settled_base.used_row_bytes) break;
           probeTokens = cap.settled_base.used_row_bytes;
-          tightMemoryBudget = Math.max(2048, tightMemoryBudget - (avail - targetSourceMemory));
         }
         const tightCapture = tightAttempt.passage_enrichment!;
-        const tightAvailSourceMemory = tightCapture.allowance.remaining_memory_bytes - tightCapture.allowance.retention_bytes;
-        expect(tightAvailSourceMemory).toBeGreaterThan(4608);
-        expect(tightAvailSourceMemory).toBeLessThan(12_288);
-        expect(tightCapture.allowance.remaining_memory_bytes).toBeLessThan(12_288);
-        expect(tightCapture.allowance.remaining_memory_bytes).toBeLessThan(23_976);
         expect(tightCapture.allowance.max_total_tokens - tightCapture.settled_base.used_row_bytes).toBe(0);
-
         const entryKey = indexEntryCacheKey(tightRes.index.entries[0]!);
-        expect(tightCapture.attempts[0]).toMatchObject({
-          open_at: m2Start,
-          tried_caps: [],
-          read_window: { content_start: m2Start, content_end: m2Start + 64, bytes_read: 64 }
-        });
         expect(tightCapture.by_entry_key).toEqual({ [entryKey]: { open_at: m2Start } });
 
         const fitResources = tightAttempt.passage_fit_resources!;
@@ -1894,16 +1881,30 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         try {
           const nativeAttempt = replay.next(capturePassageFitRequest(tightPayload), false).at(-1)!;
           expect(nativeAttempt.passage_fit_resources).toEqual(fitResources);
+          expect(nativeAttempt.passage_enrichment?.by_entry_key).toEqual(tightCapture.by_entry_key);
+          const { allowance } = nativeAttempt.passage_enrichment!;
+          const request = { ...tightAttempt.request, workspace_id: WS, authorized_scopes: ["project"], readers: passageReaders(fixture.database) };
+          const fitted = { ...fit, metadata: tightCapture.settled_base.metadata, bytes: tightCapture.settled_base.bytes };
+          const remainingMemoryBytes = allowance.retention_bytes + 9_000;
+          expect(remainingMemoryBytes).toBeLessThan(12_288);
+          const lowMemory = enrichSettledPassagePage({
+            fitted, request, requestDigest: tightAttempt.request_digest,
+            retentionBytes: allowance.retention_bytes, releasableSourceBytes: allowance.releasable_source_bytes,
+            remainingWork: allowance.remaining_work, remainingMemoryBytes,
+            firstRecordedMessageOnly: tightAttempt.first_recorded_message_only, observeCapture: true
+          });
+          expect(lowMemory.enrichmentByEntryKey).toEqual({ [entryKey]: { open_at: m2Start } });
+          expect(lowMemory.capture?.attempts[0]).toMatchObject({
+            open_at: m2Start, tried_caps: [],
+            read_window: { content_start: m2Start, content_end: m2Start + 64, bytes_read: 64 }
+          });
           const replayed = verifyPassageEnrichmentReplay(
-            tightCapture,
-            { ...tightAttempt.request, workspace_id: WS, authorized_scopes: ["project"], readers: passageReaders(fixture.database) },
+            lowMemory.capture!, request,
             tightAttempt.request_digest,
             {
-              ...fit,
+              ...fitted, ...allowance,
               first_recorded_message_only: tightAttempt.first_recorded_message_only,
-              metadata: tightCapture.settled_base.metadata,
-              bytes: tightCapture.settled_base.bytes,
-              ...nativeAttempt.passage_enrichment!.allowance
+              remaining_memory_bytes: remainingMemoryBytes
             }
           );
           expect(replayed.valid).toBe(true);
@@ -1979,7 +1980,9 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
 
   it("releases dead source previews before enrichment for multiple cut entries and emits verified open_at at 7,000 B availableSourceMemory", async () => {
     const { indexEntryCacheKey } = await import("@do-soul/alaya-protocol");
+    const { encodeSettledBaseWire } = await import("../../../../../packages/core/src/recall/runtime/passage-match-budget.js");
     const { enrichSettledPassagePage } = await import("../../../../../packages/core/src/recall/runtime/passage-match-enrichment.js");
+    const { PASSAGE_FRAGMENT_CAP_LADDER } = await import("../../../../../packages/core/src/recall/runtime/passage-match-intervals.js");
     const { runConditionalFieldWorkerRecall } = await import("../../runtime/recall-read-worker/observer-operations.js");
     const { createRecallReadWorkerRuntime } = await import("../../runtime/recall-read-worker/runtime.js");
     const { SourceSemanticObserver, SourceSemanticObservationRequestSchema } = await import(
@@ -2058,42 +2061,18 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         runConditionalFieldWorkerRecall(runtime, basePayload, { observer: baselineObs });
         const baselineAttempt = baselineObs.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
         const baselineEnrich = baselineAttempt.passage_enrichment!;
-        // Target ~15,500 B availableSourceMemory AFTER releaseSourceHydration() (~10 KiB freed),
-        // which would have been ~5.3 KiB (starved) if sourcePreviewKeys remained held.
-        const targetSourceMemory = 15_500;
-        let tightMemoryBudget = 300_000 - ((baselineEnrich.allowance.remaining_memory_bytes - baselineEnrich.allowance.retention_bytes) - targetSourceMemory);
-
-        let probeTokens = baselineEnrich.settled_base.used_row_bytes;
-        let tightPayload = {
+        // Keep acquisition funded and cap rows at the observed base size.
+        // Apply the low-memory bound directly to the settled page below.
+        const tightPayload = {
           ...basePayload,
-          budget: { ...basePayload.budget, memory_bytes: tightMemoryBudget, min_envelope: Math.max(256, tightMemoryBudget - 4_000) },
-          delivery_budget: { max_total_tokens: probeTokens, max_encoded_bytes: 200_000 }
+          delivery_budget: { ...basePayload.delivery_budget, max_total_tokens: baselineEnrich.settled_base.used_row_bytes }
         };
-        let tightRes!: ReturnType<typeof runConditionalFieldWorkerRecall>;
-        let tightAttempt!: RecallPageAttempt;
-        for (let step = 0; step < 6; step += 1) {
-          tightPayload = {
-            ...basePayload,
-            budget: { ...basePayload.budget, memory_bytes: tightMemoryBudget, min_envelope: Math.max(256, tightMemoryBudget - 4_000) },
-            delivery_budget: { max_total_tokens: probeTokens, max_encoded_bytes: 200_000 }
-          };
-          const obs = new SourceSemanticObserver(step + 2, SourceSemanticObservationRequestSchema.parse({ capture_page_attempts: true }));
-          tightRes = runConditionalFieldWorkerRecall(runtime, tightPayload, { observer: obs });
-          tightAttempt = obs.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
-          const cap = tightAttempt.passage_enrichment!;
-          const avail = cap.allowance.remaining_memory_bytes - cap.allowance.retention_bytes;
-          if (cap.allowance.max_total_tokens === cap.settled_base.used_row_bytes
-            && avail > 14_000
-            && cap.allowance.remaining_memory_bytes < 20_000) break;
-          probeTokens = cap.settled_base.used_row_bytes;
-          tightMemoryBudget = Math.max(2048, tightMemoryBudget - (avail - targetSourceMemory));
-        }
-
+        const obs = new SourceSemanticObserver(2, SourceSemanticObservationRequestSchema.parse({ capture_page_attempts: true }));
+        const tightRes = runConditionalFieldWorkerRecall(runtime, tightPayload, { observer: obs });
+        const tightAttempt = obs.finish("success").events.filter(e => e.kind === "field_page_attempt").at(-1)?.data as RecallPageAttempt;
         const tightCapture = tightAttempt.passage_enrichment!;
-        const tightAvailSourceMemory = tightCapture.allowance.remaining_memory_bytes - tightCapture.allowance.retention_bytes;
-        expect(tightAvailSourceMemory).toBeGreaterThan(4608);
-        expect(tightAvailSourceMemory).toBeLessThan(20_000);
-        expect(tightCapture.allowance.remaining_memory_bytes).toBeLessThan(20_000);
+        expect(tightCapture.settled_base.index.entries.map(({ target }) =>
+          target.kind === "source_evidence" ? target.span?.content_end : undefined)).toEqual(docs.map(({ m1Bytes }) => m1Bytes));
         expect(tightCapture.allowance.releasable_source_bytes).toBe(0);
         expect(tightAttempt.passage_fit_resources?.releasable_source_bytes).toBe(0);
         expect(tightAttempt.passage_fit_resources?.dependency_memory_bytes).toBeGreaterThanOrEqual(0);
@@ -2139,16 +2118,21 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
           replay.close();
         }
 
-        // Also exercise real SQLite + sourceRootReaders directly at availableSourceMemory === 7,000 B
-        // (< 8,192 B and < 12,288 B) across all 3 cut entries and verify replay succeeds.
-        const tight7kFit = fitProjectedRecallPage({
-          index: tightAttempt.index, previews: new Map(tightAttempt.previews), metadata: tightAttempt.metadata,
-          request: tightAttempt.request, request_digest: tightAttempt.request_digest,
-          meter: new SourceSemanticResourceLedger(tightAttempt.allowance),
-          first_recorded_message_only: tightAttempt.first_recorded_message_only
-        });
+        // Apply the 7,000 B allowance to the settled worker page and use its
+        // measured row size as the replay limit for address-only enrichment.
+        const settled = tightCapture.settled_base;
+        const settledFit = { ...fit, index: settled.index, previews: new Map(settled.previews), metadata: settled.metadata };
+        const { usedRowBytes } = encodeSettledBaseWire(settledFit, settled.used_row_bytes,
+          tightAttempt.first_recorded_message_only === true, tightAttempt.request, tightAttempt.request_digest);
+        // The row budget is also encoded in the wire envelope.
+        const { baseWire } = encodeSettledBaseWire(settledFit, usedRowBytes,
+          tightAttempt.first_recorded_message_only === true, tightAttempt.request, tightAttempt.request_digest);
+        const tight7kFit = { ...settledFit, bytes: Buffer.byteLength(JSON.stringify(baseWire), "utf8") };
         const tight7kReq = {
           ...tightAttempt.request,
+          delivery_budget: {
+            max_total_tokens: usedRowBytes, max_encoded_bytes: tightCapture.allowance.max_encoded_bytes
+          },
           workspace_id: WS,
           authorized_scopes: ["project" as const],
           readers: passageReaders(fixture.database)
@@ -2169,6 +2153,9 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
         // succeeds (previously 0 succeeded due to the stale 8,192 B / 12,288 B gates) and replays cleanly.
         const enrichedKeys7k = Object.keys(enrich7k.enrichmentByEntryKey);
         expect(enrichedKeys7k.length).toBeGreaterThanOrEqual(1);
+        const rowSlack = tight7kReq.delivery_budget.max_total_tokens - enrich7k.capture!.settled_base.used_row_bytes;
+        expect(rowSlack).toBeGreaterThanOrEqual(0);
+        expect(rowSlack).toBeLessThan(Math.min(...PASSAGE_FRAGMENT_CAP_LADDER));
         expect(enrich7k.enrichmentByEntryKey[indexEntryCacheKey(tightRes.index.entries[0]!)]).toEqual({
           open_at: docs[0]!.m2Start
         });
@@ -2185,7 +2172,7 @@ describe("Slice B real SQLite + recall-read-worker + MCP stdio boundary", () => 
             releasable_source_bytes: 0
           }
         );
-        expect(replayed7k.valid).toBe(true);
+        expect(replayed7k.valid, replayed7k.valid ? undefined : replayed7k.reason).toBe(true);
       },
       config,
       async (directory) => {

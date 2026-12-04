@@ -461,13 +461,14 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
   }, 30_000);
 
   it("issues bounded child delivery for off-page adjacent turn without mutating parent delivery labels", async () => {
-    const filler = Array.from({ length: 34 }, (_, idx) => ({
+    // Leave directory slots for structural neighbors after the ranked pool.
+    const filler = Array.from({ length: 26 }, (_, idx) => ({
       id: `host-session:filler:${idx}`,
       text: `User: Filler Lantern Archive note ${idx}.`,
       eventTime: `2026-09-0${(idx % 8) + 1}T10:00:00.000Z`,
       vector: [0.95, 0.05, 0]
     }));
-    const sources = [
+    const conversation = [
       {
         id: "host-session:conv:turn-0",
         text: "User: First turn about UniqueBeacon Lantern Archive.",
@@ -478,14 +479,23 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
         id: "host-session:conv:turn-1",
         text: "Assistant: The middle turn mentions a brass key.",
         eventTime: "2026-09-10T11:00:00.000Z",
-        vector: [0.5, 0.5, 0]
+        indexed: false as const
       },
       {
         id: "host-session:conv:turn-2",
         text: "User: Off-page two-hop reply about oolong tea.",
         eventTime: "2026-09-12T10:00:00.000Z",
-        vector: [0, 1, 0]
+        indexed: false as const
       },
+      {
+        id: "host-session:conv:turn-3",
+        text: "Assistant: Filler turn about a separate errand.",
+        eventTime: "2026-09-13T10:00:00.000Z",
+        indexed: false as const
+      }
+    ];
+    const sources = [
+      ...conversation,
       {
         id: "host-session:in-window:note",
         text: "User: Lantern Archive note about a blue envelope.",
@@ -497,16 +507,15 @@ describe("MCP passage response_view real stdio + SQLite + CLI boundary", () => {
 
     await withIndexedSources(sources, async (fixture) => {
       const { database } = fixture;
-      const r0 = fixture.targets.find((row) => row.source_id === sources[0]!.id)!.target.root_id;
-      const r1 = fixture.targets.find((row) => row.source_id === sources[1]!.id)!.target.root_id;
-      const r2 = fixture.targets.find((row) => row.source_id === sources[2]!.id)!.target.root_id;
+      const sourceRecords = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
       const insertMsg = database.connection.prepare(
         `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
          VALUES (?, 'conv-offpage', ?, ?, 'session', 'conv-offpage', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
       );
-      insertMsg.run(WS, "m-0", 0, sources[0]!.eventTime, sha256Hex("r0"), CLOCK, 0, r0);
-      insertMsg.run(WS, "m-1", 1, sources[1]!.eventTime, sha256Hex("r1"), CLOCK, 1, r1);
-      insertMsg.run(WS, "m-2", 2, sources[2]!.eventTime, sha256Hex("r2"), CLOCK, 2, r2);
+      for (const [index, source] of conversation.entries()) {
+        const rootId = sourceRecords.findCurrent(WS, source.id)!.record_id;
+        insertMsg.run(WS, `m-${index}`, index, source.eventTime, sha256Hex(`r${index}`), CLOCK, index, rootId);
+      }
       await materializeWorkspaceSessionStructuralRelations({
         database,
         assertionService: createAssertionService(database),
