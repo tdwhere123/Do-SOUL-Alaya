@@ -20,14 +20,15 @@ const openContract: TaskContract = {
   declared_scope: { domain_id: "open", scope_kind: "open_corpus" }
 };
 
-type Nomination = Pick<GroundedObservationInput, "bindings" | "goal_ids" | "state_value" | "measure" | "value_quote" | "category_match">;
+type Nomination = Pick<GroundedObservationInput,
+  "observation_id" | "bindings" | "goal_ids" | "state_value" | "measure" | "value_quote" | "category_match" | "subject_match">;
 
-function witness(id: string, text: string, fields: Partial<Nomination>, day?: string) {
+function witness(id: string, text: string, fields: Partial<Nomination>, day?: string, mentionText = text) {
   const pin = { root_id: id, source_version: "v1", content_digest: hashContentDigest(text, fieldContractSha256) };
   const end = Buffer.byteLength(text);
   const exposure = { ...pin, workspace_id: workspaceId, start_byte: 0, end_byte: end, text, more_after: false };
   const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true });
-  const mention = requireHostSpan(catalog, text);
+  const mention = requireHostSpan(catalog, mentionText);
   const result = admitGroundedObservation(catalog, {
     observation_id: id, task_revision: openContract.task_revision, ...pin, mention_span_id: mention.span_id,
     subject_match: "true", category_match: "true", realization_state: "realized_historical",
@@ -53,8 +54,9 @@ function witness(id: string, text: string, fields: Partial<Nomination>, day?: st
 }
 
 function reduceForReader(contract: TaskContract, witnesses: readonly ReturnType<typeof witness>[]) {
+  const rows = new Map(witnesses.map(({ observation, row }) => [observation.root_id, row]));
   const companion: SoulMemorySearchResponseWire = {
-    delivery_id: "del-1", total_count: witnesses.length, results: witnesses.map(({ row }) => row)
+    delivery_id: "del-1", total_count: rows.size, results: [...rows.values()]
   };
   const projection: ProjectPassageRecallOptions = {
     issueFragmentSpans: ({ start_byte, end_byte, text }, pin, meter) => pin === undefined ? [] :
@@ -67,8 +69,7 @@ function reduceForReader(contract: TaskContract, witnesses: readonly ReturnType<
   const receipt = verifyDecodedDeliveryEvidence({
     wire, companion_wire: companion, companion_projection_options: projection,
     workspace_id: workspaceId, request_digest: "request-1", snapshot_id: "snapshot-1",
-    program_kind: "native_query", selector_mode: "select", candidate_count: observations.length,
-    selected_roots: observations.map(({ root_id }) => root_id),
+    program_kind: "native_query", selector_mode: "select", candidate_count: rows.size, selected_roots: [...rows.keys()],
     task_evidence: { mode: "select", observation_producer: "caller_proposed", contract, observations },
     stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
     resource_vector: { max_encoded_bytes: 32_768, max_total_tokens: 4_096, max_total_tokens_unit: "utf8_bytes",
@@ -140,6 +141,63 @@ it("preserves a conditional endpoint alternative with its supporting pins", () =
     .toMatchObject({ dependencyVerification: { allSatisfied: true } });
 });
 
+it("renders Core's join when the witnesses qualify only for the premises", () => {
+  const contract: TaskContract = {
+    ...openContract, subject_requirement: "attributed_match", target_subject: "Taylor",
+    premise_goals: [{ goal_id: "start", join_vars: ["event"] }, { goal_id: "end", join_vars: ["event"] }]
+  };
+  const witnesses = [
+    witness("join-start", "The hike started in the valley.", { goal_ids: ["start"], bindings: { event: "hike" }, subject_match: "unknown" }),
+    witness("join-end", "The hike ended at the summit.", { goal_ids: ["end"], bindings: { event: "hike" }, subject_match: "unknown" })
+  ];
+  const { receipt, reader, navigation, reduction } = reduceForReader(contract, witnesses);
+  expect(receipt.evidence_synthesis).toMatchObject({
+    has_any_non_disqualified_evidence: false, confirmed_component_count: 0,
+    relational_join: {
+      goal_satisfaction: [{ goal_id: "start", status: "witnessed" }, { goal_id: "end", status: "witnessed" }],
+      joined_bindings: [{ event: "hike" }]
+    }
+  });
+  expect(reduction?.relational_join).toEqual(receipt.evidence_synthesis?.relational_join);
+  expect(buildQaAnswerContextReceipt(reader.delivered, reader.verifiedReductionBlock, reader.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
+  expect(prepareQaTaskReaderContext(contract, receipt, [], navigation.slice(0, 1)).withheldReason)
+    .toBe("operand_pins_missing_from_reader_context");
+  expect(prepareQaTaskReaderContext(contract, { ...receipt, within_wire_budget: false }, [], navigation).withheldReason)
+    .toBe("receipt_outside_wire_budget");
+});
+
+it("renders Core's conditional endpoint result when both subjects are guarded", () => {
+  const contract: TaskContract = {
+    ...openContract, subject_requirement: "attributed_match", target_subject: "Taylor", premise_goals: endpointGoals
+  };
+  const subject_match = { kind: "guarded", guard: { op: "var", var_id: "taylor-hike" } } as const;
+  const witnesses = [
+    witness("guarded-start", "Taylor's hike began on 2023-09-01.", {
+      goal_ids: ["start"], bindings: { actor: "Taylor" }, subject_match
+    }, "2023-09-01"),
+    witness("guarded-end", "Taylor's hike ended on 2023-09-05.", {
+      goal_ids: ["end"], bindings: { actor: "Taylor" }, subject_match
+    }, "2023-09-05")
+  ];
+  const { receipt, reader, reduction } = reduceForReader(contract, witnesses);
+  expect(receipt.evidence_synthesis).toMatchObject({
+    has_any_non_disqualified_evidence: false, confirmed_component_count: 0,
+    relational_join: {
+      joined_bindings: [], goal_pair_day_delta: null, conditional_endpoint_alternatives: [{
+        day_range: [4, 4],
+        guards: [
+          { kind: "subject_match", observation_id: "guarded-start", required_value: true },
+          { kind: "subject_match", observation_id: "guarded-end", required_value: true }
+        ]
+      }]
+    }
+  });
+  expect(reduction?.relational_join).toEqual(receipt.evidence_synthesis?.relational_join);
+  expect(buildQaAnswerContextReceipt(reader.delivered, reader.verifiedReductionBlock, reader.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
+});
+
 it("withholds incidental arithmetic when all relational premises are unwitnessed", () => {
   const shells = witness("shells", "I collected 7 shells.", {
     measure: { kind: "extensive", value: 7, unit: "shells" }, value_quote: "7 shells"
@@ -185,4 +243,45 @@ it("withholds an open enumeration supported by one verbatim page-count observati
   }, [novel]);
   expect(receipt.evidence_synthesis?.identity_quotient?.witnessed).toMatchObject([{ observation_ids: ["novel"] }]);
   expect(reader.withheldReason).toBe("no_grounded_reduction");
+});
+
+it("withholds a duplicate nomination of the same verbatim page-count mention", () => {
+  const witnesses = ["obs-1", "obs-2"].map((observation_id) => witness("novel", "I just finished a 416-page novel.", {
+    observation_id, state_value: "416-page", bindings: { entity: "novel" }
+  }));
+  const { receipt, reader } = reduceForReader({
+    ...openContract, objective: { kind: "enumerate" }, identity_sort: { kind: "entity" }
+  }, witnesses);
+  expect(receipt.evidence_synthesis?.identity_quotient?.witnessed).toEqual([{ key: "novel", observation_ids: ["obs-1", "obs-2"] }]);
+  expect(receipt.operand_pins?.[0]?.spans).toEqual(receipt.operand_pins?.[1]?.spans);
+  expect(reader.withheldReason).toBe("no_grounded_reduction");
+});
+
+it("counts two different holder attributions from the same grounded mention", () => {
+  const witnesses = ["Mary", "Sam"].map((holder) => witness("joint-owners", "Mary and Sam both own a bicycle.", {
+    observation_id: holder, bindings: { holder, item_class: "bicycle" }
+  }));
+  const { receipt, reduction } = reduceForReader({
+    ...openContract, objective: { kind: "enumerate" }, identity_sort: { kind: "holder_item_class", holders: ["Mary", "Sam"] }
+  }, witnesses);
+  expect(receipt.operand_pins?.[0]?.spans).toEqual(receipt.operand_pins?.[1]?.spans);
+  expect(receipt.evidence_synthesis?.identity_quotient?.witnessed)
+    .toEqual([{ key: "bicycle", observation_ids: ["Mary", "Sam"] }]);
+  expect(reduction?.identity_quotient).toMatchObject({ witnessed: [{ key: "bicycle", observation_ids: ["Mary", "Sam"] }] });
+});
+
+it("counts two distinct mention spans within a single pinned source record", () => {
+  const text = "I own a road bicycle. I also own a mountain bicycle.";
+  const witnesses = [
+    witness("bicycles", text, { observation_id: "road", bindings: { entity: "road bicycle" } }, undefined, "I own a road bicycle."),
+    witness("bicycles", text, { observation_id: "mountain", bindings: { entity: "mountain bicycle" } }, undefined, "I also own a mountain bicycle.")
+  ];
+  const { receipt, reader, reduction } = reduceForReader({
+    ...openContract, objective: { kind: "enumerate" }, identity_sort: { kind: "entity" }
+  }, witnesses);
+  expect(receipt.operand_pins).toHaveLength(2);
+  expect(receipt.operand_pins?.[0]?.spans[0]?.start_byte).not.toBe(receipt.operand_pins?.[1]?.spans[0]?.start_byte);
+  expect(reduction?.identity_quotient).toMatchObject({ observed_count_range: [2, 2] });
+  expect(buildQaAnswerContextReceipt(reader.delivered, reader.verifiedReductionBlock, reader.bundleDelivery))
+    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
 });

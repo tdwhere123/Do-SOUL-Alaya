@@ -1,3 +1,4 @@
+import { normalizeBindingValue, versionedPinKey } from "@do-soul/alaya-core";
 import type { SynthesizedComponentSummary, TaskContract, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
@@ -53,6 +54,26 @@ function compactResolutions(resolutions: NonNullable<TaskDeliveryReceipt["eviden
   }));
 }
 
+function hasIndependentEnumerationWitnesses(
+  receipt: TaskDeliveryReceipt, observationIds: readonly string[], holderComponents: readonly SynthesizedComponentSummary[]
+): boolean {
+  const witnesses = new Set(observationIds);
+  if (witnesses.size < 2) return false;
+  const pinned = new Set<string>();
+  const mentions = new Set<string>();
+  for (const { observation_id, spans: [mention] } of receipt.operand_pins ?? []) {
+    // Core puts the mention first, followed by supporting and temporal spans.
+    if (mention === undefined || !witnesses.has(observation_id)) continue;
+    pinned.add(observation_id);
+    mentions.add(JSON.stringify([versionedPinKey(mention, receipt.workspace_id), mention.start_byte, mention.end_byte]));
+    if (mentions.size > 1) return true;
+  }
+  // A single statement may independently attest the item for several holders.
+  const holders = holderComponents.flatMap(({ bindings, observation_ids }) =>
+    bindings.holder !== undefined && observation_ids.some((id) => pinned.has(id)) ? [normalizeBindingValue(bindings.holder)] : []);
+  return new Set(holders).size > 1;
+}
+
 function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt, closedScope: boolean) {
   const synthesis = receipt.evidence_synthesis;
   if (synthesis === undefined || receipt.semantic_status === "model_conflict") return undefined;
@@ -60,17 +81,21 @@ function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryRe
   const bounds = receipt.task_answer_bounds;
   const closedEmpty = closedScope && receipt.semantic_status === "certified_complete" && bounds.min === 0 && bounds.max === 0;
   const quotient = sort !== undefined && synthesis.identity_quotient?.sort === sort.kind ? synthesis.identity_quotient : undefined;
-  const witnesses = new Set(quotient?.witnessed.flatMap(({ observation_ids }) => observation_ids)).size;
 
   if (objective.kind === "exact_count" || objective.kind === "at_least_k") {
     const informative = receipt.observed_count_bounds.min > 0 || bounds.min > 0 ||
       (bounds.max !== "unbounded" && bounds.max > 0);
-    if (closedEmpty || witnesses > 0 || informative) return { identity_quotient: quotient };
+    if (closedEmpty || informative || quotient?.witnessed.some(({ observation_ids }) => observation_ids.length > 0)) {
+      return { identity_quotient: quotient };
+    }
   } else if (objective.kind === "enumerate") {
-    const groundedEnumeration = sort === undefined &&
-      new Set(synthesis.confirmed_components.filter(({ qualification, observation_ids }) =>
-        qualification === "true" && observation_ids.length > 0).map(({ canonical_key }) => canonical_key)).size > 1;
-    if (closedEmpty || witnesses > 1 || (closedScope && witnesses > 0) || groundedEnumeration) {
+    const confirmed = synthesis.confirmed_components.filter(({ qualification, observation_ids }) =>
+      qualification === "true" && observation_ids.length > 0);
+    const groundedComponents = sort === undefined && new Set(confirmed.map(({ canonical_key }) => canonical_key)).size > 1;
+    const witnesses = quotient?.witnessed.flatMap(({ observation_ids }) => observation_ids) ??
+      (groundedComponents ? confirmed.flatMap(({ observation_ids }) => observation_ids) : []);
+    const holderComponents = quotient?.sort === "holder_item_class" ? confirmed : [];
+    if (closedEmpty || (closedScope ? witnesses.length > 0 : hasIndependentEnumerationWitnesses(receipt, witnesses, holderComponents))) {
       return { identity_quotient: quotient };
     }
   } else if (objective.kind === "latest") {
@@ -115,9 +140,11 @@ function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeli
   const synthesis = receipt.evidence_synthesis;
   if (synthesis === undefined) return undefined;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
-  if (!closedScope && (!synthesis.has_any_non_disqualified_evidence || receipt.recoverable_observation_ids.length === 0)) return undefined;
   const reduction = licensedReduction(contract, receipt, closedScope);
   if (reduction === undefined) return undefined;
+  // Core can qualify premise witnesses independently of the general observation pool.
+  if (!closedScope && (receipt.recoverable_observation_ids.length === 0 ||
+      (!synthesis.has_any_non_disqualified_evidence && !("relational_join" in reduction)))) return undefined;
   const confirmed = synthesis.confirmed_components.slice(0, 8).map(compactComponent).filter((c) => c !== undefined);
   const disqualified = synthesis.disqualified_mentions.slice(0, 6).map((item) => ({
     canonical_key: clip(item.canonical_key),

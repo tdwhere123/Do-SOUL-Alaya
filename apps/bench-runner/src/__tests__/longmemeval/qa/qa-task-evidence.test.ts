@@ -416,14 +416,6 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     withheldReason: "operand_pins_missing_from_reader_context",
     withheldDependencyVerification: { missingDependencies: [{ dependencyId: "guard:0" }] }
   });
-  const enumeration: TaskDeliveryReceipt = { ...datedReceipt, evidence_synthesis: { ...datedReceipt.evidence_synthesis!,
-    identity_quotient: { sort: "entity", observed_count_range: [2, 2],
-      witnessed: [{ key: "arrival", observation_ids: ["obs-1"] }, { key: "departure", observation_ids: ["obs-2"] }] }
-  } };
-  const enumerated = prepareQaTaskReaderContext(enumerate, enumeration, navigation, navigation);
-  expect(enumerated.verifiedReductionBlock).toContain('"observed_count_range":[2,2]');
-  expect(buildQaAnswerContextReceipt(enumerated.delivered, enumerated.verifiedReductionBlock, enumerated.bundleDelivery))
-    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
   const closedEmpty = prepareQaTaskReaderContext(enumerate, {
     ...receipt, scope_status: "exhausted_under_contract", conditional_on_extraction: false, semantic_status: "certified_complete",
     task_answer_bounds: { min: 0, max: 0, singleton_answer: [] },
