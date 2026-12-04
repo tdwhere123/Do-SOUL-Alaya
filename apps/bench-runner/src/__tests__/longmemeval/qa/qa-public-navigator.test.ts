@@ -378,3 +378,61 @@ it("preserves the Selector and Reader system prompts byte for byte", async () =>
     Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
   `);
 });
+
+it("suppresses re-expansion of an already-swept neighbor rediscovered under a new delivery while keeping fresh sessions expandable", async () => {
+  const mkTarget = (root_id: string) => ({
+    kind: "source_evidence", root_kind: "source_record", root_id, source_version: "1", content_digest: `dig_${root_id}`
+  });
+  const mkSpan = (text: string) => ({ content_start: 0, content_end: Buffer.byteLength(text, "utf8") });
+  const anchorText = "Mid-session anchor.";
+  const neighborText = "Already swept neighbor.";
+  const freshText = "Unexpanded fresh session turn.";
+  const runRecall = vi.fn()
+    .mockResolvedValueOnce({
+      delivery_id: "d1",
+      items: [
+        { label: "R01", content: anchorText, span: mkSpan(anchorText), source_target: mkTarget("r10") },
+        { label: "R02", content: freshText, span: mkSpan(freshText), source_target: mkTarget("r20") }
+      ]
+    })
+    .mockResolvedValueOnce({
+      delivery_id: "d2",
+      items: [
+        { label: "R01", content: neighborText, span: mkSpan(neighborText), source_target: mkTarget("r09") }
+      ]
+    });
+  const runOpenPointer = vi.fn(async ({ label }: Record<string, unknown>) => label === "R01"
+    ? {
+        target: mkTarget("r10"),
+        content: { content: anchorText, span: mkSpan(anchorText) },
+        adjacent_context: [{
+          relation: "prev_round_in_session", step: 1, target: mkTarget("r09"),
+          content: neighborText, span: mkSpan(neighborText)
+        }]
+      }
+    : {
+        target: mkTarget("r20"),
+        content: { content: freshText, span: mkSpan(freshText) },
+        adjacent_context: [{
+          relation: "prev_round_in_session", step: 1, target: mkTarget("r19"),
+          content: "Fresh session neighbor.", span: mkSpan("Fresh session neighbor.")
+        }]
+      });
+  let curatorPrompt = "";
+  await runPublicQaNavigation({
+    question, questionDate: clock, runRecall, runOpenPointer,
+    selectorChat: async (system, prompt) => {
+      if (system === CURATOR_SYSTEM) {
+        curatorPrompt = prompt;
+        return JSON.stringify({ keep: [1, 2], expand_adjacent: [1, 2] });
+      }
+      if (system === FINAL_CURATOR_SYSTEM) return JSON.stringify({ keep: [1, 2], coverage: "Covered." });
+      return JSON.stringify({ relevant: [1, 2], open_directory: ["R01"], followup_query: "swept neighbor" });
+    }
+  });
+  expect(curatorPrompt).toContain("[#1 | 2 turns]");
+  expect(curatorPrompt).not.toContain("[#1 | 2 turns | can_expand]");
+  expect(curatorPrompt).toContain("[#2 | can_expand] Unexpanded fresh session turn.");
+  expect(runOpenPointer).toHaveBeenCalledTimes(2);
+  expect(runOpenPointer).toHaveBeenNthCalledWith(2, expect.objectContaining({ delivery_id: "d1", label: "R02" }));
+});

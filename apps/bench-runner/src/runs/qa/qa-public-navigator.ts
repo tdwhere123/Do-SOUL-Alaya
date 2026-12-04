@@ -164,8 +164,15 @@ function applyAnchorExpansions(
   });
 }
 
+function candidateSwept(candidate: QaDeliveredCandidate, openedAdjacentIdentities: ReadonlySet<string>): boolean {
+  const root = qaVerifiedSourceIdentity(candidate);
+  return (root !== undefined && openedAdjacentIdentities.has(root)) ||
+    qaVerifiedWitnessKeys(candidate).some((id) => openedAdjacentIdentities.has(id));
+}
+
 function markSweptWindow(
-  opened: OpenedPassages, known: readonly QaDeliveredCandidate[], openedAdjacent: Set<string>, sweptSessions: Set<string>
+  opened: OpenedPassages, known: readonly QaDeliveredCandidate[], openedAdjacent: Set<string>,
+  openedAdjacentIdentities: Set<string>, sweptSessions: Set<string>
 ): void {
   if (opened.passage === undefined || opened.adjacent.length === 0) return;
   const delivered = orderedOpen(opened);
@@ -173,14 +180,15 @@ function markSweptWindow(
     const address = qaPointerAddress(passage);
     return address === undefined ? [] : [qaPointerKey(address)];
   }));
-  const identities = new Set(delivered.flatMap(qaVerifiedWitnessKeys));
-  const roots = new Set(delivered.map(qaVerifiedSourceIdentity).filter((identity) => identity !== undefined));
+  for (const passage of delivered) {
+    const root = qaVerifiedSourceIdentity(passage);
+    if (root !== undefined) openedAdjacentIdentities.add(root);
+    for (const id of qaVerifiedWitnessKeys(passage)) openedAdjacentIdentities.add(id);
+  }
   for (const passage of [...delivered, ...known]) {
     const address = qaPointerAddress(passage);
     const key = address === undefined ? undefined : qaPointerKey(address);
-    const root = qaVerifiedSourceIdentity(passage);
-    if (!(key !== undefined && addresses.has(key)) && !(root !== undefined && roots.has(root)) &&
-        !qaVerifiedWitnessKeys(passage).some((id) => identities.has(id))) continue;
+    if (!((key !== undefined && addresses.has(key)) || candidateSwept(passage, openedAdjacentIdentities))) continue;
     if (key !== undefined) openedAdjacent.add(key);
     if (passage.sessionId != null) sweptSessions.add(passage.sessionId);
   }
@@ -194,6 +202,7 @@ function createObserver(input: QaNavigationInput) {
   const actions: QaNavigationAction[] = [];
   const openedBody = new Set<string>();
   const openedAdjacent = new Set<string>();
+  const openedAdjacentIdentities = new Set<string>();
   const sweptSessions = new Set<string>();
   let memoryNav: Awaited<ReturnType<typeof runGroundedMemoryNavigation>> | undefined;
 
@@ -230,8 +239,10 @@ function createObserver(input: QaNavigationInput) {
     const key = qaPointerKey(address);
     const withAdjacent = adjacent !== 0;
     if (withAdjacent) {
-      if (openedAdjacent.has(key) || known.some((passage) => passage.sessionId != null && sweptSessions.has(passage.sessionId) &&
-          passage.deliveryId === address.deliveryId && passage.label === address.label)) return undefined;
+      if (openedAdjacent.has(key) || known.some((passage) =>
+          passage.deliveryId === address.deliveryId && passage.label === address.label &&
+          ((passage.sessionId != null && sweptSessions.has(passage.sessionId)) ||
+            candidateSwept(passage, openedAdjacentIdentities)))) return undefined;
       openedAdjacent.add(key);
     } else {
       if (openedBody.has(key)) return undefined;
@@ -247,7 +258,7 @@ function createObserver(input: QaNavigationInput) {
       }));
       const opened = collectOpenedQaPassages(response, deliveryId, label);
       if (opened.passage?.isTruncated === false) openedBody.add(key);
-      if (withAdjacent) markSweptWindow(opened, known, openedAdjacent, sweptSessions);
+      if (withAdjacent) markSweptWindow(opened, known, openedAdjacent, openedAdjacentIdentities, sweptSessions);
       return opened;
     }, orderedOpen);
   };
@@ -271,7 +282,7 @@ function createObserver(input: QaNavigationInput) {
     return { passages, corroborated };
   };
 
-  return { actions, timings, timed, openedBody, openedAdjacent, sweptSessions, open, recall, probeMemory,
+  return { actions, timings, timed, openedBody, openedAdjacent, openedAdjacentIdentities, sweptSessions, open, recall, probeMemory,
     get memoryNav() { return memoryNav; } };
 }
 
@@ -365,7 +376,7 @@ async function curateObservation(
   const witnessInput = { question: input.question, questionDate: input.questionDate, chat: input.selectorChat };
   const curated = await observer.timed("curator_ms", () => curateQaWitnesses({
     ...witnessInput, pool, initialPassages: page.passages, openedAdjacent: observer.openedAdjacent,
-    sweptSessions: observer.sweptSessions,
+    openedAdjacentIdentities: observer.openedAdjacentIdentities, sweptSessions: observer.sweptSessions,
     previousQueries: [input.question, followupQuery]
   }));
   observer.actions.push({ step: 2, kind: "curator", status: curated.usedFallback ? "empty" : "ok", novelCount: 0 });

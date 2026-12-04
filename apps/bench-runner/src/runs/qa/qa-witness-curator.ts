@@ -2,7 +2,10 @@ import { BoundedIdSchema, RecallLabelSchema } from "@do-soul/alaya-protocol";
 import { sliceQaText } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
 import { parseQaReply } from "./qa-harness.js";
-import { asPublicRecord, deduplicateQaPassages, novelQaPassages, qaDisplayDate, type QaDeliveredCandidate } from "./qa-public-recall.js";
+import {
+  asPublicRecord, deduplicateQaPassages, novelQaPassages, qaDisplayDate,
+  qaVerifiedSourceIdentity, qaVerifiedWitnessKeys, type QaDeliveredCandidate
+} from "./qa-public-recall.js";
 import { groupQaWitnessRuns, type QaWitnessRun } from "./qa-witness-runs.js";
 
 const MAX_KEEP_RUNS = 16;
@@ -116,14 +119,19 @@ function limitRuns(pool: readonly QaDeliveredCandidate[], required: readonly QaD
 export async function curateQaWitnesses(input: QaWitnessInput & {
   readonly initialPassages: readonly QaDeliveredCandidate[];
   readonly openedAdjacent: ReadonlySet<string>;
+  readonly openedAdjacentIdentities?: ReadonlySet<string>;
   readonly sweptSessions?: ReadonlySet<string>;
   readonly previousQueries: readonly string[];
 }): Promise<QaCuration> {
   const runs = limitRuns(input.pool, input.initialPassages, MAX_CURATOR_RUNS);
   const expandable = new Map<number, QaPointerAddress>();
+  const swept = input.openedAdjacentIdentities;
   runs.forEach(({ passages, focalIndex }, index) => {
     for (const candidate of [passages[focalIndex]!, ...passages]) {
       if (candidate.sessionId != null && input.sweptSessions?.has(candidate.sessionId)) continue;
+      const root = qaVerifiedSourceIdentity(candidate);
+      if (swept !== undefined && ((root !== undefined && swept.has(root)) ||
+          qaVerifiedWitnessKeys(candidate).some((id) => swept.has(id)))) continue;
       const address = qaPointerAddress(candidate);
       if (address === undefined || input.openedAdjacent.has(qaPointerKey(address))) continue;
       expandable.set(index + 1, address);
