@@ -56,7 +56,7 @@ async function publishStatement(daemon: BenchDaemonHandle) {
     boundSpan: rendered.occurrences[0]!.utf8_span };
 }
 
-it("grounds a real SQLite statement memory through stdio and replays the pinned Reader exposure", async () => {
+it("grounds and corroborates a real SQLite statement memory through stdio and replays the pinned Reader exposure", async () => {
   const root = await mkdtemp(join(tmpdir(), "qa-stdio-memory-nav-"));
   let daemon: BenchDaemonHandle | undefined;
   try {
@@ -74,23 +74,30 @@ it("grounds a real SQLite statement memory through stdio and replays the pinned 
     const client = new Client({ name: "grounded-qa-stdio", version: "1.0.0" }, { capabilities: {} });
     try {
       await client.connect(new StdioServerTransport(stdout, stdin));
-      const result = await runGroundedMemoryNavigation({
-        query: "brass astrolabe storage", isoClock: clock, knownCovered: [],
-        runRecall: async (args) => {
+      const input = {
+        query: "brass astrolabe storage", isoClock: clock,
+        runRecall: async (args: Record<string, unknown>) => {
           const page = SoulRecallPassageResponseSchema.parse(await callMcpTool(client, "soul.recall", args));
           expect(page.items).toContainEqual(expect.objectContaining({
             kind: "memory_entry", object_id: memoryId, evidence_pointers: [evidenceId], text: statement.text
           }));
           return page;
         },
-        runOpenPointer: async (args) => SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", args))
-      });
+        runOpenPointer: vi.fn(async (args: Record<string, unknown>) =>
+          SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", args)))
+      };
+      const result = await runGroundedMemoryNavigation({ ...input, knownCovered: [] });
       expect(result.errors).toEqual([]);
       expect(result).toMatchObject({ memoryHits: 1, capsuleOpens: 1, boundStatements: 1, sourceOpens: 1, groundedCount: 1,
         fullBoundCoverageCount: 1, partialBoundCoverageCount: 0,
         passages: [{ rootId, objectKind: "source_evidence", pinned: true, content: expect.stringContaining(text),
           byteSpan: [boundSpan[0], expect.any(Number)] }] });
-      const receipt = buildQaAnswerContextReceipt(result.passages);
+      input.runOpenPointer.mockClear();
+      const reuse = await runGroundedMemoryNavigation({ ...input, knownCovered: result.passages });
+      expect(input.runOpenPointer).toHaveBeenCalledExactlyOnceWith({ object_id: evidenceId, response_view: "full" });
+      expect(reuse).toMatchObject({ passages: [], corroborated: result.passages, corroboratedCount: 1,
+        capsuleOpens: 1, sourceOpens: 0, groundedCount: 0, errors: [] });
+      const receipt = buildQaAnswerContextReceipt(reuse.corroborated);
       const exposed = receipt.exposures.filter((entry) => entry.includedContentChars > 0);
       const exposedPinnedCount = exposed.filter((entry) => entry.pinned).length;
       const exposedUnpinnedCount = exposed.length - exposedPinnedCount;
@@ -99,6 +106,7 @@ it("grounds a real SQLite statement memory through stdio and replays the pinned 
       expect(exposed[0]).toMatchObject({ rootId, sourceTime: clock,
         sourceDisclosure: { sourceBinding: "checked_record", proofUse: "source_only" } });
       expect(receipt.replayVerified).toBe(true);
+      expect(receipt.clipped).toBe(false);
       expect(receipt.context).toContain(text);
       expect(receipt.context).not.toContain(statement.text);
       expect(receipt.context).not.toContain("source-statements-v1");

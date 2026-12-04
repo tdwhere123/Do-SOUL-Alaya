@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { BoundSourceStatement } from "@do-soul/alaya-protocol";
+import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { runGroundedMemoryNavigation } from "../../../runs/qa/qa-memory-nav-bridge.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { collectOpenedQaPassages } from "../../../runs/qa/qa-public-recall.js";
@@ -21,13 +22,13 @@ const bound: BoundSourceStatement = {
   source_target: { ...openTarget, kind: "source_evidence", workspace_id: "workspace", span }
 };
 const capsule = (gist: string) => ({ content: { object_kind: "evidence_capsule", gist } });
-function openedSource(content: string, start: number) {
+function openedSource(content: string, start: number, pin = "0123456789abcdef") {
   const size = Buffer.byteLength(content);
   const extent = { ...span, content_start: start, content_end: start + size };
   return {
     target: { ...bound.source_target, span: extent },
     content: { object_kind: "source_evidence", content, span: extent, issued_spans: [{
-      span_id: "sp_0123456789abcdef_S1", kind: "exposure", text: content,
+      span_id: `sp_${pin}_S1`, kind: "exposure", text: content,
       abs_start: start, abs_end: start + size, rel_start: 0, rel_end: size
     }] }
   };
@@ -54,13 +55,15 @@ it("opens distinct memory evidence pointers and admits only a matching pinned so
     { object_id: "same-root", response_view: "full" }
   ]);
   expect(result).toMatchObject({ memoryHits: 3, capsuleOpens: 2, boundStatements: 2, sourceOpens: 1,
-    groundedCount: 1, fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, failures: 0, openPointerFailures: 0, errors: [],
+    groundedCount: 1, corroborated: [], corroboratedCount: 0,
+    fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, failures: 0, openPointerFailures: 0, errors: [],
     passages: [{ objectId: openTarget.root_id, rootId: openTarget.root_id, objectKind: "source_evidence", pinned: true, content: text }]
   });
   expect(result.passages[0]).toMatchObject({ label: undefined, deliveryId: undefined, continuity: undefined });
 });
 
-it("bounds attempts and skips a span already covered by a matching pinned passage", async () => {
+it("bounds attempts and reuses a matching pinned passage for an already covered span", async () => {
+  const known = collectOpenedQaPassages(source).passage!;
   const runRecall = vi.fn().mockResolvedValue({ items: [memory(["invalid", "invalid", "non-source", "known", "refused", "too-late"])] });
   const runOpenPointer = vi.fn()
     .mockResolvedValueOnce(capsule("narrative gist"))
@@ -68,14 +71,16 @@ it("bounds attempts and skips a span already covered by a matching pinned passag
     .mockResolvedValueOnce(capsule(JSON.stringify(bound)))
     .mockRejectedValueOnce(new Error("capsule read refused"));
   const result = await runGroundedMemoryNavigation({
-    query, knownCovered: [collectOpenedQaPassages(source).passage!], runRecall, runOpenPointer
+    query, knownCovered: [known], runRecall, runOpenPointer
   });
   expect(runOpenPointer.mock.calls.map(([args]) => args.object_id)).toEqual(["invalid", "non-source", "known", "refused"]);
-  expect(result).toEqual({ passages: [], memoryHits: 1, capsuleOpens: 4, boundStatements: 1, sourceOpens: 0,
+  expect(result).toEqual({ passages: [], corroborated: [known], corroboratedCount: 1,
+    memoryHits: 1, capsuleOpens: 4, boundStatements: 1, sourceOpens: 0,
     groundedCount: 0, fullBoundCoverageCount: 0, partialBoundCoverageCount: 0, failures: 3, openPointerFailures: 1,
     errors: ["capsule invalid: invalid bound source statement", "capsule non-source: invalid bound source statement",
       "capsule refused: capsule read refused"]
   });
+  expect(result.corroborated[0]).toBe(known);
 });
 
 it("grounds the bound start, retries a rejected window and counts full and partial same-root reads", async () => {
@@ -138,7 +143,7 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
         expect(prompt).toContain(`[#17] ${text}`);
         expect(prompt).not.toContain(bound.statement.text);
         expect(prompt).not.toContain(memory([]).text);
-        return '{"reasoning":"The new source gives the time.","keep":[17]}';
+        return '{"keep":[17],"coverage":"The new source gives the time."}';
       }
       return '{"relevant":[1]}';
     }
@@ -155,5 +160,84 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
     { step: 2, status: "ok", novelCount: 1, detail: { query, memoryHits: 1, boundStatements: 1, groundedCount: 1,
       fullBoundCoverageCount: 1, partialBoundCoverageCount: 0, capsuleOpens: 2, sourceOpens: 1, openPointerFailures: 1, failures: 1 } }
   ]);
-  expect(result.delivered).toMatchObject([{ content: text, pinned: true }]);
+  expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 15).map(({ content }) => ({ content }))]);
+});
+
+it.each([1, 14])("restores vetted witnesses after a one-passage final reply with %d unvetted bridge hits", async (bridgeCount) => {
+  const primary = "The beacon was inspected this week.";
+  const kept = "Which inspection interval does the log cover?";
+  const focal = "The directory labels the entry as a routine inspection.";
+  const adjacent = "The inspection started before sunrise.";
+  const keptSpan = { content_start: 0, content_end: kept.length };
+  const bridges = Array.from({ length: bridgeCount }, (_, i) => ({ content: `Unrelated catalog entry ${i + 1}.` }));
+  const unvetted = openedSource("The stock list includes tarps.", 100, "fedcba9876543210");
+  const unvettedBound = { ...bound, source_span: [100, unvetted.target.span.content_end] };
+  const runRecall = vi.fn().mockResolvedValueOnce({
+    delivery_id: "primary",
+    items: [{ label: "R01", content: primary }, { label: "R02", target: source.target, ...source.content },
+      { label: "R03", content: kept, span: keptSpan }],
+    directory: [{ label: "R04", line: "Beacon log notation" }]
+  }).mockResolvedValueOnce({ items: bridges }).mockResolvedValueOnce({ items: [memory(["known", "unvetted"])] });
+  const runOpenPointer = vi.fn().mockResolvedValueOnce({ content: { content: focal } }).mockResolvedValueOnce({
+    content: { content: kept, span: keptSpan },
+    adjacent_context: [{ relation: "next_round_in_session", step: 1, content: adjacent }]
+  }).mockResolvedValueOnce(capsule(JSON.stringify(bound))).mockResolvedValueOnce(capsule(JSON.stringify(unvettedBound)))
+    .mockResolvedValueOnce(unvetted);
+  const selectorChat = vi.fn(async (system: string, prompt: string) => {
+    if (system === CURATOR_SYSTEM) return JSON.stringify({ keep: [4], expand_adjacent: [4], bridge_query: query });
+    if (system === FINAL_CURATOR_SYSTEM) {
+      expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(bridgeCount + 6);
+      expect(prompt).toContain(kept);
+      expect(prompt).toContain(focal);
+      expect(prompt).toContain(text);
+      expect(prompt).toContain(bridges[0]!.content);
+      expect(prompt).toContain(unvetted.content.content);
+      return '{"keep":[1],"coverage":"The log identifies the interval."}';
+    }
+    return '{"relevant":[1],"open_directory":["R04"]}';
+  });
+  const result = await runPublicQaNavigation({
+    question: "When was the beacon inspected?", questionDate: clock, runRecall, runOpenPointer, selectorChat
+  });
+  expect(result.stats).toMatchObject({ executionStopReason: "step_budget_exhausted", curatorCalls: 2 });
+  expect(result.stats.actionLog).toContainEqual({ step: 2, kind: "final_curator", status: "ok", novelCount: 0 });
+  expect(runOpenPointer.mock.calls.flat()).toEqual([
+    expect.objectContaining({ label: "R04", adjacent_turns: 0 }),
+    expect.objectContaining({ label: "R03", adjacent_before: 2, adjacent_after: 2 }),
+    { object_id: "known", response_view: "full" },
+    { object_id: "unvetted", response_view: "full" },
+    expect.objectContaining({ source_target: openTarget, start_offset: 100 })
+  ]);
+  expect(result.delivered.map(({ content }) => content)).toEqual([kept, text, adjacent, focal, primary]);
+  expect(result.delivered[0]?.continuity?.turnOffset).toBe(0);
+  const receipt = buildQaAnswerContextReceipt(result.delivered);
+  expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
+  expect(receipt.exposures).toContainEqual(expect.objectContaining({ pinned: true, slicePins: ["0123456789abcdef"] }));
+});
+
+it("curates a dropped corroborated witness even when Step 2 opens no new source evidence", async () => {
+  const kept = "The beacon is checked regularly.";
+  const runRecall = vi.fn().mockResolvedValueOnce({ items: [{ content: kept }, { target: source.target, ...source.content }] })
+    .mockResolvedValueOnce({ items: [] }).mockResolvedValueOnce({ items: [memory(["known", "also-known"])] });
+  const runOpenPointer = vi.fn().mockResolvedValue(capsule(JSON.stringify(bound)));
+  const result = await runPublicQaNavigation({
+    question: "When was the beacon checked?", questionDate: clock, runRecall, runOpenPointer,
+    selectorChat: async (system, prompt) => {
+      if (system === CURATOR_SYSTEM) return JSON.stringify({ keep: [1], bridge_query: query });
+      if (system === FINAL_CURATOR_SYSTEM) {
+        expect(prompt).toContain(text);
+        return '{"keep":[1],"coverage":"This witness confirms there was an inspection."}';
+      }
+      return '{"relevant":[1]}';
+    }
+  });
+  expect(runOpenPointer.mock.calls.flat()).toEqual([
+    { object_id: "known", response_view: "full" }, { object_id: "also-known", response_view: "full" }
+  ]);
+  expect(result.stats).toMatchObject({ executionStopReason: "step_budget_exhausted", step2NovelCount: 0, curatorCalls: 2 });
+  expect(result.stats.actionLog).toContainEqual(expect.objectContaining({
+    kind: "memory_nav_probe", status: "ok", novelCount: 0,
+    detail: expect.objectContaining({ sourceOpens: 0, groundedCount: 0, corroboratedCount: 1 })
+  }));
+  expect(result.delivered).toMatchObject([{ content: kept }, { content: text, pinned: true }]);
 });

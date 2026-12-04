@@ -1,9 +1,18 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
-import { qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary } from "./qa-public-recall.js";
+import {
+  deduplicateQaPassages, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
+} from "./qa-public-recall.js";
 
-const MAX_CONTEXT_CHARS = 18_000;
+export const MAX_QA_CONTEXT_CHARS = 18_000;
+const MEMORY_SEPARATOR = "\n\n";
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+export function resolveQaContextCharCap(): number {
+  const configured = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
+  return Number.isFinite(configured) && configured > 0
+    ? Math.min(Math.floor(configured), MAX_QA_CONTEXT_CHARS) : MAX_QA_CONTEXT_CHARS;
+}
 
 export interface QaContextExposure {
   readonly objectId: string;
@@ -134,6 +143,40 @@ function orderChronologically(delivered: readonly QaDeliveredCandidate[]): QaDel
   return [...byTime.entries()].sort(([left], [right]) => left - right).flatMap(([, ties]) => orderTiedPassages(ties));
 }
 
+function passageRenderContent(passage: QaDeliveredCandidate): string {
+  const fragments = passage.fragments ?? [];
+  return fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
+}
+
+function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number {
+  let chars = 0;
+  let memoryNumber = 0;
+  for (const passage of ordered) {
+    const content = passageRenderContent(passage);
+    if (content.length === 0) continue;
+    if (memoryNumber > 0) chars += MEMORY_SEPARATOR.length;
+    chars += renderHeader(passage, ++memoryNumber).length + content.length;
+  }
+  return chars;
+}
+
+export function packQaPassagesWithinBudget(
+  tiers: readonly (readonly QaDeliveredCandidate[])[],
+  { maxPassages = 16, maxChars = resolveQaContextCharCap() }: { readonly maxPassages?: number; readonly maxChars?: number } = {}
+): QaDeliveredCandidate[] {
+  let selected: QaDeliveredCandidate[] = [];
+  for (const tier of tiers) {
+    for (const candidate of tier) {
+      const next = deduplicateQaPassages([...selected, candidate]);
+      if (next.length === selected.length && next.every((passage, index) => passage === selected[index])) continue;
+      if (next.length > maxPassages) continue;
+      // Preserve a best-effort witness even when it alone exceeds the Reader budget.
+      if (selected.length === 0 || measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
+    }
+  }
+  return selected;
+}
+
 function byteSpans(passage: QaDeliveredCandidate, fragments: readonly QaEvidenceFragment[]): QaContextExposure["byteSpans"] {
   if (fragments.length > 0) return fragments.map(({ startByte, endByte }) => [startByte, endByte]);
   return passage.byteSpan === undefined ? [] : [passage.byteSpan];
@@ -156,7 +199,7 @@ function verifyContextReplay(
         exposure.slicePins.length !== exposure.spanIds.length ||
         !exposure.spanIds.every((id, i) => parsePinnedPublicSpanPin(id) === exposure.slicePins[i]))) return false;
     const text = texts[memoryIndex];
-    const separator = memoryIndex === 0 ? "" : "\n\n";
+    const separator = memoryIndex === 0 ? "" : MEMORY_SEPARATOR;
     const header = separator + renderHeader(delivered[index]!, ++memoryIndex);
     if (text === undefined || text.length !== exposure.includedContentChars || !context.startsWith(header, cursor)) return false;
     cursor += header.length;
@@ -167,17 +210,15 @@ function verifyContextReplay(
 }
 
 export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[]) {
-  const configured = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
-  const cap = Number.isFinite(configured) && configured > 0
-    ? Math.min(Math.floor(configured), MAX_CONTEXT_CHARS) : MAX_CONTEXT_CHARS;
+  const cap = resolveQaContextCharCap();
   const exposures: QaContextExposure[] = [];
   const deliveredTexts: string[] = [];
   const ordered = orderChronologically(delivered);
   let context = "";
   for (const passage of ordered) {
     const fragments = passage.fragments ?? [];
-    const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
-    const separator = context.length === 0 ? "" : "\n\n";
+    const content = passageRenderContent(passage);
+    const separator = context.length === 0 ? "" : MEMORY_SEPARATOR;
     const header = renderHeader(passage, deliveredTexts.length + 1);
     const remaining = Math.max(0, cap - context.length - separator.length - header.length);
     const text = sliceQaText(content, remaining);

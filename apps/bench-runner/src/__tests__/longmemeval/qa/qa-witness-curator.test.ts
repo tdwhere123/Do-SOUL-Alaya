@@ -76,10 +76,28 @@ it("presents grounded witnesses to the final curator even when earlier acquisiti
   const chat = vi.fn<QaChatFn>(async (_system, prompt) => {
     expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(36);
     expect(prompt).toContain("[#36] Witness 41");
-    return '{"reasoning":"The grounded witness fills the earlier gap.","keep":[36]}';
+    return '{"keep":[36],"coverage":"The grounded witness fills the earlier gap."}';
   });
   expect(await curateFinalQaWitnesses({ ...input(chat), pool: [...earlier, grounded], groundedPassages: [grounded] }))
     .toEqual([grounded]);
+});
+
+it("reserves prompt slots for grounded, corroborated, and Selector-opened witnesses", async () => {
+  const earlier = Array.from({ length: 40 }, (_, index) => passage(index + 1));
+  const grounded = passage(41);
+  const corroborated = passage(42);
+  const focal = passage(43);
+  const chat = vi.fn<QaChatFn>(async (_system, prompt) => {
+    expect(prompt.match(/^\[#\d+/gmu)).toHaveLength(36);
+    expect(prompt).toContain("[#34] Witness 41");
+    expect(prompt).toContain("[#35] Witness 42");
+    expect(prompt).toContain("[#36] Witness 43");
+    return '{"keep":[36,34,35],"coverage":"The witnesses cover the earlier gap."}';
+  });
+  expect(await curateFinalQaWitnesses({
+    ...input(chat), pool: [...earlier, grounded, corroborated, focal],
+    groundedPassages: [grounded], protectedPassages: [corroborated, focal, grounded]
+  })).toEqual([focal, grounded, corroborated]);
 });
 
 it("keeps distinct unrooted cross-delivery passages with the same speaker, date and opening bytes", () => {

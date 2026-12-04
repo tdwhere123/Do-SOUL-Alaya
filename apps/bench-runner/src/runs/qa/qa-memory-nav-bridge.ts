@@ -1,5 +1,5 @@
 import { BoundSourceStatementSchema, type SourceOpenTarget } from "@do-soul/alaya-protocol";
-import { asPublicRecord, collectOpenedQaPassages, type QaDeliveredCandidate } from "./qa-public-recall.js";
+import { asPublicRecord, collectOpenedQaPassages, deduplicateQaPassages, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
 const MAX_GROUND_ATTEMPTS = 4;
 
@@ -13,6 +13,8 @@ interface QaMemoryNavigationInput {
 
 interface QaMemoryNavigationResult {
   readonly passages: readonly QaDeliveredCandidate[];
+  readonly corroborated: readonly QaDeliveredCandidate[];
+  readonly corroboratedCount: number;
   readonly memoryHits: number;
   readonly capsuleOpens: number;
   readonly boundStatements: number;
@@ -76,6 +78,7 @@ function collectMemoryPointers(response: unknown) {
 
 export async function runGroundedMemoryNavigation(input: QaMemoryNavigationInput): Promise<QaMemoryNavigationResult> {
   const passages: QaDeliveredCandidate[] = [];
+  const corroborated: QaDeliveredCandidate[] = [];
   const errors: string[] = [];
   let capsuleOpens = 0, boundStatements = 0, sourceOpens = 0, openPointerFailures = 0;
   let fullBoundCoverageCount = 0, partialBoundCoverageCount = 0;
@@ -111,7 +114,12 @@ export async function runGroundedMemoryNavigation(input: QaMemoryNavigationInput
     }
     boundStatements += 1;
     const fullyCoversBound = (passage: QaDeliveredCandidate) => boundCoverage(passage, bound) === "full";
-    if (input.knownCovered.some(fullyCoversBound) || passages.some(fullyCoversBound)) continue;
+    const existing = input.knownCovered.find(fullyCoversBound);
+    if (existing !== undefined) {
+      corroborated.push(existing);
+      continue;
+    }
+    if (passages.some(fullyCoversBound)) continue;
 
     const { target, boundSpan: [start, end] } = bound;
     sourceOpens += 1;
@@ -130,8 +138,10 @@ export async function runGroundedMemoryNavigation(input: QaMemoryNavigationInput
     else partialBoundCoverageCount += 1;
     passages.push(passage);
   }
+  const uniqueCorroborated = deduplicateQaPassages(corroborated);
   return {
-    passages, memoryHits, capsuleOpens, boundStatements, sourceOpens, openPointerFailures,
+    passages, corroborated: uniqueCorroborated, corroboratedCount: uniqueCorroborated.length,
+    memoryHits, capsuleOpens, boundStatements, sourceOpens, openPointerFailures,
     groundedCount: passages.length, fullBoundCoverageCount, partialBoundCoverageCount, failures: errors.length, errors
   };
 }

@@ -140,6 +140,7 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
   expect(result.stats.step2NovelCount).toBeGreaterThan(0);
   expect(pointerText).toContain("harbor permit log");
   const receipt = buildQaAnswerContextReceipt(result.delivered);
+  expect(receipt.clipped).toBe(false);
   expect(receipt.context).toContain(bridgeText);
   const exposed = receipt.exposures.filter((entry) => entry.includedContentChars > 0);
   expect(exposed.filter((entry) => entry.pinned).length).toBeGreaterThan(0);

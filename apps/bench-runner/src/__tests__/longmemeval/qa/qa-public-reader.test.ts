@@ -1,6 +1,8 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { encodeSourceDisclosure } from "@do-soul/alaya-protocol";
-import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
+import {
+  buildQaAnswerContextReceipt, MAX_QA_CONTEXT_CHARS, packQaPassagesWithinBudget, resolveQaContextCharCap
+} from "../../../runs/qa/qa-answer-context.js";
 import { extractReaderFinalAnswer, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { collectOpenedQaPassages, collectPublicQaEvidence, deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
 
@@ -109,6 +111,58 @@ function wireFragment(text: string, startByte: number, slicePin: string, role = 
     }]
   };
 }
+
+it.each([0, 1])("packs pinned fragments across the tenth header boundary (character shortfall %d)", (shortfall) => {
+  const items = Array.from({ length: 10 }, (_, turnIndex) => ({
+    object_id: `turn-${turnIndex}`, turn_index: turnIndex, session_id: "same-session",
+    fragments: [wireFragment(`Turn ${turnIndex} 😀`, 0, turnIndex.toString(16).padStart(16, "a")),
+      wireFragment("Additional detail", 100, turnIndex.toString(16).padStart(16, "b"))]
+  }));
+  const passages = collectPublicQaEvidence({ items }).passages.map((passage) => ({
+    ...passage, content: "stale flattened copy".repeat(1_000)
+  }));
+  const rendered = (rows: typeof items) => rows.map(({ fragments }, i) =>
+    `[Memory ${i + 1} | speaker=user]\n${fragments.map(({ text }) => text).join("\n")}`).join("\n\n");
+  const cap = rendered(items).length - shortfall;
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", `${cap}.9`);
+  const oversized = { objectId: "oversized", content: "x".repeat(cap) };
+  const empty = { objectId: "empty", content: "" };
+  const packed = packQaPassagesWithinBudget([[...passages.slice(1).reverse(), oversized, empty, passages[0]!]]);
+  expect(resolveQaContextCharCap()).toBe(cap);
+  expect(packed).toHaveLength(10 - shortfall);
+  const receipt = buildQaAnswerContextReceipt(packed);
+  expect(receipt.context).toBe(rendered(items.slice(shortfall)));
+  expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
+  expect(receipt.exposures.map(({ pinned, slicePins }) => ({ pinned, slicePins }))).toEqual(
+    items.slice(shortfall).map(({ fragments }) => ({
+      pinned: true, slicePins: fragments.map(({ issued_spans }) => issued_spans[0]!.span_id.slice(3, -3))
+    }))
+  );
+});
+
+it("continues scanning at the passage limit for an upgrade of a selected witness", () => {
+  const fragments = [wireFragment("Pinned detail", 0, pin)];
+  const [pinned] = collectPublicQaEvidence({ items: [{ fragments, source_target: {
+    root_id: "root", source_version: "1", content_digest: "digest"
+  } }] }).passages;
+  const unpinned = { ...pinned!, pinned: false, fragments: undefined };
+  const unrelated = { objectId: "unrelated", content: "Other detail" };
+  const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxPassages: 1 });
+  expect(packed).toEqual([pinned]);
+  expect(buildQaAnswerContextReceipt(packed)).toMatchObject({
+    clipped: false, replayVerified: true, exposures: [{ pinned: true, slicePins: [pin] }]
+  });
+});
+
+it("preserves the first witness as best effort when it alone exceeds the cap", () => {
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(MAX_QA_CONTEXT_CHARS + 1));
+  const first = { objectId: "first", content: "x".repeat(MAX_QA_CONTEXT_CHARS) };
+  const second = { objectId: "second", content: "Shorter detail" };
+  expect(resolveQaContextCharCap()).toBe(18_000);
+  const packed = packQaPassagesWithinBudget([[first, second]]);
+  expect(packed).toEqual([first]);
+  expect(buildQaAnswerContextReceipt(packed).clipped).toBe(true);
+});
 
 it("preserves Unicode fragment coordinates, roles and slice pin containment across deliveries", () => {
   const first = wireFragment("港口😀", 12, pin);

@@ -1,5 +1,5 @@
 import { RecallLabelSchema } from "@do-soul/alaya-protocol";
-import { sliceQaText } from "./qa-answer-context.js";
+import { packQaPassagesWithinBudget, sliceQaText } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
 import { parseQaReply } from "./qa-harness.js";
 import { runGroundedMemoryNavigation } from "./qa-memory-nav-bridge.js";
@@ -66,6 +66,7 @@ interface QaNavigationAction {
     memoryHits?: number;
     boundStatements?: number;
     groundedCount?: number;
+    corroboratedCount?: number;
     fullBoundCoverageCount?: number;
     partialBoundCoverageCount?: number;
     capsuleOpens?: number;
@@ -158,6 +159,16 @@ function expandPassage(prior: QaDeliveredCandidate, full: QaDeliveredCandidate):
   };
 }
 
+function applyAnchorExpansions(
+  passages: readonly QaDeliveredCandidate[], expandedAnchors: ReadonlyMap<string, QaDeliveredCandidate>
+): QaDeliveredCandidate[] {
+  return passages.flatMap((passage) => {
+    const address = qaPointerAddress(passage);
+    const expanded = address === undefined ? undefined : expandedAnchors.get(qaPointerKey(address));
+    return expanded === undefined ? [passage] : deduplicateQaPassages([passage, expandPassage(passage, expanded)]);
+  });
+}
+
 function createObserver(input: QaNavigationInput) {
   const timings = {
     primary_recall_ms: 0, selector_ms: 0, pointer_ms: 0, followup_recall_ms: 0,
@@ -225,13 +236,14 @@ function createObserver(input: QaNavigationInput) {
 
   const probeMemory = async (query: string, knownCovered: readonly QaDeliveredCandidate[]) => {
     memoryNav = await timed("step2_memory_nav_ms", () => runGroundedMemoryNavigation({ ...input, query, knownCovered }));
-    const { passages, errors, ...counts } = memoryNav;
+    const { passages, corroborated, errors, ...counts } = memoryNav;
     actions.push({
-      step: 2, kind: "memory_nav_probe", status: counts.groundedCount > 0 ? "ok" : counts.failures > 0 ? "error" : "empty",
+      step: 2, kind: "memory_nav_probe",
+      status: counts.groundedCount + counts.corroboratedCount > 0 ? "ok" : counts.failures > 0 ? "error" : "empty",
       novelCount: novelQaPassages(knownCovered, passages).length,
       detail: { query, ...counts, ...(errors.length > 0 ? { errors } : {}) }
     });
-    return passages;
+    return { passages, corroborated };
   };
 
   return { actions, timings, timed, openedBody, openedAdjacent, open, recall, probeMemory,
@@ -288,20 +300,44 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
   const pool = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder, ...novel, ...page.passages]);
   const shouldCurate = pool.length > 0 && (pool.length > selected.length || selectorOpenOrder.length > 0 ||
     novel.length > 0 || page.passages.length > selected.length);
-  return { incumbent, pool, shouldCurate, followupQuery };
+  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals };
 }
 
 type SelectionObservation = Awaited<ReturnType<typeof observeSelection>>;
 
+async function observeCuration(
+  curated: Awaited<ReturnType<typeof curateQaWitnesses>>, observer: Observer,
+  pool: readonly QaDeliveredCandidate[], navQuery: string
+) {
+  const expandedAnchors = new Map<string, QaDeliveredCandidate>();
+  const adjacentCandidates: QaDeliveredCandidate[] = [];
+  for (const target of curated.expandAdjacent) {
+    const { direction } = target;
+    const opened = await observer.open(target, { direction, ...ADJACENT_EXPANSION_COUNTS[direction] },
+      "expand_adjacent", [...pool, ...adjacentCandidates]);
+    if (opened === undefined) continue;
+    if (opened.passage !== undefined) expandedAnchors.set(qaPointerKey(target), opened.passage);
+    adjacentCandidates.push(...orderedOpen(opened));
+  }
+  const bridgeCandidates = curated.bridgeQuery.length > 0
+    ? await observer.recall(2, curated.bridgeQuery, [...pool, ...adjacentCandidates]) ?? [] : [];
+  const { passages: groundedPassages, corroborated: corroboratedPassages } =
+    await observer.probeMemory(navQuery, [...pool, ...adjacentCandidates, ...bridgeCandidates]);
+  return { expandedAnchors, adjacentCandidates, bridgeCandidates, groundedPassages, corroboratedPassages };
+}
+
 async function curateObservation(
   input: QaNavigationInput, page: EvidencePage, selection: SelectionObservation, observer: Observer
 ) {
-  const { incumbent, pool, shouldCurate, followupQuery } = selection;
+  const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals } = selection;
+  const packOptions = { maxPassages: MAX_READER_PASSAGES };
   const stepOne = {
     observationStepsUsed: 1 as const, step2BridgeQuery: null, step2ExpandCount: 0, step2NovelCount: 0
   };
   if (pool.length === 0) return { delivered: incumbent, executionStopReason: "empty_pool", ...stepOne };
-  if (!shouldCurate) return { delivered: incumbent, executionStopReason: "no_curation_needed", ...stepOne };
+  if (!shouldCurate) {
+    return { delivered: packQaPassagesWithinBudget([incumbent], packOptions), executionStopReason: "no_curation_needed", ...stepOne };
+  }
 
   const witnessInput = { question: input.question, questionDate: input.questionDate, chat: input.selectorChat };
   const curated = await observer.timed("curator_ms", () => curateQaWitnesses({
@@ -311,46 +347,44 @@ async function curateObservation(
   observer.actions.push({ step: 2, kind: "curator", status: curated.usedFallback ? "empty" : "ok", novelCount: 0 });
   const kept = curated.usedFallback ? incumbent : curated.kept;
   if (curated.expandAdjacent.length === 0 && curated.bridgeQuery.length === 0) {
-    return { delivered: kept, executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne };
+    const delivered = packQaPassagesWithinBudget([kept, [...openedFocals, ...primaryOrder]], packOptions);
+    return { delivered, executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne };
   }
 
-  const expandedAnchors = new Map<string, QaDeliveredCandidate>();
-  const candidates: QaDeliveredCandidate[] = [];
-  for (const target of curated.expandAdjacent) {
-    const { direction } = target;
-    const opened = await observer.open(target, { direction, ...ADJACENT_EXPANSION_COUNTS[direction] },
-      "expand_adjacent", [...pool, ...candidates]);
-    if (opened === undefined) continue;
-    if (opened.passage !== undefined) expandedAnchors.set(qaPointerKey(target), opened.passage);
-    candidates.push(...orderedOpen(opened));
-  }
-  if (curated.bridgeQuery.length > 0) {
-    const bridged = await observer.recall(2, curated.bridgeQuery, [...pool, ...candidates]);
-    if (bridged !== undefined) candidates.push(...bridged);
-  }
   const navQuery = curated.bridgeQuery || followupQuery || input.question;
-  const groundedPassages = await observer.probeMemory(navQuery, [...pool, ...candidates]);
-  candidates.push(...groundedPassages);
+  const { expandedAnchors, adjacentCandidates, bridgeCandidates, groundedPassages, corroboratedPassages } =
+    await observeCuration(curated, observer, pool, navQuery);
+  const candidates = [...adjacentCandidates, ...bridgeCandidates, ...groundedPassages];
   const novel = novelQaPassages(pool, candidates);
+  const adjacentNovel = novelQaPassages(pool, adjacentCandidates);
+  const bridgeNovel = novelQaPassages(pool, bridgeCandidates);
+  const anchoredKept = applyAnchorExpansions(kept, expandedAnchors);
+  const anchoredPrimary = applyAnchorExpansions(primaryOrder, expandedAnchors);
+  const anchoredCorroborated = applyAnchorExpansions(corroboratedPassages, expandedAnchors);
   const stepTwo = {
     observationStepsUsed: 2 as const, step2BridgeQuery: curated.bridgeQuery || null,
     step2ExpandCount: curated.expandAdjacent.length, step2NovelCount: novel.length
   };
-  if (novel.length === 0) return { delivered: kept, executionStopReason: "no_novel_evidence", ...stepTwo };
-
-  const anchoredKept = kept.flatMap((passage) => {
-    const address = qaPointerAddress(passage);
-    const expanded = address === undefined ? undefined : expandedAnchors.get(qaPointerKey(address));
-    return expanded === undefined ? [passage] : deduplicateQaPassages([passage, expandPassage(passage, expanded)]);
-  });
-  const finalPool = deduplicateQaPassages([...anchoredKept, ...novel]);
-  let delivered = finalPool;
-  if (finalPool.length > MAX_READER_PASSAGES) {
-    const final = await observer.timed("curator_ms", () =>
-      curateFinalQaWitnesses({ ...witnessInput, pool: finalPool, groundedPassages }));
-    observer.actions.push({ step: 2, kind: "final_curator", status: final.length > 0 ? "ok" : "empty", novelCount: 0 });
-    delivered = final.length > 0 ? final : deduplicateQaPassages([...novel.slice(0, 6), ...anchoredKept]).slice(0, MAX_READER_PASSAGES);
+  if (novel.length === 0 && anchoredCorroborated.length === 0) {
+    const delivered = packQaPassagesWithinBudget([anchoredKept, [...openedFocals, ...anchoredPrimary]], packOptions);
+    return { delivered, executionStopReason: "no_novel_evidence", ...stepTwo };
   }
+
+  const priorWitnesses = [...anchoredKept, ...anchoredCorroborated, ...adjacentNovel];
+  const selectorWitnesses = [...openedFocals, ...anchoredPrimary];
+  const postObservationPool = deduplicateQaPassages([
+    ...priorWitnesses, ...bridgeNovel, ...groundedPassages, ...selectorWitnesses
+  ]);
+  const vettedPrior = deduplicateQaPassages([...priorWitnesses, ...selectorWitnesses]);
+  let final: readonly QaDeliveredCandidate[] = [];
+  if (postObservationPool.length > 1) {
+    final = await observer.timed("curator_ms", () => curateFinalQaWitnesses({
+      ...witnessInput, pool: postObservationPool, groundedPassages,
+      protectedPassages: [...anchoredCorroborated, ...openedFocals]
+    }));
+    observer.actions.push({ step: 2, kind: "final_curator", status: final.length > 0 ? "ok" : "empty", novelCount: 0 });
+  }
+  const delivered = packQaPassagesWithinBudget(final.length > 0 ? [final, vettedPrior] : [postObservationPool], packOptions);
   return { delivered, executionStopReason: "step_budget_exhausted", ...stepTwo };
 }
 
