@@ -82,7 +82,12 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
       if (options?.maxOutputTokens === 280) {
         expect(system).toContain('Top-level "status" must be "ordinary" or "contract"');
         expect(system).toContain('"allowed_realization_states" must always be a JSON array');
-        expect(system).toContain('For first-person questions ("I", "me", "my"), omit both fields');
+        expect(system).toContain('"subject_requirement" must be a string, never an object');
+        expect(system).toContain('use "any" or omit it');
+        expect(system).toContain('"join_vars", and "output_vars"');
+        expect(system).not.toContain("shared join_vars");
+        expect(system).toContain('{"kind":"at_least_k","threshold_k":1}');
+        expect(system).toContain('"interpretation_clock" copied from ISO clock');
         expect(prompt).toBe(`Question: How many baskets?\nCurrent date: ${clock}\nISO clock: ${clock}`);
         return JSON.stringify({ status: "contract", contract: {
           objective: { kind: "open_qa" }, task_revision: "model-revision", declared_scope: { scope_kind: "frozen_authorized_subset" }
@@ -94,7 +99,7 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
         JSON.parse(line) as { row: string; text: string; kind: string });
       expect(rows.find(({ text }) => text === first)).toMatchObject({
         event_date: "2023-09-12 (Tue)", source_time: `${clock} (2023-09-13 Wed)`,
-        disclosure: "material_kind:retained_excerpt,validity:open,proof_use:source_only"
+        disclosure: "material_kind:retained_excerpt"
       });
       expect(rows.find(({ text }) => text === first)).not.toHaveProperty("recorded");
       const mention = rows.find(({ text, kind }) => text === first && kind === "sentence")?.row;
@@ -132,6 +137,9 @@ it.each([
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"allowed_realization_states":"realized_current"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"I"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"unknown"}}}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"exact_count","at_least_k":1}}}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":{}}}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"premise_goals":[{"goal_id":"g","predicate":"count","shared_join_vars":["actor"]}]}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"Someone else"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"latest"}}}', "no_valid_proposals"]
 ])("skips task transport when the interpreter or proposer yields no admissible task (%s)", async (contractReply, status) => {
@@ -142,6 +150,28 @@ it.each([
   });
   expect(result.outcome).toMatchObject({ status, attempted: false, proposals_submitted: 0, reader_synthesis_consumed: false });
   expect(runRecall).not.toHaveBeenCalled();
+});
+
+it.each([
+  [undefined, clock, clock],
+  ["2023-09-14T00:00:00Z", clock, "2023-09-14T00:00:00Z"],
+  [undefined, undefined, undefined],
+  [null, clock, undefined]
+])("binds only a missing interpretation clock (reply %s, host %s)", async (interpretation_clock, isoClock, expected) => {
+  const temporal_requirement = { kind: "within_window", start_iso: "2023-09-12T00:00:00Z", end_iso: clock, interpretation_clock };
+  const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+    expect(CallerTaskEvidenceRequestSchema.parse(args.task_evidence).contract.temporal_requirement)
+      .toEqual({ ...temporal_requirement, interpretation_clock: expected });
+    return {};
+  });
+  const result = await runQaTaskEvidence({
+    question: "What did I count in this window?", questionDate: clock, isoClock, delivered: deliveredPassages(), runRecall,
+    chat: async (_system, _user, options) => options?.maxOutputTokens === 280
+      ? JSON.stringify({ status: "contract", contract: { objective: { kind: "open_qa" }, temporal_requirement } })
+      : '{"observations":[{"mention_row":"S1","subject_match":"true","category_match":"true","realization_state":"realized_current"}]}'
+  });
+  expect(result.outcome.status).toBe(expected === undefined ? "invalid_contract" : "invalid_receipt");
+  expect(runRecall).toHaveBeenCalledTimes(expected === undefined ? 0 : 1);
 });
 
 it("reports task transport errors without attaching a receipt", async () => {

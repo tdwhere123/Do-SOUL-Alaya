@@ -12,7 +12,7 @@ afterEach(() => vi.unstubAllEnvs());
 
 it("keeps event dates, utterance anchors and qualification distinct in Selector, Curator and Reader", async () => {
   const maySourceTime = "2023-05-08T23:30:00-05:00";
-  const disclosure = "disclosure=material_kind:retained_excerpt,validity:bounded,proof_use:conditional_support,temporal_state:past";
+  const disclosure = "disclosure=material_kind:retained_excerpt,validity:bounded,proof_use:conditional_support,temporal_state:at_or_after_end";
   const eventOnly = "event=2023-05-08 (Mon)";
   const sourceOnly = `source_time=${maySourceTime} (2023-05-08 Mon)`;
   const june = "In June the count is currently around 1300.";
@@ -21,7 +21,7 @@ it("keeps event dates, utterance anchors and qualification distinct in Selector,
     { event_date: "2023-05-08", content: "The meeting was held." },
     { source_time: { kind: "known", at: maySourceTime }, content: "The report was filed yesterday.",
       source_disclosure: { material_kind: "retained_excerpt", validity: { kind: "bounded" },
-        proof_use: { kind: "conditional_support" }, temporal_state: "past" } },
+        proof_use: { kind: "conditional_support" }, temporal_state: "at_or_after_end" } },
     { recorded_at: "2023-06-10", event_date: "2023-06-10", content: june },
     { recorded_at: "2023-07-10", event_date: "2023-04-10", content: july }
   ];

@@ -1,6 +1,39 @@
 import type { PackCandidatePassage } from "@do-soul/alaya-protocol";
 import { computeVersionedIntervalUnionBytes, type PackTaskContext } from "../../../index.js";
+import { evaluatePack, hasExplicitEndpointOrder, isStrictlyBetter, scalarUtility, type PackScore } from "../../../recall/observation/pack-score-evaluation.js";
 import { reduceTaskEvidenceWithGrounding } from "../../../recall/observation/task-evidence-reducer.js";
+
+function* feasiblePacks(
+  candidates: readonly PackCandidatePassage[], maxSlots: number, maxBytes: number,
+  fitPack?: (selected: readonly PackCandidatePassage[]) => boolean
+) {
+  for (let mask = 0; mask < (1 << candidates.length); mask += 1) {
+    const picked = candidates.filter((_, i) => ((mask >> i) & 1) === 1);
+    if (picked.length > maxSlots || new Set(picked.map((c) => c.root_id)).size !== picked.length) continue;
+    const bytes = computeVersionedIntervalUnionBytes(picked);
+    if (bytes > maxBytes || (picked.length > 0 && fitPack !== undefined && !fitPack(picked))) continue;
+    yield { picked, bytes };
+  }
+}
+
+/** Reference for search changes. Enumerates every feasible subset with uncached scoring. */
+export function exhaustivePackScoreOracle(
+  candidates: readonly PackCandidatePassage[], maxSlots: number, maxBytes: number, ctx: PackTaskContext,
+  fitPack?: (selected: readonly PackCandidatePassage[]) => boolean
+) {
+  const goals = ctx.contract.premise_goals;
+  let bestScore: PackScore | null = null;
+  let bestIds: string[] = [];
+  for (const { picked, bytes } of feasiblePacks(candidates, maxSlots, maxBytes, fitPack)) {
+    const score = evaluatePack(picked, ctx, bytes);
+    if (score !== null && (bestScore === null ||
+      isStrictlyBetter(score, bestScore, true, ctx.contract.objective, (goals?.length ?? 0) > 0, hasExplicitEndpointOrder(goals)))) {
+      bestScore = score;
+      bestIds = picked.map((c) => c.candidate_id);
+    }
+  }
+  return { bestIds, bestScore, optScalar: bestScore === null ? 0 : scalarUtility(bestScore, ctx) };
+}
 
 export function bruteForcePackOracle(
   candidates: readonly PackCandidatePassage[],
@@ -12,11 +45,7 @@ export function bruteForcePackOracle(
   let bestIds: string[] = [];
   let bestKey: readonly number[] = [];
   let optScalar = 0;
-  for (let mask = 0; mask < (1 << candidates.length); mask += 1) {
-    const picked = candidates.filter((_, i) => ((mask >> i) & 1) === 1);
-    if (picked.length > maxSlots || new Set(picked.map((c) => c.root_id)).size !== picked.length) continue;
-    const bytes = computeVersionedIntervalUnionBytes(picked);
-    if (bytes > maxBytes || (picked.length > 0 && fitPack !== undefined && !fitPack(picked))) continue;
+  for (const { picked, bytes } of feasiblePacks(candidates, maxSlots, maxBytes, fitPack)) {
     const score = referencePackScore(picked, bytes, taskContext);
     if (score === null) continue;
     const firstDifference = score.key.findIndex((value, i) => value !== bestKey[i]);

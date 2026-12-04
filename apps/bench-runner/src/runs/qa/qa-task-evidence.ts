@@ -10,9 +10,9 @@ import { buildQaTaskProposals } from "./qa-task-evidence-proposals.js";
 
 const CONTRACT_SYSTEM = [
   'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract"; never "open_qa" or "latest". Return {"status":"ordinary"} when no formal evidence operation is needed. Otherwise return {"status":"contract","contract":{...}}.',
-  'Inside "contract", "objective" must be a JSON object with "kind" equal to "exact_count", "at_least_k", "enumerate", "latest", or "open_qa". Put threshold_k inside an at_least_k objective. For distinct counts or lists set identity_sort:{kind:"entity"|"event_instance"}, {kind:"holder_item_class",holders:[names]}, or {kind:"recurrence_slot",projection:"weekday"} for distinct weekdays.',
-  'Use latest for a changing value or status. Leave as_of_iso unset for host clock binding. Use open_qa for extensive totals, temporal order or duration, strict named-person attribution, or linked premises. For a time window set temporal_requirement:{kind:"within_window",start_iso,end_iso,interpretation_clock} using the supplied clock. Omit if unresolved.',
-  'Use subject_requirement:"attributed_match" and target_subject only for a specific named person whose exact name appears in the Question. For first-person questions ("I", "me", "my"), omit both fields. For jointly required conditions use premise_goals with goal_id, predicate, and shared join_vars and output_vars. For two dated endpoints use endpoint_order 0 and 1.',
+  'Inside "contract", "objective" has only "kind", plus "threshold_k" only when "kind":"at_least_k". Valid examples: {"kind":"exact_count"} and {"kind":"at_least_k","threshold_k":1}. Never use "at_least_k" as a key or add extra keys to "objective". Other kinds are "enumerate", "latest", and "open_qa". For distinct counts or lists set identity_sort:{kind:"entity"|"event_instance"}, {kind:"holder_item_class",holders:[names]}, or {kind:"recurrence_slot",projection:"weekday"} for distinct weekdays.',
+  'Use latest for a changing value or status. Leave as_of_iso unset for host clock binding. Use open_qa for extensive totals, temporal order or duration, strict named-person attribution, or linked premises. For a resolved time window, set "temporal_requirement" with exactly "kind":"within_window", "start_iso", "end_iso", and "interpretation_clock" copied from ISO clock. Omit "temporal_requirement" if the window or ISO clock is unavailable.',
+  '"subject_requirement" must be a string, never an object. For first-person or general questions use "any" or omit it, and omit "target_subject". Use "attributed_match" with "target_subject" only when a specific named person appears verbatim in the Question. Never use "I", "me", or "my" as "target_subject". For jointly required conditions use "premise_goals" with "goal_id", "predicate", "join_vars", and "output_vars". For two dated endpoints use "endpoint_order":0 and "endpoint_order":1.',
   '"allowed_realization_states" must always be a JSON array of 1–3 strings from ["realized_current","realized_historical","planned_or_hypothetical"], even for a single state (e.g. ["realized_current"]). Completed actions exclude plans. Include plans when requested. Do not answer the question or supply evidence, scope, or revision fields.'
 ].join("\n");
 
@@ -32,8 +32,11 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
   if (reply?.status === "ordinary") return { status: "ordinary" };
   const raw = asPublicRecord(reply?.contract);
   if (reply?.status !== "contract" || raw === undefined) return { status: "invalid_contract" };
+  const temporal = asPublicRecord(raw.temporal_requirement);
+  const bindClock = temporal?.kind === "within_window" && temporal.interpretation_clock === undefined && input.isoClock !== undefined;
   const parsed = CallerTaskContractInputSchema.safeParse({
     ...raw, contract_version: 1, task_revision: "qa-task-1",
+    ...(bindClock ? { temporal_requirement: { ...temporal, interpretation_clock: input.isoClock } } : {}),
     declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" }
   });
   if (!parsed.success) return { status: "invalid_contract" };

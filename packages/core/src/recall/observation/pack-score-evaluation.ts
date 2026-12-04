@@ -3,9 +3,7 @@ import {
   observationInstantOrderKey,
   type GroundedObservation,
   type PackCandidatePassage,
-  type PhysicalByteInterval,
   type PremiseGoal,
-  type SourceExposureDescriptor,
   type SourceSemanticResourceLedger,
   type TaskEvidenceReduction,
   type TaskObjective
@@ -16,7 +14,6 @@ import {
   inferDefaultWorkspaceId,
   isEdgePhysicallyCovered,
   isObservationPhysicallyCovered,
-  mergePinnedByteRuns,
   mergeVersionedPhysicalIntervals,
   observationOperandSpans,
   observationSpanMatchesPin,
@@ -25,7 +22,7 @@ import {
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";
-import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
+import { reduceDeliveredPack, sliceExposuresToDeliveredIntervals, type PackReductionSession } from "./pack-reduction-memo.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
 
 export type PackScore = Readonly<{
@@ -104,73 +101,13 @@ function computeLatestOrderKey(synthesis: TaskEvidenceReduction["evidence_synthe
   return maxKey;
 }
 
-/** Slices pool exposures down to the exact delivered byte intervals (including intervals spanning adjacent chunks) for byte-exact receipt parity. */
-export function sliceExposuresToDeliveredIntervals(
-  exposures: readonly SourceExposureDescriptor[] | undefined,
-  intervals: readonly PhysicalByteInterval[],
-  defaultWorkspaceId = ""
-): readonly SourceExposureDescriptor[] | undefined {
-  if (exposures === undefined || exposures.length === 0) return undefined;
-  const byPin = new Map<string, SourceExposureDescriptor[]>();
-  for (const exp of exposures) {
-    const key = versionedPinKey(exp, defaultWorkspaceId);
-    const list = byPin.get(key) ?? [];
-    list.push(exp);
-    byPin.set(key, list);
-  }
-  const mergedRunsByPin = new Map<string, ReturnType<typeof mergePinnedByteRuns>>();
-  const runsForPin = (pinKey: string, list: readonly SourceExposureDescriptor[]) => {
-    if (mergedRunsByPin.has(pinKey)) return mergedRunsByPin.get(pinKey);
-    const merged = mergePinnedByteRuns(list.map((exp) => ({
-      start_byte: exp.start_byte, end_byte: exp.end_byte, bytes: Buffer.from(exp.text, "utf8")
-    })));
-    mergedRunsByPin.set(pinKey, merged);
-    return merged;
-  };
-  const seen = new Set<string>();
-  const sliced: SourceExposureDescriptor[] = [];
-  for (const iv of intervals) {
-    if (iv.end_byte <= iv.start_byte) continue;
-    const pinKey = versionedPinKey(iv, defaultWorkspaceId);
-    const sliceKey = `${pinKey}:${iv.start_byte}:${iv.end_byte}`;
-    if (seen.has(sliceKey)) continue;
-    const pinExps = byPin.get(pinKey);
-    if (pinExps === undefined || pinExps.length === 0) continue;
-    const singleSource = pinExps.find((exp) => exp.start_byte <= iv.start_byte && exp.end_byte >= iv.end_byte);
-    let text: string | undefined;
-    let template: SourceExposureDescriptor | undefined = singleSource;
-    if (singleSource !== undefined) {
-      const relStart = iv.start_byte - singleSource.start_byte;
-      const relEnd = iv.end_byte - singleSource.start_byte;
-      text = relStart === 0 && iv.end_byte === singleSource.end_byte
-        ? singleSource.text
-        : Buffer.from(singleSource.text, "utf8").subarray(relStart, relEnd).toString("utf8");
-    } else {
-      const run = runsForPin(pinKey, pinExps)?.find((r) => r.start_byte <= iv.start_byte && r.end_byte >= iv.end_byte);
-      if (run !== undefined) {
-        text = run.bytes.subarray(iv.start_byte - run.start_byte, iv.end_byte - run.start_byte).toString("utf8");
-        template = pinExps[0];
-      }
-    }
-    if (text === undefined || template === undefined || Buffer.byteLength(text, "utf8") !== iv.end_byte - iv.start_byte) continue;
-    seen.add(sliceKey);
-    sliced.push({
-      workspace_id: template.workspace_id, root_id: template.root_id,
-      source_version: template.source_version, content_digest: template.content_digest,
-      start_byte: iv.start_byte, end_byte: iv.end_byte, text,
-      ...(singleSource?.recorded_at === undefined ? {} : { recorded_at: singleSource.recorded_at }),
-      ...(singleSource?.turn_attribution === undefined ? {} : { turn_attribution: singleSource.turn_attribution })
-    });
-  }
-  return sliced;
-}
-
 export function evaluatePack(
   selected: readonly PackCandidatePassage[],
   taskContext: PackTaskContext | undefined,
   precomputedBytes?: number,
   meter?: SourceSemanticResourceLedger,
-  workCounters?: TaskEvidenceWorkCounters
+  workCounters?: TaskEvidenceWorkCounters,
+  session?: PackReductionSession
 ): PackScore | null {
   const obligations = new Set<string>();
   const seenRetentionRoots = new Set<string>();
@@ -199,22 +136,11 @@ export function evaluatePack(
   const scopedObservations = allowedIds === null ? taskContext.observations
     : taskContext.observations.filter((o) => allowedIds.has(o.observation_id));
   const deliveredIntervals = selected.flatMap((item) => item.intervals);
-  const defaultWs = defaultWorkspaceForContext(taskContext);
-  const scoringExposures = sliceExposuresToDeliveredIntervals(
-    taskContext.attribution_exposures ?? taskContext.exposures, deliveredIntervals, defaultWs
-  );
-  const { reduction, temporal_grounded_count } = reduceTaskEvidenceWithGrounding({
-    contract: taskContext.contract,
-    observations: scopedObservations,
-    equality_edges: taskContext.equality_edges ?? [],
-    difference_edges: taskContext.difference_edges ?? [],
-    guard_constraints: taskContext.guard_constraints ?? [],
-    ...(taskContext.scope_certificate === undefined ? {} : { scope_certificate: taskContext.scope_certificate }),
-    delivered_intervals: deliveredIntervals,
-    workCounters,
-    ...(scoringExposures === undefined ? {} : { exposures: scoringExposures }),
-    ...(meter === undefined ? {} : { meter })
-  });
+  const { reduction, temporal_grounded_count } = session !== undefined
+    ? session.reduce(scopedObservations, deliveredIntervals, meter, workCounters)
+    : reduceDeliveredPack(taskContext, scopedObservations, deliveredIntervals, sliceExposuresToDeliveredIntervals(
+      taskContext.attribution_exposures ?? taskContext.exposures, deliveredIntervals, defaultWorkspaceForContext(taskContext)
+    ), meter, workCounters);
   if (reduction.semantic_status === "model_conflict") return null;
   const res = reduction.qualification_residual;
   const residualCount = res.unknown_subject_ids.length + res.unknown_category_ids.length +
@@ -287,6 +213,42 @@ function countEndpointTemporalWitnesses(
 
 export function hasExplicitEndpointOrder(goals: readonly PremiseGoal[] | undefined): boolean {
   return (goals ?? []).some((g) => g.endpoint_order === 0 || g.endpoint_order === 1);
+}
+
+export function maxCoverableRetentionPriority(
+  current: readonly PackCandidatePassage[], remaining: readonly PackCandidatePassage[],
+  remainingSlots: number, priorityByRoot: ReadonlyMap<string, number> | undefined
+): number {
+  if (priorityByRoot === undefined || priorityByRoot.size === 0) return 0;
+  const used = new Set(current.map((c) => c.root_id));
+  const extra = new Map<string, number>();
+  let total = 0;
+  for (const root of used) total += priorityByRoot.get(root) ?? 0;
+  for (const { root_id } of remaining) {
+    if (!used.has(root_id)) extra.set(root_id, priorityByRoot.get(root_id) ?? 0);
+  }
+  for (const p of [...extra.values()].filter((p) => p > 0).sort((a, b) => b - a).slice(0, remainingSlots)) total += p;
+  return total;
+}
+
+export function boundFrozenPackScore(
+  current: readonly PackCandidatePassage[], currentScore: PackScore, remaining: readonly PackCandidatePassage[],
+  remainingSlots: number, best: PackScore, taskContext: PackTaskContext
+): Readonly<{ scalarUb: number; canBeat: boolean }> {
+  const goals = taskContext.contract.premise_goals;
+  const usedRoots = new Set(current.map((c) => c.root_id));
+  const extendable = remaining.filter((c) => !usedRoots.has(c.root_id));
+  // All semantic fields are exact. Cost bounds include the current pack, even when it is empty.
+  const optimistic = {
+    ...currentScore,
+    obligation_count: new Set([...currentScore.covered_obligations, ...extendable.flatMap((c) => c.obligation_ids)]).size,
+    retention_priority_sum: maxCoverableRetentionPriority(current, extendable, remainingSlots, taskContext.root_retention_priority),
+    slot_count: current.length + Math.min(remainingSlots, new Set(extendable.map((c) => c.root_id)).size)
+  };
+  return {
+    scalarUb: scalarUtility(currentScore, taskContext),
+    canBeat: isStrictlyBetter(optimistic, best, true, taskContext.contract.objective, (goals?.length ?? 0) > 0, hasExplicitEndpointOrder(goals))
+  };
 }
 
 export function upperGainForCandidate(candidate: PackCandidatePassage, taskContext: PackTaskContext | undefined): number {

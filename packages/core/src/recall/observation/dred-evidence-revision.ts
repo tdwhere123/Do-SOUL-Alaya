@@ -298,6 +298,17 @@ export function validateScopeCertificate(
   };
 }
 
+export function indexScopeInventoryPins(pins: readonly ScopeInventoryPin[]): ReadonlyMap<string, ScopeInventoryPin> {
+  return new Map(pins.map((pin) => [`${pin.workspace_id}\0${pin.root_id}`, pin]));
+}
+
+export function scopeInventoryIncludesExposure(
+  pinByRoot: ReadonlyMap<string, ScopeInventoryPin>, exp: SourceExposureDescriptor
+): boolean {
+  const pin = pinByRoot.get(`${exp.workspace_id}\0${exp.root_id}`);
+  return pin !== undefined && pin.source_version === exp.source_version && pin.content_digest === exp.content_digest;
+}
+
 function checkPinsAndReceipts(
   contract: TaskContract,
   scopeCert: Extract<ScopeCertificate, { status: "exhausted_under_contract" }>,
@@ -308,8 +319,7 @@ function checkPinsAndReceipts(
   deliveredIntervals?: readonly PhysicalByteInterval[],
   exposures?: readonly SourceExposureDescriptor[]
 ): boolean {
-  const pinByRoot = new Map<string, ScopeInventoryPin>();
-  for (const pin of scopeCert.inventory_pins) pinByRoot.set(`${pin.workspace_id}\0${pin.root_id}`, pin);
+  const pinByRoot = indexScopeInventoryPins(scopeCert.inventory_pins);
 
   checkRootAndSpanPins(contract, scopeCert, observations, edges, guardConstraints, pinByRoot, invalidations, exposures);
   checkReceiptsAndDeliveredIntervals(scopeCert, observations, invalidations, deliveredIntervals);
@@ -339,8 +349,7 @@ function checkRootAndSpanPins(
     }
   }
   for (const exp of exposures ?? []) {
-    const m = pinByRoot.get(`${exp.workspace_id}\0${exp.root_id}`);
-    if (m === undefined || m.source_version !== exp.source_version || m.content_digest !== exp.content_digest) invalidations.push("scope_invalidated:exposure_root_missing");
+    if (!scopeInventoryIncludesExposure(pinByRoot, exp)) invalidations.push("scope_invalidated:exposure_root_missing");
   }
   for (const obs of observations) {
     const pin = pinByRoot.get(`${obs.workspace_id}\0${obs.root_id}`);

@@ -361,7 +361,7 @@ describe("manifest-qa execution", () => {
             scope_status: "open", task_answer_bounds: { min: 1 }
           });
           expect(receipt.task_evidence_work).toMatchObject({
-            reduce_calls: expect.any(Number), guard_world_evaluations: expect.any(Number),
+            reduce_calls: expect.any(Number), reduce_cache_hits: expect.any(Number), guard_world_evaluations: expect.any(Number),
             pack_fit_calls: expect.any(Number), reduce_work_units: expect.any(Number)
           });
           expect(receipt.task_evidence_work.reduce_calls).toBeGreaterThan(0);

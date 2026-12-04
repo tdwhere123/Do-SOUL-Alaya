@@ -33,12 +33,15 @@ export function compatibleQaClocks(left: EvidenceMetadata, right: EvidenceMetada
 }
 
 export function qaEvidenceMetadata({ recordedAt, eventDate, sourceTime, sourceDisclosure }: EvidenceMetadata) {
+  const { materialKind, sourceBinding, validity, temporalState, proofUse } = sourceDisclosure ?? {};
   const qualifiers = [
-    ["material_kind", sourceDisclosure?.materialKind === "original_body" ? undefined : sourceDisclosure?.materialKind],
-    ["validity", sourceDisclosure?.validity],
-    ["proof_use", sourceDisclosure?.proofUse],
-    ["temporal_state", sourceDisclosure?.temporalState]
-  ].flatMap(([kind, value]) => value !== undefined && /^[a-z][a-z0-9_-]{0,63}$/u.test(value) ? [`${kind}:${value}`] : []);
+    materialKind === "retained_excerpt" || materialKind === "retained_gist" ||
+      materialKind === "interpretation" || materialKind === "canonical_projection" ? `material_kind:${materialKind}` : undefined,
+    sourceBinding === "unbound" ? "source_binding:unbound" : undefined,
+    validity === "bounded" ? "validity:bounded" : undefined,
+    proofUse === "conditional_support" ? "proof_use:conditional_support" : undefined,
+    temporalState === "before_start" || temporalState === "at_or_after_end" ? `temporal_state:${temporalState}` : undefined
+  ].filter((qualifier) => qualifier !== undefined);
   return {
     recorded: readClock(recordedAt)?.display,
     event: readClock(eventDate)?.display,

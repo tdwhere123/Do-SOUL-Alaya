@@ -3,6 +3,7 @@ import { encodeSourceDisclosure } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt, MAX_QA_CONTEXT_CHARS, packQaPassagesWithinBudget, resolveQaContextCharCap
 } from "../../../runs/qa/qa-answer-context.js";
+import { qaEvidenceHeader, qaEvidenceMetadata } from "../../../runs/qa/qa-evidence-metadata.js";
 import { extractReaderFinalAnswer, scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { collectOpenedQaPassages, collectPublicQaEvidence, deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
 
@@ -297,7 +298,7 @@ it("merges shared and item disclosure while keeping distinct source, recording, 
   expect(passages).toMatchObject([{ label: "R03", sourceTime, recordedAt, eventDate, sourceDisclosure }]);
   const receipt = buildQaAnswerContextReceipt(passages);
   expect(receipt.exposures).toMatchObject([{ sourceTime, recordedAt, eventDate, sourceDisclosure }]);
-  expect(receipt.context).toBe(`[Memory 1 | recorded=${recordedAt} (2025-05-26 Mon) | event=${eventDate} (Sat) | source_time=${sourceTime} (2025-05-25 Sun) | disclosure=material_kind:retained_excerpt,validity:open,proof_use:source_only,temporal_state:within_interval | speaker=user]\nRaw source.`);
+  expect(receipt.context).toBe(`[Memory 1 | recorded=${recordedAt} (2025-05-26 Mon) | event=${eventDate} (Sat) | source_time=${sourceTime} (2025-05-25 Sun) | disclosure=material_kind:retained_excerpt | speaker=user]\nRaw source.`);
 });
 
 it("decodes full recall disclosure deltas and preserves an undisclosed source clock", () => {
@@ -323,7 +324,7 @@ it("decodes full recall disclosure deltas and preserves an undisclosed source cl
     } }
   ]);
   expect(buildQaAnswerContextReceipt(passages).context)
-    .toBe("[Memory 1 | source_time=2025-05-25T00:00:00.000Z (2025-05-25 Sun) | disclosure=validity:open,proof_use:source_only,temporal_state:within_interval]\nAnchor.\n\n[Memory 2 | disclosure=material_kind:retained_excerpt,validity:open,proof_use:conditional_support,temporal_state:within_interval]\nDelta.");
+    .toBe("[Memory 1 | source_time=2025-05-25T00:00:00.000Z (2025-05-25 Sun)]\nAnchor.\n\n[Memory 2 | disclosure=material_kind:retained_excerpt,proof_use:conditional_support]\nDelta.");
 });
 
 it("uses recorded roles without treating transcript prefixes as attribution", () => {
@@ -335,6 +336,39 @@ it("uses recorded roles without treating transcript prefixes as attribution", ()
     ]
   });
   expect(page.passages.map((p) => p.speaker)).toEqual(["user", "User"]);
+});
+
+it.each([
+  ["original_body", "open", "within_interval"],
+  ["unknown", "unknown", "unknown"]
+])("keeps %s disclosure defaults in the delivery and out of the prompt", (materialKind, validity, temporalState) => {
+  const { passages } = collectPublicQaEvidence({ items: [{
+    kind: "source_passage", content: "Prompt evidence.",
+    source_disclosure: { material_kind: materialKind, source_binding: "checked_record", validity: { kind: validity },
+      temporal_state: temporalState, proof_use: { kind: "source_only" } }
+  }] });
+  const disclosure = { materialKind, validity, temporalState, sourceBinding: "checked_record", proofUse: "source_only" };
+  const passage = passages[0]!;
+  expect(passage.sourceDisclosure).toMatchObject(disclosure);
+  expect(qaEvidenceMetadata(passage).disclosure).toBeUndefined();
+  expect(qaEvidenceHeader(passage)).toEqual([]);
+  const receipt = buildQaAnswerContextReceipt(passages);
+  expect(receipt.context).toBe("[Memory 1]\nPrompt evidence.");
+  expect(receipt.exposures[0]?.sourceDisclosure).toEqual(passage.sourceDisclosure);
+});
+
+it.each([
+  [{ materialKind: "retained_excerpt" }, "material_kind:retained_excerpt"],
+  [{ materialKind: "retained_gist" }, "material_kind:retained_gist"],
+  [{ materialKind: "interpretation" }, "material_kind:interpretation"],
+  [{ materialKind: "canonical_projection" }, "material_kind:canonical_projection"],
+  [{ sourceBinding: "unbound", materialKind: "unknown" }, "source_binding:unbound"],
+  [{ validity: "bounded" }, "validity:bounded"],
+  [{ temporalState: "before_start" }, "temporal_state:before_start"],
+  [{ temporalState: "at_or_after_end" }, "temporal_state:at_or_after_end"],
+  [{ proofUse: "conditional_support" }, "proof_use:conditional_support"]
+])("renders the prompt caveat %j", (sourceDisclosure, qualifier) => {
+  expect(qaEvidenceHeader({ sourceDisclosure })).toEqual([`disclosure=${qualifier}`]);
 });
 
 const insufficient = "The provided memories do not contain enough information to answer this question.";

@@ -172,7 +172,7 @@ export function runConditionalFieldWorkerRecall(
         : capture => observer.associationRetention(capture)),
       ...(observer?.capturesExecutionResources !== true || payload.task_evidence === undefined ? {} : {
         task_work_counters: {
-          reduce_calls: 0, guard_world_evaluations: 0, identity_partition_calls: 0,
+          reduce_calls: 0, reduce_cache_hits: 0, guard_world_evaluations: 0, identity_partition_calls: 0,
           pack_fit_calls: 0, pack_fit_cache_hits: 0, reduce_work_units: 0, pack_work_units: 0
         }
       }),

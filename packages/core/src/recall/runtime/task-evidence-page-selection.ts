@@ -23,7 +23,7 @@ import { verifyDecodedDeliveryWithPlan } from "../observation/delivery-receipt-v
 import type { NavigationGainProof } from "../observation/task-navigation-settlement.js";
 import { mergeVersionedPhysicalIntervals, versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { selectJointIntervalUnionPack } from "../observation/interval-union-pack-selector.js";
-import { sliceExposuresToDeliveredIntervals } from "../observation/pack-score-evaluation.js";
+import { sliceExposuresToDeliveredIntervals } from "../observation/pack-reduction-memo.js";
 import { reduceTaskEvidence } from "../observation/task-evidence-reducer.js";
 import { captureIndexPassageEnrichment } from "./recall-index-commit.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";

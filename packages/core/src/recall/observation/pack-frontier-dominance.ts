@@ -17,7 +17,10 @@ import {
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";
 import { selectEndpointGoals } from "./verifiable-relational-algebra.js";
-import { defaultWorkspaceForContext, hasExplicitEndpointOrder, scalarUtility, type PackScore } from "./pack-score-evaluation.js";
+import {
+  boundFrozenPackScore, defaultWorkspaceForContext, maxCoverableRetentionPriority, scalarUtility, hasExplicitEndpointOrder,
+  type PackScore
+} from "./pack-score-evaluation.js";
 import type { PackTaskContext } from "./interval-union-pack-selector.js";
 
 export type SuffixInteractionIndex = Readonly<{
@@ -306,6 +309,7 @@ export function evaluateSubtreeBound(params: Readonly<{
   best: PackScore | null;
   taskContext: PackTaskContext | undefined;
   potentialByCandidate: ReadonlyMap<string, number>;
+  reductionFrozenInSubtree?: boolean;
 }>): Readonly<{ scalarUb: number; canBeat: boolean }> {
   const { current, currentScore, currentBytes, ordered, startIndex, maxSlots, best, taskContext, potentialByCandidate } = params;
   const remainingSlots = maxSlots - current.length;
@@ -324,6 +328,9 @@ export function evaluateSubtreeBound(params: Readonly<{
     const canBeat = maxUnlocked > best.unlocked_component_count ||
       (maxUnlocked === best.unlocked_component_count && unionObs.size >= best.obligation_count);
     return { scalarUb: maxUnlocked, canBeat };
+  }
+  if (params.reductionFrozenInSubtree === true && currentScore !== null && best !== null) {
+    return boundFrozenPackScore(current, currentScore, remaining, remainingSlots, best, taskContext);
   }
   const defaultWs = defaultWorkspaceForContext(taskContext);
   const coverableQualifyingObs = collectCoverableMentionObservations([...current, ...remaining], taskContext, defaultWs);
@@ -350,22 +357,6 @@ export function evaluateSubtreeBound(params: Readonly<{
   const usedRoots = new Set(current.map((c) => c.root_id));
   const maxPossibleSlots = current.length + Math.min(remainingSlots, new Set(remaining.flatMap((c) => (usedRoots.has(c.root_id) ? [] : [c.root_id]))).size);
   return { scalarUb, canBeat: canReachBetterScore(taskContext, best, scalarUb, maxPossibleMax, unionObs.size, minExtBytes, minExtAccess, maxOrderKey, maxRetention, maxPossibleSlots, coverableQualifyingObs) };
-}
-
-function maxCoverableRetentionPriority(
-  current: readonly PackCandidatePassage[], remaining: readonly PackCandidatePassage[],
-  remainingSlots: number, priorityByRoot: ReadonlyMap<string, number> | undefined
-): number {
-  if (priorityByRoot === undefined || priorityByRoot.size === 0) return 0;
-  const used = new Set<string>(), extra = new Map<string, number>();
-  let total = 0;
-  for (const c of current) if (!used.has(c.root_id)) { used.add(c.root_id); total += priorityByRoot.get(c.root_id) ?? 0; }
-  for (const c of remaining) if (!used.has(c.root_id) && !extra.has(c.root_id)) {
-    const p = priorityByRoot.get(c.root_id) ?? 0;
-    if (p > 0) extra.set(c.root_id, p);
-  }
-  for (const p of [...extra.values()].sort((a, b) => b - a).slice(0, remainingSlots)) total += p;
-  return total;
 }
 
 function maxCoverableOrderKey(observations: PackTaskContext["observations"], taskContext: PackTaskContext): string {

@@ -34,6 +34,7 @@ import {
   type PackScore
 } from "./pack-score-evaluation.js";
 import { computeVersionedIntervalUnionBytes } from "./physical-interval-coverage.js";
+import { createPackReductionSession, type PackReductionSession } from "./pack-reduction-memo.js";
 import {
   indexPackCandidates, projectPackCandidatesWithExposures, resolvePackIncumbent, widenSelectedPack, type PackExposureWindowContext
 } from "./pack-candidate-preparation.js";
@@ -104,6 +105,7 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
   let wasCancelled = preCancelled;
   let projected: ReturnType<typeof projectPackCandidatesWithExposures> | undefined;
   let evalCtx = ctx;
+  let reductionSession: PackReductionSession | undefined;
   const stack: FrontierFrame[] = [];
   const dominanceBuckets = new Map<string, DominanceEntry[]>();
   const objective = ctx?.contract.objective;
@@ -178,10 +180,11 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
       stack.push({ index: 0, current: [], usedRoots: new Set(), scalarUb: rootBound.scalarUb });
     }
 
+    if (evalCtx !== undefined) reductionSession = createPackReductionSession(evalCtx, ordered);
     input.meter.retain(candidates, "interval-union pack candidates");
     input.meter.charge(1, 64, "interval-union pack admission");
     if (evalCtx !== undefined) {
-      emptyScore = evaluatePack([], evalCtx, 0, input.meter, workCounters);
+      emptyScore = evaluatePack([], evalCtx, 0, input.meter, workCounters, reductionSession);
       if (emptyScore !== null) {
         bestScore = emptyScore;
         scoreVerified = true;
@@ -190,7 +193,7 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
       }
     }
     if (incumbent.length > 0 && input.incumbent_fit_verified === true) {
-      const incumbentScore = evaluatePack(incumbent, evalCtx, undefined, input.meter, workCounters);
+      const incumbentScore = evaluatePack(incumbent, evalCtx, undefined, input.meter, workCounters, reductionSession);
       if (incumbentScore !== null) {
         bestSelected = incumbent;
         bestScore = incumbentScore;
@@ -198,7 +201,7 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
         fitVerifiedForSelection = true;
       }
     } else if (incumbent.length > 0) {
-      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter, workCounters });
+      const init = verifyIncumbentPrefixes({ incumbent, paidFit, taskContext: evalCtx, meter: input.meter, workCounters, reductionSession });
       if (init.score !== null && (emptyScore === null || isStrictlyBetter(init.score, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints))) {
         bestSelected = init.selected;
         bestScore = init.score;
@@ -223,7 +226,7 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
           stack.pop();
           continue;
         }
-        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter, workCounters);
+        currentScore = evaluatePack(frame.current, evalCtx, currentBytes, input.meter, workCounters, reductionSession);
         const improvesBest = currentScore !== null && ((bestSelected.length === 0 && emptyScore === null) ||
           isStrictlyBetter(currentScore, bestScore, evalCtx !== undefined, objective, hasPremiseGoals, explicitEndpoints));
         const canonicalPack = improvesBest && evalCtx?.root_retention_priority !== undefined
@@ -244,7 +247,8 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
       }
       const bound = evaluateSubtreeBound({
         current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index,
-        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate,
+        reductionFrozenInSubtree: reductionSession?.suffixHasRelevantEvidence[frame.index] === false
       });
       if (!bound.canBeat) {
         prunedByUpperBound += 1;
@@ -266,7 +270,8 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
       const nextCand = ordered[frame.index]!;
       const excludeUb = evaluateSubtreeBound({
         current: frame.current, currentScore, currentBytes, ordered, startIndex: frame.index + 1,
-        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate
+        maxSlots: input.max_slots, best: bestScore, taskContext: evalCtx, potentialByCandidate,
+        reductionFrozenInSubtree: reductionSession?.suffixHasRelevantEvidence[frame.index + 1] === false
       }).scalarUb;
       let includeChild: FrontierFrame | undefined;
       if (!frame.usedRoots.has(nextCand.root_id)) {
@@ -308,7 +313,7 @@ function selectPack(input: SelectIntervalUnionPackInput): PackSelectionResult {
     ? widenSelectedPack(bestSelected, parsed, projected.aliasMap, input, input.cancelled,
       (trial) => {
         if (!paidFit(trial)) return false;
-        const score = evaluatePack(trial, evalCtx, undefined, input.meter, workCounters);
+        const score = evaluatePack(trial, evalCtx, undefined, input.meter, workCounters, reductionSession);
         return score !== null && JSON.stringify({ ...score, interval_union_bytes: bestScore.interval_union_bytes }) === JSON.stringify(bestScore);
       })
     : new Set<PackCandidatePassage>();
@@ -360,8 +365,9 @@ function verifyIncumbentPrefixes(params: Readonly<{
   taskContext: PackTaskContext | undefined;
   meter: SourceSemanticResourceLedger;
   workCounters?: TaskEvidenceWorkCounters;
+  reductionSession?: PackReductionSession;
 }>): Readonly<{ selected: PackCandidatePassage[]; score: PackScore | null; exhausted: boolean }> {
-  const { incumbent, paidFit, taskContext, meter, workCounters } = params;
+  const { incumbent, paidFit, taskContext, meter, workCounters, reductionSession } = params;
   const objective = taskContext?.contract.objective;
   const hasPremiseGoals = (taskContext?.contract.premise_goals?.length ?? 0) > 0;
   const explicitEndpoints = hasExplicitEndpointOrder(taskContext?.contract.premise_goals);
@@ -372,7 +378,7 @@ function verifyIncumbentPrefixes(params: Readonly<{
     const prefix = incumbent.slice(0, len);
     try {
       if (!paidFit(prefix)) continue;
-      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter, workCounters);
+      const prefixScore = evaluatePack(prefix, taskContext, undefined, meter, workCounters, reductionSession);
       if (prefixScore === null) continue;
       if (score === null || isStrictlyBetter(prefixScore, score, taskContext !== undefined, objective, hasPremiseGoals, explicitEndpoints)) {
         selected = prefix;

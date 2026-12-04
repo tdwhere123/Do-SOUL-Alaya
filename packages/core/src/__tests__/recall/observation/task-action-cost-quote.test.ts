@@ -80,13 +80,13 @@ it("counts reduction, world, identity, and paid-fit work without changing select
   const measuredMeter = meter();
   const baselineMeter = meter();
   const workCounters: TaskEvidenceWorkCounters = {
-    reduce_calls: 0, guard_world_evaluations: 0, identity_partition_calls: 0, pack_fit_calls: 0,
+    reduce_calls: 0, reduce_cache_hits: 0, guard_world_evaluations: 0, identity_partition_calls: 0, pack_fit_calls: 0,
     pack_fit_cache_hits: 0, reduce_work_units: 0, pack_work_units: 0
   };
   const selected = selectJointIntervalUnionPack({ ...input, meter: measuredMeter, workCounters });
   expect(selected).toEqual(selectJointIntervalUnionPack({ ...input, meter: baselineMeter }));
   expect(selected.selected_candidate_ids).toEqual(["witness"]);
   expect(measuredMeter.spentWork).toBe(baselineMeter.spentWork);
-  for (const key of ["reduce_calls", "guard_world_evaluations", "identity_partition_calls",
+  for (const key of ["reduce_calls", "reduce_cache_hits", "guard_world_evaluations", "identity_partition_calls",
     "pack_fit_calls", "reduce_work_units", "pack_work_units"] as const) expect(workCounters[key]).toBeGreaterThan(0);
 });
