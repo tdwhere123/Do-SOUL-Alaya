@@ -7,6 +7,7 @@ import {
 } from "./qa-public-recall.js";
 
 export interface QaNavigationInput {
+  readonly workspaceId?: string;
   readonly question: string;
   readonly questionDate: string;
   readonly isoClock?: string;

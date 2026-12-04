@@ -3,7 +3,7 @@ import {
   type PremiseGoal, type TaskContract, type TaskEvidenceReduction, type TaskOperandGap
 } from "@do-soul/alaya-protocol";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { buildPinnedTarget, computeActionKey, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
+import { buildPinnedTarget, byteWindowAdjacency, computeActionKey, tokenizeNeutral, type BridgeRecallHint, type RouteCtx } from "./task-gap-routing.js";
 
 export type ObservationOpportunity = Readonly<{
   obligation: string;
@@ -134,10 +134,8 @@ function routeOperand(
   const actions: ObservationOpportunity[] = [];
   const exposure = exposures.find((exp) => exp.start_byte <= obs.mention_span.abs_start && exp.end_byte >= obs.mention_span.abs_end);
   if (exposure !== undefined) {
-    const action = GapLegalActionSchema.parse({
-      kind: "adjacent_turns", root_id: obs.root_id, adjacent_turns: 2,
-      target: buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 }, obs.workspace_id || input.route.defaultWorkspaceId)
-    });
+    const action = byteWindowAdjacency(obs.root_id,
+      buildPinnedTarget(exposure, { root_id: obs.root_id, next_offset: -1 }, obs.workspace_id || input.route.defaultWorkspaceId));
     const reads = collectiveReadsByGoal.get(gap.goal_id) ?? new Set<string>();
     collectiveReadsByGoal.set(gap.goal_id, reads);
     const incidence = reads.size === 0 ? 0.90 : reads.size === 1 ? 0.84 : 0.76;

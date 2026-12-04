@@ -156,6 +156,21 @@ export const TaskObservationSessionSchema = z
   .readonly();
 
 export const TASK_EVIDENCE_MAX_OBSERVATION_STEPS = 9;
+export const TASK_EVIDENCE_MAX_CALLER_COVERAGE = 64;
+
+const CallerCoverageHandleSchema = z.object({
+  delivery_id: BoundedIdSchema.optional(),
+  label: RecallLabelSchema.optional(),
+  source_target: SourceOpenTargetSchema.optional(),
+  exposure_span_id: z.string().max(256).regex(/^sp_[0-9a-f]{16}_S[1-9]\d*$/u).optional(),
+  exposure_start_byte: NonNegativeIntSchema.optional(),
+  exposure_end_byte: PositiveIntSchema.optional()
+}).strict().refine(({ delivery_id, label, source_target }) =>
+  source_target === undefined ? delivery_id !== undefined && label !== undefined : delivery_id === undefined && label === undefined,
+{ message: "Provide exactly one of (delivery_id and label) or source_target" })
+  .refine(({ exposure_start_byte: start, exposure_end_byte: end }) =>
+    start === undefined ? end === undefined : end !== undefined && start < end,
+  { message: "Provide both exposure offsets as a nonempty range" }).readonly();
 
 export const CallerTaskEvidenceRequestSchema = z
   .object({
@@ -165,6 +180,7 @@ export const CallerTaskEvidenceRequestSchema = z
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),
     observation_proposals: z.array(CallerObservationProposalSchema).max(512).readonly().optional(),
+    caller_coverage: z.array(CallerCoverageHandleSchema).max(TASK_EVIDENCE_MAX_CALLER_COVERAGE).readonly().optional(),
     equality_proposals: z.array(CallerEqualityEdgeProposalSchema).max(512).readonly().optional(),
     difference_proposals: z.array(CallerDifferenceEdgeProposalSchema).max(512).readonly().optional(),
     guard_constraints: z.array(GuardConstraintSchema).max(256).readonly().optional(),
@@ -186,6 +202,7 @@ export const RecallTaskEvidenceContextSchema = z
     mode: z.enum(["produce_only", "select"]),
     contract: TaskContractSchema,
     observations: z.array(GroundedObservationSchema).max(512).readonly(),
+    caller_coverage: z.array(PhysicalByteIntervalSchema).max(TASK_EVIDENCE_MAX_CALLER_COVERAGE).readonly().optional(),
     rejected_observation_proposals: RejectedObservationProposalsSchema.optional(),
     equality_edges: z.array(GroundedEqualityEdgeSchema).max(512).readonly().optional(),
     difference_edges: z.array(GroundedDifferenceEdgeSchema).max(512).readonly().optional(),

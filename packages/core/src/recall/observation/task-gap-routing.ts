@@ -4,7 +4,7 @@ import {
   type ObservationReadTarget, type PassageDirectoryAttribution, type PhysicalByteInterval, type RoutableObservationReadTarget,
   type SourceExposureDescriptor
 } from "@do-soul/alaya-protocol";
-import { versionedPinKey } from "./physical-interval-coverage.js";
+import { isSpanPhysicallyCovered, mergeByteRanges, versionedPinKey, type MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
 
 const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
@@ -36,6 +36,8 @@ export type RouteCtx = Readonly<{
   isSettled: (action: GapLegalAction) => boolean; actionIdentity: (action: GapLegalAction) => string;
   unaddressableClues: UnaddressableClue[]; stats: CorpusTokenStats;
   defaultWorkspaceId?: string;
+  incumbentCoverage: MergedVersionedIntervalMap;
+  discoveryCoverage: MergedVersionedIntervalMap;
 }>;
 
 export function tokenizeNeutral(text: string): readonly string[] {
@@ -109,9 +111,14 @@ export function computeActionKey(action: GapLegalAction): string {
   switch (action.kind) {
     case "open_directory_entry": return directoryActionKey(action.target);
     case "open_at": return canonicalJson(["open_at", action.root_id, action.byte_offset, canonicalPinnedActionTarget(action.target)]);
-    case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, canonicalPinnedActionTarget(action.target)]);
+    case "adjacent_turns": return canonicalJson(["adjacent_turns", action.root_id, action.adjacent_turns, canonicalPinnedActionTarget(action.target),
+      ...(action.adjacent_window === undefined ? [] : [action.adjacent_window, action.byte_budget ?? null])]);
     case "bridge_recall": return canonicalJson(["bridge_recall", bridgeRecallQuery(action)]);
   }
+}
+
+export function byteWindowAdjacency(root_id: string, target: RoutableObservationReadTarget): GapLegalAction {
+  return GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id, adjacent_turns: 2, adjacent_window: "byte_budget", byte_budget: 2_048, target });
 }
 
 export function directoryActionKey(target: RoutableObservationReadTarget): string {
@@ -140,14 +147,12 @@ export function directoryOpeningActionKey(entry: DirectoryClueLike): string | un
 }
 
 export function isDirectoryOpeningExposed(
-  entry: DirectoryClueLike, exposuresByPin: ReadonlyMap<string, readonly SourceExposureDescriptor[]>,
+  entry: DirectoryClueLike, coverage: MergedVersionedIntervalMap,
   defaultWorkspaceId = ""
 ): boolean {
   const opening = entry.opening;
   if (opening?.end_byte === undefined || opening.end_byte <= opening.start_byte) return false;
-  const { start_byte, end_byte } = opening;
-  return mergeExposureRanges(exposuresByPin.get(versionedPinKey(opening.pin, defaultWorkspaceId)) ?? [])
-    .some((range) => range.start_byte <= start_byte && end_byte <= range.end_byte);
+  return isSpanPhysicallyCovered({ ...opening.pin, abs_start: opening.start_byte, abs_end: opening.end_byte }, coverage, defaultWorkspaceId);
 }
 
 /**
@@ -170,7 +175,7 @@ export function selectRoutableActions(params: Readonly<{
     const resolved = resolveDirectorySlotIdentity(entry, exposureWorkspaces.length > 0 ? exposureWorkspaces : [obs.workspace_id]);
     if ("reason" in resolved) { unaddressableClues.push(resolved); return; }
     if (exposedSlots.has(canonicalJson([resolved.workspace_id, resolved.delivery_id, entry.label])) ||
-      isDirectoryOpeningExposed(entry, exposuresByPin, route.defaultWorkspaceId)) return;
+      isDirectoryOpeningExposed(entry, route.incumbentCoverage, route.defaultWorkspaceId)) return;
     dirHits.push({
       action: GapLegalActionSchema.parse({ kind: "open_directory_entry", label: entry.label, matched_tokens: matched.slice(0, 64), target: { kind: "delivery_slot", workspace_id: resolved.workspace_id, delivery_id: resolved.delivery_id, label: entry.label } }),
       score: idfScore(matched, stats, effectiveKeySet), index
@@ -187,11 +192,11 @@ export function selectRoutableActions(params: Readonly<{
     const target = buildUnreadTarget(unread, exposure, route.defaultWorkspaceId || obs.workspace_id);
     if (target === undefined) continue;
     const offset = unread.next_offset;
-    if (offset !== null && offset >= 0 && !mergeExposureRanges(obsPinExposures).some((e) => offset >= e.start_byte && offset < e.end_byte)) {
+    if (offset !== null && offset >= 0 && !mergeByteRanges(obsPinExposures).some((e) => offset >= e.start_byte && offset < e.end_byte)) {
       openList.push(GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: offset, target }));
     }
     if (unread.has_prev_turn === true || unread.has_next_turn === true) {
-      adjList.push(GapLegalActionSchema.parse({ kind: "adjacent_turns", root_id: unread.root_id, adjacent_turns: 2, target }));
+      adjList.push(byteWindowAdjacency(unread.root_id, target));
     }
   }
   const localCandidates: GapLegalAction[] = distinction === "holder_attribution"
@@ -249,20 +254,4 @@ export function buildExposedSlotKeySet(exposures: readonly SourceExposureDescrip
     if (exp.delivery_slot !== undefined) set.add(canonicalJson([exp.workspace_id ?? defaultWorkspaceId, exp.delivery_slot.delivery_id, exp.delivery_slot.label]));
   }
   return set;
-}
-
-export function mergeExposureRanges(
-  exposures: readonly Pick<SourceExposureDescriptor, "start_byte" | "end_byte">[]
-): readonly Readonly<{ start_byte: number; end_byte: number }>[] {
-  if (exposures.length === 0) return [];
-  const sorted = [...exposures].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
-  const ranges: Array<{ start_byte: number; end_byte: number }> = [];
-  let curStart = sorted[0]!.start_byte, curEnd = sorted[0]!.end_byte;
-  for (let i = 1; i < sorted.length; i += 1) {
-    const next = sorted[i]!;
-    if (next.start_byte <= curEnd) curEnd = Math.max(curEnd, next.end_byte);
-    else { ranges.push({ start_byte: curStart, end_byte: curEnd }); curStart = next.start_byte; curEnd = next.end_byte; }
-  }
-  ranges.push({ start_byte: curStart, end_byte: curEnd });
-  return ranges;
 }

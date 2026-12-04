@@ -136,21 +136,21 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
   }
 
   const { followupQuery } = selection;
-  const acquired = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder]);
+  const acquired = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder], input.workspaceId);
   const followup = followupQuery.length > 0 && followupQuery.length <= 256 && !equivalentQuery(followupQuery, input.question)
     ? await observer.recall(followupQuery, acquired) : undefined;
-  const novel = novelQaPassages(acquired, followup ?? []);
+  const novel = novelQaPassages(acquired, followup ?? [], input.workspaceId);
   const pool = deduplicateQaPassages([
     ...primaryOrder, ...selectorOpenOrder, ...novel, ...page.passages
-  ]);
+  ], input.workspaceId);
   return { primaryOrder, openedFocals, novel, selectorOpenOrder, pool };
 }
 
-function packThinSelection(page: EvidencePage, selection: Awaited<ReturnType<typeof observeSelection>>) {
+function packThinSelection(page: EvidencePage, selection: Awaited<ReturnType<typeof observeSelection>>, workspaceId?: string) {
   const { primaryOrder, openedFocals, novel, selectorOpenOrder, pool } = selection;
   const omitted = new Map<QaDeliveredCandidate, { slot: boolean; chars: boolean }>();
   const packing = packQaPassagesWithinBudget([primaryOrder, openedFocals, novel, selectorOpenOrder, page.passages], {
-    maxPassages: MAX_PACKED_READER_PASSAGES,
+    maxPassages: MAX_PACKED_READER_PASSAGES, workspaceId,
     onBudgetOmission: (members, slot, chars) => {
       for (const member of members) {
         const prior = omitted.get(member);
@@ -159,7 +159,7 @@ function packThinSelection(page: EvidencePage, selection: Awaited<ReturnType<typ
     }
   }, pool);
   const complete = packing.bundleDelivery.usedPartialFallback ? [] : packing.delivered;
-  const displaced = novelQaPassages(complete, [...omitted.keys()]);
+  const displaced = novelQaPassages(complete, [...omitted.keys()], workspaceId);
   const slot = displaced.some((candidate) => omitted.get(candidate)!.slot);
   const chars = displaced.some((candidate) => omitted.get(candidate)!.chars);
   return {
@@ -196,7 +196,7 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   observer.record({ step: 0, kind: "primary_recall", status: page.passages.length > 0 ? "ok" : "empty",
     detail: { query: input.question } }, [], page.passages);
   const selection = await observeSelection(input, page, observer);
-  const { delivered, bundleDelivery, ...execution } = packThinSelection(page, selection);
+  const { delivered, bundleDelivery, ...execution } = packThinSelection(page, selection, input.workspaceId);
   const actionLog: readonly QaNavigationAction[] = observer.actions;
   const stepDeltas: readonly QaNavigationDelta[] = observer.stepDeltas;
   const pointerActions = actionLog.filter(({ kind }) => kind === "open_directory" || kind === "complete_primary");
@@ -205,6 +205,8 @@ export async function runPublicQaNavigation(input: QaNavigationInput) {
   const { dependencyVerification, usedPartialFallback } = buildQaAnswerContextReceipt(delivered, undefined, bundleDelivery);
   return {
     delivered, bundleDelivery, primaryRecall,
+    selectedWitnesses: [...selection.primaryOrder, ...selection.openedFocals, ...selection.selectorOpenOrder, ...selection.novel],
+    backgroundPool: page.passages,
     stats: {
       ...execution, timings: observer.timings, openPointerAttempts,
       openPointerCalls: openPointerAttempts - openPointerFailures, openPointerFailures,

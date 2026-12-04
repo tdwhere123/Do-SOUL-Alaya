@@ -1,6 +1,6 @@
-import type { GapLegalAction, PhysicalByteInterval } from "@do-soul/alaya-protocol";
+import { MAX_BYTE_BUDGET_ADJACENT_TURNS, type GapLegalAction, type PhysicalByteInterval } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
-import { versionedPinKey, type MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
+import { mergeVersionedPhysicalIntervals, uncoveredPhysicalBytes, versionedPinKey, type MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
 import { computeActionKey, type DirectoryClueLike } from "./task-gap-routing.js";
 
 export interface ActionCostQuote {
@@ -27,7 +27,10 @@ export function quoteObservationAction(action: GapLegalAction, context: Readonly
   rankingScale?: number;
   overrides?: ActionCostQuoteProvider;
 }> = {}): ActionCostQuote {
-  const pages = action.kind === "adjacent_turns" ? action.adjacent_turns * 2 : action.kind === "bridge_recall" ? 2 : 1;
+  const windowBytes = action.kind === "adjacent_turns" && action.adjacent_window === "byte_budget"
+    ? Math.min(OBSERVATION_READ_PAGE_BYTES, action.byte_budget ?? OBSERVATION_READ_PAGE_BYTES) : undefined;
+  const pages = windowBytes !== undefined ? MAX_BYTE_BUDGET_ADJACENT_TURNS :
+    action.kind === "adjacent_turns" ? action.adjacent_turns * 2 : action.kind === "bridge_recall" ? 2 : 1;
   const prefix = action.kind === "bridge_recall" ? 2 : 1;
   // Existing incidence weights already favor the next useful probe. Little is
   // known about realized native cost before the read, so use a small premium.
@@ -38,13 +41,8 @@ export function quoteObservationAction(action: GapLegalAction, context: Readonly
       action.target.kind === "pinned_source" && versionedPinKey(interval) !== versionedPinKey(action.target)) {
     throw new CoreError("VALIDATION", "Observation read interval does not match the action source pin");
   }
-  let logicalBytes = pages * OBSERVATION_READ_PAGE_BYTES;
-  if (interval !== undefined) {
-    logicalBytes = interval.end_byte - interval.start_byte;
-    for (const covered of context.coverage?.get(versionedPinKey(interval)) ?? []) {
-      logicalBytes -= Math.max(0, Math.min(covered.end_byte, interval.end_byte) - Math.max(covered.start_byte, interval.start_byte));
-    }
-  }
+  const logicalBytes = interval === undefined ? windowBytes ?? pages * OBSERVATION_READ_PAGE_BYTES :
+    uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals([interval]), context.coverage ?? new Map());
   const key = context.overrides === undefined ? "" : computeActionKey(action);
   const override = typeof context.overrides === "function" ? context.overrides(action, key) : context.overrides?.get(key);
   const quote: ActionCostQuote = {

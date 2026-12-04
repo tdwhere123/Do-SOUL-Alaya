@@ -13,6 +13,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { compatibleQaClocks } from "./qa-evidence-metadata.js";
 import { physicalIntervals } from "./qa-open-state.js";
+import { resolveQaSliceSource } from "./qa-passage-identity.js";
 
 export interface QaEvidenceFragment {
   readonly startByte: number;
@@ -365,22 +366,38 @@ export function qaPassageText(passage: QaDeliveredCandidate): string {
 
 type Delivery = ReturnType<typeof describeDelivery>;
 
-function coversDelivery(a: Delivery, b: Delivery): boolean {
+function coversDelivery(a: Delivery, b: Delivery, resolve: ReturnType<typeof resolveQaSliceSource>): boolean {
   const left = a.passage;
   const right = b.passage;
+  const roleOnly = left.speaker != null && /^(?:user|assistant|system|developer|tool)$/iu.test(left.speaker) &&
+    (left.fragments?.length ?? 0) > 0 && left.fragments?.every((fragment) =>
+    fragment.speaker === undefined && fragment.recordedRole === left.speaker) === true;
   if ((left.rootId !== undefined && right.rootId !== undefined && left.rootId !== right.rootId) ||
       (left.sourceVersion !== undefined && right.sourceVersion !== undefined && left.sourceVersion !== right.sourceVersion) ||
-      (left.contentDigest !== undefined && right.contentDigest !== undefined && left.contentDigest !== right.contentDigest)) return false;
-  if (left.pinned === true && right.pinned === true && a.pins.size > 0 &&
-      [...a.pins].every((pin) => b.pins.has(pin))) return true;
+      (left.contentDigest !== undefined && right.contentDigest !== undefined && left.contentDigest !== right.contentDigest) ||
+      (left.pinned === true && right.pinned !== true) ||
+      (left.speaker != null && left.speaker !== right.speaker && !roleOnly) ||
+      (["recordedAt", "eventDate", "sourceTime"] as const).some((clock) => left[clock] !== undefined && left[clock] !== right[clock])) return false;
 
   const sameSource = left.rootId !== undefined && left.rootId === right.rootId &&
     left.sourceVersion !== undefined && left.sourceVersion === right.sourceVersion &&
     left.contentDigest !== undefined && left.contentDigest === right.contentDigest;
   const sameAddress = left.deliveryId !== undefined && left.label !== undefined &&
     left.deliveryId === right.deliveryId && left.label === right.label;
-  if ((sameSource || sameAddress) && a.intervals.length > 0 && b.intervals.length > 0) {
-    return a.intervals.every(([start, end]) => b.intervals.some(([from, to]) => from <= start && to >= end));
+  if (a.intervals.length > 0 && b.intervals.length > 0) {
+    return a.intervals.every((range, i) => b.intervals.some((cover, j) => {
+      const [start, end] = range, [from, to] = cover;
+      if (from > start || to < end) return false;
+      const narrow = left.fragments?.[i], wide = right.fragments?.[j];
+      if (narrow?.speaker !== undefined && narrow.speaker !== (wide?.speaker ?? right.speaker)) return false;
+      if (narrow?.recordedRole !== undefined && narrow.recordedRole !== (wide?.recordedRole ?? right.speaker)) return false;
+      const pin = resolve(left, range, narrow?.slicePin);
+      const samePin = narrow?.slicePin !== undefined && narrow.slicePin === wide?.slicePin;
+      const resolvedSource = pin !== undefined && pin === resolve(right, cover, wide?.slicePin);
+      if (!sameSource && !sameAddress && !samePin && !resolvedSource) return false;
+      return Buffer.from(wide?.text ?? right.content, "utf8").subarray(start - from, end - from)
+        .equals(Buffer.from(narrow?.text ?? left.content, "utf8"));
+    }));
   }
   return left.sourceVersion === undefined && right.sourceVersion === undefined && a.pins.size === 0 && b.pins.size === 0 &&
     !(left.rootId !== undefined && a.intervals.length > 0) &&
@@ -404,16 +421,17 @@ function prefersDelivery(candidate: QaDeliveredCandidate, prior: QaDeliveredCand
   return metadata(candidate) > metadata(prior);
 }
 
-export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: readonly T[]): T[] {
+export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: readonly T[], workspaceId?: string): T[] {
   const unique: ReturnType<typeof describeDelivery<T>>[] = [];
+  const resolve = resolveQaSliceSource(workspaceId, passages);
   for (const passage of passages) {
     const delivery = describeDelivery(passage);
     if (delivery.text.length === 0) continue;
     const redundant: number[] = [];
     let covered = false;
     for (const [index, other] of unique.entries()) {
-      const below = coversDelivery(delivery, other);
-      const above = coversDelivery(other, delivery);
+      const below = coversDelivery(delivery, other, resolve);
+      const above = coversDelivery(other, delivery, resolve);
       if (below && (!above || !prefersDelivery(passage, other.passage))) {
         covered = true;
         break;
@@ -429,12 +447,13 @@ export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: 
 }
 
 export function novelQaPassages(
-  known: readonly QaDeliveredCandidate[], candidates: readonly QaDeliveredCandidate[]
+  known: readonly QaDeliveredCandidate[], candidates: readonly QaDeliveredCandidate[], workspaceId?: string
 ): QaDeliveredCandidate[] {
   const prior = known.map(describeDelivery);
-  return deduplicateQaPassages(candidates).filter((passage) => {
+  const resolve = resolveQaSliceSource(workspaceId, [...known, ...candidates]);
+  return deduplicateQaPassages(candidates, workspaceId).filter((passage) => {
     const delivery = describeDelivery(passage);
-    return !prior.some((other) => coversDelivery(delivery, other) &&
+    return !prior.some((other) => coversDelivery(delivery, other, resolve) &&
       (passage.pinned !== true || other.passage.pinned === true));
   });
 }
@@ -444,10 +463,11 @@ export function limitQaWitnessPool(
 ): readonly QaDeliveredCandidate[] {
   if (pool.length <= limit) return pool;
   const deliveries = pool.map(describeDelivery);
+  const resolve = resolveQaSliceSource(undefined, [...pool, ...initial]);
   // Reserve a slot for each initial witness's surviving representative before filling from acquisitions.
   const required = new Set(initial.map((passage) => {
     const delivery = describeDelivery(passage);
-    return deliveries.findIndex((candidate) => coversDelivery(delivery, candidate));
+    return deliveries.findIndex((candidate) => coversDelivery(delivery, candidate, resolve));
   }).filter((index) => index >= 0));
   let remaining = limit - required.size;
   return pool.filter((_, index) => required.has(index) || remaining-- > 0).slice(0, limit);

@@ -4,7 +4,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../shared/errors.js";
 import { computeExtractionCoverageDigest, computeInventoryManifestDigest } from "./dred-evidence-revision.js";
-import { mergeExposureRanges } from "./task-gap-routing.js";
+import { mergeByteRanges } from "./physical-interval-coverage.js";
 
 export type TaskObservationSessionInput = Readonly<{
   total_budget: number; spent_budget?: number; finalization_reserve?: number; min_envelope?: number;
@@ -138,7 +138,7 @@ export function buildExhaustedScopeCertificate(params: Readonly<{
   const receipts: ScopeExtractionReceipt[] = [];
   for (const exps of byRoot.values()) {
     const rep = exps[0]!;
-    const merged = mergeExposureRanges(exps);
+    const merged = mergeByteRanges(exps);
     const byteLength = merged.reduce((max, r) => Math.max(max, r.end_byte), 0);
     if (merged.length !== 1 || merged[0]!.start_byte !== 0 || merged[0]!.end_byte < byteLength) {
       return { status: "open", reason: "incomplete_root_byte_coverage" };

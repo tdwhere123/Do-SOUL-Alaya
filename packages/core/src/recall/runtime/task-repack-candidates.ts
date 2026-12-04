@@ -1,17 +1,25 @@
+import { performance } from "node:perf_hooks";
 import {
+  SourceSemanticResourceExhausted,
   indexEntryCacheKey,
   type InformationIndex,
   type PackCandidatePassage,
+  type PhysicalByteInterval,
   type RecallTaskEvidenceContext,
   type ScopeInventoryPin,
-  type SourceExposureDescriptor
+  type SourceExposureDescriptor,
+  type SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
-import { computeVersionedIntervalUnionBytes, versionedPinKey } from "../observation/physical-interval-coverage.js";
+import {
+  computeVersionedIntervalUnionBytes, mergeVersionedPhysicalIntervals, uncoveredPhysicalBytes, versionedPinKey,
+  type MergedVersionedIntervalMap
+} from "../observation/physical-interval-coverage.js";
 import { collectCandidateObligationIds } from "../observation/task-observation-loop.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata } from "./recall-index-commit.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
+import type { assembleCandidateIndex } from "./task-observation-page.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
 import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants, type WitnessRange } from "./task-witness-windows.js";
@@ -120,7 +128,7 @@ export function buildRepackCandidates(
 /** Cache is owned by one request; task qualification and inventory do not cross requests. */
 export type RepackCandidateCache = Map<string, { signature: string; root: ReturnType<typeof buildRootCandidates> }>;
 
-export function repackSlotCacheKey(slot: PoolSlot, isPassage: boolean): string {
+function repackSlotCacheKey(slot: PoolSlot, isPassage: boolean): string {
   return JSON.stringify([slot.entry.target, slot.start_byte, slot.end_byte, slot.content_complete,
     isPassage ? slot.extra_fragments?.map((f) => [f.start_byte, f.end_byte, f.content_complete, f.recorded_role]) : undefined]);
 }
@@ -265,4 +273,89 @@ function buildFittedSlotCandidate(
     },
     slot: fitted.slot
   };
+}
+
+export type DiscoveryRepackCache = Map<string, Readonly<{
+  key: string; fitted: PoolSlot; estimate: number; intervals: readonly PhysicalByteInterval[];
+}>>;
+
+type DiscoveryRepackInput = Readonly<{
+  input: ConditionalFieldRecallRequest; baseIndex: InformationIndex; incumbentRoots: readonly string[];
+  pool: Readonly<{ byRoot: ReadonlyMap<string, PoolSlot> }>;
+  budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
+  addedRootIds: readonly string[];
+  discoveryCache?: DiscoveryRepackCache; discoveryBaseline?: MergedVersionedIntervalMap;
+  fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, roots: readonly string[], meter: SourceSemanticResourceLedger, requireDiscovery?: boolean) => boolean;
+}>;
+
+type AssembleCandidate = (roots: readonly string[], slots: ReadonlyMap<string, PoolSlot>, meter: SourceSemanticResourceLedger) =>
+  ReturnType<typeof assembleCandidateIndex> & { bytes: number };
+
+export function repackDiscovery(
+  params: DiscoveryRepackInput, maxSlots: number, priority: ReadonlyMap<string, number>,
+  assemble: AssembleCandidate, meter: SourceSemanticResourceLedger, startedAt: number
+) {
+  const { input, pool, budget, addedRootIds, discoveryCache = new Map(), discoveryBaseline } = params;
+  const preferred = new Set(addedRootIds);
+  const ordered = [...pool.byRoot].sort(([a], [b]) =>
+    (priority.get(b) ?? 0) - (priority.get(a) ?? 0) || Number(preferred.has(b)) - Number(preferred.has(a)));
+  const isPassage = input.response_view === "passage";
+  // Leave room for per-slot disclosure, continuity, receipt and directory frames.
+  // This estimate chooses a single starting width. Only the actual encoder admits it.
+  const sourceAllowance = Math.min(budget.max_total_tokens, budget.max_encoded_bytes);
+  const maxWidth = Math.max(256, Math.floor(sourceAllowance / Math.max(1, maxSlots)));
+  for (const width of [maxWidth, Math.floor(maxWidth / 2)]) {
+    const before = meter.bytes;
+    let fits = false;
+    try {
+      meter.charge(1 + ordered.length, 32 + ordered.length * 32, "discovery repack priority");
+      const fittedSlots = ordered.flatMap(([root, slot]) => {
+        if (slot.entry.target.kind !== "source_evidence") return [];
+        const key = `${width}:${repackSlotCacheKey(slot, isPassage)}`;
+        let prepared = discoveryCache.get(root);
+        if (prepared?.key !== key) {
+          const prefix = fitSlotPrefixToAllowance(slot, params.baseIndex, width, undefined, isPassage);
+          const narrowed = prefix === undefined ? { ...slot } : slotWithWindow(slot, {
+            start_byte: slot.start_byte, end_byte: slot.start_byte + Buffer.byteLength(prefix, "utf8"), text: prefix
+          }, slot.extra_fragments);
+          const fitted = fitSlotToMaxIntervals(narrowed, isPassage);
+          if (fitted === undefined) return [];
+          prepared = { key, fitted: fitted.slot, intervals: fitted.intervals,
+            estimate: 160 + fitted.intervals.reduce((bytes, range) => bytes + range.end_byte - range.start_byte, 0) };
+          discoveryCache.set(root, prepared);
+        }
+        const gain = discoveryBaseline === undefined ? 0 :
+          uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals(prepared.intervals, input.workspace_id), discoveryBaseline);
+        return [{ root, prepared, gain }];
+      }).sort((a, b) => b.gain - a.gain);
+      const selected = new Map<string, PoolSlot>();
+      let left = Math.floor(sourceAllowance * 0.8);
+      for (const { root, prepared } of fittedSlots) {
+        if (selected.size === maxSlots || left < 64) break;
+        if (prepared.estimate > left) continue;
+        left -= prepared.estimate;
+        selected.set(root, prepared.fitted);
+      }
+      if (selected.size === 0 || !fittedSlots.some(({ root, gain }) =>
+        selected.has(root) && preferred.has(root) && (discoveryBaseline === undefined || gain > 0))) continue;
+      const selectedRootIds = [...selected.keys()];
+      const assembly = assemble(selectedRootIds, selected, meter);
+      fits = params.fitCandidate(assembly, selectedRootIds, meter, discoveryBaseline !== undefined);
+      if (fits) return {
+        selectedRootIds, assembled: assembly, spentWork: meter.spentWork, retainIncumbentBackup: false,
+        diagnostics: { candidate_count: pool.byRoot.size, selected_roots: selectedRootIds,
+          select_ms: Math.max(0, performance.now() - startedAt), anytime_bounds: {
+            lower_bound_L: 0, upper_bound_U: 0, stop_reason: "budget_interrupted" as const, encoder_fit_verified: true,
+            frontier_summary: { unsplit_nodes: 0, pruned_by_upper_bound: 0, pruned_by_shared_dominance: 0, max_frontier_ub: 0 }
+          } }
+      };
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    } finally {
+      if (!fits) meter.bytes = before;
+    }
+  }
+  return { selectedRootIds: [...params.incumbentRoots], assembled: undefined, spentWork: meter.spentWork, retainIncumbentBackup: true,
+    diagnostics: { candidate_count: pool.byRoot.size, selected_roots: params.incumbentRoots, select_ms: Math.max(0, performance.now() - startedAt),
+      anytime_bounds: undefined } };
 }

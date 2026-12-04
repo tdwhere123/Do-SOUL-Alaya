@@ -243,6 +243,7 @@ async function evaluateItem(
   };
   onReceipt(receiptRow);
   const nav = await runPublicQaNavigation({
+    workspaceId: daemon.workspaceId,
     question: item.question,
     questionDate,
     ...(isoClock === undefined ? {} : { isoClock }),
@@ -322,7 +323,7 @@ async function evaluateItem(
         threshold_k: contract.objective.kind === "at_least_k" ? contract.objective.threshold_k : undefined,
         task_receipt_digest: receipt.receipt_digest
       });
-      const prepared = prepareQaTaskReaderContext(contract, receipt, passages, nav.delivered);
+      const prepared = prepareQaTaskReaderContext(contract, receipt, passages, nav.delivered, nav);
       readerContext = prepared;
       outcome.withheld_reason = prepared.withheldReason;
       if (prepared.withheldDependencyVerification !== undefined) {

@@ -256,5 +256,16 @@ describe("v0.2 recall protocol contract", () => {
       contract: { objective: { kind: "open_qa" } },
       max_delivery_bytes: 65_537
     }).success).toBe(false);
+    const address = { delivery_id: "delivery", label: "R01" };
+    const coverage = (caller_coverage: unknown) => CallerTaskEvidenceRequestSchema.safeParse({
+      contract: { objective: { kind: "open_qa" } }, caller_coverage
+    });
+    expect(minimalReq.caller_coverage).toBeUndefined();
+    expect(coverage(Array.from({ length: 64 }, () => address)).success).toBe(true);
+    expect(coverage(Array.from({ length: 65 }, () => address)).success).toBe(false);
+    expect(coverage([{ label: "R01" }]).success).toBe(false);
+    expect(coverage([{ ...address, exposure_start_byte: 2 }]).success).toBe(false);
+    expect(coverage([{ ...address, exposure_start_byte: 2, exposure_end_byte: 2 }]).success).toBe(false);
+    expect(coverage([{ ...address, exposure_span_id: "invalid" }]).success).toBe(false);
   });
 });

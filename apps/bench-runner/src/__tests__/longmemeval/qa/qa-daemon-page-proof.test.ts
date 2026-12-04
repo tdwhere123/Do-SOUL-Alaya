@@ -93,7 +93,8 @@ describe("explicit Core task evidence on the public MCP boundary", () => {
           const [source] = page.items;
           assert(source?.kind === "source_passage");
           for (const fragment of source.fragments) {
-            expect(Buffer.from(fragment.text, "utf8")).toEqual(sourceBytes.subarray(fragment.start_byte, fragment.end_byte));
+            expect(Buffer.from(fragment.text, "utf8"), `delivered source after ${steps} observation steps`)
+              .toEqual(sourceBytes.subarray(fragment.start_byte, fragment.end_byte));
           }
           expect(source.coverage.covered_intervals.some((range) =>
             range.start_byte <= hoursStart && range.end_byte === sourceBytes.length)).toBe(true);

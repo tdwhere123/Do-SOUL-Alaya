@@ -3,7 +3,7 @@ import {
   isRelationValidityActiveAt,
   MAX_BYTE_BUDGET_ADJACENT_TURNS,
   resolveDirectionalAdjacentTurns,
-  sourceRecallTarget
+  sourceRecallTarget, type SourceEvidenceTarget
 } from "@do-soul/alaya-protocol";
 import type {
   RecallAssertionObservation,
@@ -57,6 +57,7 @@ type AdjacentWalkInput = Readonly<{
   readonly resolvedScopeClass: string | null;
   readonly authorizedScopes?: readonly string[] | null;
   readonly onRead?: AdjacentReadReporter;
+  readonly isCovered?: (target: SourceEvidenceTarget, bodyBytes: number) => boolean;
 }>;
 
 export type EligibleAdjacentTargetResult =
@@ -200,6 +201,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
   readonly beforeSteps?: number;
   readonly afterSteps?: number;
   readonly adjacentWindow?: "byte_budget";
+  readonly isCovered?: AdjacentWalkInput["isCovered"];
   readonly asOf: string;
   readonly remainingByteBudget: number;
   readonly anchorScopeClass?: string | null;
@@ -258,6 +260,7 @@ export function readAdjacentSourceRoots(input: Readonly<{
     asOf,
     resolvedScopeClass: scopeResolution.scopeClass,
     authorizedScopes: input.authorizedScopes,
+    isCovered: input.isCovered,
     onRead: recordRead
   };
   if (input.adjacentWindow === "byte_budget") {
@@ -327,13 +330,15 @@ function walkByteBudgetWindow(input: AdjacentWalkInput, state: AdjacentWalkState
   for (let step = 1; frontiers.some((side) => side.open); step += 1) {
     for (const side of frontiers) {
       if (!side.open || state.resourceLimited || state.remainingBytes === 0 || admitted === MAX_BYTE_BUDGET_ADJACENT_TURNS) continue;
-      const row = readWindowNeighbor(input, side.relation, side.rootId, step, state);
-      side.open = row?.content_complete === true;
-      if (row === undefined) continue;
-      state.remainingBytes -= Buffer.byteLength(row.content ?? "", "utf8");
-      state.seen.add(row.root_id);
-      side.rootId = row.root_id;
-      side.turns.push({ relation: side.relation, step, row });
+      const neighbor = readWindowNeighbor(input, side.relation, side.rootId, step, state);
+      side.open = neighbor?.complete === true;
+      if (neighbor === undefined) continue;
+      state.seen.add(neighbor.rootId);
+      side.rootId = neighbor.rootId;
+      if (neighbor.row !== undefined) {
+        state.remainingBytes -= Buffer.byteLength(neighbor.row.content ?? "", "utf8");
+        side.turns.push({ relation: side.relation, step, row: neighbor.row });
+      }
       admitted += 1;
     }
     if (state.resourceLimited || state.remainingBytes === 0 || admitted === MAX_BYTE_BUDGET_ADJACENT_TURNS) break;
@@ -343,7 +348,7 @@ function walkByteBudgetWindow(input: AdjacentWalkInput, state: AdjacentWalkState
 
 function readWindowNeighbor(
   input: AdjacentWalkInput, relation: AdjacentSourceRootEntry["relation"], rootId: string, step: number, state: AdjacentWalkState
-): SourceRootRow | undefined {
+): Readonly<{ rootId: string; complete: boolean; row?: SourceRootRow }> | undefined {
   if (!canOpenNeighbor(state, 5, 512)) {
     state.resourceLimited = true;
     return undefined;
@@ -361,6 +366,9 @@ function readWindowNeighbor(
   });
   if (identity.status === "budget_exhausted") state.resourceLimited = true;
   if (identity.status !== "eligible") return undefined;
+  if (input.isCovered?.(identity.target, identity.bodyBytes) === true) {
+    return { rootId: identity.target.root_id, complete: true };
+  }
   const whole = identity.bodyBytes <= state.remainingBytes;
   if (!whole && step > 1) return undefined;
   const opened = input.openCurrent(input.workspaceId, identity.target, state.remainingBytes, 0, input.onRead,
@@ -368,7 +376,8 @@ function readWindowNeighbor(
   if (opened.status === "unavailable" && opened.reason === "resource_limited") state.resourceLimited = true;
   if (opened.status !== "ok") return undefined;
   const { row } = opened;
-  return row.content_complete === whole && (whole || row.content_end > 0) ? row : undefined;
+  return row.content_complete === whole && (whole || row.content_end > 0)
+    ? { rootId: row.root_id, complete: whole, row } : undefined;
 }
 
 function canOpenNeighbor(state: AdjacentWalkState, workReserve = 0, byteReserve = 0): boolean {

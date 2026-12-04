@@ -327,6 +327,7 @@ function reduceAndPlanWithMeter(args: Readonly<{
     reduction,
     observations: recoverableObs,
     exposures: extracted.exposures,
+    caller_coverage: input.task_evidence.caller_coverage,
     unread_spans: extracted.unread_spans,
     directory_entries: extracted.directory_entries,
     equality_edges: recoverableEq,

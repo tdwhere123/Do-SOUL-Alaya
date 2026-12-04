@@ -8,6 +8,7 @@ import type { ObserverMemberIndexSurface } from "../conditional-field/observers/
 import type { VerifiedDecodedDelivery } from "../observation/delivery-receipt-verifier.js";
 import { framedReceiptRepriceWork, repriceFramedReceipt } from "../observation/delivery-receipt-framing.js";
 import { advanceTaskObservationSession } from "../observation/task-gap-operator.js";
+import { uncoveredPhysicalBytes } from "../observation/physical-interval-coverage.js";
 import {
   decodedDeliveryProgress,
   navigationActionIdentity,
@@ -197,6 +198,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
       addedRootIds: preHydrated.addedRootIds, newlyCoveredBytes: preHydrated.newlyCoveredBytes, trialAcquiredRootIds: acquiredRootIds,
       initialSeedRootIds, continuityRoots, candidateCache, discoveryCache,
+      discoveryBaseline: decodedDeliveryProgress(initialEval, baseTask.caller_coverage)?.intervals,
       fitCandidate: (trial, selected, trialMeter) => {
         const trialSurface = refreshMemberSurface(input, trial.index);
         const trialOverhead = {
@@ -240,7 +242,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
   if (preHydrated.hitResourceLimit) {
     session = { ...session, resource_limited: true };
   }
-  const initialProgress = decodedDeliveryProgress(latestEval);
+  const initialProgress = decodedDeliveryProgress(latestEval, baseTask.caller_coverage);
   const observationAttempts: ObservationDeliveryAttempt[] = [];
   while (!stoppedOnCheckpoint && latestEval.plan.execution_status === "action_available") {
     const gap = pickNextObservationAction(latestEval.plan, session, latestEval.exposures, latestEval.directory_entries);
@@ -250,13 +252,14 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
     const stepBackupEval = latestEval;
     const stepBackup = captureCheckpoint();
     const beforeAction = cost.snapshot().native_bytes;
+    const readCoverage = decodedDeliveryProgress(latestEval, baseTask.caller_coverage)?.intervals;
     const stepOutcome = executeGapAction({
       input, gap: gap.legal_action, pool, budgetMaxTokens: budget.max_total_tokens,
       memberIndex: currentSurface?.member_index, directoryAttribution: currentSurface?.directory_attribution_by_label,
       cost, finalizationReserve: session.finalization_reserve,
       effectiveAsOf: input.as_of ?? initialIndex.as_of,
       sourceNominationCoordinates: params.sourceNominationCoordinates,
-      releasedPreLoopNativeBytes
+      releasedPreLoopNativeBytes, discoveryCoverage: readCoverage
     });
     const actionNativeDelta = Math.max(0, cost.snapshot().native_bytes - beforeAction);
     const retainedActionBytes = Math.min(actionNativeDelta, Math.max(0, stepOutcome.newlyCoveredBytes));
@@ -292,8 +295,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         budget, nonSourceEntries: pool.nonSourceEntries,
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
-        continuityRoots: trialContinuityRoots, candidateCache, discoveryCache,
-        fitCandidate: (trial, selected, trialMeter) => {
+        continuityRoots: trialContinuityRoots, candidateCache, discoveryCache, discoveryBaseline: initialProgress?.intervals,
+        fitCandidate: (trial, selected, trialMeter, requireDiscovery) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
             extraWorkUnits: maxRepackWork,
@@ -307,6 +310,12 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
           );
           if (fit.verification_refusal !== undefined) throw fit.verification_refusal;
           if (fit.receipt?.within_wire_budget !== true) return false;
+          if (requireDiscovery && readCoverage !== undefined) {
+            const intervals = constructedDelivery(fit).verified_intervals;
+            if (intervals === undefined) return false;
+            trialMeter.charge(1 + intervals.size, 0, "decoded discovery fit");
+            if (uncoveredPhysicalBytes(intervals, readCoverage) === 0) return false;
+          }
           fitted = { index: trial.index, fit, surface: trialSurface };
           return true;
         }

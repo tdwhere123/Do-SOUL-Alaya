@@ -3,11 +3,112 @@ import { admitMeasureObservation, callSoulRecall, catalogForSubspans, exposureFo
   makeContract, withMcpClient } from "./task-evidence-mcp.test-support.js";
 import { SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema,
   type SourceExposureDescriptor } from "@do-soul/alaya-protocol";
-import { capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
+import { capableRecallConsumerDeclaration, computeExposureSlicePin } from "@do-soul/alaya-core";
 import { CLOCK, WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
 import { linkFixtureSessionTurns } from "./task-evidence-session.test-support.js";
 
+const discoveryRequest = {
+  ...capableRecallConsumerDeclaration(), scope_class: "project", result_kind_view: "source_only",
+  response_view: "passage", include_issued_spans: true, source_observed_at: CLOCK,
+  task_evidence: { contract: { objective: { kind: "open_qa" } }, observation_proposals: [], max_observation_steps: 1 }
+} as const;
+
+function passageText(page: ReturnType<typeof SoulRecallPassageResponseSchema.parse>) {
+  return page.items.flatMap((item) => item.kind === "source_passage" ? item.fragments.map(({ text }) => text) : []).join("\n");
+}
+
 describe("MCP task evidence acquisition over SQLite and stdio", () => {
+  it("decodes four short neighbors on both sides of a covered anchor in one native byte window", async () => {
+    const turns = Array.from({ length: 9 }, (_, index) => ({
+      id: `host-session:window:r${index}`, text: index === 4 ? "User: What happened at the Tamarind observatory?"
+        : `User: The witness at offset ${index - 4} confirms a detail.`,
+      eventTime: "2026-09-14T10:00:00Z", vector: [1, 0, 0], ...(index === 4 ? {} : { indexed: false as const })
+    }));
+    await withIndexedSources(turns, async (fixture) => {
+      await linkFixtureSessionTurns(fixture.database, "window", turns.map(({ id }) => id));
+      await withMcpClient(fixture.database, await fixture.openClient(), async (client, lastError) => {
+        const args = { ...discoveryRequest, query: "Tamarind observatory", max_results: 12 };
+        const initial = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client,
+          { ...args, task_evidence: { ...args.task_evidence, max_observation_steps: 0 } }, lastError));
+        expect(passageText(initial)).toContain("Tamarind observatory");
+        expect(passageText(initial)).not.toContain("offset -4");
+        const anchor = initial.items.find((item) => item.kind === "source_passage");
+        if (anchor?.label === undefined) throw new Error("Missing pinned anchor");
+        const anchorSlot = { delivery_id: initial.delivery_id, label: anchor.label };
+        const opened = await client.callTool({ name: "soul.open_pointer", arguments: { ...anchorSlot, adjacent_turns: 2 } });
+        expect(opened.isError).toBeUndefined();
+        const aroundAnchor = SoulOpenPointerResponseSchema.parse((opened.structuredContent as { output: unknown }).output);
+        const knownTurns = aroundAnchor.adjacent_context?.flatMap(({ target, span }) => {
+          if (target?.kind !== "source_evidence" || span === undefined) return [];
+          const { root_kind, root_id, source_version, content_digest, evidence_object_id } = target;
+          return [{ source_target: { root_kind, root_id, source_version, content_digest, evidence_object_id },
+            exposure_start_byte: span.content_start, exposure_end_byte: span.content_end }];
+        }) ?? [];
+        expect(knownTurns).toHaveLength(4);
+        const page = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client, {
+          ...args, task_evidence: { ...args.task_evidence, caller_coverage: [anchorSlot, ...knownTurns] }
+        }, lastError));
+        expect(passageText(page)).toContain("offset -4");
+        expect(passageText(page)).toContain("offset 4");
+        expect(passageText(page)).not.toMatch(/offset -?[12]\b/u);
+        expect(page.task_delivery_receipt).toMatchObject({ within_wire_budget: true, recoverable_observation_ids: [],
+          resource_vector: { open_actions_taken: 1 } });
+        expect(page.task_delivery_receipt!.resource_vector.native_bytes_read)
+          .toBeGreaterThan(initial.task_delivery_receipt!.resource_vector.native_bytes_read);
+      });
+    });
+  }, 30_000);
+
+  it("skips a verified covered directory opening and ignores unverifiable handles", async () => {
+    const sources = [
+      { id: "host-session:atlas-seed:r0", text: "User: The Tamarind atlas collection begins here.", vector: [1, 0, 0] },
+      { id: "host-session:atlas-copper:r0", text: "User: The Tamarind atlas copper edition contains a new diagram.", vector: [0, 1, 0] },
+      { id: "host-session:atlas-paper:r0", text: "User: The Tamarind atlas paper edition contains a separate map.", vector: [0, 1, 0] }
+    ];
+    await withIndexedSources(sources, async (fixture) => {
+      for (const source of sources) {
+        await linkFixtureSessionTurns(fixture.database, source.id, [source.id]);
+      }
+      let session = "coverage-reader";
+      await withMcpClient(fixture.database, await fixture.openClient(), async (client, lastError) => {
+        const args = { ...discoveryRequest, query: "Tamarind atlas copper edition", max_results: 2 };
+        const request = async (caller_coverage?: readonly Record<string, unknown>[]) => SoulRecallPassageResponseSchema.parse(
+          await callSoulRecall(client, { ...args, task_evidence: { ...args.task_evidence, caller_coverage } }, lastError));
+        const initial = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client,
+          { ...args, task_evidence: { ...args.task_evidence, max_observation_steps: 0 } }, lastError));
+        const first = initial.task_delivery_receipt?.next_actions?.find(({ legal_action }) => legal_action.kind === "open_directory_entry");
+        expect(first?.legal_action).toMatchObject({ kind: "open_directory_entry" });
+        if (first?.legal_action.kind !== "open_directory_entry") throw new Error("Missing directory action");
+        const slot = { delivery_id: initial.delivery_id, label: first.legal_action.label };
+        const opened = await client.callTool({ name: "soul.open_pointer", arguments: { ...slot, include_issued_spans: true } });
+        expect(opened.isError).toBeUndefined();
+        const body = SoulOpenPointerResponseSchema.parse((opened.structuredContent as { output: unknown }).output);
+        expect(body.target?.kind).toBe("source_evidence");
+        if (body.target?.kind !== "source_evidence" || body.content.span === undefined) throw new Error("Missing pinned slice");
+        const { root_id, root_kind, source_version, content_digest, evidence_object_id } = body.target;
+        const { content_start, content_end } = body.content.span;
+        const interval = { workspace_id: WS, root_id, source_version, content_digest, start_byte: content_start, end_byte: content_end };
+        const handle = { ...slot, exposure_span_id: `sp_${computeExposureSlicePin(interval)}_S1`,
+          exposure_start_byte: content_start, exposure_end_byte: content_end };
+        const control = passageText(await request());
+        expect(control).toContain(body.content.content!);
+        const discovered = await request([handle]);
+        expect(discovered.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(1);
+        expect(passageText(discovered)).not.toContain(body.content.content!);
+        expect(passageText(discovered)).toContain(body.content.content!.includes("copper") ? "separate map" : "new diagram");
+        const { delivery_id: _delivery, label: _label, ...coordinates } = handle;
+        const wrongVersion = { ...coordinates, source_target: { root_id, root_kind, source_version: "old", content_digest, evidence_object_id } };
+        for (const invalid of [
+          { ...handle, delivery_id: "expired-delivery" },
+          { ...handle, exposure_span_id: "sp_0000000000000000_S1" },
+          wrongVersion
+        ]) expect(passageText(await request([invalid]))).toContain(body.content.content!);
+        session = "different-reader";
+        expect(passageText(await request([handle]))).toContain(body.content.content!);
+      }, undefined, () => session);
+    });
+  }, 30_000);
+
   it("Case 4: resolves cross-turn split referent via bounded max_observation_steps on same snapshot and certifies joined witnesses", async () => {
     const turn0Text = "Harbor Labs archived the initial batch voucher.";
     const turn1Text = "Voucher batch date is 2026-09-14 with finalized count confirmation.";

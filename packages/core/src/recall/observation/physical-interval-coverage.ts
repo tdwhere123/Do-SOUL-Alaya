@@ -48,24 +48,41 @@ export function mergeVersionedPhysicalIntervals(
   }
   const merged = new Map<string, readonly MergedByteRange[]>();
   for (const [key, list] of byRoot) {
-    const sorted = [...list].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte);
-    const ranges: MergedByteRange[] = [];
-    let curStart = sorted[0]!.start_byte;
-    let curEnd = sorted[0]!.end_byte;
-    for (let i = 1; i < sorted.length; i += 1) {
-      const next = sorted[i]!;
-      if (next.start_byte <= curEnd) {
-        if (next.end_byte > curEnd) curEnd = next.end_byte;
-      } else {
-        ranges.push({ start_byte: curStart, end_byte: curEnd });
-        curStart = next.start_byte;
-        curEnd = next.end_byte;
-      }
-    }
-    ranges.push({ start_byte: curStart, end_byte: curEnd });
-    merged.set(key, ranges);
+    merged.set(key, mergeByteRanges(list));
   }
   return merged;
+}
+
+export function mergeByteRanges(ranges: readonly MergedByteRange[]): readonly MergedByteRange[] {
+  const merged: MergedByteRange[] = [];
+  for (const range of [...ranges].sort((a, b) => a.start_byte - b.start_byte || a.end_byte - b.end_byte)) {
+    const last = merged.at(-1);
+    if (last === undefined || last.end_byte < range.start_byte) {
+      merged.push({ start_byte: range.start_byte, end_byte: range.end_byte });
+    } else if (last.end_byte < range.end_byte) {
+      merged[merged.length - 1] = { start_byte: last.start_byte, end_byte: range.end_byte };
+    }
+  }
+  return merged;
+}
+
+export function mergePhysicalCoverage(
+  incumbent: MergedVersionedIntervalMap, caller: readonly PhysicalByteInterval[] | undefined
+): MergedVersionedIntervalMap {
+  if (caller === undefined || caller.length === 0) return incumbent;
+  const coverage = new Map(incumbent);
+  for (const [pin, ranges] of mergeVersionedPhysicalIntervals(caller)) {
+    coverage.set(pin, mergeByteRanges([...(coverage.get(pin) ?? []), ...ranges]));
+  }
+  return coverage;
+}
+
+export function uncoveredPhysicalBytes(candidate: MergedVersionedIntervalMap, baseline: MergedVersionedIntervalMap): number {
+  let bytes = 0;
+  for (const [pin, ranges] of candidate) {
+    visitNewlyDeliveredRanges(ranges, ranges, baseline.get(pin) ?? [], (start, end) => { bytes += end - start; });
+  }
+  return bytes;
 }
 
 /** Checks whether a pinned span's [abs_start, abs_end) is covered by the merged versioned interval map. */
@@ -280,4 +297,29 @@ export function observationOperandPins(obs: GroundedObservation, workspaceId: st
     source_version: span.source_version, content_digest: span.content_digest,
     start_byte: span.abs_start, end_byte: span.abs_end
   }));
+}
+
+/** Intersect the attempted and delivered runs, subtracting prior coverage in the same byte order. */
+export function visitNewlyDeliveredRanges(
+  candidate: readonly MergedByteRange[], delivered: readonly MergedByteRange[], prior: readonly MergedByteRange[], visit: (start: number, end: number) => void
+): void {
+  let c = 0, d = 0, p = 0;
+  while (c < candidate.length && d < delivered.length) {
+    const trial = candidate[c]!, final = delivered[d]!;
+    let start = Math.max(trial.start_byte, final.start_byte);
+    const end = Math.min(trial.end_byte, final.end_byte);
+    if (start < end) {
+      while (p < prior.length && prior[p]!.end_byte <= start) p += 1;
+      while (p < prior.length && prior[p]!.start_byte < end) {
+        const seen = prior[p]!;
+        if (start < seen.start_byte) visit(start, seen.start_byte);
+        start = Math.max(start, seen.end_byte);
+        if (seen.end_byte > end) break;
+        p += 1;
+      }
+      if (start < end) visit(start, end);
+    }
+    if (trial.end_byte <= final.end_byte) c += 1;
+    if (final.end_byte <= trial.end_byte) d += 1;
+  }
 }

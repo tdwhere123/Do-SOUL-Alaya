@@ -15,6 +15,7 @@ import { CoreError } from "../../shared/errors.js";
 import type { SourceRootHydrateObserverPage, SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import { directoryOpeningWindow, tokenizeNeutral } from "../observation/task-gap-routing.js";
 import { OBSERVATION_READ_PAGE_BYTES } from "../observation/task-action-cost-quote.js";
+import { isSpanPhysicallyCovered, versionedPinKey, type MergedVersionedIntervalMap } from "../observation/physical-interval-coverage.js";
 import { MEMORY_PAYLOAD_READ_RESERVE } from "./index-payload.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -36,6 +37,7 @@ export type { PoolSlot } from "./task-pinned-hydration.js";
 export type ActionExecutionOutcome = Readonly<{
   outcome: "observed" | "empty" | "read_failed" | "resource_limited";
   workCost: number;
+  /** Newly retained bytes in the action pool. Decoded delivery gain is settled separately. */
   newlyCoveredBytes: number;
   addedRootIds: string[];
   readonly interruptedByResourceLimit?: boolean;
@@ -69,13 +71,14 @@ export function executeGapAction(params: Readonly<{
   effectiveAsOf?: string;
   releasedPreLoopNativeBytes?: number;
   sourceNominationCoordinates?: ReturnType<typeof sourceNominationCoordinates>;
+  discoveryCoverage?: MergedVersionedIntervalMap;
 }>): ActionExecutionOutcome {
   const {
     input, gap, pool, budgetMaxTokens, memberIndex, directoryAttribution, cost,
     finalizationReserve = 0, effectiveAsOf = input.as_of, releasedPreLoopNativeBytes = 0
   } = params;
   if (gap.kind === "open_at") return executeOpenAt(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
-  if (gap.kind === "adjacent_turns") return executeAdjacentTurns(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes);
+  if (gap.kind === "adjacent_turns") return executeAdjacentTurns(input, gap, pool, budgetMaxTokens, cost, finalizationReserve, effectiveAsOf, releasedPreLoopNativeBytes, params.discoveryCoverage);
   if (gap.kind === "open_directory_entry") {
     const label = gap.target.label;
     const attribution = label === undefined ? undefined : directoryAttribution?.[label];
@@ -152,7 +155,8 @@ function executeAdjacentTurns(
   cost: RequestCostLedger,
   finalizationReserve: number,
   effectiveAsOf: string | undefined,
-  releasedPreLoopNativeBytes: number
+  releasedPreLoopNativeBytes: number,
+  discoveryCoverage: MergedVersionedIntervalMap | undefined
 ): ActionExecutionOutcome {
   if (input.readers.adjacentSourceRoots === undefined) {
     return noActionProgress("read_failed", 0);
@@ -162,12 +166,18 @@ function executeAdjacentTurns(
   if (available < 1 || remBytes < 1) {
     return noActionProgress("resource_limited", 0);
   }
+  const task = input.task_evidence;
+  const operandPins = new Set(task?.observations.map((observation) => versionedPinKey(observation)));
+  const isCovered = discoveryCoverage === undefined || task?.contract.declared_scope.scope_kind === "frozen_authorized_subset"
+    ? undefined : (target: SourceEvidenceTarget, bodyBytes: number) => !operandPins.has(versionedPinKey(target)) &&
+      isSpanPhysicallyCovered({ ...target, abs_start: 0, abs_end: bodyBytes }, discoveryCoverage);
   const page = input.readers.adjacentSourceRoots({
     workspaceId: input.workspace_id, rootId: gap.root_id, steps: gap.adjacent_turns,
     asOf: effectiveAsOf ?? input.as_of, byteLimit: Math.min(OBSERVATION_READ_PAGE_BYTES, budgetMaxTokens, remBytes),
     // The storage walk reserves native bytes for anchor, relation and neighbor reads.
     nativeByteLimit: remBytes,
-    workLimit: available, authorizedScopes: input.authorized_scopes
+    workLimit: available, authorizedScopes: input.authorized_scopes,
+    ...(gap.adjacent_window === undefined ? {} : { adjacentWindow: gap.adjacent_window, byteBudget: gap.byte_budget, isCovered })
   });
   const resourceLimited = page.resourceLimited === true && !page.unavailable;
   const work = payloadWork(page, resourceLimited);

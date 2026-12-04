@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
+  computeExposureSlicePin,
   hasTaskGroundingEof,
   issueHostSpanCatalog,
   observationOperandSpans,
@@ -13,12 +14,14 @@ import {
   SourceSemanticResourceLedger,
   canonicalJson,
   sourceDisclosure,
+  sourceRecallTarget,
   type CallerObservationProposal,
   type CallerTaskEvidenceRequest,
   type GroundedObservation,
   type GroundedObservationInput,
   type HostSpanCatalog,
   type IssuedSpanEntry,
+  type PhysicalByteInterval,
   type SourceExposureDescriptor,
   type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
@@ -31,6 +34,55 @@ type StorageAccountant = Readonly<{
 }>;
 
 type RequestedSpansByPin = ReadonlyMap<string, ReadonlySet<string>>;
+
+export function deliveredSliceInterval(workspace_id: string, target: SourceOpenTarget, slice: DeliveredByteSpan) {
+  const { root_id, source_version, content_digest } = target;
+  return { workspace_id, root_id, source_version, content_digest, start_byte: slice.startByte, end_byte: slice.endByte };
+}
+
+export async function verifyCallerCoverage(input: Readonly<{
+  handles: CallerTaskEvidenceRequest["caller_coverage"]; workspaceId: string; sessionKey?: string;
+  store?: RecallDeliveryLabelStore; reader?: SourceTargetOpenPort; account: StorageAccountant;
+  meter: SourceSemanticResourceLedger;
+}>): Promise<readonly PhysicalByteInterval[]> {
+  const { handles, workspaceId, sessionKey, store, reader, account, meter } = input;
+  if (handles === undefined || store === undefined || sessionKey === undefined || reader?.openCurrentSourceTarget === undefined) return [];
+  const currentByPin = new Map<string, boolean>();
+  const verified = new Map<string, PhysicalByteInterval>();
+  for (const handle of handles) {
+    meter.charge(1, 0, "caller coverage handle");
+    const slot = handle.delivery_id !== undefined && handle.label !== undefined
+      ? store.resolve(workspaceId, handle.delivery_id, handle.label, sessionKey, true) : undefined;
+    const target = slot?.status === "found" ? slot.sourceTarget : handle.source_target;
+    if (target === undefined) continue;
+    const slices = slot?.status === "found" ? slot.deliveredSlices :
+      store.resolveTargetSlices(workspaceId, target, sessionKey, true)?.deliveredSlices ?? [];
+    const expectedPin = handle.exposure_span_id === undefined ? undefined : parsePinnedPublicSpanPin(handle.exposure_span_id);
+    if (handle.exposure_span_id !== undefined && expectedPin === undefined) continue;
+    const matches = slices.filter((slice) => {
+      meter.charge(1, 0, "caller coverage slice lookup");
+      if (handle.exposure_start_byte !== undefined &&
+        (handle.exposure_start_byte !== slice.startByte || handle.exposure_end_byte !== slice.endByte)) return false;
+      return expectedPin === undefined || expectedPin === computeExposureSlicePin(deliveredSliceInterval(workspaceId, target, slice));
+    });
+    if (matches.length !== 1) continue;
+    const interval = deliveredSliceInterval(workspaceId, target, matches[0]!);
+    const key = versionedPinKey(interval);
+    let current = currentByPin.get(key);
+    if (current === undefined) {
+      // The session store proves the extent. The bounded source read revalidates
+      // its version and availability without reopening the delivered body.
+      const read = await reader.openCurrentSourceTarget(workspaceId, sourceRecallTarget({
+        ...target, workspace_id: workspaceId, evidence_object_id: target.evidence_object_id ?? null
+      }), 1, 0, account.onStorageRead, account.currentStorageAllowance(1));
+      current = read.status === "ok" && read.row.kind === target.root_kind && read.row.root_id === target.root_id &&
+        read.row.revision === target.source_version && read.row.digest === target.content_digest;
+      currentByPin.set(key, current);
+    }
+    if (current) verified.set(canonicalJson([key, interval.start_byte, interval.end_byte]), interval);
+  }
+  return [...verified.values()];
+}
 
 /** Collect handles before the first reopen. A pin only gains authority at the session lookup. */
 export function collectRequestedSpans(caller: CallerTaskEvidenceRequest, meter: SourceSemanticResourceLedger): RequestedSpansByPin {

@@ -18,6 +18,7 @@ import {
   observationOperandSpans,
   observationSpanMatchesPin,
   spanOverlapsMergedIntervals,
+  uncoveredPhysicalBytes,
   versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
@@ -43,6 +44,7 @@ export type PackScore = Readonly<{
   residual_count: number;
   obligation_count: number;
   retention_priority_sum: number;
+  discovery_bytes?: number;
   slot_count: number;
   interval_union_bytes: number;
   access_position_sum: number;
@@ -136,6 +138,9 @@ export function evaluatePack(
   const scopedObservations = allowedIds === null ? taskContext.observations
     : taskContext.observations.filter((o) => allowedIds.has(o.observation_id));
   const deliveredIntervals = selected.flatMap((item) => item.intervals);
+  const baseline = taskContext.discovery_baseline;
+  const discovery_bytes = baseline === undefined ? undefined : uncoveredPhysicalBytes(
+    mergeVersionedPhysicalIntervals(deliveredIntervals, defaultWorkspaceForContext(taskContext)), baseline);
   const { reduction, temporal_grounded_count } = session !== undefined
     ? session.reduce(scopedObservations, deliveredIntervals, meter, workCounters)
     : reduceDeliveredPack(taskContext, scopedObservations, deliveredIntervals, sliceExposuresToDeliveredIntervals(
@@ -172,6 +177,7 @@ export function evaluatePack(
     residual_count: residualCount,
     obligation_count: covered.length,
     retention_priority_sum: retentionPrioritySum,
+    ...(discovery_bytes === undefined ? {} : { discovery_bytes }),
     slot_count: selected.length,
     interval_union_bytes: intervalBytes,
     access_position_sum: accessSum,
@@ -243,6 +249,9 @@ export function boundFrozenPackScore(
     ...currentScore,
     obligation_count: new Set([...currentScore.covered_obligations, ...extendable.flatMap((c) => c.obligation_ids)]).size,
     retention_priority_sum: maxCoverableRetentionPriority(current, extendable, remainingSlots, taskContext.root_retention_priority),
+    ...(taskContext.discovery_baseline === undefined || extendable.length === 0 ? {} : {
+      discovery_bytes: Number.MAX_SAFE_INTEGER
+    }),
     slot_count: current.length + Math.min(remainingSlots, new Set(extendable.map((c) => c.root_id)).size)
   };
   return {
@@ -341,6 +350,7 @@ function compareExactCount(candidate: PackScore, incumbent: PackScore): boolean 
   if (candidate.residual_count !== incumbent.residual_count) return candidate.residual_count < incumbent.residual_count;
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if ((candidate.discovery_bytes ?? 0) !== (incumbent.discovery_bytes ?? 0)) return (candidate.discovery_bytes ?? 0) > (incumbent.discovery_bytes ?? 0);
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
   }
@@ -366,6 +376,7 @@ function compareAtLeastK(candidate: PackScore, incumbent: PackScore, thresholdK:
   }
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if ((candidate.discovery_bytes ?? 0) !== (incumbent.discovery_bytes ?? 0)) return (candidate.discovery_bytes ?? 0) > (incumbent.discovery_bytes ?? 0);
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
   }
@@ -392,6 +403,7 @@ function compareGeneralObjective(candidate: PackScore, incumbent: PackScore, isL
   }
   if (candidate.obligation_count !== incumbent.obligation_count) return candidate.obligation_count > incumbent.obligation_count;
   if (candidate.latest_order_key !== incumbent.latest_order_key) return candidate.latest_order_key > incumbent.latest_order_key;
+  if ((candidate.discovery_bytes ?? 0) !== (incumbent.discovery_bytes ?? 0)) return (candidate.discovery_bytes ?? 0) > (incumbent.discovery_bytes ?? 0);
   if (candidate.retention_priority_sum !== incumbent.retention_priority_sum) {
     return candidate.retention_priority_sum > incumbent.retention_priority_sum;
   }

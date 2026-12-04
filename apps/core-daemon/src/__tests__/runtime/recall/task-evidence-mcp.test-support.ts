@@ -199,7 +199,8 @@ export async function withMcpClient<T>(
   database: StorageDatabase,
   workerClient: Awaited<ReturnType<IndexFixture["openClient"]>>,
   run: (client: Client, getLastError: () => unknown) => Promise<T>,
-  maxTotalTokens?: number
+  maxTotalTokens?: number,
+  sessionId = () => "task-evidence-boundary"
 ): Promise<T> {
   const clientToServer = new PassThrough();
   const serverToClient = new PassThrough();
@@ -207,7 +208,7 @@ export async function withMcpClient<T>(
   const handler = createMcpHandlerForFixture(database, workerClient, maxTotalTokens, (err) => { lastError = err; });
   const server = await runAlayaMcpStdioServer({
     memoryToolHandler: handler,
-    contextProvider: () => ({ workspaceId: WS, runId: null, agentTarget: "codex", sessionId: "task-evidence-boundary" }),
+    contextProvider: () => ({ workspaceId: WS, runId: null, agentTarget: "codex", sessionId: sessionId() }),
     stdin: clientToServer,
     stdout: serverToClient
   });

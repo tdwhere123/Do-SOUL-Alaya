@@ -1,6 +1,6 @@
-import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import type { QaContextExposure } from "./qa-answer-context.js";
 import { mergeIntervals, physicalIntervals, physicalKey } from "./qa-open-state.js";
+import { resolveQaSliceSource } from "./qa-passage-identity.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
 
 type ByteRange = ReturnType<typeof physicalIntervals>[number];
@@ -13,24 +13,13 @@ function passageRanges(passage: QaDeliveredCandidate): PassageRanges {
 }
 
 function versionedRanges(workspaceId: string, passages: readonly PassageRanges[]) {
-  const versions = new Map<string, Parameters<typeof computeExposureSlicePin>[0]>();
-  for (const passage of passages) {
-    const key = physicalKey(passage);
-    if (key === undefined) continue;
-    versions.set(key, {
-      workspace_id: workspaceId, root_id: passage.rootId!, source_version: passage.sourceVersion!,
-      content_digest: passage.contentDigest!, start_byte: 0, end_byte: 0
-    });
-  }
+  const resolve = resolveQaSliceSource(workspaceId, passages);
   return (passage: PassageRanges): KeyedRange[] => passage.ranges.flatMap((range, index) => {
     const key = physicalKey(passage);
     if (key !== undefined) return [{ key, range }];
     const slicePin = passage.slicePins[index];
     if (slicePin === undefined) return [];
-    // A label-only row can join the physical union when its issued pin proves a known source version.
-    const matches = [...versions].filter(([, version]) =>
-      computeExposureSlicePin({ ...version, start_byte: range[0], end_byte: range[1] }) === slicePin);
-    return [{ key: matches.length === 1 ? matches[0]![0] : slicePin, range }];
+    return [{ key: resolve(passage, range, slicePin) ?? slicePin, range }];
   });
 }
 

@@ -2,9 +2,9 @@ import {
   SourceSemanticResourceExhausted, type GapLegalAction, type SourceSemanticResourceLedger, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import type { VerifiedDecodedDelivery } from "./delivery-receipt-verifier.js";
-import type { MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
+import { mergeByteRanges, mergePhysicalCoverage, visitNewlyDeliveredRanges, type MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
 import {
-  computeActionKey, directoryActionKey, directoryOpeningActionKey, mergeExposureRanges, resolveDirectorySlotIdentity, type DirectoryClueLike
+  computeActionKey, directoryActionKey, directoryOpeningActionKey, resolveDirectorySlotIdentity, type DirectoryClueLike
 } from "./task-gap-routing.js";
 import { settleTaskObservationDelivery } from "./task-observation-session.js";
 
@@ -45,10 +45,12 @@ export type NavigationGainProof = readonly Readonly<{
   observation_ids: readonly string[];
 }>[];
 
-export function decodedDeliveryProgress(delivery: VerifiedDecodedDelivery): DeliveryProgress | undefined {
+export function decodedDeliveryProgress(
+  delivery: VerifiedDecodedDelivery, caller?: readonly import("@do-soul/alaya-protocol").PhysicalByteInterval[]
+): DeliveryProgress | undefined {
   if (!delivery.receipt.within_wire_budget || delivery.verified_intervals === undefined) return undefined;
   return {
-    intervals: delivery.verified_intervals,
+    intervals: mergePhysicalCoverage(delivery.verified_intervals, caller),
     observations: new Set(delivery.receipt.recoverable_observation_ids)
   };
 }
@@ -94,7 +96,7 @@ export function settleFinalObservationDelivery(
           meter.charge(0, 32, "navigation gain pin proof");
           intervals.push({ pin_key: pin, ranges: newRanges });
         }
-        seenIntervals.set(pin, mergeExposureRanges([...prior, ...ranges]));
+        seenIntervals.set(pin, mergeByteRanges([...prior, ...ranges]));
       }
       for (const id of attempt.progress.observations) {
         const known = seenObservations.has(id);
@@ -146,29 +148,4 @@ export function revalidateObservationDelivery(
   }
   const surviving = new Set(updated.settled_action_keys);
   return { ...updated, settled_action_keys: session.settled_action_keys.filter((key) => surviving.has(key)) };
-}
-
-/** Intersect the attempted and delivered runs, subtracting prior coverage in the same byte order. */
-function visitNewlyDeliveredRanges(
-  candidate: readonly ByteRange[], delivered: readonly ByteRange[], prior: readonly ByteRange[], visit: (start: number, end: number) => void
-): void {
-  let c = 0, d = 0, p = 0;
-  while (c < candidate.length && d < delivered.length) {
-    const trial = candidate[c]!, final = delivered[d]!;
-    let start = Math.max(trial.start_byte, final.start_byte);
-    const end = Math.min(trial.end_byte, final.end_byte);
-    if (start < end) {
-      while (p < prior.length && prior[p]!.end_byte <= start) p += 1;
-      while (p < prior.length && prior[p]!.start_byte < end) {
-        const seen = prior[p]!;
-        if (start < seen.start_byte) visit(start, seen.start_byte);
-        start = Math.max(start, seen.end_byte);
-        if (seen.end_byte > end) break;
-        p += 1;
-      }
-      if (start < end) visit(start, end);
-    }
-    if (trial.end_byte <= final.end_byte) c += 1;
-    if (final.end_byte <= trial.end_byte) d += 1;
-  }
 }

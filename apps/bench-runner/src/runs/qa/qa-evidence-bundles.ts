@@ -6,7 +6,7 @@ import { deduplicateQaPassages, novelQaPassages, qaPassageText, type QaDelivered
 
 type QaBundleDependency = Readonly<{ id: string }> & (
   { readonly kind: "source_pins"; readonly spans: readonly PhysicalByteInterval[]; readonly workspaceId: string } |
-  { readonly kind: "passage"; readonly passage: QaDeliveredCandidate }
+  { readonly kind: "passage"; readonly passage: QaDeliveredCandidate; readonly workspaceId?: string }
 );
 
 export interface QaEvidenceBundle {
@@ -82,7 +82,7 @@ export function buildCoreProofBundles(
     if (witness !== undefined) members.add(witness.passage);
   }
   return [{
-    id: `core:${receipt.delivery_id}`, members: deduplicateQaPassages([...members]), requiredDependencies, sourcePins,
+    id: `core:${receipt.delivery_id}`, members: deduplicateQaPassages([...members], receipt.workspace_id), requiredDependencies, sourcePins,
     purpose: "core_proof_closure", authoritative: true
   }];
 }
@@ -101,7 +101,7 @@ function briefTurn(passage: QaDeliveredCandidate): boolean {
 }
 
 export function buildQaCandidateBundles(
-  passages: readonly QaDeliveredCandidate[], pool: readonly QaDeliveredCandidate[]
+  passages: readonly QaDeliveredCandidate[], pool: readonly QaDeliveredCandidate[], workspaceId?: string
 ): QaEvidenceBundle[] {
   const positioned = pool.map((passage) => ({ passage, position: anchoredPosition(passage) }));
   return passages.filter((passage) => qaPassageText(passage).trim().length > 0).flatMap((passage, index): QaEvidenceBundle[] => {
@@ -117,9 +117,9 @@ export function buildQaCandidateBundles(
 
     const groupId = `dialogue:${position!.key}:${position!.offset}`;
     return neighbors.map((neighbor, option) => ({
-      id: `${groupId}:${option}`, members: deduplicateQaPassages([passage, neighbor]),
+      id: `${groupId}:${option}`, members: deduplicateQaPassages([passage, neighbor], workspaceId),
       requiredDependencies: [passage, neighbor].map((member, i) => ({
-        kind: "passage", id: `turn:${i === 0 ? position!.offset : anchoredPosition(neighbor)!.offset}:${member.objectId}`, passage: member
+        kind: "passage", id: `turn:${i === 0 ? position!.offset : anchoredPosition(neighbor)!.offset}:${member.objectId}`, passage: member, workspaceId
       })),
       sourcePins: [], purpose: "dialogue_closure", authoritative: false,
       ...(neighbors.length > 1 ? { alternativeGroupId: groupId } : {})
@@ -127,7 +127,7 @@ export function buildQaCandidateBundles(
   });
 }
 
-function preservesPassage(candidate: QaDeliveredCandidate, required: QaDeliveredCandidate): boolean {
+function preservesPassage(candidate: QaDeliveredCandidate, required: QaDeliveredCandidate, workspaceId?: string): boolean {
   if (candidate.isTruncated === true) return false;
   if (candidate === required) return true;
   if (required.pinned === true && candidate.pinned !== true) return false;
@@ -136,14 +136,14 @@ function preservesPassage(candidate: QaDeliveredCandidate, required: QaDelivered
   return (required.speaker == null || candidate.speaker === required.speaker) &&
     (Object.keys(requiredMetadata) as (keyof typeof requiredMetadata)[]).every((field) =>
       requiredMetadata[field] === undefined || requiredMetadata[field] === metadata[field]) &&
-    novelQaPassages([candidate], [required]).length === 0 &&
+    novelQaPassages([candidate], [required], workspaceId).length === 0 &&
     (required.fragments?.length ? required.fragments : [{ text: required.content }])
       .every(({ text }) => qaPassageText(candidate).includes(text));
 }
 
 export function bundleCanBeDelivered(bundle: QaEvidenceBundle, delivered: readonly QaDeliveredCandidate[]): boolean {
   return bundle.requiredDependencies.every((dep) => dep.kind === "passage"
-    ? delivered.some((candidate) => preservesPassage(candidate, dep.passage))
+    ? delivered.some((candidate) => preservesPassage(candidate, dep.passage, dep.workspaceId))
     : dep.spans.length > 0 && dep.spans.every((span) => delivered.some((candidate) =>
       candidate.pinned === true && candidate.fragments?.some(({ startByte, endByte, slicePin }) =>
         matchesOperand(span, dep.workspaceId, startByte, endByte, slicePin)))));
@@ -159,7 +159,7 @@ export function verifyBundleDependencies(
     exposure.includedContentChars > 0 && !exposure.clipped) : [];
   const missingDependencies = bundles.flatMap(({ id, requiredDependencies }) => requiredDependencies
     .filter((dep) => dep.kind === "passage"
-      ? !survivors.some(({ passage, exposure }) => preservesPassage(passage, dep.passage) &&
+      ? !survivors.some(({ passage, exposure }) => preservesPassage(passage, dep.passage, dep.workspaceId) &&
         (dep.passage.pinned !== true || exposure.pinned))
       : dep.spans.length === 0 || !dep.spans.every((span) => survivors.some(({ exposure }) => exposure.pinned &&
         exposure.byteSpans.some(([start, end], index) =>

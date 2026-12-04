@@ -1,12 +1,13 @@
 import {
-  CallerTaskContractInputSchema, TaskDeliveryReceiptSchema,
-  type CallerTaskContractInput, type TaskDeliveryReceipt
+  CallerTaskContractInputSchema, TASK_EVIDENCE_MAX_CALLER_COVERAGE, TaskDeliveryReceiptSchema,
+  type CallerTaskContractInput, type CallerTaskEvidenceRequest, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import type { optionalQaStep } from "./qa-host-task-state.js";
 import { parseQaReply } from "./qa-harness.js";
 import { asPublicRecord, buildQaSourceRecallArgs, collectPublicQaEvidence, type QaDeliveredCandidate } from "./qa-public-recall.js";
 import { buildQaTaskProposals } from "./qa-task-evidence-proposals.js";
+import { qaPointerAddress } from "./qa-open-state.js";
 
 const CONTRACT_SYSTEM = [
   'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract". Return {"status":"ordinary"} when no formal counting, enumeration, latest-state update, numeric total, time window, or linked-premise check is needed. Otherwise return {"status":"contract","contract":{...}}. Use "open_qa" and "latest" only as "contract.objective.kind", never as top-level "status".',
@@ -93,23 +94,49 @@ interface AttachedEvidence {
   readonly passages: readonly QaDeliveredCandidate[];
 }
 
+function callerCoverage(delivered: readonly QaDeliveredCandidate[]): NonNullable<CallerTaskEvidenceRequest["caller_coverage"]> {
+  const handles = new Map<string, NonNullable<CallerTaskEvidenceRequest["caller_coverage"]>[number]>();
+  for (const passage of delivered) {
+    if (passage.pinned !== true) continue;
+    const slot = qaPointerAddress(passage);
+    const address = slot !== undefined ? { delivery_id: slot.deliveryId, label: slot.label } :
+      passage.sourceTarget === undefined ? undefined : { source_target: passage.sourceTarget };
+    if (address === undefined) continue;
+    for (const fragment of passage.fragments ?? []) {
+      if (fragment.exposureSpanId === undefined || fragment.slicePin === undefined) continue;
+      handles.set(fragment.slicePin, { ...address, exposure_span_id: fragment.exposureSpanId,
+        exposure_start_byte: fragment.startByte, exposure_end_byte: fragment.endByte });
+      if (handles.size === TASK_EVIDENCE_MAX_CALLER_COVERAGE) return [...handles.values()];
+    }
+  }
+  return [...handles.values()];
+}
+
 export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
   readonly outcome: QaTaskEvidenceOutcome;
   readonly attached?: AttachedEvidence;
 }> {
   const { question, questionDate, isoClock, chat, delivered } = input;
   const guard = input.budgetGuard ?? (async (run) => await run());
+  const steps = input.maxObservationSteps ?? 0;
   const interpreted = await guard(() => interpretQaTaskContract({ question, questionDate, isoClock, chat }));
   if (interpreted === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(interpreted) };
-  if (interpreted.status !== "contract") return { outcome: qaTaskEvidenceOutcome(interpreted.status) };
-  const { contract } = interpreted;
-  const built = await guard(() => buildQaTaskProposals({ contract, question, questionDate, delivered, chat: input.proposalChat ?? chat }));
+  if (interpreted.status === "invalid_contract" || (interpreted.status === "ordinary" && steps === 0)) {
+    return { outcome: qaTaskEvidenceOutcome(interpreted.status) };
+  }
+  const contract = interpreted.status === "contract" ? interpreted.contract : CallerTaskContractInputSchema.parse({
+    task_revision: "qa-task-1", objective: { kind: "open_qa" },
+    declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" }
+  });
+  const built = interpreted.status === "ordinary"
+    ? { proposals: [], equality: [], difference: [], rejectedBeforeTransport: 0, droppedInvalidRows: 0, downgradedTemporalCount: 0 }
+    : await guard(() => buildQaTaskProposals({ contract, question, questionDate, delivered, chat: input.proposalChat ?? chat }));
   if (built === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(built) };
   const proposalStats = {
     rejected_before_transport: built.rejectedBeforeTransport, dropped_invalid_rows: built.droppedInvalidRows,
     downgraded_temporal_count: built.downgradedTemporalCount
   };
-  if (built.proposals.length === 0) return { outcome: qaTaskEvidenceOutcome("no_valid_proposals", proposalStats) };
+  if (built.proposals.length === 0 && steps === 0) return { outcome: qaTaskEvidenceOutcome("no_valid_proposals", proposalStats) };
 
   const attempt = { ...proposalStats, attempted: true, proposals_submitted: built.proposals.length };
   let response: unknown;
@@ -120,7 +147,8 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
         mode: "select", contract, observation_proposals: built.proposals,
         ...(built.equality.length === 0 ? {} : { equality_proposals: built.equality }),
         ...(built.difference.length === 0 ? {} : { difference_proposals: built.difference }),
-        max_observation_steps: input.maxObservationSteps ?? 0, max_source_bytes: 65_536, max_delivery_bytes: 65_536
+        ...(steps > 0 ? { caller_coverage: callerCoverage(delivered) } : {}),
+        max_observation_steps: steps, max_source_bytes: 65_536, max_delivery_bytes: 65_536
       }
     }));
   } catch (error) {

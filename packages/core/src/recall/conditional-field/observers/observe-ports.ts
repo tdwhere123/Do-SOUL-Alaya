@@ -186,7 +186,7 @@ export type NativeSourceNomination = Readonly<{
 type AdjacentSourceRootsObserverPage = Readonly<{
   readonly rows: readonly Readonly<{
     readonly relation: "prev_round_in_session" | "next_round_in_session";
-    readonly step: 1 | 2;
+    readonly step: number;
     readonly row: SourceRootObserverRow;
   }>[];
   readonly rowsRead: number;
@@ -344,6 +344,9 @@ export type ObserverReaders = Readonly<{
     readonly steps: 1 | 2;
     readonly asOf: string;
     readonly byteLimit: number;
+    readonly adjacentWindow?: "byte_budget";
+    readonly byteBudget?: number;
+    readonly isCovered?: (target: import("@do-soul/alaya-protocol").SourceEvidenceTarget, bodyBytes: number) => boolean;
     readonly nativeByteLimit?: number;
     readonly workLimit?: number;
     readonly authorizedScopes: readonly string[] | null | undefined;

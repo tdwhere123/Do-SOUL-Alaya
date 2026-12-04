@@ -50,6 +50,7 @@ export type PackTaskContext = Readonly<{
   candidate_observation_ids?: ReadonlyMap<string, readonly string[]>;
   /** Non-evidence retention preference weights (e.g. acquired=2, initial seed=1), ranked strictly after semantic & evidence obligations. */
   root_retention_priority?: ReadonlyMap<string, number>;
+  discovery_baseline?: import("./physical-interval-coverage.js").MergedVersionedIntervalMap;
   /** Host exposures forwarded only to reducer turn attribution during pack scoring (never triggers exposure re-windowing). */
   attribution_exposures?: readonly SourceExposureDescriptor[];
   exposures?: readonly SourceExposureDescriptor[]; catalogs?: readonly HostSpanCatalog[];

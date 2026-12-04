@@ -483,6 +483,7 @@ function canReachBetterScore(
   if (maxObligations !== best.obligation_count) return maxObligations > best.obligation_count;
   if (bestUtility === 0 && best.obligation_count === 0 && best.residual_count > 0) return true;
   if (maxOrderKey !== best.latest_order_key) return maxOrderKey > best.latest_order_key;
+  if (taskContext.discovery_baseline !== undefined) return true;
   if (maxRetention !== best.retention_priority_sum) return maxRetention > best.retention_priority_sum;
   if (bestUtility === 0 && best.obligation_count === 0 && maxPossibleSlots !== best.slot_count) return maxPossibleSlots > best.slot_count;
   return minExtAccess < best.access_position_sum || (minExtAccess === best.access_position_sum && minExtBytes < best.interval_union_bytes);

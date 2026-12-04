@@ -34,10 +34,12 @@ import {
 import type { DeliveredByteSpan, RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 import {
   collectRequestedSpans,
+  deliveredSliceInterval,
   ensureExplicitEdgeSupportCatalogs,
   loadExposureCatalog,
   prevalidateAllSubmittedEdges,
   toObservationInput,
+  verifyCallerCoverage,
   verifyCallerObservationCatalogs
 } from "./recall-task-evidence-catalogs.js";
 
@@ -177,8 +179,22 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   });
   let nativeBytesRead = 0;
   let sliceBytesRead = 0;
-  const retainBoundEvidence = (taskEvidence: RecallTaskEvidenceContext, policyMaxSourceBytes?: number): ResolvedDaemonTaskEvidence => {
-    const retainedMemoryBytes = measureRecallResidentBytes(taskEvidence, meter);
+  const retainBoundEvidence = async (taskEvidence: RecallTaskEvidenceContext, policyMaxSourceBytes?: number): Promise<ResolvedDaemonTaskEvidence> => {
+    let retainedMemoryBytes = measureRecallResidentBytes(taskEvidence, meter);
+    try {
+      const coverage = await verifyCallerCoverage({
+        handles: caller.caller_coverage, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
+        store: input.deliveryLabelStore, reader: input.fieldSource, account: accountSliceAndStorage, meter
+      });
+      if (coverage.length > 0) {
+        retainedMemoryBytes += measureRecallResidentBytes({ caller_coverage: coverage }, meter);
+        taskEvidence = { ...taskEvidence, caller_coverage: coverage };
+      }
+    } catch (error) {
+      // Coverage is optional. A depleted validation allowance cannot turn a
+      // usable evidence request into a refusal or grant unverified coverage.
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    }
     // Only the admitted evidence crosses into Core. Catalog buffers, loaded
     // slices, and proposal indexes have no consumer after this boundary.
     return { taskEvidence, nativeBytesRead, workUnitsSpent: meter.spentWork,
@@ -210,7 +226,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   try {
     if (!needsCatalogs) {
       const taskEvidence = bindCallerTaskEvidence(caller, { ...bindOptions, meter });
-      return retainBoundEvidence(taskEvidence, caller.max_source_bytes);
+      return await retainBoundEvidence(taskEvidence, caller.max_source_bytes);
     }
     if (input.fieldSource === undefined) {
       throw new AlayaError("UNAVAILABLE", "Source target reader is not available to resolve task_evidence proposals.");
@@ -304,14 +320,14 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       meter
     );
     if (caller.max_source_bytes === undefined) {
-      return retainBoundEvidence(bound);
+      return await retainBoundEvidence(bound);
     }
     const debitedBytes = Math.max(sliceBytesRead, nativeBytesRead);
     const remainingSourceBytes = caller.max_source_bytes - debitedBytes;
     if (remainingSourceBytes <= 0) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal SQLite reads (${debitedBytes}B) exhausted max_source_bytes (${caller.max_source_bytes}B) before recall delivery`);
     }
-    return retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
+    return await retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal resolution exhausted resource budget (${error.phase})`, { cause: error });
@@ -356,11 +372,7 @@ function resolveVerifiedProposalSlice(
     if (explicitRange !== undefined && (slice.startByte !== explicitRange.startByte || slice.endByte !== explicitRange.endByte)) {
       return false;
     }
-    const pin = computeExposureSlicePin({
-      workspace_id: workspaceId, root_id: sourceTarget.root_id,
-      source_version: sourceTarget.source_version, content_digest: sourceTarget.content_digest,
-      start_byte: slice.startByte, end_byte: slice.endByte
-    });
+    const pin = computeExposureSlicePin(deliveredSliceInterval(workspaceId, sourceTarget, slice));
     return pin === expectedPin;
   });
   if (matchingSlice === undefined) {

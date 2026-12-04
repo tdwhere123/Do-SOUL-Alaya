@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema } from "../shared/schema-primitives.js";
+import { BoundedIdSchema, NonEmptyStringSchema, NonNegativeIntSchema, PositiveIntSchema } from "../shared/schema-primitives.js";
 import { ConditionalFieldIdSchema, Sha256DigestSchema } from "./conditional-field/common.js";
 import { SourceEvidenceRootKindSchema } from "./conditional-field/product-identity.js";
 import { sourceByteSpanFields, sourcePinFields } from "./source-byte-span.js";
@@ -100,7 +100,9 @@ export type RoutableObservationReadTarget = z.infer<typeof RoutableObservationRe
 export const GapLegalActionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("open_at"), root_id: BoundedIdSchema, byte_offset: NonNegativeIntSchema, target: RoutableObservationReadTargetSchema }).strict(),
   z.object({ kind: z.literal("open_directory_entry"), label: z.string().min(1).max(64), matched_tokens: z.array(NonEmptyStringSchema).min(1).max(64).readonly(), target: RoutableObservationReadTargetSchema }).strict(),
-  z.object({ kind: z.literal("adjacent_turns"), root_id: BoundedIdSchema, adjacent_turns: z.union([z.literal(1), z.literal(2)]), target: RoutableObservationReadTargetSchema }).strict(),
+  z.object({ kind: z.literal("adjacent_turns"), root_id: BoundedIdSchema, adjacent_turns: z.union([z.literal(1), z.literal(2)]),
+    adjacent_window: z.literal("byte_budget").optional(), byte_budget: PositiveIntSchema.max(16_384).optional(),
+    target: RoutableObservationReadTargetSchema }).strict(),
   z.object({ kind: z.literal("bridge_recall"), query_hint: NonEmptyStringSchema, bridge_tokens: z.array(NonEmptyStringSchema).min(1).max(32).readonly() }).strict()
 ]);
 export type GapLegalAction = z.infer<typeof GapLegalActionSchema>;

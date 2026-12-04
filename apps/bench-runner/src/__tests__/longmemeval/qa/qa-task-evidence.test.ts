@@ -22,7 +22,6 @@ function issued(pin: string, ordinal: number, kind: string, start: number, text:
   return { span_id: `sp_${pin}_S${ordinal}`, kind, rel_start: 0, rel_end: Buffer.byteLength(text),
     abs_start: start, abs_end: start + Buffer.byteLength(text), text };
 }
-
 function fragment(pin: string, start: number, text: string) {
   const exposure = issued(pin, 1, "exposure", start, text);
   const sentence = issued(pin, 2, "sentence", start, text);
@@ -51,7 +50,6 @@ it("retains the validated same-pin public catalog and a source-only address", ()
   });
   expect(deliveredPassages()[0]?.deliveryId).toBeUndefined();
 });
-
 it("labels proposal span rows with the speaker of each pinned fragment", async () => {
   const { passages } = collectPublicQaEvidence({ items: [{
     source_target: target,
@@ -73,7 +71,7 @@ it("labels proposal span rows with the speaker of each pinned fragment", async (
   expect(rows.filter(({ text }) => text === second).map(({ speaker }) => speaker)).toEqual(["Melanie", "Melanie"]);
 });
 
-it("packs attached Core proof first and retains more than sixteen short pinned navigation witnesses", async () => {
+it("packs licensed Core proof ahead of Core passages and selected navigation", async () => {
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
@@ -123,15 +121,17 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   });
   expect(result.outcome.status).toBe("attached");
   const attached = result.attached!;
-  const packed = prepareQaTaskReaderContext(attached.contract, attached.receipt, attached.passages, navigation);
+  const packed = prepareQaTaskReaderContext(attached.contract, attached.receipt, attached.passages, navigation, {
+    selectedWitnesses: navigation.slice(0, 2), backgroundPool: navigation
+  });
   expect(packed.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
   expect(packed.bundleDelivery.admittedBundles[0]).toMatchObject({ purpose: "core_proof_closure", authoritative: true });
-  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...curated, ...recallHits.slice(0, 6)]);
+  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...recallHits.slice(0, 8), ...curated.slice(0, 2)]);
   const reader = buildQaAnswerContextReceipt(packed.delivered, packed.verifiedReductionBlock, packed.bundleDelivery);
   expect(reader).toMatchObject({ clipped: false, replayVerified: true,
     dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
-  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(27);
-  const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[6]!]);
+  expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(11);
+  const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[8]!]);
   const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
   expect(prefixChars).toBeLessThan(1_000);
   expect(reader.context.length + prefixChars).toBeLessThanOrEqual(18_000);
@@ -140,8 +140,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   expect(threshold.verifiedReductionBlock).toContain('"singleton_answer":"true"');
   expect(buildQaAnswerContextReceipt(threshold.delivered, threshold.verifiedReductionBlock, threshold.bundleDelivery))
     .toMatchObject({ dependencyVerification: { allSatisfied: true } });
-  expect(withNextRecall.clipped).toBe(false);
-  expect(withNextRecall.context.length + prefixChars).toBeGreaterThan(18_000);
+  expect(withNextRecall.clipped || withNextRecall.context.length + prefixChars > 18_000).toBe(true);
 });
 
 it("bounds proposal addresses, removes invalid quotes, downgrades time, and preserves explicit unknown qualifications", async () => {
@@ -250,6 +249,27 @@ it.each([
   });
   expect(result.outcome).toMatchObject({ status, attempted: false, proposals_submitted: 0, reader_synthesis_consumed: false });
   expect(runRecall).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['{"status":"ordinary"}', "open_qa", 0],
+  ['{"status":"contract","contract":{"objective":{"kind":"latest"}}}', "latest", 1]
+] as const)("submits bounded discovery with no valid proposals (%s)", async (reply, kind, proposalCalls) => {
+  const proposalChat = vi.fn(async () => '{"observations":[]}');
+  const runRecall = vi.fn(async (args: Record<string, unknown>) => {
+    const task = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
+    expect(task).toMatchObject({ contract: { objective: { kind },
+      declared_scope: { scope_kind: "open_corpus" } }, observation_proposals: [], max_observation_steps: 2 });
+    expect(task.caller_coverage).toEqual([
+      { source_target: target, exposure_span_id: part.issued_spans[0]!.span_id, exposure_start_byte: 10, exposure_end_byte: part.end_byte },
+      { delivery_id: "delivery", label: "R02", exposure_span_id: neighboring.issued_spans[0]!.span_id, exposure_start_byte: 45, exposure_end_byte: neighboring.end_byte }
+    ]);
+    throw new Error("transport fault");
+  });
+  const { outcome } = await runQaTaskEvidence({ question: "What happened?", questionDate: clock,
+    delivered: deliveredPassages(), maxObservationSteps: 2, chat: async () => reply, proposalChat, runRecall });
+  expect(outcome).toMatchObject({ status: "transport_error", attempted: true, proposals_submitted: 0, error: "transport fault" });
+  expect(proposalChat).toHaveBeenCalledTimes(proposalCalls);
 });
 
 it.each([

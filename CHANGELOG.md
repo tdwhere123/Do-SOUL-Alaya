@@ -8,7 +8,7 @@ Current recall algorithm is the sole current conditional-field route in
 `docs/handbook/recall.md`. Do not treat a historical release section
 below as the live ranking recipe.
 
-## Unreleased — protocol 51.4.0, engine gateway 4.9.0
+## Unreleased — protocol 51.5.0, engine gateway 4.9.0
 
 This section is **not a release tag**. App packages remain `0.3.11`
 until a matching `## vX.Y.Z` section is opened. Do not tag `Unreleased`.
@@ -17,6 +17,8 @@ heading (currently `## v0.3.11` below). Protocol and engine gateway package
 versions can move independently of the app semver.
 `@do-soul/alaya-engine-gateway` is `4.9.0`; app packages remain `0.3.11`.
 Pins hono `4.13.16` and `@hono/node-server` `2.1.6` (advisory-clean for published moderate GHSAs).
+
+Protocol `51.5.0` adds optional session-bound caller coverage handles to `task_evidence` and the optional byte-budget window to task adjacency actions. An empty proposal list can drive bounded discovery. The QA Reader admits verified Core proof dependencies, Core passages and selected navigation witnesses in that order.
 
 Protocol `51.4.0` adds opt-in named speaker attribution for recall passage fragments and opened source slices, including adjacent dialogue turns.
 
