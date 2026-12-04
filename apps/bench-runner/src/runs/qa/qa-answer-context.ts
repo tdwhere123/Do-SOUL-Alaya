@@ -14,6 +14,10 @@ export function resolveQaContextCharCap(): number {
     ? Math.min(Math.floor(configured), MAX_QA_CONTEXT_CHARS) : MAX_QA_CONTEXT_CHARS;
 }
 
+export function qaReductionPrefix(block: string | undefined): string {
+  return block === undefined ? "" : block + MEMORY_SEPARATOR;
+}
+
 export interface QaContextExposure {
   readonly objectId: string;
   readonly objectKind: string;
@@ -162,7 +166,9 @@ function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number
 
 export function packQaPassagesWithinBudget(
   tiers: readonly (readonly QaDeliveredCandidate[])[],
-  { maxPassages = 16, maxChars = resolveQaContextCharCap() }: { readonly maxPassages?: number; readonly maxChars?: number } = {}
+  { maxPassages = 16, maxChars = resolveQaContextCharCap(), allowFirstOverBudget = true }: {
+    readonly maxPassages?: number; readonly maxChars?: number; readonly allowFirstOverBudget?: boolean;
+  } = {}
 ): QaDeliveredCandidate[] {
   let selected: QaDeliveredCandidate[] = [];
   for (const tier of tiers) {
@@ -171,7 +177,8 @@ export function packQaPassagesWithinBudget(
       if (next.length === selected.length && next.every((passage, index) => passage === selected[index])) continue;
       if (next.length > maxPassages) continue;
       // Preserve a best-effort witness even when it alone exceeds the Reader budget.
-      if (selected.length === 0 || measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
+      if ((allowFirstOverBudget && selected.length === 0) ||
+          measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
     }
   }
   return selected;
@@ -209,8 +216,8 @@ function verifyContextReplay(
   return cursor === context.length && memoryIndex === texts.length;
 }
 
-export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[]) {
-  const cap = resolveQaContextCharCap();
+export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], verifiedReductionBlock?: string) {
+  const cap = Math.max(0, resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length);
   const exposures: QaContextExposure[] = [];
   const deliveredTexts: string[] = [];
   const ordered = orderChronologically(delivered);

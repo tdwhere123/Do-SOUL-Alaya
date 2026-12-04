@@ -7,6 +7,7 @@ import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } fro
 import { buildSummary } from "../../cli/manifest-qa/summary.js";
 import { runCli } from "../../cli/index.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
+import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
 const roots: string[] = [];
 const selection = JSON.stringify({ target_person: null, relevant: [1], open_directory: [], followup_query: null });
@@ -162,10 +163,10 @@ describe("manifest-qa execution", () => {
           .trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { scored?: boolean });
         expect(malformedReceipts).toHaveLength(1);
         expect(malformedReceipts[0]).toMatchObject({ scored: false, replay_verified: true });
-        expect(malformedSummary.usd.api_calls).toBe(3);
+        expect(malformedSummary.usd.api_calls).toBe(4);
         expect(malformedSummary.usd.unmetered_calls).toBe(malformedSummary.usd.api_calls);
-        // Unmetered completions retain the output reservation for all three stages plus their input cost.
-        expect(malformedSummary.usd.estimated_usd).toBeGreaterThan((220 + 450 + 1600) * 0.60 / 1_000_000);
+        // Unmetered completions retain the output reservations plus their input costs.
+        expect(malformedSummary.usd.estimated_usd).toBeGreaterThan((220 + 280 + 450 + 1600) * 0.60 / 1_000_000);
       } finally {
         unmeteredSpy.mockRestore();
       }
@@ -225,7 +226,7 @@ describe("manifest-qa execution", () => {
   }, 45_000);
 
   it("executes multiple snapshot and clock groups end-to-end without cross-item clock inheritance and replays cached runs at $0", async () => {
-    const f1 = await nativeRecallFixture("Alpha project was mentioned on 2023-09-10.");
+    const f1 = await ordinaryIndexedSnapshot(["Alpha project was mentioned on 2023-09-10."]);
     const f2 = await nativeRecallFixture("Beta project was mentioned on 2023-09-11.");
     roots.push(f1.root, f2.root);
     const seenPrompts: string[] = [];
@@ -243,14 +244,14 @@ describe("manifest-qa execution", () => {
           question: QUESTION,
           question_type: "single-session-user",
           gold_answer: "Alpha project",
-          config: { ...f1.admitted.plan.config, interpretation_clock: clockA }
+          config: { ...f1.config, interpretation_clock: clockA }
         },
         {
           question_id: "q-clock-b",
-          question: QUESTION,
+          question: "Was at least one project mentioned?",
           question_type: "single-session-user",
           gold_answer: "Alpha project",
-          config: { ...f1.admitted.plan.config, interpretation_clock: clockB }
+          config: { ...f1.config, interpretation_clock: clockB }
         },
         {
           question_id: "q-snap-2",
@@ -270,6 +271,7 @@ describe("manifest-qa execution", () => {
     process.env.ALAYA_QA_API_KEY = "unused-provider-free-key";
     process.env.ALAYA_QA_MODEL = "gpt-4o";
     process.env.ALAYA_QA_JUDGE_MODEL = "gpt-4o-mini";
+    const queryPreparation = simulateIndexedQueryPreparation();
     try {
       const warmOut = join(runRoot, "out-warm");
       const cacheDb = join(runRoot, "cache.sqlite");
@@ -286,12 +288,19 @@ describe("manifest-qa execution", () => {
             seenPrompts.push(userText);
             const isSelector = sysText.includes("open_directory");
             const isJudge = sysText.includes("grader");
+            const isContract = sysText.startsWith("Interpret the Question alone");
+            const isProposer = sysText.startsWith("Nominate grounded observations");
             expect(key).toMatchObject({
-              model: isSelector || isJudge ? "gpt-4o-mini" : "gpt-4o",
-              temperature: 0, maxTokens: isSelector ? 220 : isJudge ? 1600 : 450
+              model: isSelector || isJudge || isContract || isProposer ? "gpt-4o-mini" : "gpt-4o",
+              temperature: 0, maxTokens: isSelector ? 220 : isJudge ? 1600 : isContract ? 280 : isProposer ? 700 : 450
             });
-            const synthetic = isSelector ? selection
-              : isJudge ? "yes" : readerAnswer(userText.includes("Beta") ? "Beta project" : "Alpha project");
+            const synthetic = isSelector ? selection : isJudge ? "yes"
+              : isContract ? userText.includes("at least one")
+                ? '{"status":"contract","contract":{"objective":{"kind":"at_least_k","threshold_k":1},"identity_sort":{"kind":"entity"}}}'
+                : '{"status":"ordinary"}'
+              : isProposer
+                ? '{"observations":[{"mention_row":"S1","subject_match":"true","category_match":"true","realization_state":"realized_historical","canonical_key":"Alpha"}]}'
+                : readerAnswer(userText.includes("Beta") ? "Beta project" : "Alpha project");
             inner.put(key, synthetic, { prompt_tokens: 10, completion_tokens: 2 });
             return inner.get(key);
           }
@@ -313,14 +322,26 @@ describe("manifest-qa execution", () => {
       expect(warmReceipts).toHaveLength(3);
       for (const receipt of warmReceipts) {
         const primaryStatus = receipt.delivered_count === 0 ? "empty" : "ok";
+        const taskItem = receipt.question_id === "q-clock-b";
         expect(receipt).toMatchObject({
-          task_delivery_receipt: false, scored: true, replay_verified: true,
-          execution_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed", observation_steps_used: 1,
+          task_delivery_receipt: taskItem, scored: true, replay_verified: true,
+          navigation_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed",
+          task_evidence_outcome: { status: taskItem ? "attached" : "ordinary", attempted: taskItem, reader_synthesis_consumed: taskItem },
+          observation_steps_used: 1,
           acquisitionStats: { actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]) },
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
             pointer_ms: 0, followup_recall_ms: 0, curator_ms: 0, step2_recall_ms: 0,
-            reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
+            task_evidence_ms: expect.any(Number), reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
         });
+        if (taskItem) {
+          expect(receipt).toMatchObject({
+            navigation_stop_reason: receipt.acquisitionStats.executionStopReason,
+            execution_stop_reason: receipt.task_receipt.execution_stop_reason,
+            task_receipt_digest: receipt.task_receipt.receipt_digest,
+            scope_kind: "open_corpus", objective_kind: "at_least_k", threshold_k: 1,
+            scope_status: "open", task_answer_bounds: { min: 1 }
+          });
+        }
         const exposed = receipt.contextExposure.filter((entry: { includedContentChars: number }) => entry.includedContentChars > 0);
         expect(receipt.exposed_pinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => entry.pinned).length);
         expect(receipt.exposed_unpinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => !entry.pinned).length);
@@ -339,7 +360,8 @@ describe("manifest-qa execution", () => {
       expect(summary.overall.total).toBe(3);
       expect(summary.overall.correct).toBe(3);
       expect(summary.audit).toMatchObject({
-        task_evidence_exercised: false, false_scope_closure: null, false_certified_complete: null,
+        task_evidence_exercised: true, task_receipt_attached: 1, task_evidence_attempted: 1, task_evidence_reader_consumed: 1,
+        false_scope_closure: 0, false_certified_complete: 0,
         open_pointer_attempts: 0, open_pointer_calls: 0, open_pointer_failures: 0,
         exposed_pinned_total: warmReceipts.reduce((total, row) => total + row.exposed_pinned_count, 0),
         exposed_unpinned_total: warmReceipts.reduce((total, row) => total + row.exposed_unpinned_count, 0),
@@ -356,6 +378,7 @@ describe("manifest-qa execution", () => {
       ])).toBe(2);
     } finally {
       vi.restoreAllMocks();
+      queryPreparation.mockRestore();
       if (savedUrl === undefined) delete process.env.ALAYA_QA_PROVIDER_URL; else process.env.ALAYA_QA_PROVIDER_URL = savedUrl;
       if (savedKey === undefined) delete process.env.ALAYA_QA_API_KEY; else process.env.ALAYA_QA_API_KEY = savedKey;
       if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;

@@ -4,9 +4,11 @@ import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
-import { QA_READER_MAX_TOKENS, scoreQaQuestion } from "../../runs/qa/qa-harness.js";
+import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
+import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
+import { qaTaskEvidenceOutcome, runQaTaskEvidence } from "../../runs/qa/qa-task-evidence.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -279,16 +281,17 @@ async function evaluateItem(
   const isoCandidate = item.interpretation_clock ?? configClock ?? item.question_date;
   const isoClock = IsoDatetimeStringSchema.safeParse(isoCandidate).success ? isoCandidate : undefined;
   const questionDate = item.question_date.length > 0 ? item.question_date : (isoClock ?? "");
+  const runRecall = (args: Record<string, unknown>) => callMcpTool(daemon.mcpClient, "soul.recall", args);
   const nav = await runPublicQaNavigation({
     question: item.question,
     questionDate,
     ...(isoClock === undefined ? {} : { isoClock }),
     selectorChat,
-    runRecall: async (args) => callMcpTool(daemon.mcpClient, "soul.recall", args),
+    runRecall,
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
   const primary = asPublicRecord(nav.primaryRecall);
-  const timings = { ...nav.stats.timings, reader_ms: 0, judge_ms: 0 };
+  const timings = { ...nav.stats.timings, task_evidence_ms: 0, reader_ms: 0, judge_ms: 0 };
   const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt, options) => {
     const start = performance.now();
     try { return await chat(system, prompt, options); }
@@ -299,6 +302,7 @@ async function evaluateItem(
     cohort: item.cohort,
     task_delivery_receipt: false,
     execution_stop_reason: nav.stats.executionStopReason,
+    navigation_stop_reason: nav.stats.executionStopReason,
     observation_steps_used: nav.stats.observationStepsUsed,
     stage_timings_ms: primary?.stage_timings_ms,
     resource_vector: primary?.resource_vector,
@@ -312,11 +316,51 @@ async function evaluateItem(
     scored: false
   };
   onReceipt(receiptRow);
+  const taskStart = performance.now();
+  let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock"> = { delivered: nav.delivered };
+  let taskOutcome;
+  try {
+    const { outcome, attached } = await runQaTaskEvidence({
+      question: item.question, questionDate, isoClock, chat: selectorChat, delivered: nav.delivered, runRecall
+    });
+    taskOutcome = outcome;
+    receiptRow.task_evidence_outcome = outcome;
+    if (attached !== undefined) {
+      const { receipt, contract, passages } = attached;
+      Object.assign(receiptRow, {
+        task_delivery_receipt: true,
+        task_receipt: receipt,
+        execution_stop_reason: receipt.execution_stop_reason,
+        semantic_status: receipt.semantic_status,
+        execution_status: receipt.execution_status,
+        within_wire_budget: receipt.within_wire_budget,
+        scope_status: receipt.scope_status,
+        task_answer_bounds: receipt.task_answer_bounds,
+        observed_count_bounds: receipt.observed_count_bounds,
+        scope_kind: contract.declared_scope.scope_kind,
+        objective_kind: contract.objective.kind,
+        threshold_k: contract.objective.kind === "at_least_k" ? contract.objective.threshold_k : undefined,
+        task_receipt_digest: receipt.receipt_digest
+      });
+      const prepared = prepareQaTaskReaderContext(receipt, passages, nav.delivered);
+      readerContext = prepared;
+      outcome.withheld_reason = prepared.withheldReason;
+    }
+  } catch (error) {
+    receiptRow.task_evidence_outcome ??= qaTaskEvidenceOutcome("chat_error", {
+      error: error instanceof Error ? error.message : String(error)
+    });
+    throw error;
+  } finally {
+    timings.task_evidence_ms = performance.now() - taskStart;
+  }
+  receiptRow.delivered_count = readerContext.delivered.length;
   const verdict = await scoreQaQuestion({
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
     question: item.question, questionDate, goldAnswer: item.gold_answer,
-    delivered: nav.delivered,
+    ...readerContext,
     onReaderAnswered: (exposures, replayVerified) => {
+      taskOutcome.reader_synthesis_consumed = readerContext.verifiedReductionBlock !== undefined;
       receiptRow.exposed_pinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length;
       receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length;
       receiptRow.replay_verified = replayVerified;

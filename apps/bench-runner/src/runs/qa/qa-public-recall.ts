@@ -4,8 +4,12 @@ import {
   normalizeObservationInstantToUtc,
   PublicIssuedSpanSchema,
   RecallLabelSchema,
+  SourceEvidenceTargetSchema,
+  SourceOpenTargetSchema,
   sourceDisclosure,
-  type SourceDisclosure
+  type PublicIssuedSpan,
+  type SourceDisclosure,
+  type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 
 export interface QaEvidenceFragment {
@@ -16,6 +20,7 @@ export interface QaEvidenceFragment {
   readonly exposureSpanId?: string;
   readonly slicePin?: string;
   readonly issuedSpanIds: readonly string[];
+  readonly issuedSpans?: readonly PublicIssuedSpan[];
 }
 
 export interface QaSourceDisclosureSummary {
@@ -45,6 +50,7 @@ export interface QaDeliveredCandidate {
   readonly turnIndex?: number;
   readonly deliveryId?: string;
   readonly label?: string;
+  readonly sourceTarget?: SourceOpenTarget;
   readonly isTruncated?: boolean;
   readonly byteSpan?: readonly [start: number, end: number];
   readonly fragments?: readonly QaEvidenceFragment[];
@@ -103,6 +109,15 @@ export function qaDisplayDate(passage: QaDeliveredCandidate): string | undefined
   return passage.recordedAt ?? passage.eventDate ?? passage.sourceTime;
 }
 
+export function buildQaSourceRecallArgs(query: string, maxResults: number, isoClock?: string): Record<string, unknown> {
+  return {
+    query, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
+    max_results: maxResults, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
+    include_issued_spans: true,
+    ...(isoClock === undefined ? {} : { source_observed_at: isoClock })
+  };
+}
+
 function byteSpan(start: unknown, end: unknown): QaDeliveredCandidate["byteSpan"] {
   return typeof start === "number" && Number.isSafeInteger(start) && start >= 0 &&
     typeof end === "number" && Number.isSafeInteger(end) && end > start ? [start, end] : undefined;
@@ -136,10 +151,11 @@ function readFragment(
   });
   const exposures = spans.filter(({ span }) => span.kind === "exposure");
   const exposure = exposures.length === 1 ? exposures[0] : undefined;
+  const samePin = exposure === undefined ? undefined : spans.filter(({ pin }) => pin === exposure.pin);
   return {
     ...fragment, exposureSpanId: exposure?.span.span_id, slicePin: exposure?.pin,
-    issuedSpanIds: [...new Set(spans.filter(({ pin }) => exposure === undefined || pin === exposure.pin)
-      .map(({ span }) => span.span_id))]
+    issuedSpanIds: [...new Set((samePin ?? spans).map(({ span }) => span.span_id))],
+    issuedSpans: samePin?.map(({ span }) => span)
   };
 }
 
@@ -164,6 +180,16 @@ function readContinuity(value: unknown): QaDeliveredCandidate["continuity"] {
   const next = RecallLabelSchema.safeParse(row.next_label);
   if (sessionAlias === undefined && !prev.success && !next.success) return undefined;
   return { sessionAlias, prevLabel: prev.data, nextLabel: next.data };
+}
+
+function readSourceTarget(raw: unknown): SourceOpenTarget | undefined {
+  const open = SourceOpenTargetSchema.safeParse(raw);
+  if (open.success) return open.data;
+  // Full open_pointer returns a typed reference with workspace and span metadata.
+  const full = SourceEvidenceTargetSchema.safeParse(raw);
+  if (!full.success) return undefined;
+  const { root_kind, root_id, source_version, content_digest, evidence_object_id } = full.data;
+  return { root_kind, root_id, source_version, content_digest, evidence_object_id };
 }
 
 function readPassage(
@@ -195,7 +221,7 @@ function readPassage(
     sourceTime: knownSourceTime(row.source_time ?? disclosure?.source_time),
     recordedAt: firstText(row.recorded_at), eventDate: firstText(row.event_date), sourceDisclosure: summarizeDisclosure(disclosure),
     speaker, rootId, sourceId, sessionId,
-    deliveryId, label, byteSpan: extent, continuity,
+    deliveryId, label, sourceTarget: readSourceTarget(target), byteSpan: extent, continuity,
     sourceVersion: firstText(target?.source_version), contentDigest: firstText(target?.content_digest),
     fragments: fragments.length > 0 ? fragments : undefined,
     pinned: fragments.length > 0 && fragments.every((fragment) => fragment.exposureSpanId !== undefined),

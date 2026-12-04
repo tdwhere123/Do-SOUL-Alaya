@@ -1,0 +1,290 @@
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { runAlayaMcpStdioServer } from "@do-soul/alaya/mcp-server";
+import {
+  SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, TaskDeliveryReceiptSchema,
+  type CallerTaskContractInput, type TaskDeliveryReceipt
+} from "@do-soul/alaya-protocol";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
+import { buildSummary } from "../../../cli/manifest-qa/summary.js";
+import { callMcpTool } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
+import { buildQaAnswerContextReceipt, qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
+import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
+import { collectOpenedQaPassages, collectPublicQaEvidence, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
+import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
+import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
+import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
+import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
+
+const isolation = await vi.hoisted(async () => {
+  const { installProviderFreeBoundary } = await import("../../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
+  return installProviderFreeBoundary();
+});
+beforeAll(() => { simulateIndexedQueryPreparation(); });
+afterAll(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  isolation.restore();
+  expect(isolation.violations).toEqual([]);
+});
+
+const swimming = "I swim on Tuesdays and Thursdays.";
+const pine = "I collected 7 shells at Pine beach.";
+const cedar = "I collected 13 shells at Cedar beach.";
+const baked = "I baked a lemon tart.";
+const planned = "I plan to bake a plum pie.";
+const port = "The Aster boat has a solar motor.";
+const initial = "The greenhouse humidity was 40 percent.";
+const updated = "The greenhouse humidity is now 61 percent.";
+const documents = [swimming, pine, cedar, baked, planned, port, initial, updated];
+
+type Contract = Pick<CallerTaskContractInput, "objective"> & Partial<CallerTaskContractInput>;
+interface TaskCase {
+  readonly question: string;
+  readonly contract: Contract;
+  readonly observations: readonly Readonly<{ text: string; fields: Record<string, unknown> }>[];
+  readonly verify: (receipt: TaskDeliveryReceipt) => void;
+}
+
+function countOn(text: string, canonicalKey: string, fields: Record<string, unknown> = {}) {
+  return { text, fields: { canonical_key: canonicalKey, ...fields } };
+}
+
+const tasks: readonly TaskCase[] = [
+  {
+    question: "On how many distinct weekdays do I swim?",
+    contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "recurrence_slot", projection: "weekday" } },
+    observations: [
+      countOn(swimming, "2", { bindings: { weekday: "2" } }),
+      countOn(swimming, "4", { bindings: { weekday: "4" } })
+    ],
+    verify: (receipt) => {
+      expect(receipt).toMatchObject({
+        scope_status: "open", semantic_status: "partial_with_bounds",
+        observed_count_bounds: { min: 2, max: 2 }, task_answer_bounds: { min: 2, max: "unbounded" },
+        evidence_synthesis: { identity_quotient: { observed_count_range: [2, 2] } }
+      });
+    }
+  },
+  {
+    question: "How many shells did I collect in total at Pine and Cedar beaches?",
+    contract: { objective: { kind: "open_qa" } },
+    observations: [
+      countOn(pine, "Pine", { value_quote: "7", measure: { value: 7, unit: "shells", quantity_kind: "extensive" } }),
+      countOn(cedar, "Cedar", { value_quote: "13", measure: { value: 13, unit: "shells", quantity_kind: "extensive" } })
+    ],
+    verify: ({ evidence_synthesis }) => {
+      expect(evidence_synthesis).toMatchObject({
+        extensive_sums: [{ unit: "shells", total: 20, certified_complete: false }], numeric_component_sum: 20
+      });
+    }
+  },
+  {
+    question: "How many desserts did I actually bake?",
+    contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" },
+      allowed_realization_states: ["realized_current", "realized_historical"] },
+    observations: [
+      countOn(baked, "lemon tart", { realization_state: "realized_historical" }),
+      countOn(planned, "plum pie", { realization_state: "planned_or_hypothetical" })
+    ],
+    verify: ({ evidence_synthesis }) => {
+      expect(evidence_synthesis).toMatchObject({
+        confirmed_component_count: 1,
+        confirmed_components: [{ canonical_key: "lemon tart" }],
+        disqualified_mentions: [{ canonical_key: "plum pie", reason: "realization_mismatch" }]
+      });
+    }
+  },
+  {
+    question: "Which boat has both a solar motor and an icebreaker hull?",
+    contract: { objective: { kind: "open_qa" }, premise_goals: [
+      { goal_id: "motor", predicate: "has a solar motor", join_vars: ["boat"], output_vars: ["boat"] },
+      { goal_id: "hull", predicate: "has an icebreaker hull", join_vars: ["boat"], output_vars: ["boat"] }
+    ] },
+    observations: [countOn(port, "Aster", { bindings: { boat: "Aster" }, goal_ids: ["motor"] })],
+    verify: (receipt) => {
+      expect(receipt.evidence_synthesis).toMatchObject({
+        relational_join: { joined_bindings: [], partial_bindings: [expect.objectContaining({ bindings: { boat: "aster" } })] },
+        abstention_guard: "grounded_evidence_present"
+      });
+      expect(receipt.unresolved_residuals).toContainEqual(expect.objectContaining({ kind: "missing_join_counterpart" }));
+    }
+  },
+  {
+    question: "What is the latest greenhouse humidity?",
+    contract: { objective: { kind: "latest" } },
+    observations: [
+      countOn(initial, "humidity", { state_value: "40 percent" }),
+      countOn(updated, "humidity", { state_value: "61 percent" })
+    ],
+    verify: ({ evidence_synthesis }) => {
+      expect(evidence_synthesis).toMatchObject({
+        latest_active_component: { state_values: ["61 percent"] },
+        ordered_state_revisions: [{ state_value: "40 percent" }, { state_value: "61 percent" }]
+      });
+    }
+  }
+];
+
+type Recall = (args: Record<string, unknown>) => Promise<unknown>;
+
+async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[], clock: string, recall: Recall) {
+  let rawReceipt: unknown;
+  const result = await runQaTaskEvidence({
+    question: task.question, questionDate: clock, isoClock: clock, delivered,
+    chat: async (_system, user, options) => {
+      if (options?.maxOutputTokens === 280) {
+        for (const text of documents) expect(user).not.toContain(text);
+        expect(user).toContain(task.question);
+        return JSON.stringify({ status: "contract", contract: task.contract });
+      }
+      expect(options?.maxOutputTokens).toBe(700);
+      const rows = user.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line) as { row: string; text: string });
+      return JSON.stringify({ observations: task.observations.map(({ text, fields }) => {
+        const span = rows.find((row) => row.text.endsWith(text));
+        expect(span?.row).toMatch(/^S\d+$/u);
+        return { mention_row: span!.row, subject_match: "true", category_match: "true",
+          realization_state: "realized_current", ...fields };
+      }) });
+    },
+    runRecall: async (args) => {
+      const response = SoulRecallPassageResponseSchema.parse(await recall(args));
+      rawReceipt = response.task_delivery_receipt;
+      return response;
+    }
+  });
+  expect(result.outcome, result.outcome.error).toMatchObject({ status: "attached", attempted: true });
+  expect(result.attached?.receipt).toEqual(TaskDeliveryReceiptSchema.parse(rawReceipt));
+  return { ...result.attached!, outcome: result.outcome };
+}
+
+async function openTaskWitnesses(client: Client, recall: Recall) {
+  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity", max_results: 16 }));
+  const swimmingPassage = page.passages.find(({ content }) => content.endsWith(swimming));
+  expect(swimmingPassage, JSON.stringify(page.passages.map(({ content }) => content))).toMatchObject({ pinned: true });
+  const full = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
+    delivery_id: swimmingPassage?.deliveryId, label: swimmingPassage?.label, response_view: "full", include_issued_spans: true
+  }));
+  const target = collectOpenedQaPassages(full).passage?.sourceTarget;
+  expect(target).toBeDefined();
+  const opened = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
+    source_target: target, response_view: "full", include_issued_spans: true
+  }));
+  const { passage } = collectOpenedQaPassages(opened);
+  expect(passage).toMatchObject({ pinned: true, sourceTarget: target });
+  expect(passage?.deliveryId).toBeUndefined();
+  expect(passage?.fragments?.[0]?.issuedSpans).toEqual(opened.content.issued_spans);
+  return [passage!, ...page.passages.filter((candidate) => candidate !== swimmingPassage)];
+}
+
+async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[],
+  navigation: readonly QaDeliveredCandidate[], clock: string) {
+  const prepared = prepareQaTaskReaderContext(receipt, taskPassages, navigation);
+  expect(prepared.withheldReason).toBeUndefined();
+  expect(prepared.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
+  const context = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock);
+  expect(context).toMatchObject({ clipped: false, replayVerified: true });
+  const verdict = await scoreQaQuestion({
+    ...prepared, question: task.question, questionDate: clock,
+    questionId: "fixture", questionType: "fixture", isAbstention: false, goldAnswer: "fixture only"
+  }, async (_system, user) => {
+    expect(user).toContain(qaReductionPrefix(prepared.verifiedReductionBlock) + "Memory context:\n" + context.context);
+    expect(user).not.toContain("fixture only");
+    return '{"final_answer":"witnessed"}';
+  }, async () => "yes");
+  expect(verdict.contextChars).toBe(context.context.length + qaReductionPrefix(prepared.verifiedReductionBlock).length);
+  expect(verdict.contextChars).toBeLessThanOrEqual(18_000);
+  expect(verdict.contextClipped).toBe(false);
+  return prepared;
+}
+
+async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
+  const rejected = await runTask({
+    question: "How many shells did I collect at Pine beach?", contract: { objective: { kind: "open_qa" } },
+    observations: [countOn(pine, "Pine", { measure: { value: 99, unit: "shells", quantity_kind: "extensive" } })],
+    verify: () => {}
+  }, navigation, clock, recall);
+  expect(rejected.outcome).toMatchObject({ proposals_submitted: 1, accepted_observations: 0, recoverable_observations: 0 });
+  expect(rejected.receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "ungrounded_measure_operand" }]);
+  const fallback = prepareQaTaskReaderContext(rejected.receipt, rejected.passages, navigation);
+  expect(fallback.withheldReason).toBe("no_grounded_reduction");
+  expect(fallback.verifiedReductionBlock).toBeUndefined();
+  expect(buildQaAnswerContextReceipt(fallback.delivered)).toMatchObject({ clipped: false, replayVerified: true });
+
+  const task = tasks[0]!;
+  const valid = await runTask(task, navigation, clock, recall);
+  const prepared = prepareQaTaskReaderContext(valid.receipt, valid.passages, navigation);
+  expect(prepared.verifiedReductionBlock).toBeDefined();
+  const operand = navigation.find(({ content }) => content.endsWith(swimming))!;
+  const minimum = qaReductionPrefix(prepared.verifiedReductionBlock).length + buildQaAnswerContextReceipt([operand]).context.length;
+  const filler = { objectId: "budget-filler", content: "x" };
+  const measured = qaReductionPrefix(prepared.verifiedReductionBlock).length + buildQaAnswerContextReceipt([operand, filler]).context.length;
+  const exactCap = prepareQaTaskReaderContext(valid.receipt, [], [operand, { ...filler, content: "x".repeat(18_001 - measured) }]);
+  const atCap = buildQaAnswerContextReceipt(exactCap.delivered, exactCap.verifiedReductionBlock);
+  expect(atCap.context.length + qaReductionPrefix(exactCap.verifiedReductionBlock).length).toBe(18_000);
+  expect(atCap).toMatchObject({ clipped: false, replayVerified: true });
+  // A single pinned witness fits at the exact combined budget and loses its slot one character below.
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(minimum));
+  const exact = prepareQaTaskReaderContext(valid.receipt, [], [operand]);
+  expect(exact.verifiedReductionBlock).toBeDefined();
+  const exactContext = buildQaAnswerContextReceipt(exact.delivered, exact.verifiedReductionBlock);
+  expect(exactContext.context.length + qaReductionPrefix(exact.verifiedReductionBlock).length).toBe(minimum);
+  expect(exactContext).toMatchObject({ clipped: false, replayVerified: true });
+  vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(minimum - 1));
+  const tooSmall = prepareQaTaskReaderContext(valid.receipt, [], [operand]);
+  expect(tooSmall).toMatchObject({ withheldReason: "operand_pins_missing_from_reader_context", delivered: [operand] });
+  expect(tooSmall.verifiedReductionBlock).toBeUndefined();
+  expect(buildQaAnswerContextReceipt(tooSmall.delivered)).toMatchObject({ clipped: false, replayVerified: true });
+  vi.unstubAllEnvs();
+}
+
+it("reduces five task forms and verifies Reader delivery through SQLite and a single MCP stdio session", async () => {
+  const dates = documents.map((_, i) => i === 6 ? "2023/09/11 (Mon) 00:00" : "2023/09/12 (Tue) 00:00");
+  const snapshot = await ordinaryIndexedSnapshot(documents, { dates });
+  try {
+    await withSemanticChainDaemon(snapshot.config, join(snapshot.root, "daemon-task"), async (daemon) => {
+      const stdin = new PassThrough(), stdout = new PassThrough();
+      const server = await runAlayaMcpStdioServer({
+        stdin, stdout, memoryToolHandler: daemon.runtime.services.mcpMemoryToolHandler,
+        contextProvider: () => ({ workspaceId: snapshot.config.workspace_id, runId: snapshot.config.run_id,
+          agentTarget: "bench-runner", sessionId: "qa-task-stdio", surfaceId: "bench" })
+      });
+      const client = new Client({ name: "qa-task-stdio", version: "1.0.0" }, { capabilities: {} });
+      try {
+        await client.connect(new StdioServerTransport(stdout, stdin));
+        const clock = snapshot.config.interpretation_clock;
+        const recall: Recall = (args) => callMcpTool(client, "soul.recall", {
+          response_view: "passage", protocol_version: 1, supports_source_evidence: true,
+          result_kind_view: "source_only", scope_class: "project", enumeration_policy: "native_query",
+          include_issued_spans: true, source_observed_at: clock, ...args
+        });
+        const navigation = await openTaskWitnesses(client, recall);
+        const rows = [];
+        for (const task of tasks) {
+          const result = await runTask(task, navigation, clock, recall);
+          task.verify(result.receipt);
+          await verifyTaskReader(task, result.receipt, result.passages, navigation, clock);
+          rows.push({ task_delivery_receipt: true, ...result.receipt, scope_kind: result.contract.declared_scope.scope_kind,
+            objective_kind: result.contract.objective.kind, task_evidence_outcome: { ...result.outcome, reader_synthesis_consumed: true } });
+        }
+        const summary = buildSummary([], [...rows, {
+          task_delivery_receipt: false, semantic_status: "certified_complete", scope_status: "exhausted_under_contract"
+        }], { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0, prompt_tokens: 0,
+          completion_tokens: 0, estimated_usd: 0 }, { status: "aborted", plannedItems: [] });
+        expect(summary.audit).toMatchObject({
+          task_evidence_exercised: true, task_receipt_attached: 5, task_evidence_attempted: 5, task_evidence_reader_consumed: 5,
+          certified_complete_count: 0, exhausted_scope_count: 0, false_scope_closure: 0, false_certified_complete: 0
+        });
+        await verifyFallbacks(recall, navigation, clock);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+  } finally {
+    rmSync(snapshot.root, { recursive: true, force: true });
+  }
+}, 60_000);

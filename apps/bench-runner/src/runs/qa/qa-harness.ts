@@ -1,5 +1,5 @@
 import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
-import { buildQaAnswerContextReceipt, type QaContextExposure } from "./qa-answer-context.js";
+import { buildQaAnswerContextReceipt, qaReductionPrefix, type QaContextExposure } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
 import { asPublicRecord, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
@@ -53,6 +53,7 @@ export interface QaQuestionInput {
   readonly questionDate: string;
   readonly goldAnswer: string;
   readonly delivered: readonly QaDeliveredCandidate[];
+  readonly verifiedReductionBlock?: string;
   readonly onReaderAnswered?: (exposures: readonly QaContextExposure[], replayVerified: boolean) => void;
 }
 
@@ -226,8 +227,11 @@ function buildStandardJudgeInstruction(questionType: string): string {
   return base + extra;
 }
 
-export function buildAnswerPrompt(input: Readonly<{ questionDate: string; context: string; question: string }>): Readonly<{ system: string; user: string }> {
-  return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:` };
+export function buildAnswerPrompt(input: Readonly<{
+  questionDate: string; context: string; question: string; verifiedReductionBlock?: string;
+}>): Readonly<{ system: string; user: string }> {
+  const reduction = qaReductionPrefix(input.verifiedReductionBlock);
+  return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\n${reduction}Memory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:` };
 }
 
 export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boolean | null; evaluatorValidity: "valid" | "empty" | "malformed" }> {
@@ -240,11 +244,12 @@ export async function scoreQaQuestion(
   chat: QaChatFn,
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
-  const { context, exposures, clipped, replayVerified } = buildQaAnswerContextReceipt(input.delivered);
+  const { context, exposures, clipped, replayVerified } = buildQaAnswerContextReceipt(input.delivered, input.verifiedReductionBlock);
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,
-    question: input.question
+    question: input.question,
+    verifiedReductionBlock: input.verifiedReductionBlock
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
   const modelAnswer = extractReaderFinalAnswer(rawModelReply);
@@ -266,7 +271,7 @@ export async function scoreQaQuestion(
     evaluatorValidity: parsedVerdict.evaluatorValidity,
     modelAnswer,
     judgeVerdict,
-    contextChars: context.length,
+    contextChars: context.length + qaReductionPrefix(input.verifiedReductionBlock).length,
     contextExposure: exposures,
     contextClipped: clipped,
   };

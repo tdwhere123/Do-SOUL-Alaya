@@ -5,6 +5,7 @@ import { parseQaReply } from "./qa-harness.js";
 import { runGroundedMemoryNavigation } from "./qa-memory-nav-bridge.js";
 import {
   asPublicRecord,
+  buildQaSourceRecallArgs,
   collectOpenedQaPassages,
   collectPublicQaEvidence,
   deduplicateQaPassages,
@@ -131,15 +132,6 @@ function selectPassages(reply: ReturnType<typeof parseQaReply>, page: EvidencePa
   return { relevant, labels: [...new Set(labels)].slice(0, 4), followupQuery };
 }
 
-function recallArgs(input: QaNavigationInput, query: string, limit: number): Record<string, unknown> {
-  return {
-    query, scope_class: "project", enumeration_policy: "native_query", result_kind_view: "source_only",
-    max_results: limit, response_view: "passage", protocol_version: 1, supports_source_evidence: true,
-    include_issued_spans: true,
-    ...(input.isoClock === undefined ? {} : { source_observed_at: input.isoClock })
-  };
-}
-
 function orderedOpen(open: OpenedPassages, focal = open.passage): QaDeliveredCandidate[] {
   return [
     ...open.adjacent.filter(({ offset }) => offset < 0).map((row) => row.passage),
@@ -230,7 +222,7 @@ function createObserver(input: QaNavigationInput) {
   const recall = async (step: 1 | 2, query: string, known: readonly QaDeliveredCandidate[]) =>
     observe(step, step === 1 ? "followup_recall" : "bridge_query", { query }, known, async () => {
       const response = await timed(step === 1 ? "followup_recall_ms" : "step2_recall_ms", () =>
-        input.runRecall(recallArgs(input, query, 16)));
+        input.runRecall(buildQaSourceRecallArgs(query, 16, input.isoClock)));
       return collectPublicQaEvidence(response).passages;
     }, (passages) => passages);
 
@@ -390,7 +382,8 @@ async function curateObservation(
 
 export async function runPublicQaNavigation(input: QaNavigationInput) {
   const observer = createObserver(input);
-  const primaryRecall = await observer.timed("primary_recall_ms", () => input.runRecall(recallArgs(input, input.question, 32)));
+  const primaryRecall = await observer.timed("primary_recall_ms", () =>
+    input.runRecall(buildQaSourceRecallArgs(input.question, 32, input.isoClock)));
   const page = collectPublicQaEvidence(primaryRecall);
   observer.actions.push({ step: 0, kind: "primary_recall", status: page.passages.length > 0 ? "ok" : "empty",
     novelCount: deduplicateQaPassages(page.passages).length, detail: { query: input.question } });

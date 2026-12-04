@@ -165,14 +165,17 @@ export function buildSummary(
       isCompleteRun
     ),
     audit: (() => {
-      const taskReceiptCount = receipts.filter((row) => row.task_delivery_receipt === true).length;
+      const attachedReceipts = receipts.filter((row) => row.task_delivery_receipt === true);
+      const taskReceiptCount = attachedReceipts.length;
       return {
         task_evidence_exercised: taskReceiptCount > 0,
         task_receipt_attached: taskReceiptCount,
-        certified_complete_count: taskReceiptCount > 0 ? receipts.filter((row) => row.semantic_status === "certified_complete").length : null,
-        exhausted_scope_count: taskReceiptCount > 0 ? receipts.filter((row) => row.scope_status === "exhausted_under_contract").length : null,
-        false_scope_closure: taskReceiptCount > 0 ? receipts.filter(isFalseScopeClosureReceipt).length : null,
-        false_certified_complete: taskReceiptCount > 0 ? receipts.filter(isFalseCertifiedCompleteReceipt).length : null,
+        task_evidence_attempted: receipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.attempted === true).length,
+        task_evidence_reader_consumed: attachedReceipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.reader_synthesis_consumed === true).length,
+        certified_complete_count: taskReceiptCount > 0 ? attachedReceipts.filter((row) => row.semantic_status === "certified_complete").length : null,
+        exhausted_scope_count: taskReceiptCount > 0 ? attachedReceipts.filter((row) => row.scope_status === "exhausted_under_contract").length : null,
+        false_scope_closure: taskReceiptCount > 0 ? attachedReceipts.filter(isFalseScopeClosureReceipt).length : null,
+        false_certified_complete: taskReceiptCount > 0 ? attachedReceipts.filter(isFalseCertifiedCompleteReceipt).length : null,
         open_pointer_attempts: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerAttempts ?? 0)),
         open_pointer_calls: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerCalls ?? 0)),
         open_pointer_failures: sum(receipts, (row) => Number(asPublicRecord(row.acquisitionStats)?.openPointerFailures ?? 0)),
