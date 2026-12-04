@@ -69,7 +69,7 @@ Usage:
   alaya-bench-runner openai-batch --workload live-mcp --work-root <dir> --spend-cap <json> --input <jsonl> [--output <answered.jsonl>] [--offset N] [--limit N] [--retry-incomplete]
   alaya-bench-runner c54-wp1-measurement-closure [--alaya-root <path>] [--worktree-root <path>] [--output-dir <path>]
     Offline $0 WP1 measurement closure. Writes JSONL/JSON/MD. Does not overwrite EXP2/CF2/D23 sources.
-  alaya-bench-runner manifest-qa --manifest <path> --out <dir> [--cohorts panel24,lme60,locomo60] [--question-ids <csv>] [--limit N] [--cache-sqlite <path>] [--usd-cap N] [--task-observation-steps 0..4] [--qa-navigator legacy|thin]
+  alaya-bench-runner manifest-qa --manifest <path> --out <dir> [--cohorts panel24,lme60,locomo60] [--question-ids <csv>] [--limit N] [--cache-sqlite <path>] [--usd-cap N] [--task-observation-steps 0..4]
     Official sealed-snapshot cohort QA. Public passage soul.recall + deterministic soul.open_pointer + universal reader. Refuses held-out snapshot paths.
   alaya-bench-runner preproduce-manifest --manifest <in.json> --out-dir <derived-dir> --manifest-out <out.json>
     Offline $0.00 write-side session-structural-relations backfill into derived dev snapshots with updated snapshot_sha256. Refuses held-out paths.

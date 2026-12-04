@@ -118,7 +118,6 @@ function buildChildArgs(
     "--question-ids", questionIds.join(","),
     "--jobs", "1",
     ...(input.rawArgs.taskObservationSteps === undefined ? [] : ["--task-observation-steps", String(input.rawArgs.taskObservationSteps)]),
-    ...(input.rawArgs.qaNavigator === undefined ? [] : ["--qa-navigator", input.rawArgs.qaNavigator]),
     ...(input.rawArgs.cohorts === undefined ? [] : ["--cohorts", input.rawArgs.cohorts.join(",")]),
     ...(input.boundCacheSqlite === undefined ? [] : ["--cache-sqlite", input.boundCacheSqlite]),
     ...(input.rawArgs.usdCap === undefined || budgetSqlitePath === undefined

@@ -6,8 +6,7 @@ export interface QaPointerAddress {
   readonly label: string;
 }
 
-export type QaAdjacentDirection = "before" | "after" | "both";
-type OpenPart = "body" | Exclude<QaAdjacentDirection, "both">;
+type OpenPart = "body" | "before" | "after";
 type OpenStatus = "attempted" | "failed" | "partial" | "complete";
 type Interval = readonly [start: number, end: number];
 

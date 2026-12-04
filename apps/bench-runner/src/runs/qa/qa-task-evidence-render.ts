@@ -1,11 +1,10 @@
 import { normalizeBindingValue, versionedPinKey } from "@do-soul/alaya-core";
 import type { SynthesizedComponentSummary, TaskContract, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
-  buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
+  buildQaAnswerContextReceipt, MAX_PACKED_READER_PASSAGES, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
 import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
-import { MAX_PACKED_READER_PASSAGES } from "./qa-witness-curator.js";
 
 type ReaderTaskContract = Pick<TaskContract, "objective" | "identity_sort" | "premise_goals">;
 

@@ -4,13 +4,12 @@ import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { QaOpenStateTracker } from "../../../runs/qa/qa-open-state.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import type { QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
-import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
 
 const questionDate = "2023-07-31";
 
 afterEach(() => vi.unstubAllEnvs());
 
-it("keeps event dates, utterance anchors and qualification distinct in Selector, Curator and Reader", async () => {
+it("keeps event dates, utterance anchors and qualification distinct in Selector and Reader", async () => {
   const maySourceTime = "2023-05-08T23:30:00-05:00";
   const disclosure = "disclosure=material_kind:retained_excerpt,validity:bounded,proof_use:conditional_support,temporal_state:at_or_after_end";
   const eventOnly = "event=2023-05-08 (Mon)";
@@ -25,7 +24,7 @@ it("keeps event dates, utterance anchors and qualification distinct in Selector,
     { recorded_at: "2023-06-10", event_date: "2023-06-10", content: june },
     { recorded_at: "2023-07-10", event_date: "2023-04-10", content: july }
   ];
-  const chat = vi.fn(async (system: string, prompt: string) => {
+  const chat = vi.fn(async (_system: string, prompt: string) => {
     const headers = prompt.split("\n").filter((line) => line.startsWith("["));
     const event = headers.find((line) => line.includes(eventOnly));
     const source = headers.find((line) => line.includes(sourceOnly));
@@ -33,18 +32,18 @@ it("keeps event dates, utterance anchors and qualification distinct in Selector,
     expect(event).not.toContain("recorded=");
     expect(source).toContain(disclosure);
     expect(source).not.toContain("recorded=");
-    return system === CURATOR_SYSTEM ? '{"keep":[1,2,3,4],"obligations":[]}' : '{"relevant":[2,3,4]}';
+    return '{"relevant":[2,3,4]}';
   });
   const nav = await runPublicQaNavigation({
     question: "What is the latest count?", questionDate, runRecall: async () => ({ items }),
     runOpenPointer: vi.fn(), selectorChat: chat
   });
-  expect(chat).toHaveBeenCalledTimes(2);
+  expect(chat).toHaveBeenCalledTimes(1);
   const { context } = buildQaAnswerContextReceipt(nav.delivered, undefined, nav.bundleDelivery);
-  expect(context).toContain(`[Memory 1 | ${eventOnly}]\nThe meeting was held.`);
-  expect(context).toContain(`[Memory 2 | ${sourceOnly} | ${disclosure}]\nThe report was filed yesterday.`);
-  expect(context).toContain(`[Memory 3 | recorded=2023-06-10 (Sat) | event=2023-06-10 (Sat)]\n${june}`);
-  expect(context).toContain(`[Memory 4 | recorded=2023-07-10 (Mon) | event=2023-04-10 (Mon)]\n${july}`);
+  expect(context).toContain(`${eventOnly}]\nThe meeting was held.`);
+  expect(context).toContain(`${sourceOnly} | ${disclosure}]\nThe report was filed yesterday.`);
+  expect(context).toContain(`recorded=2023-06-10 (Sat) | event=2023-06-10 (Sat)]\n${june}`);
+  expect(context).toContain(`recorded=2023-07-10 (Mon) | event=2023-04-10 (Mon)]\n${july}`);
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("Keep relative calendar days date-only");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("A later recording that recalls an older event does not supersede a more recent event.");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("use it as a recording-time bound");
@@ -108,15 +107,14 @@ it.each(["partial", "failed", "empty"])("allows body completion after an adjacen
   const nav = await runPublicQaNavigation({
     question: "What was in the paragraph?", questionDate, runOpenPointer,
     runRecall: async () => ({ delivery_id: "trace", items: [item(text.slice(0, 300), false)] }),
-    selectorChat: async (system) => system === CURATOR_SYSTEM ? '{"keep":[1],"obligations":[]}'
-      : '{"relevant":[1],"open_directory":["R01"]}'
+    selectorChat: async () => '{"relevant":[1],"open_directory":["R01"]}'
   });
   expect(runOpenPointer.mock.calls.map(([args]) => args.byte_budget)).toEqual([4_096, 8_192]);
   expect(nav.delivered.map(({ content }) => content)).toEqual([complete]);
   expect(nav.stats.openPointerFailures).toBe(outcome === "partial" ? 0 : 1);
 });
 
-it("keeps the selected primaries without speculative opens when the curator fails", async () => {
+it("keeps the selected primaries without speculative opens", async () => {
   const items = Array.from({ length: 7 }, (_, index) => ({
     label: `R0${index + 1}`, root_id: `focal-${index}`, content: `Primary ${index} ${"mid-length ".repeat(50)}`,
     continuity: { session_alias: "S1", has_next_turn: true, ...(index === 0 ? { next_label: "R02" } : {}) }
@@ -125,14 +123,14 @@ it("keeps the selected primaries without speculative opens when the curator fail
   const nav = await runPublicQaNavigation({
     question: "What followed?", questionDate, runOpenPointer,
     runRecall: async () => ({ delivery_id: "trace", items }),
-    selectorChat: async (system) => system === CURATOR_SYSTEM ? "unparseable curator reply" : '{"relevant":[1,2,3,4,5,6]}'
+    selectorChat: async () => '{"relevant":[1,2,3,4,5,6]}'
   });
   expect(runOpenPointer).not.toHaveBeenCalled();
-  expect(nav.stats.executionStopReason).toBe("curator_fallback");
-  expect(nav.delivered.map(({ content }) => content)).toEqual(items.slice(0, 6).map(({ content }) => content));
+  expect(nav.stats.executionStopReason).toBe("thin_packed");
+  expect(nav.delivered.map(({ content }) => content)).toEqual(items.map(({ content }) => content));
 });
 
-it("tracks attempted, failed, partial and complete by direction and versioned physical interval", async () => {
+it("tracks attempted, failed, partial and complete by direction and versioned physical interval", () => {
   const openState = new QaOpenStateTracker();
   const focal = turn(0, "Body", { deliveryId: "trace", label: "R01", rootId: "root",
     sourceVersion: "one", contentDigest: "digest", byteSpan: [3, 7] });
@@ -157,95 +155,6 @@ it("tracks attempted, failed, partial and complete by direction and versioned ph
 
   openState.attempt(address, { after: 2 })({ passage: focal, adjacent: [{ offset: 1, passage: turn(1, "Partial") }] });
   expect(openState.status(address, "after")).toBe("partial");
-  const curated = await curateQaWitnesses({
-    question: "What followed?", questionDate, pool: [focal], initialPassages: [focal], openState, previousQueries: [],
-    chat: async (_, prompt) => {
-      expect(prompt).toContain("can_expand=after");
-      expect(prompt).not.toContain("can_expand=before");
-      return '{"keep":[1],"expand_adjacent":[{"id":1,"direction":"both"}]}';
-    }
-  });
-  expect(curated.expandAdjacent).toEqual([{ deliveryId: "trace", label: "R01", direction: "after" }]);
   openState.attempt(address, { after: 2 })({ passage: undefined, adjacent: [] });
   expect(openState.canOpen(address, "after", 4)).toBe(false);
-});
-
-const temporalGap = { kind: "temporal_anchor", detail: "Find when the inspection happened." };
-
-it.each([
-  [true, true, true], [false, true, false], [true, false, false]
-])("probes a remaining grounded memory frontier only for unresolved gaps (available %s, unresolved %s)",
-  async (memoryProbeAvailable, unresolved, shouldProbe) => {
-    const question = "When was the inspection?";
-    const gap = unresolved ? "The report mentions the inspection without a date." : "The passages directly answer the question.";
-    const runRecall = vi.fn(async ({ result_kind_view }) => result_kind_view === "memory_only" ? { items: [] } : {
-      delivery_id: "trace", items: [
-        { label: "R01", content: "The inspection took place." }, { label: "R02", content: "The completed report is in the office." }
-      ], directory: [{ label: "R03", line: "Additional unread account." }]
-    });
-    const result = await runPublicQaNavigation({
-      question, questionDate, runRecall, memoryProbeAvailable, runOpenPointer: vi.fn(),
-      selectorChat: async (system) => system === CURATOR_SYSTEM
-        ? JSON.stringify({ gap, keep: [1], expand_adjacent: [], bridge_query: null, obligations: unresolved ? [temporalGap] : [] })
-        : '{"relevant":[1]}'
-    });
-    const obligations = unresolved ? [{ ...temporalGap, authoritative: false }] : [];
-    expect(runRecall.mock.calls.filter(([args]) => args.result_kind_view === "memory_only")).toHaveLength(Number(shouldProbe));
-    expect(result.stats).toMatchObject({
-      gapSummary: gap, candidateObligations: obligations,
-      executionStopReason: shouldProbe ? "no_novel_evidence" : "no_new_actions",
-      frontier: { untriedMemoryProbe: memoryProbeAvailable && !shouldProbe, untriedDirectoryLabels: ["R03"],
-        untriedAdjacentTargets: expect.arrayContaining([{ deliveryId: "trace", label: "R01", direction: "before" }]) }
-    });
-    expect(result.stats).not.toHaveProperty("semantic_status");
-    expect(result.stats.stepDeltas.at(-1)?.unresolvedObligations).toEqual(obligations);
-  }
-);
-
-it("retains candidate gaps across new bytes until final curation cites delivered resolution evidence", async () => {
-  const gap = "The report lacks an inspection date.";
-  const coverage = "A second witness adds detail but still lacks an inspection date.";
-  const prior = { ...temporalGap, authoritative: false };
-  const conflict = { kind: "conflict", detail: "The accounts name different inspectors.", authoritative: false };
-  const chat = (resolves: boolean) => async (system: string) => {
-    if (system === CURATOR_SYSTEM) return JSON.stringify({ keep: [1], gap, obligations: [temporalGap], bridge_query: "inspection log" });
-    if (system === FINAL_CURATOR_SYSTEM) return JSON.stringify({ keep: [1, 2], coverage,
-      resolved_obligations: resolves ? [{ id: 1, witnesses: [2] }] : [], obligations: [conflict] });
-    return '{"relevant":[1]}';
-  };
-  const run = (resolves: boolean) => runPublicQaNavigation({
-    question: "When was the inspection?", questionDate, selectorChat: chat(resolves), memoryProbeAvailable: false,
-    runOpenPointer: vi.fn(),
-    runRecall: async ({ query }) => query === "inspection log" ? { items: [
-      { object_id: "log", content: resolves ? "Ari signed the inspection log on June 2." : "Ari signed the inspection log." }
-    ] } : { items: [{ object_id: "report", content: "Rae completed the inspection." },
-      { object_id: "notice", content: "The office published an inspection notice." }] }
-  });
-  const unresolved = await run(false);
-  expect(unresolved.stats).toMatchObject({ gapSummary: gap, coverageSummary: coverage, candidateObligations: [prior, conflict],
-    executionStopReason: "step_budget_exhausted" });
-  expect(unresolved.stats.stepDeltas).toEqual(expect.arrayContaining([
-    expect.objectContaining({ actionKind: "bridge_query", newBytes: Buffer.byteLength("Ari signed the inspection log."),
-      newPassages: 1, unresolvedObligations: [prior] }),
-    expect.objectContaining({ actionKind: "final_curator", unresolvedObligations: [prior, conflict] })
-  ]));
-  expect(unresolved.stats).not.toHaveProperty("semantic_status");
-  const resolved = await run(true);
-  expect(resolved.stats.candidateObligations).toEqual([conflict]);
-  expect(resolved.stats.stepDeltas.at(-1)?.semanticDistinctions)
-    .toContainEqual({ change: "resolved", obligation: prior });
-});
-
-it("caps typed candidate obligations and keeps gap text even with an unusable selection", async () => {
-  const openState = new QaOpenStateTracker();
-  const result = await curateQaWitnesses({
-    question: "What happened?", questionDate, pool: [], initialPassages: [], openState, previousQueries: [],
-    chat: async () => JSON.stringify({ keep: [99], gap: "More instances may exist.", obligations: [
-      { kind: "synthetic_certainty", detail: "Invalid candidate." },
-      ...Array.from({ length: 10 }, (_, i) => ({ kind: "missing_instance", detail: `Candidate ${i + 1}`, authoritative: true }))
-    ] })
-  });
-  expect(result).toMatchObject({ usedFallback: true, gapSummary: "More instances may exist.", expandAdjacent: [] });
-  expect(result.candidateObligations).toEqual(Array.from({ length: 8 }, (_, i) =>
-    ({ kind: "missing_instance", detail: `Candidate ${i + 1}`, authoritative: false })));
 });

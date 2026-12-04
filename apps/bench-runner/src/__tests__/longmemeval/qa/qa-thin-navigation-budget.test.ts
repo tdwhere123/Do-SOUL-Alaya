@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
-import { MAX_PACKED_READER_PASSAGES } from "../../../runs/qa/qa-witness-curator.js";
+import { MAX_PACKED_READER_PASSAGES } from "../../../runs/qa/qa-answer-context.js";
 
 afterEach(() => vi.unstubAllEnvs());
 
@@ -18,7 +18,7 @@ it.each([
   ];
   const selectorChat = vi.fn(async () => "unparseable");
   const result = await runPublicQaNavigation({ question: "What happened?", questionDate: "2026-01-01",
-    navigatorMode: "thin", selectorChat, runRecall: async () => ({ items }), runOpenPointer: vi.fn() });
+    selectorChat, runRecall: async () => ({ items }), runOpenPointer: vi.fn() });
   expect(result.delivered.map(({ objectId }) => objectId)).toEqual(items.slice(0, keptCount).map(({ object_id }) => object_id));
   expect(result.stats).toMatchObject({ executionStopReason: "thin_packed", curatorCalls: 0,
     displacedCandidateCount: 1, displacedByBudget });

@@ -11,7 +11,6 @@ import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.
 import { scoreQaQuestion } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
-import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 import { withSemanticChainDaemon } from "../../../runs/recall-measurement/contract.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
@@ -28,7 +27,7 @@ afterAll(() => {
   expect(isolation.violations).toEqual([]);
 });
 
-it("upgrades a real unread pointer over stdio and replays the pinned witnesses after bridge Recall", async () => {
+it("upgrades a real unread pointer over stdio and replays the pinned witnesses after follow-up Recall", async () => {
   const documents = Array.from({ length: 36 }, (_, i) =>
     `The harbor permit log contains reference code ${100 + i}. The saffron folio has more details.`);
   const bridgeText = "The saffron folio records a separate entry numbered 198.";
@@ -75,11 +74,7 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
       expect(args).not.toHaveProperty("task_evidence");
       const real = SoulRecallPassageResponseSchema.parse(await callMcpTool(client, "soul.recall", args));
       expect(real.task_delivery_receipt).toBeUndefined();
-      if (args.result_kind_view === "memory_only") {
-        expect(args).not.toHaveProperty("include_issued_spans");
-        expect(real.items).toEqual([]);
-        return real;
-      }
+      expect(args.result_kind_view).not.toBe("memory_only");
       expect(args.include_issued_spans).toBe(true);
       expect(real.items.length).toBeGreaterThan(0);
       const passages = collectPublicQaEvidence(real).passages;
@@ -90,26 +85,14 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
       }
       return real;
     },
-    selectorChat: async (system, prompt) => {
-      if (system === CURATOR_SYSTEM || system === FINAL_CURATOR_SYSTEM) {
-        const findWitness = (content: string | null | undefined) => {
-          const line = prompt.split("\n").find((row) => content && row.startsWith("[#") && row.includes(content));
-          const id = Number(/^\[#(\d+)/u.exec(line ?? "")?.[1]);
-          expect(id).toBeGreaterThan(0);
-          return id;
-        };
-        const focal = findWitness(pointerText);
-        return system === CURATOR_SYSTEM
-          ? JSON.stringify({ keep: [focal], expand_adjacent: [focal], bridge_query: bridgeQuery })
-          : JSON.stringify({ keep: [focal, findWitness(bridgeText)] });
-      }
+    selectorChat: async (_system, prompt) => {
       const directoryHeader = /\[(D\d+ \| (R\d+)[^\]]*)\]\n[^\n]*harbor permit log/u.exec(prompt);
       expect(directoryHeader).not.toBeNull();
       directoryLabel = directoryHeader?.[2];
       expect(primaryLabel).toMatch(/^R\d+$/u);
       expect(prompt).toContain(`[1 | ${primaryLabel}`);
       return JSON.stringify({ target_person: null, relevant: [1],
-        open_directory: [directoryHeader?.[1], primaryLabel], followup_query: null });
+        open_directory: [directoryHeader?.[1], primaryLabel], followup_query: bridgeQuery });
     },
     runOpenPointer: async (args) => {
       pointerArgs.push(args);
@@ -124,20 +107,18 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
   });
   expect(pointerArgs).toEqual([
     expect.objectContaining({ label: directoryLabel, adjacent_turns: 0, byte_budget: 8_192, include_issued_spans: true }),
-    expect.objectContaining({ label: primaryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
-    expect.objectContaining({ label: directoryLabel, adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096, include_issued_spans: true })
+    expect.objectContaining({ label: primaryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true })
   ]);
-  expect(recallQueries).toEqual([question, bridgeQuery, bridgeQuery]);
+  expect(recallQueries).toEqual([question, bridgeQuery]);
   expect(result.stats.actionLog.filter(({ status }) => status === "error")).toEqual([]);
   expect(recallPages[0]?.some((p) => p.content.includes(bridgeText))).toBe(false);
   expect(recallPages[1]).toContainEqual(expect.objectContaining({ content: expect.stringContaining(bridgeText), pinned: true }));
-  expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0,
-    observationStepsUsed: 2, executionStopReason: "step_budget_exhausted", step2ExpandCount: 1, step2BridgeQuery: bridgeQuery });
+  expect(result.stats).toMatchObject({ openPointerAttempts: 2, openPointerCalls: 2, openPointerFailures: 0,
+    observationStepsUsed: 1, executionStopReason: "thin_packed" });
   expect(result.stats.actionLog).toEqual(expect.arrayContaining([
-    expect.objectContaining({ step: 2, kind: "expand_adjacent", status: "ok" }),
-    expect.objectContaining({ step: 2, kind: "bridge_query", status: "ok", novelCount: expect.any(Number) })
+    expect.objectContaining({ step: 1, kind: "open_directory", status: "ok" }),
+    expect.objectContaining({ step: 1, kind: "followup_recall", status: "ok", novelCount: expect.any(Number) })
   ]));
-  expect(result.stats.step2NovelCount).toBeGreaterThan(0);
   expect(pointerText).toContain("harbor permit log");
   const receipt = buildQaAnswerContextReceipt(result.delivered);
   expect(receipt.clipped).toBe(false);

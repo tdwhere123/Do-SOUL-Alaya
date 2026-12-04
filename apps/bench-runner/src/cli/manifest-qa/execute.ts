@@ -223,12 +223,11 @@ async function evaluateItem(
   selector: ReturnType<typeof cachedChat>,
   answer: ReturnType<typeof cachedChat>,
   judge: ReturnType<typeof cachedChat>,
-  rawArgs: Pick<ManifestQaArgs, "taskObservationSteps" | "qaNavigator">,
+  rawArgs: Pick<ManifestQaArgs, "taskObservationSteps">,
   onReceipt: (receiptRow: Record<string, unknown>) => void
 ) {
   const { questionDate, isoClock } = questionClock(item, configClock);
   const taskObservationSteps = rawArgs.taskObservationSteps ?? 0;
-  const qaNavigator = rawArgs.qaNavigator ?? "legacy";
   const runRecall = observedRecall(daemon);
   const runOpenPointer = (args: Record<string, unknown>, observe?: (vector: Record<string, unknown>) => void) =>
     callMcpTool(daemon.mcpClient, "soul.open_pointer", args, undefined, (meta) => {
@@ -238,7 +237,7 @@ async function evaluateItem(
   const receiptRow: Record<string, unknown> = {
     question_id: item.question_id, cohort: item.cohort, task_delivery_receipt: false,
     resource_vector: host.mcp.resourceVector, host_task_state: { mcp: host.mcp, provider: host.provider },
-    task_observation_steps_requested: taskObservationSteps, qa_navigator_mode: qaNavigator,
+    task_observation_steps_requested: taskObservationSteps, qa_navigator_mode: "thin",
     task_passages_returned: 0, task_novel_passages_returned: 0, task_novel_passages_reader_visible: 0, task_open_actions_taken: 0,
     exposed_pinned_count: 0, exposed_unpinned_count: 0, replay_verified: null, render_pin_consistency: null, scored: false
   };
@@ -246,12 +245,8 @@ async function evaluateItem(
   const nav = await runPublicQaNavigation({
     question: item.question,
     questionDate,
-    navigatorMode: qaNavigator,
     ...(isoClock === undefined ? {} : { isoClock }),
     selectorChat: selector(host, "selector"),
-    curatorChat: selector(host, "curator"),
-    finalCuratorChat: selector(host, "final_curator"),
-    budgetGuard: optionalQaStep,
     trackMcp: host.call,
     runRecall,
     runOpenPointer
@@ -299,7 +294,7 @@ async function evaluateItem(
     if (outcome.attempted || outcome.rejected_before_transport > 0) {
       acquisitionStats.stepDeltas.push({
         ...navigationDelta(nav.stats.observationStepsUsed + 1, "task_evidence", nav.delivered,
-          attached?.passages ?? [], nav.stats.candidateObligations),
+          attached?.passages ?? []),
         proposalsSubmitted: outcome.proposals_submitted,
         admittedCount: outcome.accepted_observations,
         rejectedCount: outcome.accepted_observations === null && outcome.attempted ? null

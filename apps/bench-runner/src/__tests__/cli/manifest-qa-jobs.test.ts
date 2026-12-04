@@ -134,14 +134,14 @@ describe("manifest-qa --jobs", () => {
       });
       expect(await runCli([
         "manifest-qa", "--manifest", manifest, "--out", warmOut, "--cache-sqlite", cacheDb, "--usd-cap", "0",
-        "--task-observation-steps", "1", "--qa-navigator", "thin"
+        "--task-observation-steps", "1"
       ])).toBe(0);
       cacheSpy.mockRestore();
 
       const jobsOut = join(runRoot, "out-jobs");
       expect(await runCli([
         "manifest-qa", "--manifest", manifest, "--out", jobsOut, "--cache-sqlite", cacheDb, "--usd-cap", "0", "--jobs", "2",
-        "--task-observation-steps", "1", "--qa-navigator", "thin"
+        "--task-observation-steps", "1"
       ])).toBe(0);
       const verdicts = readFileSync(join(jobsOut, "verdicts.jsonl"), "utf8").trim().split("\n")
         .map((line) => JSON.parse(line) as { questionId: string; cohort: string });

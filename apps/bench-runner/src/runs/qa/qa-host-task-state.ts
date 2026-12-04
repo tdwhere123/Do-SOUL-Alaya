@@ -1,8 +1,8 @@
 import { asPublicRecord } from "./qa-public-recall.js";
 
 export type QaMcpPhase = "primary_recall" | "open_directory" | "complete_primary" | "followup_recall" |
-  "expand_adjacent" | "bridge_query" | "memory_nav_probe" | "task_evidence" | "authorized_source_replay";
-export type QaChatPhase = "selector" | "curator" | "final_curator" | "task_contract" | "task_proposal" | "reader" | "judge";
+  "task_evidence" | "authorized_source_replay";
+export type QaChatPhase = "selector" | "task_contract" | "task_proposal" | "reader" | "judge";
 
 type McpCall = (
   args: Record<string, unknown>, observeResources?: (vector: Record<string, unknown>) => void

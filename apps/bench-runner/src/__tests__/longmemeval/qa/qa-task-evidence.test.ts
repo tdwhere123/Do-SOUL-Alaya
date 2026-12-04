@@ -9,7 +9,6 @@ import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
 import { buildQaTaskProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
-import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 
 const target = { root_kind: "source_record", root_id: "record", source_version: "version",
   content_digest: `sha256:${"a".repeat(64)}` } as const;
@@ -301,15 +300,13 @@ it("records an exit-reserve refusal before submitting a valid optional task requ
   expect(result.outcome).toMatchObject({ status: "budget_exhausted", attempted: false, proposals_submitted: 0 });
 });
 
-it("gives navigation, curation, and answering distinct semantic instructions", async () => {
+it("gives navigation and answering distinct semantic instructions", async () => {
   const selectorChat = vi.fn(async (_system: string) => '{"relevant":[1]}');
   await runPublicQaNavigation({
     question: "What did I count?", questionDate: clock, selectorChat,
     runRecall: async () => ({ items: [{ content: first }] }), runOpenPointer: vi.fn()
   });
   expect(selectorChat.mock.calls[0]![0]).toContain("A later recording can describe an older event.");
-  expect(CURATOR_SYSTEM).toContain('obligations: up to 8 unresolved candidate gaps');
-  expect(FINAL_CURATOR_SYSTEM).toContain("prior gap IDs resolved by corroborating passages in keep");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("A later recording that recalls an older event does not supersede a more recent event.");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain('treat it as a partial check of nominated mentions');
 });

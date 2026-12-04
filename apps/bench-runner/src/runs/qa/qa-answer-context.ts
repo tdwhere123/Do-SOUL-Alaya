@@ -10,6 +10,7 @@ import {
 } from "./qa-public-recall.js";
 
 export const MAX_QA_CONTEXT_CHARS = 18_000;
+export const MAX_PACKED_READER_PASSAGES = 64;
 const MEMORY_SEPARATOR = "\n\n";
 
 export function resolveQaContextCharCap(): number {

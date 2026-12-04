@@ -23,16 +23,15 @@ afterEach(() => {
 describe("manifest-qa args", () => {
   const required = ["--manifest", "/tmp/m.json", "--out", "/tmp/out"];
 
-  it("defaults to zero task steps and legacy navigation and parses explicit arms", () => {
-    expect(parseManifestQaArgs(required)).toMatchObject({ taskObservationSteps: 0, qaNavigator: "legacy" });
-    expect(parseManifestQaArgs([...required, "--task-observation-steps=4", "--qa-navigator", "thin"]))
-      .toMatchObject({ taskObservationSteps: 4, qaNavigator: "thin" });
+  it("defaults to zero task steps and parses an explicit observation arm", () => {
+    expect(parseManifestQaArgs(required)).toMatchObject({ taskObservationSteps: 0 });
+    expect(parseManifestQaArgs([...required, "--task-observation-steps=4"]))
+      .toMatchObject({ taskObservationSteps: 4 });
   });
 
   it.each([
     ["--task-observation-steps"], ["--task-observation-steps", "-1"], ["--task-observation-steps", "5"],
-    ["--task-observation-steps", "1.0"], ["--task-observation-steps", "1e0"], ["--task-observation-steps="],
-    ["--qa-navigator"], ["--qa-navigator", "Thin"], ["--qa-navigator", "unbounded"], ["--qa-navigator="]
+    ["--task-observation-steps", "1.0"], ["--task-observation-steps", "1e0"], ["--task-observation-steps="]
   ].map((flags) => ({ flags })))("rejects malformed arm flags $flags as validation errors", ({ flags }) => {
     expect(() => parseManifestQaArgs([...required, ...flags])).toThrow(expect.objectContaining({ code: "VALIDATION" }));
   });

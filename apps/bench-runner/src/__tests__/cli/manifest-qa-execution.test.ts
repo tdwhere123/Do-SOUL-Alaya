@@ -333,13 +333,13 @@ describe("manifest-qa execution", () => {
         expect(receipt).toMatchObject({
           task_delivery_receipt: taskItem, scored: true, replay_verified: true,
           render_pin_consistency: true, host_task_state: { provider: { phases: { reader: { cacheHits: 1, coldApiCalls: 0 } } } },
-          navigation_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed",
+          navigation_stop_reason: "thin_packed",
           task_evidence_outcome: { status: taskItem ? "attached" : "ordinary", attempted: taskItem, reader_synthesis_consumed: taskItem },
           observation_steps_used: 1,
           acquisitionStats: {
             actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]),
             candidateObligations: [], gapSummary: null, coverageSummary: null,
-            frontier: { untriedMemoryProbe: true, untriedDirectoryLabels: expect.any(Array), untriedAdjacentTargets: expect.any(Array) },
+            frontier: { untriedDirectoryLabels: expect.any(Array), untriedAdjacentTargets: expect.any(Array) },
             stepDeltas: expect.arrayContaining([expect.objectContaining({ actionKind: "primary_recall",
               newBytes: expect.any(Number), unresolvedObligations: [] })]),
             dependencyVerification: { allSatisfied: true, missingDependencies: [] }
@@ -347,7 +347,7 @@ describe("manifest-qa execution", () => {
           dependencyVerification: { allSatisfied: true, missingDependencies: [] },
           usedPartialFallback: false,
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
-            pointer_ms: 0, followup_recall_ms: 0, curator_ms: 0, step2_recall_ms: 0,
+            pointer_ms: 0, followup_recall_ms: 0,
             task_evidence_ms: expect.any(Number), reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
         });
         if (taskItem) {
@@ -455,7 +455,7 @@ describe("manifest-qa execution", () => {
       const receipt = JSON.parse(readFileSync(join(out, "receipts.jsonl"), "utf8"));
       expect(paid).toEqual(["selector", "reader", "judge"]);
       expect(receipt).toMatchObject({
-        scored: true, execution_stop_reason: "budget_exhausted", navigation_stop_reason: "budget_exhausted",
+        scored: true, execution_stop_reason: "budget_exhausted", navigation_stop_reason: "thin_packed",
         task_evidence_outcome: { status: "budget_exhausted", attempted: false }
       });
       expect(receipt.host_task_state.provider.totals.settledUsd).toBeLessThanOrEqual(0.004);

@@ -48,7 +48,7 @@ export function cachedChat(
   usdCap: number | undefined, defaultMaxOutputTokens: number, jsonObject: boolean
 ): (host: QaHostTaskState, phase: QaChatPhase) => QaChatFn {
   return (host, phase) => async (system, user, options) => {
-    const optional = phase === "curator" || phase === "final_curator" || phase === "task_contract" || phase === "task_proposal";
+    const optional = phase === "task_contract" || phase === "task_proposal";
     const exit = phase === "reader" || phase === "judge";
     const maxOutputTokens = options?.maxOutputTokens ?? defaultMaxOutputTokens;
     const key: CompletionCacheKey = {
