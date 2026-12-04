@@ -46,8 +46,9 @@ const initial = "The greenhouse humidity was 40 percent that morning.";
 const updated = "The greenhouse humidity went from 40% to 61.0% today.";
 const handle = "@jessica_poole_jewellery";
 const handleTypo = "@jessica_pole_jewellery";
-const jewellery = String.raw`Follow the jewellery shop at @jessica\_poole\_jewellery for updates.`;
-const pump = "The pump is online at 61 rpm.";
+const sourceHandle = String.raw`@jessica\_poole\_jewellery`;
+const jewellery = `Follow the jewellery shop at ${sourceHandle} for updates.`;
+const pump = "The pump is online at 61 rpm this morning.";
 const shop = "Follow @example.shop for updates.";
 const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery, pump, shop];
 
@@ -309,21 +310,21 @@ async function verifyStateValueGrounding(recall: Recall, navigation: readonly Qa
     }, navigation, clock, recall);
     expect(receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
     expect(receipt.recoverable_observation_ids).toEqual(["obs-2"]);
-    expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: [handle] }]);
+    expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: [sourceHandle] }]);
     expect(receipt.evidence_synthesis).toMatchObject(kind === "latest" ? {
-      ordered_state_revisions: [{ state_value: handle, qualification: "true" }],
-      intensive_state_resolutions: [{ value: handle, status: "unique_observed" }]
+      ordered_state_revisions: [{ state_value: sourceHandle, qualification: "true" }],
+      intensive_state_resolutions: [{ value: sourceHandle, status: "unique_observed" }]
     } : { ordered_state_revisions: [], intensive_state_resolutions: [] });
     const prepared = prepareQaTaskReaderContext(receipt, passages, navigation);
     expect(prepared.withheldReason, kind).toBeUndefined();
-    expect(prepared.verifiedReductionBlock).toContain(handle);
+    expect(prepared.verifiedReductionBlock).toContain(JSON.stringify(sourceHandle));
     expect(prepared.verifiedReductionBlock).not.toContain(handleTypo);
   }
   const mixed = await runTask({
     question: "What is the pump state and speed?",
     contract: { objective: { kind: "latest" } },
     observations: [
-      countOn(pump, "pump", { state_value: "61", value_quote: "61",
+      countOn(pump, "pump", { state_value: "online", value_quote: "61 rpm",
         measure: { value: 61, unit: "miles", quantity_kind: "intensive" } }),
       countOn(pump, "pump", { state_value: "online", value_quote: "61 rpm",
         measure: { value: 61, unit: "rpm", quantity_kind: "intensive" } })

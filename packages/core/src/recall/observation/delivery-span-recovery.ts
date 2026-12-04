@@ -5,7 +5,7 @@ import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from 
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { isStateValueGrounded } from "./state-value-grounding.js";
+import { groundStateValue } from "./state-value-grounding.js";
 
 export function indexFragmentsByPin(
   fragments: readonly DeliveredByteFragment[],
@@ -67,34 +67,41 @@ export function partitionObservations(
       const quote = span === obs.mention_span ? obs.verbatim_text : undefined;
       return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
-    const needsStateCheck = callerProposed && obs.state_value !== undefined;
-    if (ok && (!needsStateCheck || stateMatchesDelivery(obs, byPin, defaultWorkspaceId, meter))) recoverableObs.push(obs);
-    else droppedObsIds.push(obs.observation_id);
+    if (!ok) { droppedObsIds.push(obs.observation_id); continue; }
+    if (!callerProposed || obs.state_value === undefined) { recoverableObs.push(obs); continue; }
+    const stateValue = recoverStateDisplay(obs, byPin, defaultWorkspaceId, meter);
+    if (stateValue === undefined) droppedObsIds.push(obs.observation_id);
+    else if (stateValue === obs.state_value) recoverableObs.push(obs);
+    else {
+      meter.charge(0, 32 + stateValue.length * 2, "recovered state display");
+      recoverableObs.push({ ...obs, state_value: stateValue });
+    }
   }
 }
 
-function stateMatchesDelivery(
+function recoverStateDisplay(
   obs: GroundedObservation,
   byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
   workspaceId: string,
   meter: SourceSemanticResourceLedger
-): boolean {
+): string | undefined {
   const fragments = byPin.get(versionedPinKey(obs, workspaceId));
-  if (fragments === undefined) return false;
+  if (fragments === undefined) return undefined;
   const spans = [obs.mention_span, ...obs.supporting_spans];
   const available = meter.bytes;
   try {
     meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
       "receipt state enclosing bytes");
     const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
-    return runs?.some(({ start_byte, end_byte, bytes }) => {
+    const evidence = runs?.flatMap(({ start_byte, end_byte, bytes }) => {
       const cited = spans.filter(({ abs_start, abs_end }) => start_byte <= abs_start && abs_end <= end_byte);
+      if (cited.length === 0) return [];
       const reachesSourceEnd = end_byte === runs.at(-1)?.end_byte &&
         fragments.some((frag) => frag.end_byte === end_byte && frag.more_after === false);
-      return cited.length > 0 && isStateValueGrounded(obs, cited, {
-        start_byte, text: bytes.toString("utf8"), ...(reachesSourceEnd ? { more_after: false } : {})
-      }, meter);
-    }) ?? false;
+      const source = { start_byte, text: bytes.toString("utf8"), ...(reachesSourceEnd ? { more_after: false } : {}) };
+      return [{ source, spans: cited }];
+    });
+    return evidence === undefined ? undefined : groundStateValue(obs, evidence, meter);
   } finally { meter.bytes = available; }
 }
 

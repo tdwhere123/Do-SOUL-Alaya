@@ -26,7 +26,7 @@ import { admissionObservationId, reconcileObservationAdmission } from "./observa
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
-import { isStateValueGrounded } from "./state-value-grounding.js";
+import { groundStateValue } from "./state-value-grounding.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 import { hasTemporalExpressionCue } from "./temporal-quote-grounding.js";
 
@@ -98,9 +98,10 @@ export function admitFullCallerObservation(
   const spans = [obs.mention_span, ...obs.supporting_spans];
   const hostExposure = findExposureForObservation(obs, attribution?.exposures);
   const groundingFailure = validateMentionKind(id, obs.observation_kind, obs.mention_span.text)
-    ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter })
-    ?? verifyProposalStateValue(obs, spans, (span) => enclosingStateExposure(obs, span, attribution?.exposures), meter);
+    ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter });
   if (groundingFailure !== null) return groundingFailure;
+  const stateValue = resolveProposalStateValue(obs, spans, (span) => enclosingStateExposure(obs, span, attribution?.exposures), meter);
+  if (typeof stateValue === "object") return stateValue;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
@@ -122,6 +123,7 @@ export function admitFullCallerObservation(
     status: "admitted",
     observation: {
       ...obs,
+      ...(stateValue === undefined ? {} : { state_value: stateValue }),
       ...(binding.bindings === undefined ? {} : { bindings: binding.bindings }),
       subject_match: subjectMatch,
       task_revision: obs.task_revision ?? taskRevision
@@ -149,9 +151,10 @@ function admitObservationWithVerifiedCatalog(
   const spans = [mentionSpan, ...supporting.spans];
   const verifyOperands = options?.verify_proposal_operands === true ||
     (candidate.state_value !== undefined && candidate.measure !== undefined);
-  const operandFailure = verifyExplicitNumericMeasure(candidate, spans, verifyOperands ? { ...options, verify_proposal_operands: true } : options)
-    ?? (verifyOperands ? verifyProposalStateValue(candidate, spans, () => exposure, options?.meter) : null);
+  const operandFailure = verifyExplicitNumericMeasure(candidate, spans, verifyOperands ? { ...options, verify_proposal_operands: true } : options);
   if (operandFailure !== null) return operandFailure;
+  const stateValue = verifyOperands ? resolveProposalStateValue(candidate, spans, () => exposure, options?.meter) : candidate.state_value;
+  if (typeof stateValue === "object") return stateValue;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
   if (options?.verify_proposal_operands === true && !isProposalIdentifierGroundedInExposure(exposure.text, candidate.canonical_key, bindingResult.bindings)) {
@@ -185,7 +188,7 @@ function admitObservationWithVerifiedCatalog(
     ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
     ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }),
-    ...(candidate.state_value === undefined ? {} : { state_value: candidate.state_value }),
+    ...(stateValue === undefined ? {} : { state_value: stateValue }),
     ...(bindingResult.bindings === undefined ? {} : { bindings: bindingResult.bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
     ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
@@ -290,13 +293,13 @@ function enclosingStateExposure(
     computeExposureSlicePin(exp) === slicePin) ?? null;
 }
 
-function verifyProposalStateValue(
+function resolveProposalStateValue(
   candidate: Pick<GroundedObservationInput, "observation_id" | "state_value" | "measure" | "value_quote">,
   spans: readonly IssuedSpanEntry[],
   exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
   meter?: SourceSemanticResourceLedger
-): (ObservationAdmissionResult & { status: "rejected" }) | null {
-  if (candidate.state_value === undefined) return null;
+): string | (ObservationAdmissionResult & { status: "rejected" }) | undefined {
+  if (candidate.state_value === undefined) return undefined;
   const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
   let pendingDelivery = false;
   for (const span of spans) {
@@ -308,9 +311,9 @@ function verifyProposalStateValue(
     group.push(span);
     byExposure.set(exposure, group);
   }
-  if (byExposure.size === 0 && pendingDelivery) return null;
-  for (const [source, cited] of byExposure) if (isStateValueGrounded(candidate, cited, source, meter)) return null;
-  return reject(candidate.observation_id, "quote_mismatch", "proposed state_value has no literal grounding in the mention or supporting spans");
+  if (byExposure.size === 0 && pendingDelivery) return candidate.state_value;
+  return groundStateValue(candidate, [...byExposure].map(([source, spans]) => ({ source, spans })), meter)
+    ?? reject(candidate.observation_id, "quote_mismatch", "state_value and its measure must be grounded in the cited spans");
 }
 
 /**

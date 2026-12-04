@@ -94,17 +94,17 @@ describe("caller state value admission", () => {
 
   it.each([
     [`Follow ${handle}.`, handle, undefined],
-    [`Follow ${handle}.`, "@jessica_poole_jewellery", undefined],
-    ["Moved to NEW\n  YORK.", "New York", undefined],
+    [`Follow ${handle}.`, "@jessica_poole_jewellery", undefined, handle],
+    ["Moved to NEW\n  YORK.", "New York", undefined, "NEW\n  YORK"],
     ["Humidity is 61%.", "61 percent", measure(61, "%")],
     ["Humidity is 40 percent.", "40%", measure(40, "%")],
     ["The shipment weighed 1,300 kilograms.", "1300", measure(1300, "kilograms")],
     ["The shipment weighed 1,300kg.", "1300", measure(1300, "kg")],
     ["水溫為61.0度。", "61度", measure(61, "度")]
-  ] as const)("admits a grounded state value %s / %s", (text, value, operand) => {
+  ] as const)("admits a grounded state value %s / %s", (text, value, operand, display = value) => {
     const { proposal, fullCallerRow } = admitState(text, value, operand);
     for (const result of [proposal, fullCallerRow]) {
-      expect(result).toMatchObject({ status: "admitted", observation: { state_value: value } });
+      expect(result).toMatchObject({ status: "admitted", observation: { state_value: display } });
     }
   });
 
@@ -197,6 +197,7 @@ describe("caller state value admission", () => {
   it.each([false, true])("rejects clipped state tokens at admission and recovery with pinned handles set to %s", (pinned) => {
     const scenarios = [
       { text: "Follow @example.", value: "@example", startByte: 0, moreAfter: true },
+      { text: "Follow @example\\", value: "@example", startByte: 0, moreAfter: true },
       { text: "Value 12.", value: "12", startByte: 0, moreAfter: true },
       { text: "shop is my handle.", value: "shop", startByte: 18, moreAfter: false },
       { text: "12 is the number.", value: "12", startByte: 6, moreAfter: false }
@@ -240,5 +241,13 @@ describe("caller state value admission", () => {
     }
     expect(admitState(text, "offline", measure(61, "rpm")).proposal).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
     expect(admitState(text, "online", measure(60, "rpm")).proposal).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
+  });
+
+  it("rejects a qualitative state paired with a unit absent from the measure quote", () => {
+    const { proposal, direct, fullCallerRow } = admitState("Pump is online at 61 rpm", "online", measure(61, "miles"),
+      { valueQuote: "61 rpm" });
+    for (const path of [proposal, direct, fullCallerRow]) {
+      expect(path).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    }
   });
 });

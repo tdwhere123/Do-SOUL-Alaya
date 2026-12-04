@@ -1,3 +1,4 @@
+import { GroundedObservationSchema } from "@do-soul/alaya-protocol";
 import type {
   GroundedObservation, IssuedSpanEntry, ObservationMeasure, SourceExposureDescriptor, SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
@@ -6,6 +7,7 @@ import { canonicalDecimalLiteral, extractCompleteNumericTokens, findUnsplitQuote
 type StateOperand = Pick<GroundedObservation, "state_value" | "measure"> & Readonly<{ value_quote?: string }>;
 type StateSpan = Pick<IssuedSpanEntry, "text" | "abs_start" | "abs_end">;
 type StateSource = Pick<SourceExposureDescriptor, "text" | "start_byte" | "more_after">;
+type StateEvidence = Readonly<{ source: StateSource; spans: readonly StateSpan[] }>;
 type Scalar = Readonly<{ decimal: string; unit: string; position: "prefix" | "suffix" }>;
 
 const LITERAL_PART = /\\([!-/:-@\[-`{-~])|\s+|./gsu;
@@ -55,7 +57,7 @@ export function canonicalStateValue(value: string, measure?: ObservationMeasure)
   return JSON.stringify(["text", PROSE.test(literal) ? foldProse(literal) : literal]);
 }
 
-function normalizeSource(source: StateSource, prose: boolean, meter?: SourceSemanticResourceLedger) {
+function normalizeSource({ source, spans }: StateEvidence, prose: boolean, meter?: SourceSemanticResourceLedger) {
   meter?.charge(Math.max(1, Math.ceil(source.text.length / 64)), source.text.length * 12, "state source normalization");
   // Case folds can expand one code point into two. Interior offsets of an expanded or escaped part have no source boundary.
   const offsets = new Int32Array(source.text.length * 2 + 1).fill(-1);
@@ -67,13 +69,16 @@ function normalizeSource(source: StateSource, prose: boolean, meter?: SourceSema
     byte += Buffer.byteLength(raw, "utf8");
   }
   offsets[text.length] = byte;
-  return {
-    text,
-    interval(start: number, end: number) {
-      const a = offsets[start] ?? -1, b = offsets[end] ?? -1;
-      return a < 0 || b <= a ? undefined : { start: source.start_byte + a, end: source.start_byte + b };
-    }
-  };
+  function interval(start: number, end: number) {
+    const a = offsets[start] ?? -1, b = offsets[end] ?? -1;
+    return a < 0 || b <= a ? undefined : { start: source.start_byte + a, end: source.start_byte + b };
+  }
+  function citedInterval(start: number, end: number) {
+    const bytes = interval(start, end);
+    return bytes !== undefined && spans.some((span) => span.abs_start <= bytes.start && bytes.end <= span.abs_end)
+      ? bytes : undefined;
+  }
+  return { text, interval, citedInterval };
 }
 
 function hasLiteralBoundaries(
@@ -83,7 +88,8 @@ function hasLiteralBoundaries(
   const wordEdge = (ch: string) => WORD.test(ch) && !(allowUnspacedCjk && CJK.test(ch));
   // A terminal connector may belong to a token that continues outside the retained bytes.
   if (source.start_byte > 0 && start <= 1 && /^[.,-]?$/u.test(left)) return false;
-  if (source.more_after !== false && text.length - end <= 1 && /^[.,-]?$/u.test(right)) return false;
+  const danglingEscape = right === "\\" && /(?:^|[^\\])(?:\\\\)*\\$/u.test(source.text);
+  if (source.more_after !== false && text.length - end <= 1 && (/^[.,-]?$/u.test(right) || danglingEscape)) return false;
   if ((/\d,$/u.test(left) && /^\d/u.test(text.slice(start, start + 1))) ||
       (/\d$/u.test(text.slice(end - 1, end)) && /^,\d/u.test(right))) return false;
   return !wordEdge(left.match(/[\s\S]$/u)?.[0] ?? "") && !wordEdge(right.match(/^[\s\S]/u)?.[0] ?? "") &&
@@ -108,42 +114,65 @@ function sourceScalarRange(
   return spelling === undefined ? undefined : [start, unitStart + spelling.length];
 }
 
-/** The enclosing text establishes token boundaries. Only a match contained in a cited span supplies evidence. */
-export function isStateValueGrounded(
-  operand: StateOperand, spans: readonly StateSpan[], source: StateSource, meter?: SourceSemanticResourceLedger
-): boolean {
-  if (operand.state_value === undefined) return true;
-  meter?.charge(Math.max(1, Math.ceil(operand.state_value.length / 64)), operand.state_value.length * 4, "state value normalization");
-  const value = normalizeLiteral(operand.state_value);
-  if (!value) return false;
-  const measure = operand.measure;
-  const unit = measure === undefined ? "" : normalizeUnit(measure.unit);
-  const scalar = measure === undefined ? undefined : scalarState(value, unit, meter);
-  if (scalar !== undefined && (!unit || (scalar.unit && scalar.unit !== unit) ||
-      scalar.decimal !== canonicalDecimalLiteral(String(measure?.value)))) return false;
+function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: SourceSemanticResourceLedger): string | undefined {
+  const { source } = evidence;
   const prose = PROSE.test(value);
-  const { text, interval } = normalizeSource(source, prose, meter);
-  const cited = (start: number, end: number) => {
-    const bytes = interval(start, end);
-    return bytes !== undefined && spans.some((span) => span.abs_start <= bytes.start && bytes.end <= span.abs_end);
-  };
-  if (scalar === undefined) {
-    return findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, prose ? foldProse(value) : value, meter).some(({ start, end }) =>
-      cited(start, end) && hasLiteralBoundaries(text, start, end, source, prose));
+  const { text, citedInterval } = normalizeSource(evidence, prose, meter);
+  for (const { start, end } of findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, prose ? foldProse(value) : value, meter)) {
+    const bytes = citedInterval(start, end);
+    if (bytes === undefined || !hasLiteralBoundaries(text, start, end, source, prose)) continue;
+    meter?.charge(0, Buffer.byteLength(source.text, "utf8"), "state display source bytes");
+    return Buffer.from(source.text, "utf8").toString("utf8", bytes.start - source.start_byte, bytes.end - source.start_byte);
   }
-  const quotes = operand.value_quote === undefined ? undefined
-    : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, operand.value_quote, meter)
+  return undefined;
+}
+
+function hasGroundedMeasure(
+  measure: ObservationMeasure, unit: string, decimal: string, position: Scalar["position"] | undefined,
+  valueQuote: string | undefined, evidence: StateEvidence, meter?: SourceSemanticResourceLedger
+): boolean {
+  const { source, spans } = evidence;
+  const { text, interval, citedInterval } = normalizeSource(evidence, false, meter);
+  const quotes = valueQuote === undefined ? undefined
+    : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, valueQuote, meter)
         .filter(({ relStart, relEnd }) => spans.some(({ abs_start, abs_end }) => abs_start <= relStart && relEnd <= abs_end));
+  const positions = position === undefined ? ["suffix", "prefix"] as const : [position];
   return extractCompleteNumericTokens(text, meter).some(({ start, end, value: numericValue }) => {
-    if (numericValue !== measure?.value || canonicalDecimalLiteral(text.slice(start, end)) !== scalar.decimal) return false;
+    if (numericValue !== measure.value || canonicalDecimalLiteral(text.slice(start, end)) !== decimal) return false;
     const token = interval(start, end);
     if (token === undefined || (quotes !== undefined && !quotes.some(({ relStart, relEnd }) => relStart <= token.start && token.end <= relEnd))) {
       return false;
     }
-    const positions = scalar.unit ? [scalar.position] : ["suffix", "prefix"] as const;
     return positions.some((position) => {
       const range = sourceScalarRange(text, start, end, unit, position);
-      return range !== undefined && cited(...range) && hasLiteralBoundaries(text, ...range, source, true);
+      return range !== undefined && citedInterval(...range) !== undefined && hasLiteralBoundaries(text, ...range, source, true);
     });
   });
+}
+
+/** Returns the display spelling after checking complete source tokens within cited spans. */
+export function groundStateValue(
+  operand: StateOperand, evidence: readonly StateEvidence[], meter?: SourceSemanticResourceLedger
+): string | undefined {
+  const { state_value: proposed, measure, value_quote: valueQuote } = operand;
+  if (proposed === undefined) return undefined;
+  meter?.charge(Math.max(1, Math.ceil(proposed.length / 64)), proposed.length * 4, "state value normalization");
+  const value = normalizeLiteral(proposed);
+  if (!value) return undefined;
+  const unit = measure === undefined ? "" : normalizeUnit(measure.unit);
+  const scalar = measure === undefined ? undefined : scalarState(value, unit, meter);
+  if (measure !== undefined) {
+    const decimal = canonicalDecimalLiteral(String(measure.value));
+    if (!unit || (scalar !== undefined && (scalar.decimal !== decimal || (scalar.unit && scalar.unit !== unit)))) return undefined;
+    const position = scalar?.unit ? scalar.position : undefined;
+    if (!evidence.some((item) => hasGroundedMeasure(measure, unit, decimal, position, valueQuote, item, meter))) return undefined;
+  }
+  for (const item of evidence) {
+    const display = findLiteralDisplay(value, item, meter);
+    if (display !== undefined) {
+      // Markdown escapes and whitespace can expand a match beyond the wire field's size limit.
+      return GroundedObservationSchema.shape.state_value.safeParse(display).success ? display : proposed;
+    }
+  }
+  return scalar === undefined ? undefined : proposed;
 }
