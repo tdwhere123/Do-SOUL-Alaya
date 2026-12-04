@@ -140,29 +140,28 @@ it.each([0, 1])("packs pinned fragments across the tenth header boundary (charac
   );
 });
 
-it("continues scanning at the passage and character limits for a pinned upgrade of a selected witness", () => {
+it("continues scanning at the passage limit for an upgrade of a selected witness", () => {
   const fragments = [wireFragment("Pinned detail", 0, pin)];
   const [pinned] = collectPublicQaEvidence({ items: [{ fragments, source_target: {
     root_id: "root", source_version: "1", content_digest: "digest"
   } }] }).passages;
   const unpinned = { ...pinned!, pinned: false, fragments: undefined };
   const unrelated = { objectId: "unrelated", content: "Other detail" };
-  const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxPassages: 1, maxChars: 42 });
+  const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxPassages: 1 });
   expect(packed).toEqual([pinned]);
   expect(buildQaAnswerContextReceipt(packed)).toMatchObject({
     clipped: false, replayVerified: true, exposures: [{ pinned: true, slicePins: [pin] }]
   });
 });
 
-it("skips an oversized first witness when a later witness fits", () => {
+it("preserves the first witness as best effort when it alone exceeds the cap", () => {
   vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(MAX_QA_CONTEXT_CHARS + 1));
   const first = { objectId: "first", content: "x".repeat(MAX_QA_CONTEXT_CHARS) };
   const second = { objectId: "second", content: "Shorter detail" };
   expect(resolveQaContextCharCap()).toBe(18_000);
   const packed = packQaPassagesWithinBudget([[first, second]]);
-  expect(packed).toEqual([second]);
-  expect(buildQaAnswerContextReceipt(packed).clipped).toBe(false);
-  expect(packQaPassagesWithinBudget([[first, { ...first, objectId: "another" }]])).toEqual([first]);
+  expect(packed).toEqual([first]);
+  expect(buildQaAnswerContextReceipt(packed).clipped).toBe(true);
 });
 
 it("preserves Unicode fragment coordinates, roles and slice pin containment across deliveries", () => {

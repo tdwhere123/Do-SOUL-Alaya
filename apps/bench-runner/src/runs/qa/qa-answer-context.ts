@@ -1,7 +1,7 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import {
-  deduplicateQaPassages, qaAnchorPositions, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
+  deduplicateQaPassages, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
 } from "./qa-public-recall.js";
 
 export const MAX_QA_CONTEXT_CHARS = 18_000;
@@ -88,10 +88,10 @@ function orderTiedPassages(passages: readonly QaDeliveredCandidate[]): QaDeliver
   const groups = new Map<string, { index: number; position: number }[]>();
   const labels = new Map<string, number>();
   for (const [index, passage] of passages.entries()) {
-    const { deliveryId, label, sessionId, turnIndex } = passage;
+    const { deliveryId, label, sessionId, turnIndex, continuity } = passage;
     if (sessionId != null && turnIndex !== undefined) connectTurnPositions(groups, ["session", sessionId], index, turnIndex);
-    for (const { anchorDeliveryId, anchorLabel, turnOffset } of qaAnchorPositions(passage)) {
-      connectTurnPositions(groups, ["anchor", anchorDeliveryId, anchorLabel], index, turnOffset);
+    if (continuity?.anchorDeliveryId !== undefined && continuity.anchorLabel !== undefined && continuity.turnOffset !== undefined) {
+      connectTurnPositions(groups, ["anchor", continuity.anchorDeliveryId, continuity.anchorLabel], index, continuity.turnOffset);
     }
     if (deliveryId !== undefined && label !== undefined) labels.set(JSON.stringify([deliveryId, label]), index);
   }
@@ -165,18 +165,16 @@ export function packQaPassagesWithinBudget(
   { maxPassages = 16, maxChars = resolveQaContextCharCap() }: { readonly maxPassages?: number; readonly maxChars?: number } = {}
 ): QaDeliveredCandidate[] {
   let selected: QaDeliveredCandidate[] = [];
-  let firstNonEmpty: QaDeliveredCandidate | undefined;
   for (const tier of tiers) {
     for (const candidate of tier) {
-      if (passageRenderContent(candidate).trim().length === 0) continue;
-      firstNonEmpty ??= candidate;
       const next = deduplicateQaPassages([...selected, candidate]);
-      if (next.length === selected.length && next.every((passage, i) => passage === selected[i])) continue;
+      if (next.length === selected.length && next.every((passage, index) => passage === selected[index])) continue;
       if (next.length > maxPassages) continue;
-      if (measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
+      // Preserve a best-effort witness even when it alone exceeds the Reader budget.
+      if (selected.length === 0 || measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
     }
   }
-  return selected.length === 0 && firstNonEmpty !== undefined ? [firstNonEmpty] : selected;
+  return selected;
 }
 
 function byteSpans(passage: QaDeliveredCandidate, fragments: readonly QaEvidenceFragment[]): QaContextExposure["byteSpans"] {

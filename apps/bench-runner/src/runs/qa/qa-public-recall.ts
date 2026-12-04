@@ -1,7 +1,6 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   decodePageSourceDisclosure,
-  MAX_BYTE_BUDGET_ADJACENT_TURNS,
   normalizeObservationInstantToUtc,
   PublicIssuedSpanSchema,
   RecallLabelSchema,
@@ -27,8 +26,6 @@ export interface QaSourceDisclosureSummary {
   readonly temporalState?: string;
   readonly proofUse?: string;
 }
-
-type QaAnchorPosition = Readonly<{ anchorDeliveryId: string; anchorLabel: string; turnOffset: number }>;
 
 export interface QaDeliveredCandidate {
   readonly objectId: string;
@@ -59,7 +56,6 @@ export interface QaDeliveredCandidate {
     turnOffset?: number;
     anchorDeliveryId?: string;
     anchorLabel?: string;
-    otherAnchors?: readonly QaAnchorPosition[];
   }>;
 }
 
@@ -300,7 +296,7 @@ export function collectOpenedQaPassages(response: unknown, deliveryId?: string, 
     };
   const passage = focal === undefined ? undefined : withAnchor(readPassage(focal, 0, disclosures[0], deliveryId, label), 0);
   const adjacent = neighbors.flatMap((row, index) => {
-    if (typeof row.step !== "number" || !Number.isInteger(row.step) || row.step < 1 || row.step > MAX_BYTE_BUDGET_ADJACENT_TURNS ||
+    if ((row.step !== 1 && row.step !== 2 && row.step !== 3 && row.step !== 4) ||
         (row.relation !== "prev_round_in_session" && row.relation !== "next_round_in_session")) return [];
     const offset = row.relation === "prev_round_in_session" ? -row.step : row.step;
     const opened = readPassage(asPublicRecord(row.passage) ?? row, index, disclosures[index + Number(focal !== undefined)],
@@ -374,45 +370,6 @@ function prefersDelivery(candidate: QaDeliveredCandidate, prior: QaDeliveredCand
   return metadata(candidate) > metadata(prior);
 }
 
-export function qaVerifiedSourceIdentity({ rootId, sourceVersion, contentDigest }: QaDeliveredCandidate): string | undefined {
-  return rootId !== undefined && sourceVersion !== undefined && contentDigest !== undefined
-    ? JSON.stringify([rootId, sourceVersion, contentDigest]) : undefined;
-}
-
-export function qaVerifiedWitnessKeys(passage: QaDeliveredCandidate): string[] {
-  const identity = qaVerifiedSourceIdentity(passage);
-  const extents = passage.fragments?.map(({ startByte, endByte }) => [startByte, endByte]) ??
-    (passage.byteSpan === undefined ? [] : [passage.byteSpan]);
-  const keys = identity === undefined || extents.length === 0 ? [] : [JSON.stringify([identity, extents])];
-  if (passage.pinned === true) {
-    for (const { slicePin } of passage.fragments ?? []) {
-      if (slicePin !== undefined) keys.push(JSON.stringify(["pin", slicePin]));
-    }
-  }
-  return keys;
-}
-
-export function qaAnchorPositions(passage: QaDeliveredCandidate): readonly QaAnchorPosition[] {
-  const { anchorDeliveryId, anchorLabel, turnOffset, otherAnchors = [] } = passage.continuity ?? {};
-  return anchorDeliveryId === undefined || anchorLabel === undefined || turnOffset === undefined
-    ? otherAnchors : [{ anchorDeliveryId, anchorLabel, turnOffset }, ...otherAnchors];
-}
-
-function retainVerifiedContinuity<T extends QaDeliveredCandidate>(passage: T, other: T): T {
-  const prior = qaAnchorPositions(other);
-  if (prior.length === 0) return passage;
-  const identity = qaVerifiedSourceIdentity(passage);
-  const keys = qaVerifiedWitnessKeys(passage);
-  if (!(identity !== undefined && identity === qaVerifiedSourceIdentity(other)) &&
-      !qaVerifiedWitnessKeys(other).some((key) => keys.includes(key))) return passage;
-  const positions = qaAnchorPositions(passage);
-  const additional = prior.filter((anchor) => !positions.some((pos) => pos.anchorDeliveryId === anchor.anchorDeliveryId &&
-    pos.anchorLabel === anchor.anchorLabel && pos.turnOffset === anchor.turnOffset));
-  return additional.length === 0 ? passage : {
-    ...passage, continuity: { ...passage.continuity, otherAnchors: [...(passage.continuity?.otherAnchors ?? []), ...additional] }
-  };
-}
-
 export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: readonly T[]): T[] {
   const unique: ReturnType<typeof describeDelivery<T>>[] = [];
   for (const passage of passages) {
@@ -424,7 +381,6 @@ export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: 
       const below = coversDelivery(delivery, other);
       const above = coversDelivery(other, delivery);
       if (below && (!above || !prefersDelivery(passage, other.passage))) {
-        other.passage = retainVerifiedContinuity(other.passage, passage);
         covered = true;
         break;
       }
@@ -432,10 +388,7 @@ export function deduplicateQaPassages<T extends QaDeliveredCandidate>(passages: 
     }
     if (covered) continue;
     const position = redundant[0] ?? unique.length;
-    for (const index of redundant.reverse()) {
-      const [other] = unique.splice(index, 1);
-      delivery.passage = retainVerifiedContinuity(delivery.passage, other!.passage);
-    }
+    for (const index of redundant.reverse()) unique.splice(index, 1);
     unique.splice(position, 0, delivery);
   }
   return unique.map(({ passage }) => passage);
@@ -450,4 +403,18 @@ export function novelQaPassages(
     return !prior.some((other) => coversDelivery(delivery, other) &&
       (passage.pinned !== true || other.passage.pinned === true));
   });
+}
+
+export function limitQaWitnessPool(
+  pool: readonly QaDeliveredCandidate[], initial: readonly QaDeliveredCandidate[], limit: number
+): readonly QaDeliveredCandidate[] {
+  if (pool.length <= limit) return pool;
+  const deliveries = pool.map(describeDelivery);
+  // Reserve a slot for each initial witness's surviving representative before filling from acquisitions.
+  const required = new Set(initial.map((passage) => {
+    const delivery = describeDelivery(passage);
+    return deliveries.findIndex((candidate) => coversDelivery(delivery, candidate));
+  }).filter((index) => index >= 0));
+  let remaining = limit - required.size;
+  return pool.filter((_, index) => required.has(index) || remaining-- > 0).slice(0, limit);
 }

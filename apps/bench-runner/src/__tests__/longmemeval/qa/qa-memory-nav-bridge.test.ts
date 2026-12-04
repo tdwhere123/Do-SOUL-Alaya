@@ -163,8 +163,7 @@ it("runs one Step 2 probe, audits both pointer calls and passes only the grounde
   expect(result.delivered).toMatchObject([{ content: text, pinned: true }, ...items.slice(0, 15).map(({ content }) => ({ content }))]);
 });
 
-it.each([[1, true], [14, true], [1, false]] as const)(
-  "restores vetted witnesses with %d unvetted bridge hits and a valid final selection=%s", async (bridgeCount, finalKeep) => {
+it.each([1, 14])("restores vetted witnesses after a one-passage final reply with %d unvetted bridge hits", async (bridgeCount) => {
   const primary = "The beacon was inspected this week.";
   const kept = "Which inspection interval does the log cover?";
   const focal = "The directory labels the entry as a routine inspection.";
@@ -193,7 +192,7 @@ it.each([[1, true], [14, true], [1, false]] as const)(
       expect(prompt).toContain(text);
       expect(prompt).toContain(bridges[0]!.content);
       expect(prompt).toContain(unvetted.content.content);
-      return JSON.stringify({ keep: finalKeep ? [1] : [], coverage: "The log identifies the interval." });
+      return '{"keep":[1],"coverage":"The log identifies the interval."}';
     }
     return '{"relevant":[1],"open_directory":["R04"]}';
   });
@@ -201,78 +200,19 @@ it.each([[1, true], [14, true], [1, false]] as const)(
     question: "When was the beacon inspected?", questionDate: clock, runRecall, runOpenPointer, selectorChat
   });
   expect(result.stats).toMatchObject({ executionStopReason: "step_budget_exhausted", curatorCalls: 2 });
-  expect(result.stats.actionLog).toContainEqual({ step: 2, kind: "final_curator", status: finalKeep ? "ok" : "empty", novelCount: 0 });
+  expect(result.stats.actionLog).toContainEqual({ step: 2, kind: "final_curator", status: "ok", novelCount: 0 });
   expect(runOpenPointer.mock.calls.flat()).toEqual([
-    expect.objectContaining({ label: "R04", adjacent_window: "byte_budget" }),
-    expect.objectContaining({ label: "R03", adjacent_window: "byte_budget" }),
+    expect.objectContaining({ label: "R04", adjacent_turns: 0 }),
+    expect.objectContaining({ label: "R03", adjacent_before: 2, adjacent_after: 2 }),
     { object_id: "known", response_view: "full" },
     { object_id: "unvetted", response_view: "full" },
     expect.objectContaining({ source_target: openTarget, start_offset: 100 })
   ]);
-  expect(result.delivered.map(({ content }) => content)).toEqual(finalKeep
-    ? [kept, adjacent, text, focal, primary] : [kept, text, focal, primary, adjacent]);
+  expect(result.delivered.map(({ content }) => content)).toEqual([kept, text, adjacent, focal, primary]);
   expect(result.delivered[0]?.continuity?.turnOffset).toBe(0);
   const receipt = buildQaAnswerContextReceipt(result.delivered);
   expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
   expect(receipt.exposures).toContainEqual(expect.objectContaining({ pinned: true, slicePins: ["0123456789abcdef"] }));
-});
-
-it("shows every swept turn and delivers only selected turns, dialogue partners, and vetted focals", async () => {
-  const dates = ["2025-07-01T00:00:00.000Z", clock];
-  const sessions = ["a", "b"].map((session_id, i) => Array.from({ length: 20 }, (_, turn_index) => {
-    const object_id = `${session_id}-${turn_index + 1}`;
-    const content = `Session ${session_id}, turn ${turn_index + 1}. `.padEnd(140, "Conversation detail. ").trimEnd();
-    const pin = `${session_id}${turn_index.toString(16).padStart(15, "0")}`;
-    const opened = openedSource(content, 0, pin);
-    return { ...opened.content, object_id, session_id, turn_index, recorded_at: dates[i],
-      speaker: turn_index % 2 === 0 ? "user" : "assistant", target: { ...opened.target, root_id: object_id } };
-  }));
-  const focals = sessions.map((turns, index) => ({ ...turns[1]!, label: `R0${index + 1}` }));
-  const windows = sessions.map((turns) => ({
-    content: turns[1],
-    adjacent_context: turns.flatMap((passage, index) => index === 1 ? [] : [{
-      relation: index < 1 ? "prev_round_in_session" : "next_round_in_session", step: Math.abs(index - 1), passage
-    }])
-  }));
-  const bridge = "Unrelated supplier directory entry.";
-  const runRecall = vi.fn().mockResolvedValueOnce({ delivery_id: "primary", items: focals })
-    .mockResolvedValueOnce({ items: [{ content: bridge }] }).mockResolvedValueOnce({ items: [memory(["statement"])] });
-  const runOpenPointer = vi.fn().mockResolvedValueOnce(windows[0]).mockResolvedValueOnce(windows[1])
-    .mockResolvedValueOnce(capsule(JSON.stringify(bound))).mockResolvedValueOnce(source);
-  const result = await runPublicQaNavigation({
-    question: "What did both sessions record?", questionDate: clock, runRecall, runOpenPointer,
-    selectorChat: async (system, prompt) => {
-      if (system === CURATOR_SYSTEM) return JSON.stringify({ keep: [1, 2], expand_adjacent: [1, 2], bridge_query: query });
-      if (system === FINAL_CURATOR_SYSTEM) {
-        const numbered = prompt.split("\n").filter((line) => line.startsWith("[#"));
-        expect(numbered).toHaveLength(42);
-        expect(numbered.slice(0, 40)).toEqual(sessions.flat().map(({ speaker, content }, i) =>
-          `[#${i + 1} | speaker=${speaker}] ${content}`));
-        expect(prompt.split("\n").filter((line) => line.startsWith("[Session")))
-          .toEqual(dates.map((date) => `[Session | recorded=${date} | 20 turns]`));
-        expect(numbered[40]).toContain(bridge);
-        expect(numbered[41]).toContain(text);
-        return '{"keep":[14,31],"coverage":"One direct witness from each session."}';
-      }
-      return '{"relevant":[1]}';
-    }
-  });
-  expect(runOpenPointer.mock.calls.slice(0, 2).flat()).toEqual(focals.map(({ label }) =>
-    expect.objectContaining({ delivery_id: "primary", label, adjacent_window: "byte_budget", byte_budget: 4_096 })));
-  expect(result.stats.actionLog).toEqual(expect.arrayContaining([
-    expect.objectContaining({ kind: "bridge_query", status: "ok", novelCount: 1 }),
-    expect.objectContaining({ kind: "memory_nav_probe", status: "ok", novelCount: 1 })
-  ]));
-  expect(result.delivered.map(({ objectId }) => objectId)).toEqual(["a-14", "b-11", "a-13", "a-15", "b-10", "b-12", "a-2", "b-2"]);
-  const receipt = buildQaAnswerContextReceipt(result.delivered);
-  expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
-  expect(receipt.exposures.filter(({ pinned }) => !pinned)).toHaveLength(0);
-  const expected = [focals[0], ...sessions[0]!.slice(12, 15), focals[1], ...sessions[1]!.slice(9, 12)];
-  expect(receipt.deliveredTexts).toEqual(expected.map((turn) => turn!.content));
-  expect(receipt.exposures.map(({ objectId, slicePins }) => [objectId, slicePins])).toEqual(expected.map((turn) =>
-    [turn!.object_id, [turn!.issued_spans[0]!.span_id.slice(3, -3)]]));
-  expect(receipt.context).not.toContain(bridge);
-  expect(receipt.context).not.toContain(text);
 });
 
 it("curates a dropped corroborated witness even when Step 2 opens no new source evidence", async () => {

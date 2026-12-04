@@ -69,7 +69,6 @@ it("replays a real pinned two-fragment Recall passage after a bounded stdio poin
       let recallFragments: readonly { start_byte: number; end_byte: number; text: string }[] = [];
       let openedText: string | null | undefined;
       let label: string | undefined;
-      const pointerArgs: Record<string, unknown>[] = [];
       const navigation = await runPublicQaNavigation({
         question: "kiln ceramic workshop", questionDate: CLOCK, isoClock: CLOCK,
         runRecall: async (args) => {
@@ -83,18 +82,14 @@ it("replays a real pinned two-fragment Recall passage after a bounded stdio poin
         },
         selectorChat: async () => JSON.stringify({ relevant: [1], open_directory: [label] }),
         runOpenPointer: async (args) => {
-          pointerArgs.push(args);
+          expect(args).toMatchObject({ adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true });
           const result = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", args));
           expect(result.content.issued_spans?.some((span) => span.kind === "exposure")).toBe(true);
           openedText = result.content.content;
           return result;
         }
       });
-      expect(navigation.stats.openPointerCalls).toBe(2);
-      expect(pointerArgs).toMatchObject([
-        { adjacent_window: "byte_budget", byte_budget: 4_096, include_issued_spans: true },
-        { adjacent_turns: 0, byte_budget: 8_192, include_issued_spans: true }
-      ]);
+      expect(navigation.stats.openPointerCalls).toBe(1);
       expect(openedText).toContain(opening);
       expect(recallFragments).toHaveLength(2);
       expect(recallFragments.map((fragment) => fragment.start_byte)).toEqual([0, secondStart]);

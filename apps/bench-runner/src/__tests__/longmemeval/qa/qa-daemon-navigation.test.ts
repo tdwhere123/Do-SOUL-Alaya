@@ -115,7 +115,7 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
       pointerArgs.push(args);
       const result = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", args));
       expect(result.content.issued_spans?.some((span) => span.kind === "exposure")).toBe(true);
-      if (args.label === directoryLabel && args.adjacent_window === "byte_budget") {
+      if (args.label === directoryLabel && args.adjacent_turns === 0) {
         pointerText = result.content.content;
         expect(result.adjacent_context ?? []).toHaveLength(0);
       }
@@ -123,16 +123,18 @@ async function verifyOpenedNavigation(client: Client, clock: string, bridgeText:
     }
   });
   expect(pointerArgs).toEqual([
-    expect.objectContaining({ label: directoryLabel, adjacent_window: "byte_budget", byte_budget: 4_096, include_issued_spans: true }),
-    expect.objectContaining({ label: primaryLabel, adjacent_window: "byte_budget", byte_budget: 4_096, include_issued_spans: true })
+    expect.objectContaining({ label: directoryLabel, adjacent_turns: 0, byte_budget: 8_192, include_issued_spans: true }),
+    expect.objectContaining({ label: primaryLabel, adjacent_turns: 2, byte_budget: 4_096, include_issued_spans: true }),
+    expect.objectContaining({ label: directoryLabel, adjacent_before: 2, adjacent_after: 2, byte_budget: 4_096, include_issued_spans: true })
   ]);
   expect(recallQueries).toEqual([question, bridgeQuery, bridgeQuery]);
   expect(result.stats.actionLog.filter(({ status }) => status === "error")).toEqual([]);
   expect(recallPages[0]?.some((p) => p.content.includes(bridgeText))).toBe(false);
   expect(recallPages[1]).toContainEqual(expect.objectContaining({ content: expect.stringContaining(bridgeText), pinned: true }));
-  expect(result.stats).toMatchObject({ openPointerAttempts: 2, openPointerCalls: 2, openPointerFailures: 0,
-    observationStepsUsed: 2, executionStopReason: "step_budget_exhausted", step2ExpandCount: 0, step2BridgeQuery: bridgeQuery });
+  expect(result.stats).toMatchObject({ openPointerAttempts: 3, openPointerCalls: 3, openPointerFailures: 0,
+    observationStepsUsed: 2, executionStopReason: "step_budget_exhausted", step2ExpandCount: 1, step2BridgeQuery: bridgeQuery });
   expect(result.stats.actionLog).toEqual(expect.arrayContaining([
+    expect.objectContaining({ step: 2, kind: "expand_adjacent", status: "ok" }),
     expect.objectContaining({ step: 2, kind: "bridge_query", status: "ok", novelCount: expect.any(Number) })
   ]));
   expect(result.stats.step2NovelCount).toBeGreaterThan(0);
