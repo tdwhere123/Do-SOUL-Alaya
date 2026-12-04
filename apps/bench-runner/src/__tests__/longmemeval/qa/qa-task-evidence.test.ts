@@ -1,9 +1,12 @@
 import { expect, it, vi } from "vitest";
-import { CallerTaskEvidenceRequestSchema } from "@do-soul/alaya-protocol";
+import { computeExposureSlicePin } from "@do-soul/alaya-core";
+import { CallerTaskEvidenceRequestSchema, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import { buildQaAnswerContextReceipt } from "../../../runs/qa/qa-answer-context.js";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { optionalQaStep, QaExitReserveProtected } from "../../../runs/qa/qa-host-task-state.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
+import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
 
@@ -49,6 +52,61 @@ it("retains the validated same-pin public catalog and a source-only address", ()
   expect(deliveredPassages()[0]?.deliveryId).toBeUndefined();
 });
 
+it("packs attached Core proof first and keeps curated witnesses ahead of excess recall hits", async () => {
+  const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
+    content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
+  const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
+  const curated = ["The baskets were for the market stall.", "Two more baskets were delivered on Friday."];
+  const recallHits = Array.from({ length: 15 }, (_, i) => `Uncurated recall hit ${i + 1}`);
+  const navigation = collectPublicQaEvidence({ items: [...curated.map((content) => ({ content })), proof] }).passages;
+  const component = {
+    component_id: "component", canonical_key: "basket-count", qualification: "true", observation_ids: ["obs-1"],
+    representative_quote: first, speaker: null, state_values: [], numeric_value: null, bindings: {}, measure: null,
+    effective_iso: null, recorded_at: null, resolved_interval: null, superseded: false
+  } as const;
+  const receipt = {
+    schema_version: 1, receipt_digest: "receipt", workspace_id: operand.workspace_id, request_digest: "request",
+    delivery_id: "task-delivery", snapshot_id: "snapshot", program_kind: "task_evidence", task_contract_version: 1,
+    task_revision: "qa-task-1", observation_producer: "caller", selector_mode: "select", encoder_id: "passage_v1",
+    within_wire_budget: true, exposure_digests: [], candidate_count: 16, selected_roots: [target.root_id],
+    recoverable_observation_ids: ["obs-1"], recoverable_edge_ids: [], dropped_or_stale_observation_ids: [],
+    unopened_directory_labels: [], semantic_status: "partial_with_bounds", has_informative_bound: true,
+    execution_status: "action_exhausted", scope_status: "open", certificate_assumptions: [],
+    observed_count_bounds: { min: 1, max: 1, bound_status: "exact_chromatic" },
+    task_answer_bounds: { min: 1, max: "unbounded" }, operand_pins: [{ observation_id: "obs-1", spans: [operand] }],
+    evidence_synthesis: {
+      task_revision: "qa-task-1", semantic_status: "partial_with_bounds", confirmed_component_count: 1,
+      candidate_unknown_component_count: 0, confirmed_canonical_keys: [component.canonical_key], confirmed_components: [component],
+      candidate_components: [], disqualified_mentions: [], chronological_timeline: [], ordered_state_revisions: [],
+      intensive_state_resolutions: [], latest_active_component: null, earliest_active_component: null, extensive_sums: [],
+      relational_join: null, numeric_component_sum: null, numeric_component_terms: [], consecutive_date_deltas: [],
+      span_days_earliest_to_latest: null, has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present"
+    },
+    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    resource_vector: {
+      wire_bytes: 1, max_encoded_bytes: 65_536, max_total_tokens: 65_536, max_total_tokens_unit: "utf8_bytes",
+      delivered_slot_count: 16, page_budget: 65_536, interval_union_bytes: first.length, work_units_spent: 0,
+      memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0, open_actions_taken: 0
+    }
+  } satisfies TaskDeliveryReceipt;
+  const result = await runQaTaskEvidence({
+    question: "How many baskets?", questionDate: clock, delivered: navigation,
+    chat: async () => '{"status":"contract","contract":{"objective":{"kind":"exact_count"}}}',
+    proposalChat: async () => '{"observations":[{"mention_row":"S1","subject_match":"true","category_match":"true","realization_state":"realized_current"}]}',
+    runRecall: async () => ({ delivery_id: receipt.delivery_id, task_delivery_receipt: receipt,
+      items: [...recallHits.map((content) => ({ content })), proof] })
+  });
+  expect(result.outcome.status).toBe("attached");
+  const attached = result.attached!;
+  const packed = prepareQaTaskReaderContext(attached.receipt, attached.passages, navigation);
+  expect(packed.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
+  expect(packed.bundleDelivery.admittedBundles[0]).toMatchObject({ purpose: "core_proof_closure", authoritative: true });
+  expect(packed.delivered.map(({ content }) => content)).toEqual([first, ...curated, ...recallHits.slice(0, 13)]);
+  const reader = buildQaAnswerContextReceipt(packed.delivered, packed.verifiedReductionBlock, packed.bundleDelivery);
+  expect(reader).toMatchObject({ clipped: false, replayVerified: true,
+    dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
+});
+
 it("bounds proposal addresses, removes invalid quotes, downgrades time, and preserves explicit unknown qualifications", async () => {
   const runRecall = vi.fn(async (args: Record<string, unknown>) => {
     const request = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
@@ -81,9 +139,12 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
     chat: async (system, prompt, options) => {
       if (options?.maxOutputTokens === 280) {
         expect(system).toContain('Top-level "status" must be "ordinary" or "contract"');
+        expect(system).toContain('Use "open_qa" and "latest" only as "contract.objective.kind"');
         expect(system).toContain('"allowed_realization_states" must always be a JSON array');
         expect(system).toContain('"subject_requirement" must be a string, never an object');
+        expect(system).toContain('Its only allowed strings are "any" and "attributed_match"');
         expect(system).toContain('use "any" or omit it');
+        expect(system).toContain('{"status":"contract","contract":{"objective":{"kind":"enumerate"},"subject_requirement":"attributed_match","target_subject":"<Exact Name>","allowed_realization_states":["realized_current"]}}');
         expect(system).toContain('"join_vars", and "output_vars"');
         expect(system).not.toContain("shared join_vars");
         expect(system).toContain('{"kind":"at_least_k","threshold_k":1}');
@@ -134,7 +195,9 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
 it.each([
   ['{"status":"ordinary"}', "ordinary"],
   ['{"status":"open_qa"}', "invalid_contract"],
+  ['{"status":"latest"}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"allowed_realization_states":"realized_current"}}', "invalid_contract"],
+  ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"Caroline"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"I"}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"unknown"}}}', "invalid_contract"],
   ['{"status":"contract","contract":{"objective":{"kind":"exact_count","at_least_k":1}}}', "invalid_contract"],
@@ -145,7 +208,7 @@ it.each([
 ])("skips task transport when the interpreter or proposer yields no admissible task (%s)", async (contractReply, status) => {
   const runRecall = vi.fn();
   const result = await runQaTaskEvidence({
-    question: "What baskets did I count?", questionDate: clock, delivered: deliveredPassages(), runRecall,
+    question: "What baskets did Caroline and I count?", questionDate: clock, delivered: deliveredPassages(), runRecall,
     chat: async (_system, _user, options) => options?.maxOutputTokens === 280 ? contractReply : '{"observations":[]}'
   });
   expect(result.outcome).toMatchObject({ status, attempted: false, proposals_submitted: 0, reader_synthesis_consumed: false });

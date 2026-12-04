@@ -74,7 +74,7 @@ export function prepareQaTaskReaderContext(
 
   const maxChars = resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length;
   if (maxChars <= 0) return fallback("reduction_exceeds_reader_budget");
-  const candidates = [...taskPassages, ...navigation];
+  const candidates = [...navigation, ...taskPassages];
   const packing = packQaBundlesWithinBudget([
     ...buildCoreProofBundles(receipt, taskPassages, navigation),
     ...buildQaCandidateBundles(candidates, candidates)
