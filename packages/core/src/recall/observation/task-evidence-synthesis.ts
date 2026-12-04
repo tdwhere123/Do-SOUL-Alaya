@@ -141,7 +141,7 @@ export function assembleEvidenceSynthesis(input: SynthesisEvidence): Pick<TaskEv
     ? activeTimeline.filter((c) => c.effective_iso !== null &&
         (compareObservationInstants(c.effective_iso, latestCutoffIso) ?? 1) <= 0).at(-1) ?? null
     : activeTimeline.at(-1) ?? nonSuperseded[0] ?? activePool[0] ?? null;
-  const latest = state.resolutions.length > 0 ? state.primary : latestFallback;
+  const latest = contract.objective.kind === "latest" && state.resolutions.length === 0 ? latestFallback : state.primary;
   const extensiveSums = groupExtensiveSums(
     components,
     {

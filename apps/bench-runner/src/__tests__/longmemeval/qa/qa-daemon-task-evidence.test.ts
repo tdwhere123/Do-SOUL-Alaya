@@ -44,7 +44,10 @@ const planned = "I plan to bake a plum pie.";
 const port = "The Aster boat has a solar motor.";
 const initial = "The greenhouse humidity was 40 percent.";
 const updated = "The greenhouse humidity is now 61 percent.";
-const documents = [swimming, pine, cedar, baked, planned, port, initial, updated];
+const handle = "@jessica_poole_jewellery";
+const handleTypo = "@jessica_pole_jewellery";
+const jewellery = String.raw`Follow the jewellery shop at @jessica\_poole\_jewellery.`;
+const documents = [swimming, pine, cedar, baked, planned, port, initial, updated, jewellery];
 
 type Contract = Pick<CallerTaskContractInput, "objective"> & Partial<CallerTaskContractInput>;
 interface TaskCase {
@@ -128,7 +131,10 @@ const tasks: readonly TaskCase[] = [
     verify: ({ evidence_synthesis }) => {
       expect(evidence_synthesis).toMatchObject({
         latest_active_component: { state_values: ["61 percent"] },
-        ordered_state_revisions: [{ state_value: "40 percent" }, { state_value: "61 percent" }]
+        ordered_state_revisions: [
+          { state_value: "40 percent", qualification: "true" }, { state_value: "61 percent", qualification: "true" }
+        ],
+        intensive_state_resolutions: [{ state_key: "default_state", status: "unique_observed", value: "61 percent" }]
       });
     }
   }
@@ -167,7 +173,7 @@ async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[
 }
 
 async function openTaskWitnesses(client: Client, recall: Recall) {
-  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity", max_results: 16 }));
+  const page = collectPublicQaEvidence(await recall({ query: "swim shells baked boat humidity jewellery", max_results: 16 }));
   const swimmingPassage = page.passages.find(({ content }) => content.endsWith(swimming));
   expect(swimmingPassage, JSON.stringify(page.passages.map(({ content }) => content))).toMatchObject({ pinned: true });
   const full = SoulOpenPointerResponseSchema.parse(await callMcpTool(client, "soul.open_pointer", {
@@ -188,6 +194,9 @@ async function openTaskWitnesses(client: Client, recall: Recall) {
 async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[],
   navigation: readonly QaDeliveredCandidate[], clock: string) {
   const prepared = prepareQaTaskReaderContext(receipt, taskPassages, navigation);
+  if (task.contract.objective.kind === "latest") {
+    expect(prepared.verifiedReductionBlock).toContain('"qualification":"true","state_value":"61 percent"');
+  }
   expect(prepared.withheldReason).toBeUndefined();
   expect(prepared.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
   expect(prepared.verifiedReductionBlock).not.toMatch(/"abstention_guard":"abstain_/u);
@@ -273,7 +282,32 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   expect(onlyOversized.verifiedReductionBlock).toBeUndefined();
 }
 
-it("reduces five task forms and verifies Reader delivery through SQLite and a single MCP stdio session", async () => {
+async function verifyStateValueGrounding(recall: Recall, navigation: readonly QaDeliveredCandidate[], clock: string) {
+  for (const kind of ["latest", "enumerate"] as const) {
+    const { receipt, passages } = await runTask({
+      question: "What is the jewellery shop's handle?",
+      contract: { objective: { kind } },
+      observations: [
+        countOn(jewellery, "jewellery", { state_value: handleTypo }),
+        countOn(jewellery, "jewellery", { state_value: handle })
+      ],
+      verify: () => {}
+    }, navigation, clock, recall);
+    expect(receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
+    expect(receipt.recoverable_observation_ids).toEqual(["obs-2"]);
+    expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{ state_values: [handle] }]);
+    expect(receipt.evidence_synthesis).toMatchObject(kind === "latest" ? {
+      ordered_state_revisions: [{ state_value: handle, qualification: "true" }],
+      intensive_state_resolutions: [{ value: handle, status: "unique_observed" }]
+    } : { ordered_state_revisions: [], intensive_state_resolutions: [] });
+    const prepared = prepareQaTaskReaderContext(receipt, passages, navigation);
+    expect(prepared.withheldReason, kind).toBeUndefined();
+    expect(prepared.verifiedReductionBlock).toContain(handle);
+    expect(prepared.verifiedReductionBlock).not.toContain(handleTypo);
+  }
+}
+
+it("reduces task forms and verifies Reader delivery through SQLite and a single MCP stdio session", async () => {
   const dates = documents.map((_, i) => i === 6 ? "2023/09/11 (Mon) 00:00" : "2023/09/12 (Tue) 00:00");
   const snapshot = await ordinaryIndexedSnapshot(documents, { dates });
   try {
@@ -312,6 +346,7 @@ it("reduces five task forms and verifies Reader delivery through SQLite and a si
           certified_complete_denominator: 0, exhausted_scope_denominator: 0,
           false_scope_closure_rate: null, false_certified_complete_rate: null
         });
+        await verifyStateValueGrounding(recall, navigation, clock);
         await verifyFallbacks(recall, navigation, clock);
         await verifyPinnedReplay(client, navigation[0]!, daemon.dataDir, daemon.workspaceId);
       } finally {

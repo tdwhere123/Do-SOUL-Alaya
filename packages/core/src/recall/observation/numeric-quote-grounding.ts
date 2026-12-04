@@ -56,6 +56,22 @@ export function extractCompleteNumericTokens(text: string, meter?: SourceSemanti
   return out;
 }
 
+/** Allows equivalent scalar formatting only for an already verified measure and its source unit. */
+export function matchesGroundedScalarMeasure(
+  value: string, source: string, verifiedMeasureValue: number, meter?: SourceSemanticResourceLedger
+): boolean {
+  const token = extractCompleteNumericTokens(value, meter)[0];
+  if (token === undefined || token.start !== 0 || !exactNumericMatch(token.value, verifiedMeasureValue)) return false;
+  const suffix = value.slice(token.end).trim();
+  const percent = /^(?:%|percent)$/iu.test(suffix);
+  if (suffix !== "" && !percent) return false;
+  const digits = value.slice(0, token.end).replace(/,/gu, "");
+  return extractCompleteNumericTokens(source, meter).some((sourceToken) =>
+    source.slice(sourceToken.start, sourceToken.end).replace(/,/gu, "") === digits &&
+    (!percent || /^\s*(?:%|percent(?![\p{L}\p{M}\p{N}_]))/iu.test(source.slice(sourceToken.end)))
+  );
+}
+
 /** Linear-time UTF-8-boundary-verified KMP matcher for quote substrings inside a span. */
 function findUtf8QuoteMatchesLinear(
   span: Pick<IssuedSpanEntry, "text" | "rel_start">,

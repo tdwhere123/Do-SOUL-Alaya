@@ -1,4 +1,4 @@
-import type { CallerTaskContractInput, SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import type { SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
@@ -26,11 +26,10 @@ function nonEmpty<T>(values: readonly T[] | undefined): readonly T[] | undefined
   return values !== undefined && values.length > 0 ? values : undefined;
 }
 
-type ObjectiveKind = CallerTaskContractInput["objective"]["kind"];
-
 function compactRevisions(revisions: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>["ordered_state_revisions"]) {
   return nonEmpty(revisions.slice(0, 6).map((item) => ({
     effective_iso: item.effective_iso,
+    qualification: item.qualification,
     ...(item.superseded ? { superseded: true } : {}),
     ...(item.state_value === null ? {} : { state_value: clip(item.state_value) })
   })));
@@ -47,24 +46,20 @@ function compactResolutions(resolutions: NonNullable<TaskDeliveryReceipt["eviden
   })));
 }
 
-function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: ObjectiveKind): string | undefined {
+function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefined {
   const synthesis = receipt.evidence_synthesis;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
-  if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
-  const isStateObjective = objectiveKind === "latest" || objectiveKind === undefined;
+  if (synthesis === undefined) return undefined;
   const hasAlgebraicOrRelational =
     synthesis.numeric_component_sum !== null || synthesis.extensive_sums.length > 0 ||
     synthesis.identity_quotient !== undefined || synthesis.relational_join !== null;
-  const hasGroundedRevision = isStateObjective && synthesis.confirmed_component_count > 0 &&
-    (synthesis.ordered_state_revisions.length > 0 || synthesis.intensive_state_resolutions.length > 0);
-  const hasGroundedCount = synthesis.confirmed_component_count > 0 &&
-    (objectiveKind === undefined || objectiveKind === "exact_count" || objectiveKind === "at_least_k");
-  const hasGroundedEnumeration = objectiveKind === "enumerate" && synthesis.confirmed_component_count >= 2;
-  const hasFormalOperator = hasAlgebraicOrRelational || hasGroundedRevision || hasGroundedCount || hasGroundedEnumeration;
-  if (!closedScope && !hasFormalOperator) return undefined;
-  if (receipt.recoverable_observation_ids.length === 0 && !hasFormalOperator &&
+  const hasConfirmedState = synthesis.ordered_state_revisions.some(({ qualification }) => qualification === "true") ||
+    synthesis.intensive_state_resolutions.some(({ maximal_alternatives }) =>
+      maximal_alternatives?.some(({ qualification }) => qualification === "true"));
+  const hasGroundedReduction = synthesis.confirmed_component_count > 0 || hasAlgebraicOrRelational || hasConfirmedState;
+  if (!closedScope && !hasGroundedReduction) return undefined;
+  if (receipt.recoverable_observation_ids.length === 0 && !hasGroundedReduction &&
       synthesis.candidate_unknown_component_count === 0 && synthesis.chronological_timeline.length === 0) return undefined;
-  if (receipt.recoverable_observation_ids.length === 0 && synthesis.abstention_guard === "abstain_no_mentions") return undefined;
 
   const confirmed = synthesis.confirmed_components.slice(0, 8).map(compactComponent).filter((c) => c !== undefined);
   const disqualified = synthesis.disqualified_mentions.slice(0, 6).map((item) => ({
@@ -72,7 +67,7 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: O
     ...(item.speaker === null ? {} : { speaker: item.speaker }),
     reason: item.reason
   }));
-  const latest = isStateObjective && !(confirmed.length === 1 &&
+  const latest = synthesis.latest_active_component?.qualification === "true" && !(confirmed.length === 1 &&
       synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id)
     ? compactComponent(synthesis.latest_active_component) : undefined;
   const timeline = synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
@@ -91,9 +86,9 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: O
     identity_quotient: synthesis.identity_quotient,
     extensive_sums: nonEmpty(synthesis.extensive_sums),
     numeric_component_sum: synthesis.numeric_component_sum ?? undefined,
-    ordered_state_revisions: isStateObjective ? compactRevisions(synthesis.ordered_state_revisions) : undefined,
+    ordered_state_revisions: compactRevisions(synthesis.ordered_state_revisions),
     latest_active_component: latest,
-    intensive_state_resolutions: isStateObjective ? compactResolutions(synthesis.intensive_state_resolutions) : undefined,
+    intensive_state_resolutions: compactResolutions(synthesis.intensive_state_resolutions),
     chronological_timeline: timeline,
     span_days_earliest_to_latest: synthesis.span_days_earliest_to_latest ?? undefined,
     relational_join: synthesis.relational_join ?? undefined,
@@ -108,14 +103,13 @@ type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
 );
 
 export function prepareQaTaskReaderContext(
-  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[],
-  objectiveKind?: ObjectiveKind
+  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false };
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
     ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
   });
-  const verifiedReductionBlock = renderVerifiedReduction(receipt, objectiveKind);
+  const verifiedReductionBlock = renderVerifiedReduction(receipt);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
   if (!receipt.within_wire_budget) return fallback("receipt_outside_wire_budget");
 

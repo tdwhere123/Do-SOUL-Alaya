@@ -24,7 +24,7 @@ import {
 } from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
-import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
+import { isProposalIdentifierGroundedInExposure, isProposalStateValueGrounded, reconcileObservationBindings } from "./premise-bindings.js";
 import { verifyCatalogBoundToExposure } from "./span-catalog.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 import { hasTemporalExpressionCue } from "./temporal-quote-grounding.js";
@@ -94,8 +94,10 @@ export function admitFullCallerObservation(
   if (obs.verbatim_text !== obs.mention_span.text) {
     return reject(id, "quote_mismatch", "verbatim_text must match the mention span");
   }
+  const spans = [obs.mention_span, ...obs.supporting_spans];
   const groundingFailure = validateMentionKind(id, obs.observation_kind, obs.mention_span.text)
-    ?? verifyExplicitNumericMeasure(obs, [obs.mention_span, ...obs.supporting_spans], { verify_proposal_operands: true, meter });
+    ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter })
+    ?? verifyProposalStateValue(obs, spans, meter);
   if (groundingFailure !== null) return groundingFailure;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
@@ -143,7 +145,9 @@ function admitObservationWithVerifiedCatalog(
   if ("reason" in supporting) return supporting;
   const temporal = resolveTemporalReading(candidate, spanMap, options, exposure);
   if ("reason" in temporal) return temporal;
-  const operandFailure = verifyExplicitNumericMeasure(candidate, [mentionSpan, ...supporting.spans], options);
+  const spans = [mentionSpan, ...supporting.spans];
+  const operandFailure = verifyExplicitNumericMeasure(candidate, spans, options)
+    ?? (options?.verify_proposal_operands === true ? verifyProposalStateValue(candidate, spans, options.meter) : null);
   if (operandFailure !== null) return operandFailure;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
@@ -271,6 +275,17 @@ function verifyExplicitNumericMeasure(
   return tokensOk
     ? null
     : reject(candidate.observation_id, "ungrounded_measure_operand", `measure value ${targetVal} is not grounded in complete numeric literal tokens`);
+}
+
+function verifyProposalStateValue(
+  candidate: Pick<GroundedObservationInput, "observation_id" | "state_value" | "measure">,
+  spans: readonly IssuedSpanEntry[],
+  meter?: SourceSemanticResourceLedger
+): (ObservationAdmissionResult & { status: "rejected" }) | null {
+  if (candidate.state_value === undefined || isProposalStateValueGrounded(candidate.state_value, spans, candidate.measure?.value, meter)) {
+    return null;
+  }
+  return reject(candidate.observation_id, "quote_mismatch", "proposed state_value has no literal grounding in the mention or supporting spans");
 }
 
 /**

@@ -70,3 +70,66 @@ it("keeps open-scope realization conditional and preserves the existing closed p
   expect(closed).toMatchObject({ semantic_status: "certified_complete", task_answer_bounds: { min: 1, max: 1 } });
   expect(closed.certificate_assumptions).toContain("conditional_on_extraction:true");
 });
+
+const reportedAt = "2023-06-16T10:00:00Z";
+const stateText = "My current status is active.";
+const stateExposure = makeExposure({ root_id: "status", text: stateText, recorded_at: reportedAt });
+const activeState = mustAdmit(catalogWithSubs(stateExposure, []), "status", stateText, { state_value: "active" });
+
+it.each(["open_qa", "enumerate", "exact_count"] as const)(
+  "retains a confirmed mention without inventing a state dimension for %s",
+  (kind) => {
+    const { evidence_synthesis } = reduceTaskEvidence({
+      contract: baseContract({ objective: { kind } }), observations: [activeState], exposures: [stateExposure]
+    });
+    expect(evidence_synthesis).toMatchObject({
+      confirmed_component_count: 1, ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null
+    });
+  }
+);
+
+it("still reduces named states and intensive measures for non-latest objectives", () => {
+  const contract = baseContract({ objective: { kind: "open_qa" } });
+  const named = reduceTaskEvidence({
+    contract, observations: [{ ...activeState, bindings: { state_key: "status" } }]
+  });
+  expect(named.evidence_synthesis.intensive_state_resolutions).toMatchObject([{ state_key: "status", value: "active" }]);
+  const text = "The humidity was 40%.";
+  const exposure = makeExposure({ root_id: "humidity", text, recorded_at: reportedAt });
+  const humidity = mustAdmit(catalogWithSubs(exposure, []), "humidity", text, { canonical_key: "humidity" });
+  const intensive = reduceTaskEvidence({
+    contract, observations: [{ ...humidity, measure: { kind: "intensive", value: 40, unit: "%" } }]
+  });
+  expect(intensive.evidence_synthesis.intensive_state_resolutions).toMatchObject([{ state_key: "humidity", numeric_value: 40, unit: "%" }]);
+});
+
+it("publishes qualified legacy revisions and preserves unknown alternatives and latest residuals", () => {
+  const contract = baseContract({ objective: { kind: "latest" }, declared_scope: { domain_id: "dom-1", scope_kind: "open_corpus" } });
+  const confirmed = reduceTaskEvidence({ contract, observations: [activeState] }).evidence_synthesis;
+  expect(confirmed).toMatchObject({
+    latest_active_component: { qualification: "true", state_values: ["active"] },
+    ordered_state_revisions: [{ state_key: "default_state", qualification: "true" }],
+    intensive_state_resolutions: [{ state_key: "default_state", status: "unique_observed", value: "active" }]
+  });
+
+  const unknownState = { ...activeState, category_match: "unknown" as const };
+  const unknown = reduceTaskEvidence({ contract, observations: [unknownState] });
+  expect(unknown.qualification_residual.unknown_category_ids).toEqual(["status"]);
+  expect(unknown.evidence_synthesis).toMatchObject({
+    confirmed_component_count: 0, latest_active_component: null,
+    ordered_state_revisions: [{ qualification: "unknown" }],
+    intensive_state_resolutions: [{ status: "ambiguous", maximal_alternatives: [{ observation_id: "status", qualification: "unknown" }] }]
+  });
+
+  const unknownRevision = { ...unknownState, observation_id: "revision", state_value: "inactive" };
+  const mixed = reduceTaskEvidence({ contract, observations: [activeState, unknownRevision] });
+  expect(mixed.qualification_residual.latest_tie_observation_ids).toEqual(["revision", "status"]);
+  expect(mixed.evidence_synthesis).toMatchObject({
+    latest_active_component: null,
+    ordered_state_revisions: expect.arrayContaining([
+      expect.objectContaining({ observation_id: "status", qualification: "true", superseded: false }),
+      expect.objectContaining({ observation_id: "revision", qualification: "unknown" })
+    ]),
+    intensive_state_resolutions: [{ status: "ambiguous" }]
+  });
+});

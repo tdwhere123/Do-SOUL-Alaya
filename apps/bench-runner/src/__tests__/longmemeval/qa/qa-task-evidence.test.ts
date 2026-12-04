@@ -285,7 +285,7 @@ it("gives navigation, curation, and answering distinct semantic instructions", a
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain('treat it as a partial check of nominated mentions');
 });
 
-it("withholds open-scope candidate-only and non-formal open_qa reductions cleanly", () => {
+it("withholds candidate-only open reductions and renders confirmed evidence with Core state qualifications", () => {
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
@@ -300,9 +300,11 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
     measure: null, superseded: false, qualification: "unknown" as const
   };
   const resolution = {
-    state_key: "default_state", active_component_id: "cand-1", value: "@wrong_typo",
+    state_key: "default_state", active_component_id: "cand-1", value: first,
     numeric_value: null, unit: null, effective_iso: clock, recorded_at: clock,
-    representative_quote: first, status: "ambiguous" as const, maximal_alternatives: []
+    representative_quote: first, status: "ambiguous" as const,
+    maximal_alternatives: [{ observation_id: "obs-1", value: first, qualification: "unknown" as const, occurrence_interval: null }],
+    superseded_observation_ids: []
   };
   const receipt: TaskDeliveryReceipt = {
     delivery_id: "delivery-open-cand-only", task_revision: "qa-task-1", contract_digest: "c".repeat(64),
@@ -330,39 +332,29 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
   expect(withheld.verifiedReductionBlock).toBeUndefined();
   const confirmedReceipt = {
     ...receipt,
+    observed_count_bounds: { ...receipt.observed_count_bounds, min: 1, max: 2 },
+    task_answer_bounds: { ...receipt.task_answer_bounds, min: 1 },
+    recoverable_observation_ids: ["obs-1", "obs-2"],
+    operand_pins: [...receipt.operand_pins!, { observation_id: "obs-2", spans: [operand] }],
     evidence_synthesis: {
       ...receipt.evidence_synthesis!,
       confirmed_component_count: 1,
-      confirmed_components: [{ ...candidate, qualification: "true" as const }],
-      ordered_state_revisions: [{ ...revision, qualification: "true" as const }]
+      confirmed_components: [{ ...candidate, component_id: "confirmed-2", observation_ids: ["obs-2"], qualification: "true" as const }]
     }
   };
-  for (const kind of ["open_qa", "enumerate"] as const) {
-    const gated = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, kind);
-    expect(gated.withheldReason).toBe("no_grounded_reduction");
-    expect(gated.verifiedReductionBlock).toBeUndefined();
-  }
-  const enumerated = prepareQaTaskReaderContext({
+  const stateless = prepareQaTaskReaderContext({
     ...confirmedReceipt,
     evidence_synthesis: {
-      ...confirmedReceipt.evidence_synthesis!,
-      confirmed_component_count: 2,
-      confirmed_components: [
-        { ...candidate, qualification: "true" as const },
-        { ...candidate, component_id: "cand-2", canonical_key: "second", qualification: "true" as const }
-      ]
+      ...confirmedReceipt.evidence_synthesis,
+      ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null
     }
-  }, navigation, navigation, "enumerate");
-  expect(enumerated.verifiedReductionBlock).toContain('"confirmed_component_count":2');
-  expect(enumerated.verifiedReductionBlock).not.toContain("ordered_state_revisions");
-  expect(enumerated.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
-  const counted = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, "exact_count");
-  expect(counted.verifiedReductionBlock).toContain('"confirmed_component_count":1');
-  expect(counted.verifiedReductionBlock).not.toContain("ordered_state_revisions");
-  expect(counted.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
-  const latest = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, "latest");
-  expect(latest.verifiedReductionBlock).toContain("ordered_state_revisions");
-  expect(latest.verifiedReductionBlock).toContain("intensive_state_resolutions");
-  expect(latest.verifiedReductionBlock).not.toContain("@wrong_typo");
-  expect(latest.verifiedReductionBlock!.length).toBeLessThan(1_000);
+  }, navigation, navigation);
+  expect(stateless.verifiedReductionBlock).toContain('"confirmed_component_count":1');
+  expect(stateless.verifiedReductionBlock).not.toContain("ordered_state_revisions");
+  expect(stateless.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
+  const withStates = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation);
+  expect(withStates.verifiedReductionBlock).toContain(`"ordered_state_revisions":[{"effective_iso":"${clock}","qualification":"unknown"`);
+  expect(withStates.verifiedReductionBlock).toContain('"intensive_state_resolutions":[{"state_key":"default_state","status":"ambiguous"');
+  expect(withStates.verifiedReductionBlock).not.toContain("latest_active_component");
+  expect(withStates.verifiedReductionBlock!.length).toBeLessThan(1_000);
 });

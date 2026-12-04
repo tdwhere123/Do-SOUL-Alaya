@@ -7,8 +7,10 @@ import {
   type ObservationIdentitySort,
   type PremiseGoal,
   type ProposalVariableBindings,
+  type SourceSemanticResourceLedger,
   type VariableBindings
 } from "@do-soul/alaya-protocol";
+import { findUnsplitQuoteCodeRanges, matchesGroundedScalarMeasure } from "./numeric-quote-grounding.js";
 
 type BoundPremise = Pick<GroundedObservation, "bindings" | "goal_ids" | "referent_resolution" | "support_role"> & Readonly<{
   temporal_reading?: GroundedObservation["temporal_reading"];
@@ -193,6 +195,34 @@ export function isProposalIdentifierGroundedInExposure(
     if (!grounded) return false;
   }
   return true;
+}
+
+function normalizeStateLiteral(text: string): string {
+  return text.replace(/\\([!-/:-@\[-`{-~])/gu, "$1").replace(/\s+/gu, " ").trim();
+}
+
+/** State values need a complete literal in a cited span. Identifier nomination permits looser lexical matches. */
+export function isProposalStateValueGrounded(
+  stateValue: string, citedSpans: readonly { readonly text: string }[],
+  verifiedMeasureValue: number | undefined, meter?: SourceSemanticResourceLedger
+): boolean {
+  meter?.charge(Math.max(1, Math.ceil(stateValue.length / 64)), stateValue.length * 4, "state value normalization");
+  const value = normalizeStateLiteral(stateValue);
+  if (value.length === 0) return false;
+  const prose = /^[\p{L}\p{M} ]+$/u.test(value);
+  const quote = prose ? value.toLowerCase() : value;
+  const wordEdge = (ch: string) => /[\p{L}\p{M}\p{N}_@]/u.test(ch) && !(prose && CJK_RE.test(ch));
+  return citedSpans.some((span) => {
+    meter?.charge(Math.max(1, Math.ceil(span.text.length / 64)), span.text.length * 4, "state source normalization");
+    const literal = normalizeStateLiteral(span.text);
+    const text = prose ? literal.toLowerCase() : literal;
+    return findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, quote, meter).some(({ start, end }) => {
+      const left = text.slice(Math.max(0, start - 3), start);
+      const right = text.slice(end, end + 3);
+      return !wordEdge(left.match(/[\s\S]$/u)?.[0] ?? "") && !wordEdge(right.match(/^[\s\S]/u)?.[0] ?? "") &&
+        !/[\p{L}\p{M}\p{N}_@][.-]$/u.test(left) && !/^[.-][\p{L}\p{M}\p{N}_@]/u.test(right);
+    }) || (verifiedMeasureValue !== undefined && matchesGroundedScalarMeasure(value, literal, verifiedMeasureValue, meter));
+  });
 }
 
 function lexicalTokens(text: string): readonly string[] {

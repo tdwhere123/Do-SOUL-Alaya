@@ -314,7 +314,7 @@ async function evaluateItem(
         threshold_k: contract.objective.kind === "at_least_k" ? contract.objective.threshold_k : undefined,
         task_receipt_digest: receipt.receipt_digest
       });
-      const prepared = prepareQaTaskReaderContext(receipt, passages, nav.delivered, contract.objective.kind);
+      const prepared = prepareQaTaskReaderContext(receipt, passages, nav.delivered);
       readerContext = prepared;
       outcome.withheld_reason = prepared.withheldReason;
       if (prepared.withheldDependencyVerification !== undefined) {

@@ -112,6 +112,7 @@ function stateGroups(entries: readonly StateEntry[], equalities: readonly Ground
     const { obs } = entry;
     if (obs.measure?.kind === "extensive" || (obs.measure === undefined && obs.state_value === undefined)) continue;
     const explicit = explicitStateKey(obs);
+    if (explicit === undefined && obs.measure?.kind !== "intensive" && contract.objective.kind !== "latest") continue;
     // A legacy scalar task has one state dimension even when its values have distinct display keys.
     const key = explicit ?? (obs.measure?.kind === "intensive" ? obs.canonical_key : undefined) ?? "default_state";
     const normDim = normalizeBindingValue(key);
@@ -364,13 +365,15 @@ export function resolveIntensiveStates(
     const { winner, ties, blocked, maximal } = selectActiveRevision(order, contract, equalities);
     const source = byId.get(winner.obs.observation_id)!.summary;
     const summary = { ...summarize(source, winner.obs), qualification: winner.qualification, superseded: false };
-    if (group === primaryGroup && !order.cyclic && ties.length === 0 && !blocked) primary = summary;
+    // Keep unresolved alternatives and their qualification without selecting an active state.
+    const ambiguous = order.cyclic || ties.length > 0 || blocked;
+    if (group === primaryGroup && !ambiguous) primary = summary;
     const stateKey = formatGroupStateKey(group, groupsByDim.get(group.normDim) ?? 0);
     resolutions.push({
       state_key: stateKey, active_component_id: summary.component_id, value: stateValue(winner.obs),
       numeric_value: summary.numeric_value, unit: summary.measure?.unit ?? null,
       effective_iso: summary.effective_iso, recorded_at: summary.recorded_at, representative_quote: summary.representative_quote,
-      status: order.cyclic || ties.length > 0 || blocked ? "ambiguous" : summary.effective_iso === null ? "undated"
+      status: ambiguous ? "ambiguous" : summary.effective_iso === null ? "undated"
         : group === primaryGroup && status === "certified_complete" && contract.objective.kind === "latest" ? "certified" : "unique_observed",
       superseded_observation_ids: [...order.superseded],
       maximal_alternatives: (order.cyclic ? group.entries : maximal).map(({ obs, qualification }) => ({
