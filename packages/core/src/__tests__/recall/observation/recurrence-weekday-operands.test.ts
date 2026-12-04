@@ -1,7 +1,8 @@
-import { SourceSemanticResourceLedger, type RecallTaskEvidenceContext, type TaskContract } from "@do-soul/alaya-protocol";
+import { CallerTaskEvidenceRequestSchema, SourceSemanticResourceLedger, type RecallTaskEvidenceContext, type TaskContract } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
 import { admitRecurrenceWeekdayOperands } from "../../../recall/observation/recurrence-weekday-operands.js";
 import { reduceTaskEvidence } from "../../../recall/observation/task-evidence-reducer.js";
+import { bindCallerTaskEvidence } from "../../../recall/observation/task-observation-loop.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
 const contract: TaskContract = {
@@ -16,6 +17,42 @@ const produce = (exposures: Parameters<typeof admitRecurrenceWeekdayOperands>[1]
     new SourceSemanticResourceLedger({ work_units: 50_000, memory_bytes: 2_000_000 }));
 
 describe("page-local weekday operands", () => {
+  const weeklyQuestion = "How many days a week do I attend fitness classes?";
+  const classSchedule = [
+    makeExp("yoga", "User: I started a yoga class on Wednesdays."),
+    makeExp("other-classes", "User: I attend Zumba classes on Tuesdays and Thursdays at 6:30 pm, and a weightlifting class on Saturdays at 10 am.")
+  ];
+  const bind = (partial: Partial<TaskContract>, queryText?: string) => bindCallerTaskEvidence(
+    CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "exact_count" }, ...partial } }), { queryText });
+
+  it("binds an unspecified exact count of weekly days and reduces four pinned weekday witnesses", () => {
+    const bound = bind({ query_tokens: ["fitness", "classes"] }, weeklyQuestion);
+    const observations = produce(classSchedule, bound);
+    expect(observations.map(({ canonical_key, mention_span }) => [canonical_key, mention_span.text])).toEqual([
+      ["wednesday", "Wednesdays"], ["tuesday", "Tuesdays"], ["thursday", "Thursdays"], ["saturday", "Saturdays"]
+    ]);
+    expect(reduceTaskEvidence({ contract: bound.contract, exposures: classSchedule, observations })).toMatchObject({
+      observed_count_bounds: { min: 4, max: 4 }, scope_status: "open",
+      evidence_synthesis: { identity_quotient: { sort: "recurrence_slot", observed_count_range: [4, 4] } }
+    });
+  });
+
+  it("binds a threshold from weekly-day wording in the contract and respects other queries, objectives and explicit sorts", () => {
+    const threshold = bind({ objective: { kind: "at_least_k", threshold_k: 3 }, query_tokens: ["weekdays", "each", "week", "classes"] });
+    expect(produce(classSchedule, threshold)).toHaveLength(4);
+    expect(produce(classSchedule, bind({}, "How many fitness classes do I attend a week?"))).toEqual([]);
+    expect(produce(classSchedule, bind({ objective: { kind: "open_qa" } }, weeklyQuestion))).toEqual([]);
+    const otherSorts = [
+      { kind: "entity" }, { kind: "event_instance" }, { kind: "holder_item_class", holders: ["Alice", "Beth"] },
+      { kind: "recurrence_slot", projection: "activity_slot" }
+    ] satisfies NonNullable<TaskContract["identity_sort"]>[];
+    for (const identity_sort of otherSorts) {
+      const bound = bind({ identity_sort }, weeklyQuestion);
+      expect(bound.contract.identity_sort).toEqual(identity_sort);
+      expect(produce(classSchedule, bound)).toEqual([]);
+    }
+  });
+
   it("pins four distinct recurrences in UTF-8 and reduces repeated mentions by typed weekday", () => {
     const headline = "User: Café — I have a yoga class on Wednesdays.";
     const first = { ...makeExp("yoga", headline), start_byte: 13, end_byte: 13 + Buffer.byteLength(headline) };

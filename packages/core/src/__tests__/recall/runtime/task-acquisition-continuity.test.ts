@@ -26,10 +26,10 @@ function row(rootId: string, content: string): SourceRootObserverRow {
   };
 }
 
-it("keeps twelve recall seeds and ranks four uncovered neighbors ahead of them when a walk floods the pool", () => {
+it("admits only four ranked neighbors and delivers the matching pair with all twelve recall seeds", () => {
   const anchor = row("anchor", "Do you remember the porcelain glaze?");
   const seeds = [anchor, ...Array.from({ length: 11 }, (_, index) => row(`seed-${index}`, `Glaze reference note ${index}.`))];
-  // Simulate an adapter returning the wider walk to exercise the repack cap independently of SQLite's step limit.
+  // Exercise the pool admission cap independently of SQLite's walk limit.
   const neighbors = [...[-8, -7, -6, -5, -4, -3, -2, -1], ...[1, 2, 3, 4, 5, 6, 7, 8]].map((offset) => ({
     row: row(`neighbor-${offset}`, offset === 4 ? "The porcelain glaze dried." : offset === -2 ? "Glaze glaze glaze." :
       `Off-topic conversation at offset ${offset}. Dust covered the shelves and storage cabinet.`),
@@ -71,15 +71,15 @@ it("keeps twelve recall seeds and ranks four uncovered neighbors ahead of them w
   expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id,
     adjacentWindow: "byte_budget", byteBudget: 1_536, maxWindowSteps: 4 }));
   expect(result.execution_receipt.task_delivery_receipt).toMatchObject({
-    within_wire_budget: true, resource_vector: { open_actions_taken: 1, delivered_slot_count: 16 },
-    selected_roots: ["neighbor-4", "neighbor--2", "neighbor--1", "neighbor-1", ...seedIds]
+    within_wire_budget: true, candidate_count: 16, resource_vector: { open_actions_taken: 1, delivered_slot_count: 14 },
+    selected_roots: [...seedIds, "neighbor-4", "neighbor--2"]
   });
 });
 
-it("retains every partially exposed seed expanded by one adjacency window", () => {
+it("retains every seed while expanding only the four highest-ranked neighbors", () => {
   const anchor = row("anchor", "Do you remember the porcelain glaze?");
   const neighbors = [-4, -3, -2, -1, 1, 2, 3, 4].map((offset) => ({
-    row: row(`neighbor-${offset}`, `Studio note ${offset}. The kiln was used on Saturday.`),
+    row: row(`neighbor-${offset}`, `Studio note ${offset}. The porcelain glaze was fired on Saturday.`),
     relation: offset < 0 ? "prev_round_in_session" as const : "next_round_in_session" as const, step: Math.abs(offset)
   }));
   const prefixBytes = 14;
@@ -94,7 +94,8 @@ it("retains every partially exposed seed expanded by one adjacency window", () =
     budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 16 }),
     delivery_budget: { max_total_tokens: 12_000, max_encoded_bytes: 36_864 },
     readers: {
-      sourceRoots: () => ({ rows: seeds, rowsRead: seeds.length, nativeVisits: seeds.length, bytesRead: 180, truncated: false, unavailable: false }),
+      sourceRoots: () => ({ rows: seeds, rowsRead: seeds.length, nativeVisits: seeds.length, bytesRead: 180, nativeBytes: 180,
+        truncated: false, unavailable: false }),
       sourceRoot: ({ rootId }) => ({ row: seeds.find((seed) => seed.root_id === rootId) ?? null, rowsRead: 1, bytesRead: 40, unavailable: false }),
       adjacentSourceRoots,
       renderMemberIndex: ({ deliveredSourceEntries }) => {
@@ -120,18 +121,20 @@ it("retains every partially exposed seed expanded by one adjacency window", () =
   expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id, maxWindowSteps: 4 }));
   const receipt = result.execution_receipt.task_delivery_receipt;
   expect(receipt).toMatchObject({ within_wire_budget: true, resource_vector: { open_actions_taken: 1, delivered_slot_count: 9 } });
-  expect(receipt?.selected_roots.toSorted()).toEqual(seeds.map(({ root_id }) => root_id).sort());
-  const expandedDigests = [anchor, ...neighbors.map(({ row }) => row)].map((source) => deliveryExposureDigest({
+  expect([...(receipt?.selected_roots ?? [])].sort()).toEqual(seeds.map(({ root_id }) => root_id).sort());
+  const expandedRoots = new Set(["neighbor--2", "neighbor--1", "neighbor-1", "neighbor-2"]);
+  const selected = [anchor, ...seeds.slice(1).map((seed, index) => expandedRoots.has(seed.root_id) ? neighbors[index]!.row : seed)];
+  const expandedDigests = selected.map((source) => deliveryExposureDigest({
     workspace_id: WORKSPACE, root_id: source.root_id, source_version: source.revision, content_digest: source.digest,
     start_byte: 0, end_byte: source.content_end!, text: source.content!
   }));
-  expect(receipt?.exposure_digests.toSorted()).toEqual(expandedDigests.toSorted());
+  expect([...(receipt?.exposure_digests ?? [])].sort()).toEqual(expandedDigests.sort());
 });
 
-it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent source and reuses accepted packet evaluations", (acquisition) => {
+it.each(["bridge", "directory"])("expands a short %s hit, retains its topical neighbor and reuses accepted packet evaluations", (acquisition) => {
   const seed = row("seed", "Glaze schedule and studio hours.");
   const anchor = { ...row("anchor", "Do you remember the porcelain glaze?"), event_time: "2026-09-05T00:00:00.000Z" };
-  const neighbor = row("neighbor", "We used the kiln on Saturday.");
+  const neighbor = row("neighbor", "We fired the porcelain glaze on Saturday.");
   const target = sourceRecallTarget({
     workspace_id: WORKSPACE, root_kind: "source_record", root_id: anchor.root_id,
     source_version: anchor.revision, content_digest: anchor.digest, evidence_object_id: null
@@ -140,7 +143,7 @@ it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent s
     workspace_id: WORKSPACE, query_text: "glaze", authorized_scopes: ["project"], response_view: "passage",
     result_kind_view: "source_only", enumeration_policy: "native_query", supports_source_evidence: true,
     snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK, as_of: INTERPRETATION_CLOCK,
-    expires_at: FAR_FUTURE_EXPIRY, budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 2 }),
+    expires_at: FAR_FUTURE_EXPIRY, budget: defaultBudget({ work_units: 200_000, memory_bytes: 1_000_000, page_budget: 3 }),
     delivery_budget: { max_total_tokens: 12_000, max_encoded_bytes: 36_864 },
     readers: {
       sourceRoots: () => ({ rows: [seed], rowsRead: 1, nativeVisits: 1, bytesRead: 40, nativeBytes: 40, truncated: false, unavailable: false }),
@@ -190,13 +193,13 @@ it.each(["bridge", "directory"])("expands a short %s hit, retains its adjacent s
     expect(adjacentSourceRoots).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: anchor.root_id, steps: 2 }));
     expect(result.execution_receipt.task_delivery_receipt).toMatchObject({
       within_wire_budget: true, anytime_bounds: { encoder_fit_verified: true },
-      resource_vector: { open_actions_taken: 2 }, selected_roots: expect.arrayContaining(["anchor", "neighbor"])
+      resource_vector: { open_actions_taken: 2 }, selected_roots: expect.arrayContaining(["seed", "anchor", "neighbor"])
     });
-    const expectedDigests = [anchor, neighbor].map((source) => deliveryExposureDigest({
+    const expectedDigests = [seed, anchor, neighbor].map((source) => deliveryExposureDigest({
       workspace_id: WORKSPACE, root_id: source.root_id, source_version: source.revision, content_digest: source.digest,
       start_byte: 0, end_byte: source.content_end!, text: source.content!
     }));
-    expect(result.execution_receipt.task_delivery_receipt?.exposure_digests.toSorted()).toEqual(expectedDigests.toSorted());
+    expect([...(result.execution_receipt.task_delivery_receipt?.exposure_digests ?? [])].sort()).toEqual(expectedDigests.sort());
     expect(evaluate.mock.calls.filter(([evaluation]) => evaluation.trialMeter !== undefined)).toHaveLength(2);
     expect(evaluate.mock.calls.filter(([evaluation]) => evaluation.trialMeter === undefined)).toHaveLength(2);
   } finally {

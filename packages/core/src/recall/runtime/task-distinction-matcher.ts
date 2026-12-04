@@ -2,7 +2,8 @@ import {
   SourceSemanticResourceExhausted, SourceSemanticResourceLedger,
   type GapLegalAction, type RecallTaskEvidenceContext, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
-import { computeCorpusTokenStats, directoryQueryTokens, scoreQueryMatch, tokenizeNeutral } from "../observation/task-gap-routing.js";
+import { stripTurnSpeakerHeaders } from "../observation/span-catalog.js";
+import { computeCorpusTokenStats, directoryQueryTokens, isTaskDistinctionToken, scoreQueryMatch, tokenizeNeutral, tokensMorphologicallyClose } from "../observation/task-gap-routing.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -28,8 +29,11 @@ export function withTaskDistinctionMatcher<T>(
       "discovery distinctive corpus scan");
     const queryBytes = Buffer.byteLength(queryText, "utf8") + anchors.reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
     meter.charge(1 + RecallEnvelopeFraming.workForBytes(4 * queryBytes), 64 + 8 * queryBytes, "discovery distinctive query scan");
+    const explicitQuery = [...new Set([
+      ...directoryQueryTokens(task.contract), ...tokenizeNeutral(queryText)
+    ])].filter(isTaskDistinctionToken);
     const query = [...new Set([
-      ...directoryQueryTokens(task.contract, task.bridge_hints), ...tokenizeNeutral(queryText), ...anchors.flatMap(tokenizeNeutral)
+      ...directoryQueryTokens(task.contract, task.bridge_hints), ...explicitQuery, ...anchors.flatMap(tokenizeNeutral)
     ])];
     const stats = computeCorpusTokenStats([...pool.values()].map((slot) => slotTexts(slot).join("\n")));
     return select((slot) => {
@@ -39,7 +43,12 @@ export function withTaskDistinctionMatcher<T>(
       try {
         meter.charge(texts.length + RecallEnvelopeFraming.workForBytes(bytes * Math.max(4, query.length)),
           64 + 8 * bytes, "discovery distinctive slice match");
-        return scoreQueryMatch(new Set(texts.flatMap(tokenizeNeutral)), query, stats, "task_distinction").hasDistinctive;
+        const bodyTokens = new Set(texts.flatMap((text) => tokenizeNeutral(stripTurnSpeakerHeaders(text))));
+        if (scoreQueryMatch(bodyTokens, query, stats, "task_distinction").hasDistinctive) return true;
+        // A focused page can make an explicit question topic common across the pool.
+        const saturated = (token: string) => (stats.df.get(token) ?? 0) * 2 >= stats.n;
+        return [...bodyTokens].some((token) => isTaskDistinctionToken(token) && explicitQuery.some((queryToken) =>
+          (saturated(queryToken) || saturated(token)) && tokensMorphologicallyClose(queryToken, token)));
       } finally {
         meter.bytes = scratch;
       }

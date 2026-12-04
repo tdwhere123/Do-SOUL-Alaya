@@ -6,15 +6,15 @@ import { expect, it, vi } from "vitest";
 import * as routing from "../../../recall/observation/task-gap-routing.js";
 import { mergeVersionedPhysicalIntervals } from "../../../recall/observation/physical-interval-coverage.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { withTaskDistinctionMatcher } from "../../../recall/runtime/task-distinction-matcher.js";
 import type { PoolSlot } from "../../../recall/runtime/task-pinned-hydration.js";
 import { repackDiscovery } from "../../../recall/runtime/task-repack-candidates.js";
 import { contractFor, makeExp } from "../observation/task-selector-fixtures.js";
 
-function repack(text: string, query: string, limits = { work_units: 128, memory_bytes: 128_000 },
-  discoveryActionKind?: GapLegalAction["kind"], covered = false) {
-  const exposure = { ...makeExp("opened-turn", text), content_digest: `sha256:${"a".repeat(64)}` };
+function sourceSlot(exposure: ReturnType<typeof makeExp>): PoolSlot {
+  const { text } = exposure;
   const pin = { ...exposure, root_kind: "source_record" as const, evidence_object_id: null };
-  const slot: PoolSlot = {
+  return {
     entry: { ...sourceIndexEntry({
       ...pin, association_milligrades: 500, hypothesis_id: "studio", program_state: "result",
       time_state: "undated", output_binding: "event"
@@ -22,6 +22,12 @@ function repack(text: string, query: string, limits = { work_units: 128, memory_
     preview: text, start_byte: 0, end_byte: exposure.end_byte, retained_extent: "body",
     content_complete: true, original_complete: true
   };
+}
+
+function repack(text: string, query: string, limits = { work_units: 128, memory_bytes: 128_000 },
+  discoveryActionKind?: GapLegalAction["kind"], covered = false) {
+  const exposure = { ...makeExp("opened-turn", text), content_digest: `sha256:${"a".repeat(64)}` };
+  const slot = sourceSlot(exposure);
   const input = { query_text: query, workspace_id: exposure.workspace_id, response_view: "full" } as ConditionalFieldRecallRequest;
   const baseIndex = {} as InformationIndex;
   const baseTask: RecallTaskEvidenceContext = {
@@ -32,12 +38,29 @@ function repack(text: string, query: string, limits = { work_units: 128, memory_
   const charge = vi.spyOn(meter, "charge");
   const result = repackDiscovery({
     input, baseIndex, baseTask, incumbentRoots: [], initialSeedRootIds: new Set(),
-    pool: { byRoot: new Map([[exposure.root_id, slot]]) }, addedRootIds: [exposure.root_id],
+    pool: { byRoot: new Map([["opened-turn", slot]]) }, addedRootIds: ["opened-turn"],
     budget: { max_total_tokens: 16_384, max_encoded_bytes: 32_768 }, fitCandidate: () => true,
     discoveryActionKind, discoveryBaseline: covered ? mergeVersionedPhysicalIntervals([exposure]) : undefined
   }, 2, assemble, meter, 0);
   return { result, assemble, meter, corpusCharge: charge.mock.calls.find(([, , phase]) => phase === "discovery distinctive corpus scan") };
 }
+
+it("matches saturated query topics in turn bodies and ignores speaker headers", () => {
+  const slot = (root: string, text: string) =>
+    sourceSlot({ ...makeExp(root, text), content_digest: `sha256:${"a".repeat(64)}` });
+  const pool = new Map(Array.from({ length: 12 }, (_, index) => {
+    const root = `turn-${index}`;
+    return [root, slot(root, index < 8 ? "User: Jon: I inspected the dance studio and other studios." : "User: Jon: I went out for lunch.")] as const;
+  }));
+  const query = "What does Jon think the ideal dance studio should look like?";
+  const contract = contractFor({ kind: "open_qa" });
+  const meter = new SourceSemanticResourceLedger({ work_units: 8_000, memory_bytes: 128_000 });
+  withTaskDistinctionMatcher({ contract }, query, pool, meter, (matches) => {
+    expect(matches(slot("marley", "User: Jon: I'm after Marley flooring, which is what dance studios usually use."))).toBe(true);
+    expect(matches(slot("weather", "User: Jon: Nice weather today!"))).toBe(false);
+    expect(matches(slot("weather", "Jon: Nice weather today!"))).toBe(false);
+  });
+});
 
 it("uses opening authorization only for novel bytes from an opening action", () => {
   const body = "The locker code is 7391.";

@@ -19,10 +19,10 @@ function passageText(page: ReturnType<typeof SoulRecallPassageResponseSchema.par
 }
 
 describe("MCP task evidence acquisition over SQLite and stdio", () => {
-  it("decodes four short neighbors on both sides of a covered anchor in one native byte window", async () => {
+  it("admits four ranked neighbors from a native byte window spanning four turns in each direction", async () => {
     const turns = Array.from({ length: 20 }, (_, index) => ({
       id: `host-session:window:r${index}`, text: index === 9 ? "User: What happened at the Tamarind observatory?"
-        : index === 13 ? "User: At offset 4, Tamarind reopened."
+        : index === 13 ? "User: At offset 4, the Tamarind observatory reopened."
           : index === 5 ? "User: At offset -4, the observatory started preparations."
           : `User: The witness at offset ${index - 9} confirms a detail.`,
       eventTime: "2026-09-14T10:00:00Z", vector: [1, 0, 0], ...(index === 9 ? {} : { indexed: false as const })
@@ -41,6 +41,7 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
         const discovered = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client, args, lastError));
         expect(passageText(discovered)).toContain(turns[13]!.text);
         expect(passageText(discovered)).not.toMatch(/offset -?[5-9]\b/u);
+        expect(discovered.task_delivery_receipt).toMatchObject({ candidate_count: 5, resource_vector: { open_actions_taken: 1 } });
         const opened = await client.callTool({ name: "soul.open_pointer", arguments: { ...anchorSlot, adjacent_turns: 2 } });
         expect(opened.isError).toBeUndefined();
         const aroundAnchor = SoulOpenPointerResponseSchema.parse((opened.structuredContent as { output: unknown }).output);

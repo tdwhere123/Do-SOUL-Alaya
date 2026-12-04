@@ -4,7 +4,7 @@ import {
   buildQaAnswerContextReceipt, MAX_PACKED_READER_PASSAGES, packQaBundlesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
 import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
-import type { QaDeliveredCandidate } from "./qa-public-recall.js";
+import { novelQaPassages, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
 type ReaderTaskContract = Pick<TaskContract, "objective" | "identity_sort" | "premise_goals">;
 
@@ -173,7 +173,11 @@ type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
 export function prepareQaTaskReaderContext(
   contract: ReaderTaskContract, receipt: TaskDeliveryReceipt,
   taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[],
-  provenance?: Readonly<{ selectedWitnesses: readonly QaDeliveredCandidate[]; backgroundPool: readonly QaDeliveredCandidate[] }>
+  provenance?: Readonly<{
+    selectedWitnesses: readonly QaDeliveredCandidate[];
+    backgroundPool: readonly QaDeliveredCandidate[];
+    bundleDelivery?: ReaderTaskContext["bundleDelivery"];
+  }>
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false, workspaceId: receipt.workspace_id };
   const pinnedTaskPassages = taskPassages.filter(({ pinned }) => pinned === true);
@@ -181,9 +185,13 @@ export function prepareQaTaskReaderContext(
     provenance === undefined ? [...navigation, ...pinnedTaskPassages] :
       [...provenance.selectedWitnesses, ...pinnedTaskPassages, ...provenance.backgroundPool];
   const candidateBundles = buildQaCandidateBundles(candidates, candidates, receipt.workspace_id);
-  const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
-    ...packQaBundlesWithinBudget(candidateBundles, packOptions), withheldReason, withheldDependencyVerification
-  });
+  const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => {
+    const covered = novelQaPassages(navigation, pinnedTaskPassages, receipt.workspace_id).length === 0;
+    const packing = covered && provenance?.bundleDelivery !== undefined
+      ? { delivered: [...navigation], bundleDelivery: provenance.bundleDelivery }
+      : packQaBundlesWithinBudget(covered ? buildQaCandidateBundles(navigation, navigation, receipt.workspace_id) : candidateBundles, packOptions);
+    return { ...packing, withheldReason, withheldDependencyVerification };
+  };
   const verifiedReductionBlock = renderVerifiedReduction(contract, receipt);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
   if (!receipt.within_wire_budget) return fallback("receipt_outside_wire_budget");

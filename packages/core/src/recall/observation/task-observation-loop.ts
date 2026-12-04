@@ -36,7 +36,7 @@ import {
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, readJoinDomainValue, resolveObservationGoalIds } from "./premise-bindings.js";
-import { isWeekdayRecurrence } from "./recurrence-weekday-operands.js";
+import { inferWeekdayIdentitySort, isWeekdayRecurrence } from "./recurrence-weekday-operands.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -196,7 +196,8 @@ export function bindCallerTaskEvidence(
   const derivedTokens = options?.queryText !== undefined && options.queryText.length > 0
     ? [...new Set(tokenizeNeutral(options.queryText))].map((t) => t.slice(0, 256)).filter((t) => t.length > 0).slice(0, 64)
     : [];
-  const queryTokens = caller.contract.query_tokens === undefined ? derivedTokens : isWeekdayRecurrence(caller.contract)
+  const inferredSort = inferWeekdayIdentitySort(caller.contract, options?.queryText);
+  const queryTokens = caller.contract.query_tokens === undefined ? derivedTokens : inferredSort !== undefined || isWeekdayRecurrence(caller.contract)
     ? [...new Set([...derivedTokens, ...caller.contract.query_tokens])].slice(0, 256)
     : caller.contract.query_tokens;
   const boundTemporal = caller.contract.temporal_requirement === undefined
@@ -212,6 +213,7 @@ export function bindCallerTaskEvidence(
   const normTargetSubject = rawTargetSubject !== undefined ? normalizeBindingValue(rawTargetSubject) : undefined;
   const contract: TaskContract = {
     ...contractRest,
+    ...(inferredSort === undefined ? {} : { identity_sort: inferredSort }),
     ...(normTargetSubject !== undefined && normTargetSubject.length > 0 ? { target_subject: normTargetSubject } : {}),
     objective: boundObjective,
     temporal_requirement: boundTemporal,

@@ -108,3 +108,25 @@ it("admits Melanie's novel Core witness before background when synthesis is with
   expect(measureQaTaskPassageNovelty(workspace_id, nav.delivered, task, rendered.exposures).task_novel_passages_reader_visible).toBe(1);
   expect(prepareQaTaskReaderContext(contract, receipt, [], nav.delivered, nav).delivered).toEqual(nav.delivered);
 });
+
+it("keeps the exact navigation order when every Core passage is covered and reduction is withheld", () => {
+  const workspace_id = "workspace";
+  const navigation = ["selected", "first-background", "second-background"].map((root_id) => {
+    const text = `Grounded text for ${root_id}.`;
+    const source_target = { root_kind: "source_record", root_id, source_version: "1", content_digest: `sha256:${"a".repeat(64)}` };
+    const end_byte = Buffer.byteLength(text);
+    const pin = computeExposureSlicePin({ workspace_id, ...source_target, start_byte: 0, end_byte });
+    return collectPublicQaEvidence({ items: [{ source_target, fragments: [{ text, start_byte: 0, end_byte,
+      issued_spans: [{ span_id: `sp_${pin}_S1`, kind: "exposure", rel_start: 0, rel_end: end_byte, abs_start: 0, abs_end: end_byte, text }]
+    }] }] }).passages[0]!;
+  });
+  expect(navigation.every(({ pinned }) => pinned)).toBe(true);
+  const [selected, firstBackground, secondBackground] = navigation;
+  const prepared = prepareQaTaskReaderContext({ objective: { kind: "open_qa" } },
+    openQaReceipt(workspace_id, secondBackground!.objectId, secondBackground!.content.length),
+    [{ ...secondBackground! }, { ...firstBackground! }], navigation,
+    { selectedWitnesses: [selected!], backgroundPool: [firstBackground!, secondBackground!] });
+  expect(prepared.verifiedReductionBlock).toBeUndefined();
+  expect(prepared.delivered).toEqual(navigation);
+  prepared.delivered.forEach((passage, index) => expect(passage).toBe(navigation[index]));
+});

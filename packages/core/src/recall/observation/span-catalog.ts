@@ -430,6 +430,13 @@ function bareTurnSpeaker(match: RegExpMatchArray): string | undefined {
   return STRUCTURAL_LABEL_RE.test(candidate) ? undefined : candidate;
 }
 
+/** Removes transcript speaker headers before lexical evidence matching. */
+export function stripTurnSpeakerHeaders(text: string): string {
+  return text.replace(ROLE_TURN_HEADER_RE, (header) => header.startsWith("\n") || header.startsWith("\r") ? "\n" : "")
+    .replace(BARE_DIALOGUE_TURN_RE, (header, name: string) =>
+      STRUCTURAL_LABEL_RE.test(name) ? header : header.startsWith("\n") || header.startsWith("\r") ? "\n" : "");
+}
+
 /** Projects a named speaker when the delivered source starts with a turn header and every recognized turn agrees. */
 export function resolveDeliveredFragmentAttribution(
   text: string, startByte: number, meter?: SourceSemanticResourceLedger

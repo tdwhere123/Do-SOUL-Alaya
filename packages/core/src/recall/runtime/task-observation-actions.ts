@@ -44,6 +44,7 @@ export type ActionExecutionOutcome = Readonly<{
 }>;
 
 type ActionPool = Readonly<{ byRoot: Map<string, PoolSlot>; templateEntry?: IndexEntry }>;
+const MAX_ADJACENT_POOL_ADMISSIONS = 4;
 
 function noActionProgress(outcome: ActionExecutionOutcome["outcome"], workCost: number): ActionExecutionOutcome {
   return { outcome, workCost, newlyCoveredBytes: 0, addedRootIds: [] };
@@ -184,26 +185,24 @@ function executeAdjacentTurns(
   chargePayloadWork(cost, work, page.rowsRead, chargedPageBytes(page));
   if (page.unavailable) return noActionProgress("read_failed", work);
   if (page.rows.length === 0) return noActionProgress(resourceLimited ? "resource_limited" : "empty", work);
-  let newlyCoveredBytes = 0;
-  let eligibleCount = 0;
   const queryTokens = new Set(tokenizeNeutral(input.query_text));
-  const addedRoots: { rootId: string; matches: number; step: number; index: number }[] = [];
-  for (const [index, adj] of page.rows.entries()) {
-    const { content } = adj.row;
-    if (!content || !hydratedSourceRowEligible(input, effectiveAsOf, adj.row)) continue;
-    eligibleCount += 1;
-    const added = upsertHydratedRowIntoPool(input, pool, adj.row, budgetMaxTokens);
-    if (added > 0) {
-      const matches = [...new Set(tokenizeNeutral(content))].filter((token) => queryTokens.has(token)).length;
-      addedRoots.push({ rootId: adj.row.root_id, matches, step: adj.step, index });
-    }
-    newlyCoveredBytes += added;
-  }
-  if (eligibleCount === 0) {
+  const ranked = page.rows.flatMap(({ row, step }, index) => {
+    if (!row.content || !hydratedSourceRowEligible(input, effectiveAsOf, row)) return [];
+    const matches = [...new Set(tokenizeNeutral(row.content))].filter((token) => queryTokens.has(token)).length;
+    return [{ row, matches, step, index }];
+  }).sort((a, b) => b.matches - a.matches || a.step - b.step || a.index - b.index);
+  if (ranked.length === 0) {
     return noActionProgress(resourceLimited ? "resource_limited" : "read_failed", work);
   }
-  addedRoots.sort((a, b) => b.matches - a.matches || a.step - b.step || a.index - b.index);
-  return actionProgress(work, newlyCoveredBytes, addedRoots.map(({ rootId }) => rootId), resourceLimited);
+  const admitted = gap.adjacent_window === "byte_budget" ? ranked.slice(0, MAX_ADJACENT_POOL_ADMISSIONS) : ranked;
+  let newlyCoveredBytes = 0;
+  const addedRootIds: string[] = [];
+  for (const { row } of admitted) {
+    const added = upsertHydratedRowIntoPool(input, pool, row, budgetMaxTokens);
+    if (added > 0) addedRootIds.push(row.root_id);
+    newlyCoveredBytes += added;
+  }
+  return actionProgress(work, newlyCoveredBytes, addedRootIds, resourceLimited);
 }
 
 function executeOpenDirectoryEntry(
