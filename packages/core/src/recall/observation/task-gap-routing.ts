@@ -104,17 +104,33 @@ export function scoreQueryMatch(
   mode: "directory" | "task_distinction" = "directory"
 ): Readonly<{ matched: string[]; score: number; hasDistinctive: boolean }> {
   const matched: string[] = [];
+  const docs = [...docTokens];
   let score = 0, hasDistinctive = false;
   for (const qt of rawQuery) {
-    const hit = [...docTokens].find((dt) => tokensMorphologicallyClose(qt, dt));
+    const strict = mode === "task_distinction";
+    const { hit, distinctive } = strict ? bestTaskDistinctionHit(qt, docs, stats) : {
+      hit: docs.find((dt) => tokensMorphologicallyClose(qt, dt)), distinctive: isDistinctiveInCorpus(qt, stats)
+    };
     if (hit === undefined) continue;
-    const dist = isDistinctiveInCorpus(qt, stats) && (mode === "directory" ||
-      (isTaskDistinctionToken(qt) && isTaskDistinctionToken(hit) && isDistinctiveInCorpus(hit, stats)));
-    if (dist) hasDistinctive = true;
+    if (distinctive) hasDistinctive = true;
     matched.push(qt);
-    score += (dist ? 1 : 0.01) * stats.idf(hit);
+    score += (distinctive ? 1 : 0.01) * stats.idf(hit);
   }
   return { matched: matched.slice(0, 64), score, hasDistinctive };
+}
+
+function bestTaskDistinctionHit(query: string, tokens: readonly string[], stats: CorpusTokenStats) {
+  const distinctiveQuery = isTaskDistinctionToken(query);
+  let hit: string | undefined, distinctive = false, rank = -1, idf = -1;
+  for (const token of tokens) {
+    if (!tokensMorphologicallyClose(query, token)) continue;
+    const distinct = distinctiveQuery && isTaskDistinctionToken(token) && isDistinctiveInCorpus(token, stats);
+    const tokenRank = (distinct ? 2 : 0) + (token === query ? 1 : 0);
+    const tokenIdf = stats.idf(token);
+    if (tokenRank < rank || (tokenRank === rank && tokenIdf <= idf)) continue;
+    hit = token; distinctive = distinct; rank = tokenRank; idf = tokenIdf;
+  }
+  return { hit, distinctive };
 }
 
 export function exposureHasInterrogativePrompt(exposures: readonly SourceExposureDescriptor[]): boolean {

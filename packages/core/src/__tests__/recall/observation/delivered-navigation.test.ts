@@ -20,6 +20,7 @@ import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evi
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { admitTaskDeliveryRetention } from "../../../recall/runtime/task-delivery-retention.js";
 import { projectRecallPassageWithinAllowance } from "../../../recall/runtime/recall-final-projection.js";
+import { captureIndexPreviews } from "../../../recall/runtime/recall-index-commit.js";
 import { matchingRecallPassageProof, sealRecallWire } from "../../../recall/runtime/recall-projection-proof.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
 import { admitObs, catWith, contractFor } from "./task-selector-fixtures.js";
@@ -276,6 +277,60 @@ describe("navigation from decoded passage delivery", () => {
       expect(session.spent_budget).toBe(2);
       expect(session.failed_action_keys).toEqual(outcome === "read_failed" ? [action.action_key] : []);
     }
+  });
+
+  it("delivers a directory opening authorized by its clue even when the opened text omits the query token", () => {
+    const anchor = source("studio-anchor");
+    const locker = source("studio-locker", "v1", "b");
+    const lockerText = "The locker code is 7391.";
+    const makeRow = (pin: SourceOpenTarget, text: string): SourceRootObserverRow => ({
+      kind: pin.root_kind, workspace_id: WORKSPACE, root_id: pin.root_id, revision: pin.source_version, digest: pin.content_digest,
+      evidence_object_id: null, scope_class: "project", event_time: AT, content: text,
+      content_start: 0, content_end: Buffer.byteLength(text), content_complete: true, original_complete: true
+    });
+    const seed = makeRow(anchor, "I made a note about the studio.");
+    const opening = makeRow(locker, lockerText);
+    const readRoots: string[] = [];
+    const input: ConditionalFieldRecallRequest = {
+      query_text: "yoga", workspace_id: WORKSPACE, authorized_scopes: ["project"],
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: AT, as_of: AT, expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "passage",
+      budget: defaultBudget({ work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 50 }),
+      delivery_budget: { max_total_tokens: 8_192, max_encoded_bytes: 32_768 },
+      readers: {
+        nominateSources: () => ({ result: null, witness: [], admitted_roots: [sourceRecallTarget({ ...anchor, workspace_id: WORKSPACE })] }),
+        sourceRoots: () => ({ rows: [seed], nativeVisits: 1, nativeBytes: seed.content_end!, rowsRead: 1,
+          bytesRead: seed.content_end!, truncated: false, unavailable: false }),
+        sourceRoot: ({ rootId }) => {
+          readRoots.push(rootId);
+          const row = rootId === locker.root_id ? opening : seed;
+          return { row, rowsRead: 1, bytesRead: row.content_end!, unavailable: false };
+        },
+        renderMemberIndex: ({ deliveredRootIds }) => ({
+          member_index: deliveredRootIds.includes(locker.root_id) ? [] : [{ ...directoryRow("R02", locker), line: "Yoga locker code" }],
+          directory_attribution_by_label: { R02: { status: "quoted", start_byte: 0,
+            end_byte: Buffer.byteLength(lockerText), opening_quote: lockerText } }
+        })
+      }
+    };
+    const task = { mode: "select" as const, contract: { ...contract, query_tokens: ["yoga"] }, observations: [] };
+    const incumbent = runConditionalFieldRecallWithReceipt({
+      ...input, task_evidence: { ...task, max_observation_steps: 0 }
+    }, { issue: "defer" });
+    expect(incumbent.execution_receipt.task_delivery_receipt?.next_actions?.[0]?.legal_action)
+      .toMatchObject({ kind: "open_directory_entry", label: "R02", matched_tokens: ["yoga"] });
+    expect(readRoots).not.toContain(locker.root_id);
+    const discovered = runTaskEvidenceObservationLoop({
+      input: { ...input, task_evidence: { ...task, max_observation_steps: 1 } },
+      initialIndex: incumbent.index, executionReceipt: incumbent.execution_receipt, cost: new RequestCostLedger(),
+      deliveryId: "locker-discovery", requestDigest: "locker-task"
+    });
+    expect(readRoots).toContain(locker.root_id);
+    expect(discovered.execution_receipt.task_delivery_receipt).toMatchObject({
+      within_wire_budget: true, selected_roots: expect.arrayContaining([anchor.root_id, locker.root_id]),
+      resource_vector: { open_actions_taken: 1 }
+    });
+    expect([...captureIndexPreviews(discovered.index, input.readers, WORKSPACE).values()]).toContain(lockerText);
   });
 
   it.each([

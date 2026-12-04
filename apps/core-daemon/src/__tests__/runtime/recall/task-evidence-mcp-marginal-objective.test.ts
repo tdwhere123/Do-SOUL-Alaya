@@ -16,7 +16,7 @@ describe("MCP marginal task evidence over SQLite and stdio", () => {
   it("produces conditional weekday operands and exposes their exact delivered byte pins", async () => {
     const texts = [
       "User: Café — I have a yoga class on Wednesdays.",
-      "User: I attend Zumba classes on Tuesdays and Thursdays at 6:30 pm, and a weightlifting class on Saturdays at 10 am. My yoga class is on Wednesdays.",
+      "User: I attend Zumba classes on Tuesdays and Thursdays at 6:30 pm, and a weightlifting class on Saturdays at 10 am. I take yoga class on Wednesdays.",
       "Assistant: I recommend yoga classes on Mondays.\nUser: My sister attends yoga classes on Fridays."
     ];
     const sources = texts.map((text, index) => ({ id: `weekday-${index}`, text, vector: [1, 0, 0] }));

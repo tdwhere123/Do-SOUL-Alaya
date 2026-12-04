@@ -2,6 +2,7 @@ import { performance } from "node:perf_hooks";
 import {
   SourceSemanticResourceExhausted,
   indexEntryCacheKey,
+  type GapLegalAction,
   type InformationIndex,
   type PackCandidatePassage,
   type PhysicalByteInterval,
@@ -21,7 +22,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { assembleCandidateIndex } from "./task-observation-page.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
-import { taskDistinctionMatcher } from "./task-trial-marginal-objective.js";
+import { withTaskDistinctionMatcher } from "./task-distinction-matcher.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
 import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants, type WitnessRange } from "./task-witness-windows.js";
 
@@ -291,7 +292,7 @@ type DiscoveryRepackInput = Readonly<{
   initialSeedRootIds: ReadonlySet<string>;
   continuityRoots?: ReadonlySet<string>;
   discoveryCache?: DiscoveryRepackCache; discoveryBaseline?: MergedVersionedIntervalMap;
-  preserveAdjacentDiscoverySeeds?: boolean;
+  discoveryActionKind?: GapLegalAction["kind"];
   fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, roots: readonly string[], meter: SourceSemanticResourceLedger, requireDiscovery?: boolean) => boolean;
 }>;
 
@@ -306,7 +307,7 @@ export function repackDiscovery(
   const maxNewDiscoverySlots = Math.min(4, Math.max(2, Math.floor(maxSlots / 4)));
   const acquired = new Set(addedRootIds);
   const retained = new Set([...params.incumbentRoots, ...initialSeedRootIds, ...(continuityRoots ?? [])]);
-  const requiredSeeds = params.preserveAdjacentDiscoverySeeds === true
+  const requiredSeeds = params.discoveryActionKind === "adjacent_turns"
     ? params.incumbentRoots.filter((root) => initialSeedRootIds.has(root)) : [];
   const ordered = new Set([...params.incumbentRoots, ...pool.byRoot.keys()]);
   const isPassage = input.response_view === "passage";
@@ -314,13 +315,13 @@ export function repackDiscovery(
   // This estimate chooses a single starting width. Only the actual encoder admits it.
   const sourceAllowance = Math.min(budget.max_total_tokens, budget.max_encoded_bytes);
   const maxWidth = Math.max(256, Math.floor(sourceAllowance / Math.max(1, maxSlots)));
-  let matchesDistinction: ReturnType<typeof taskDistinctionMatcher> | undefined;
+  // Opening actions spend the relevance authorization of their pinned carrier or directory clue.
+  const authorizedOpening = params.discoveryActionKind === "open_directory_entry" || params.discoveryActionKind === "open_at";
   for (const width of [maxWidth, Math.floor(maxWidth / 2)]) {
     const before = meter.bytes;
     let fits = false;
     try {
       meter.charge(1 + ordered.size, 32 + ordered.size * 32, "discovery repack priority");
-      matchesDistinction ??= taskDistinctionMatcher(params.baseTask, input.query_text, pool.byRoot);
       const fittedSlots = new Map<string, DiscoveryRepackSlot>();
       for (const [root, slot] of pool.byRoot) {
         if (slot.entry.target.kind !== "source_evidence") continue;
@@ -339,13 +340,15 @@ export function repackDiscovery(
         }
         fittedSlots.set(root, prepared);
       }
-      const preferred = new Set(addedRootIds.filter((root) => {
+      const novel = addedRootIds.filter((root) => {
         const fit = fittedSlots.get(root);
         return fit !== undefined && (discoveryBaseline === undefined ||
-          uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals(fit.intervals, input.workspace_id), discoveryBaseline) > 0) &&
-          matchesDistinction!(fit.fitted);
-      }));
-      if (preferred.size === 0) continue;
+          uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals(fit.intervals, input.workspace_id), discoveryBaseline) > 0);
+      });
+      if (novel.length === 0) continue;
+      const preferred = authorizedOpening ? novel : withTaskDistinctionMatcher(params.baseTask, input.query_text, pool.byRoot, meter,
+        (matches) => novel.filter((root) => matches(fittedSlots.get(root)!.fitted)));
+      if (preferred.length === 0) continue;
       const selected = new Map<string, PoolSlot>();
       let left = Math.floor(sourceAllowance * 0.8);
       const admit = (root: string) => {
@@ -362,7 +365,7 @@ export function repackDiscovery(
         if (selected.size - seedCount === maxNewDiscoverySlots) break;
         admit(root);
       }
-      if (![...preferred].some((root) => selected.has(root))) continue;
+      if (!preferred.some((root) => selected.has(root))) continue;
       // Expanded incumbents still qualify for retention after the discovery pass fills its quota.
       for (const root of ordered) if (retained.has(root) && !selected.has(root)) admit(root);
       for (const root of ordered) if (!retained.has(root) && !acquired.has(root) && !selected.has(root)) admit(root);

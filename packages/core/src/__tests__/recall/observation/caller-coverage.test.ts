@@ -98,3 +98,20 @@ it("authorizes unbound local actions only on a distinctive query match", () => {
   ]));
   expect(gaps.every(({ legal_action }) => !("root_id" in legal_action) || legal_action.root_id !== "unrelated")).toBe(true);
 });
+
+it("authorizes the same local actions when a distinctive morphological hit changes position", () => {
+  const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["painted"] };
+  const neighbors = Array.from({ length: 5 }, (_, index) => makeExp(`common-${index}`, "paint supplies"));
+  const actions = (text: string) => {
+    const anchor = makeExp("room", text);
+    return planTaskObservations({
+      contract, reduction: reduceTaskEvidence({ contract, observations: [] }), observations: [],
+      exposures: [anchor, ...neighbors],
+      unread_spans: [{ ...anchor, next_offset: anchor.end_byte, has_next_turn: true }]
+    }).gaps.map(({ legal_action }) => legal_action);
+  };
+  const early = actions("painted paint");
+  expect(early.map(({ kind }) => kind).sort()).toEqual(["adjacent_turns", "open_at"]);
+  expect(actions("paint painted")).toEqual(early);
+  expect(actions("paint painter")).toEqual(early);
+});

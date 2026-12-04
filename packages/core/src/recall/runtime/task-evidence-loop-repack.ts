@@ -4,6 +4,7 @@ import {
   SourceSemanticResourceLedger,
   indexEntryCacheKey,
   type DeliveryStageTimingsMs,
+  type GapLegalAction,
   type IndexEntry,
   type InformationIndex,
   type PackCandidatePassage,
@@ -62,7 +63,7 @@ type RepackWithAcquiredParams = Readonly<{
   candidateCache?: RepackCandidateCache;
   discoveryCache?: DiscoveryRepackCache;
   discoveryBaseline?: MergedVersionedIntervalMap;
-  preserveAdjacentDiscoverySeeds?: boolean;
+  discoveryActionKind?: GapLegalAction["kind"];
   fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger, requireDiscovery?: boolean) => boolean;
 }>;
 

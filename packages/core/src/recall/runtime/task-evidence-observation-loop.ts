@@ -33,7 +33,8 @@ import { availableLoopWork, hydrateCallerPinnedObservations, remainingLoopMemory
 import { executeGapAction } from "./task-observation-actions.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
-import { promoteDistinctiveAdjacency, trialPreservesOrImprovesIncumbent } from "./task-trial-marginal-objective.js";
+import { prepareTaskContinuity } from "./task-distinction-matcher.js";
+import { trialPreservesOrImprovesIncumbent } from "./task-trial-marginal-objective.js";
 
 export { verifyFinalRecallDeliveryReceipt };
 
@@ -279,13 +280,10 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         encoder_fit_verified: false
       };
       const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
-      const { kind } = gap.legal_action;
-      if (kind === "adjacent_turns") {
-        trialContinuityRoots = promoteDistinctiveAdjacency(baseTask, input.query_text, pool.byRoot, stepBackupEval.receipt,
-          continuityRoots, gap.legal_action.root_id, stepOutcome.addedRootIds);
-      } else if (kind === "open_directory_entry") {
-        trialContinuityRoots = new Set([...continuityRoots, ...stepOutcome.addedRootIds]);
-      }
+      const promotion = prepareTaskContinuity({ input, task: baseTask, pool: pool.byRoot, incumbent: stepBackupEval.receipt,
+        continuityRoots, action: gap.legal_action, addedRoots: stepOutcome.addedRootIds,
+        cost, finalizationReserve: session.finalization_reserve, releasedPreLoopNativeBytes });
+      trialContinuityRoots = promotion.roots;
       let fitted: { index: InformationIndex; fit: TrialDelivery; surface?: ObserverMemberIndexSurface } | undefined;
       const repacked = repackWithAcquiredCandidates({
         input, baseTask, originIndex: initialIndex, baseIndex: currentIndex,
@@ -295,7 +293,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
         continuityRoots, trialContinuityRoots, candidateCache, discoveryCache, discoveryBaseline: initialProgress?.intervals,
-        preserveAdjacentDiscoverySeeds: kind === "adjacent_turns",
+        discoveryActionKind: gap.legal_action.kind,
         fitCandidate: (trial, selected, trialMeter, requireDiscovery) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
@@ -320,7 +318,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
           return true;
         }
       });
-      repackWork = repacked.spentWork;
+      repackWork = promotion.spentWork + repacked.spentWork;
       if (repacked.assembled === undefined) {
         restorePoolByRoot(pool.byRoot, stepBackup.poolByRoot);
       } else {

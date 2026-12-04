@@ -13,11 +13,14 @@ import { directoryQueryTokens, isTaskDistinctionToken, tokenizeNeutral, tokensMo
 
 const WEEKDAY = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)(s?)\b/giu;
 const RECURRENCE = /\b(?:weekly|a week|per week|every week|each week|routine|schedule|regularly)\b/iu;
-const DATED_WEEKDAY = /^(?:\s*,?\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\.?\s+\d{1,2}\b|\s*,?\s+\d{1,2}[/-]\d{1,2}\b)/iu;
+const MONTH = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const DATED_WEEKDAY = new RegExp(String.raw`^\s*,?\s+(?:(?:${MONTH})\.?\s+\d{1,2}\b|\d{1,2}(?:st|nd|rd|th)?\s+(?:${MONTH})\b|\d{1,2}[/-]\d{1,2}\b)`, "iu");
 const NON_ACTIVITY = new Set("attend attends attending attended day days time times weekday weekdays weekend weekends week weeks weekly per each every often routine schedule regularly currently take takes go goes monday mondays tuesday tuesdays wednesday wednesdays thursday thursdays friday fridays saturday saturdays sunday sundays".split(" "));
-const NON_AUTHOR = /\b(?:you|your|he|she|they|their|his|her)\b|\bmy\s+(?:sister|friend|husband|wife|partner|mom|dad|mother|father|brother|coworker|colleague|child|son|daughter|roommate|neighbor)\b/iu;
-const NON_REALIZED = /\b(?:never|no longer|don['’]t|doesn['’]t|didn['’]t|can['’]t|won['’]t|would|could|might|should|plan to|want to|hope to|used to)\b/iu;
-const ROLE_HEADER = /(?:^|\n)[^\S\r\n]*(user|assistant|system):[^\S\r\n]*/giu;
+const NON_AUTHOR = /\b(?:you|your|he|she|they|their|his|her|someone|everyone)\b|\b(?:my|our|his|her|their)\s+(?:cousin|friend|sister|brother|wife|husband|partner|mom|mother|dad|father|son|daughter|kid|child|parent|colleague|coworker|boss|neighbor|roommate|coach|trainer|teacher)\b/iu;
+const OTHER_POSSESSIVE_SUBJECT = /(?:^|[,:—]\s*)\b(?:my|our|his|her|their)\s+\p{L}+\s+\p{L}{2,}s\b/iu;
+const FIRST_PERSON_SUBJECT = /(?:^|[,:—]\s*)\bi(?:['’](?:m|ve|d|ll))?\b/iu;
+const NON_REALIZED = /\b(?:no|not|never|stopped|quit|cancel(?:ed|led|ling|ing)?|dropped|used to|paused|skipped|would|could|might|should|plan to|want to|hope to)\b|n['’]t\b/iu;
+const ROLE_HEADER = /(?:^|\r\n|\r|\n)[^\S\r\n]*(user|assistant|system):[^\S\r\n]*/giu;
 const CLAUSE = /[^.!?;\r\n]+[.!?;]*/gu;
 
 type RelativeSpan = Readonly<{ rel_start: number; rel_end: number }>;
@@ -122,8 +125,9 @@ function toCandidate(
 function findWeekdays(exposure: SourceExposureDescriptor, activity: readonly string[], target: string,
   meter: SourceSemanticResourceLedger): WeekdayOccurrence[] {
   const occurrences: WeekdayOccurrence[] = [];
+  const namedTarget = target !== "" && target !== "user" && target !== "caller";
+  const namedSubject = namedTarget ? subjectPrefix(target) : undefined;
   for (const { text, start, speaker } of authoredSegments(exposure, target)) {
-    const namedTarget = target !== "" && target !== "user" && target !== "caller";
     if (namedTarget && speaker !== undefined && speaker !== "user" && speaker !== target) continue;
     let relByte = start, end = 0;
     for (const match of text.matchAll(CLAUSE)) {
@@ -134,7 +138,7 @@ function findWeekdays(exposure: SourceExposureDescriptor, activity: readonly str
       const clauseEnd = clauseStart + Buffer.byteLength(clause, "utf8");
       relByte = clauseEnd;
       end = index + clause.length;
-      if (!qualifyingClause(clause, activity, namedTarget ? target : "", speaker, meter)) continue;
+      if (!qualifyingClause(clause, activity, namedSubject, meter)) continue;
       occurrences.push(...weekdaysInClause(clause, { rel_start: clauseStart, rel_end: clauseEnd }, meter));
     }
   }
@@ -156,20 +160,23 @@ function* authoredSegments(exposure: SourceExposureDescriptor, target: string) {
     };
     bodyStart = header.index + header[0].length;
     user = header[1]!.toLowerCase() === "user";
-    speaker = user ? resolveSpanTurnAttribution({ text: text.slice(header.index, bodyStart + 64) },
-      { rel_start: Buffer.byteLength(header[0]), text: text.slice(bodyStart, bodyStart + 64) })?.speaker : undefined;
+    const roleText = text.slice(header.index, bodyStart + 64).trimStart();
+    speaker = user ? resolveSpanTurnAttribution({ text: roleText }, { rel_start: 0, text: roleText })?.speaker : undefined;
     byteStart += Buffer.byteLength(text.slice(segmentStart, bodyStart));
     segmentStart = bodyStart;
   }
   if (user && bodyStart < text.length) yield { text: text.slice(bodyStart), start: byteStart, speaker: speaker && normalizeBindingValue(speaker) };
 }
 
-function qualifyingClause(clause: string, activity: readonly string[], target: string, speaker: string | undefined,
+function subjectPrefix(target: string): RegExp {
+  const name = target.split("-").map((part) => part.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")).join("[\\s_-]+");
+  return new RegExp(`^${name}\\s+\\p{L}`, "iu");
+}
+
+function qualifyingClause(clause: string, activity: readonly string[], namedSubject: RegExp | undefined,
   meter: SourceSemanticResourceLedger): boolean {
-  if (clause.endsWith("?") || NON_AUTHOR.test(clause) || NON_REALIZED.test(clause)) return false;
-  const namedSubject = target !== "" && (speaker === target ||
-    `-${normalizeBindingValue(clause.replace(/[^\p{L}\p{N}]+/gu, " "))}-`.includes(`-${target}-`));
-  if (!namedSubject && !/\b(?:i|my)\b/iu.test(clause)) return false;
+  if (clause.endsWith("?") || NON_AUTHOR.test(clause) || OTHER_POSSESSIVE_SUBJECT.test(clause) || NON_REALIZED.test(clause)) return false;
+  if (!FIRST_PERSON_SUBJECT.test(clause) && namedSubject?.test(clause) !== true) return false;
   const tokens = tokenizeNeutral(clause);
   meter.charge(1 + RecallEnvelopeFraming.workForBytes(8 * tokens.length * activity.length), 0, "weekday activity match");
   return tokens.some((token) => activity.some((query) => tokensMorphologicallyClose(token, query)));

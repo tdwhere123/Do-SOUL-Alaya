@@ -20,7 +20,7 @@ describe("page-local weekday operands", () => {
     const headline = "User: Café — I have a yoga class on Wednesdays.";
     const first = { ...makeExp("yoga", headline), start_byte: 13, end_byte: 13 + Buffer.byteLength(headline) };
     const second = makeExp("other-classes",
-      "User: I attend Zumba classes on Tuesdays and Thursdays at 6:30 pm, and a weightlifting class on Saturdays at 10 am. My yoga class is on Wednesdays.");
+      "User: I attend Zumba classes on Tuesdays and Thursdays at 6:30 pm, and a weightlifting class on Saturdays at 10 am. I take yoga class on Wednesdays.");
     const observations = produce([first, second, first]);
     expect(observations.map(({ bindings }) => bindings)).toEqual(
       ["3", "2", "4", "6", "3"].map((weekday) => ({ weekday, recurrence_slot: "weekly" })));
@@ -48,7 +48,7 @@ describe("page-local weekday operands", () => {
     "Assistant: I attend yoga classes on Fridays.\nI attend yoga classes on Mondays, too.",
     "User: I attend yoga classes at 6:30 pm or 10 am, 4 days a week.",
     "User: I attended yoga class last Monday.",
-    "User: My weekly yoga class occurred on Tuesday, May 5.",
+    "User: I attended my weekly yoga class on Tuesday, May 5.",
     "User: I moved my weekly yoga class to next Wednesday.",
     "User: My weekly yoga class was this Thursday.",
     "User: My sister attends yoga classes on Fridays.",
@@ -60,14 +60,39 @@ describe("page-local weekday operands", () => {
     expect(produce([makeExp("negative", text)])).toEqual([]);
   });
 
+  it.each([
+    "My cousin attends yoga on Fridays.",
+    "My landlord teaches yoga on Fridays.",
+    "I do not attend yoga on Mondays.",
+    "I haven’t attended yoga on Mondays.",
+    "I cancelled my weekly yoga class on Tuesday.",
+    "I cancelled my weekly yoga class on Tuesday, 5 May 2026.",
+    "I attended my weekly yoga class on Tuesday, 5 May 2026.",
+    "I paused my weekly yoga class on Fridays.",
+    "I skipped my weekly yoga class on Mondays.",
+    "User: Hi\rAssistant: I attend yoga classes on Mondays."
+  ])("cannot certify a weekday threshold from %j", (text) => {
+    const exposure = makeExp("unqualified", text);
+    const threshold = { ...contract, query_tokens: ["yoga", "classes"],
+      objective: { kind: "at_least_k", threshold_k: 1 } } satisfies TaskContract;
+    const observations = produce([exposure], { ...task, contract: threshold });
+    expect(observations).toEqual([]);
+    expect(reduceTaskEvidence({ contract: threshold, exposures: [exposure], observations })).toMatchObject({
+      semantic_status: "partial_with_bounds", scope_status: "open", observed_count_bounds: { min: 0 }
+    });
+  });
+
   it("keeps user and explicit subject clauses across role boundaries", () => {
-    const exposure = makeExp("mixed", "Assistant: I suggest adding yoga classes on Tuesdays.\nUser: I take a class every Monday.\nAssistant: My class is on Fridays.\nUser: My class schedule includes Sunday.");
+    const exposure = makeExp("mixed", "Assistant: I suggest adding yoga classes on Tuesdays.\rUser: I take a class every Monday.\r\nAssistant: I take classes on Fridays.\nUser: I have a class every Sunday.");
     expect(produce([exposure]).map(({ canonical_key }) => canonical_key)).toEqual(["monday", "sunday"]);
     const named = { ...task, contract: { ...contract, target_subject: "Alice" } };
     expect(produce([
       makeExp("other", "User: Beth: I take classes on Thursdays."),
-      makeExp("named", "Alice: I take classes on Wednesdays.")
-    ], named).map(({ canonical_key }) => canonical_key)).toEqual(["wednesday"]);
+      makeExp("other-after-cr", "User: Hi\rUser: Beth: I take classes on Fridays."),
+      makeExp("named", "Alice: I take classes on Wednesdays."),
+      makeExp("explicit", "User: Alice takes classes on Sundays."),
+      makeExp("object", "User: The message to Alice discusses classes on Mondays.")
+    ], named).map(({ canonical_key }) => canonical_key)).toEqual(["wednesday", "sunday"]);
   });
 
   it("reuses a caller's byte-pinned occurrence and leaves other identity sorts alone", () => {
@@ -91,7 +116,7 @@ describe("page-local weekday operands", () => {
   });
 
   it("counts at most seven witnessed weekdays while leaving the corpus open", () => {
-    const exposure = makeExp("weekly", "User: My class schedule covers Mondays, Tuesdays, Wednesdays, Thursdays, Fridays, Saturdays and Sundays. I attend class every Monday.");
+    const exposure = makeExp("weekly", "User: I attend class on Mondays, Tuesdays, Wednesdays, Thursdays, Fridays, Saturdays and Sundays. I attend class every Monday.");
     const observations = produce([exposure]);
     expect(observations).toHaveLength(8);
     expect(reduceTaskEvidence({ contract, exposures: [exposure], observations })).toMatchObject({

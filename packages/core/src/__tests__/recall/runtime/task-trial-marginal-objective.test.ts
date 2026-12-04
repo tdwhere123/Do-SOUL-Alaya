@@ -1,7 +1,8 @@
-import type { RecallTaskEvidenceContext, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import { SourceSemanticResourceLedger, type RecallTaskEvidenceContext, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
 import type { PoolSlot } from "../../../recall/runtime/task-pinned-hydration.js";
-import { promoteDistinctiveAdjacency, trialPreservesOrImprovesIncumbent } from "../../../recall/runtime/task-trial-marginal-objective.js";
+import { promoteDistinctiveAdjacency } from "../../../recall/runtime/task-distinction-matcher.js";
+import { trialPreservesOrImprovesIncumbent } from "../../../recall/runtime/task-trial-marginal-objective.js";
 import { admitObs, catWith, contractFor, makeExp } from "../observation/task-selector-fixtures.js";
 
 const observationIds = ["a", "b"];
@@ -50,6 +51,23 @@ describe("decoded marginal objective", () => {
     expect(trialPreservesOrImprovesIncumbent(withoutTuple, verified)).toBe(false);
   });
 
+  it("preserves weekday and edge identities when the enumeration bound is unchanged", () => {
+    const monday = { ...incumbent, observed_count_bounds: { ...incumbent.observed_count_bounds, min: 1, max: 1 },
+      task_answer_bounds: { min: 1, max: "unbounded" as const }, recoverable_observation_ids: ["monday"],
+      recoverable_edge_ids: ["monday-witness"] };
+    const friday = { ...monday, recoverable_observation_ids: ["friday"] };
+    expect(trialPreservesOrImprovesIncumbent(friday, monday)).toBe(false);
+    expect(trialPreservesOrImprovesIncumbent({ ...monday, recoverable_edge_ids: ["new-witness"] }, monday)).toBe(false);
+    expect(trialPreservesOrImprovesIncumbent({ ...friday, recoverable_observation_ids: ["friday", "sunday"] }, monday)).toBe(false);
+    expect(trialPreservesOrImprovesIncumbent({
+      ...friday, observed_count_bounds: { ...friday.observed_count_bounds, min: 2, max: 2 }
+    }, monday)).toBe(true);
+    const wideIncumbent = { ...monday, observed_count_bounds: { ...monday.observed_count_bounds, max: 3 } };
+    expect(trialPreservesOrImprovesIncumbent({
+      ...friday, observed_count_bounds: { ...friday.observed_count_bounds, min: 2, max: 2 }
+    }, wideIncumbent)).toBe(false);
+  });
+
   it("promotes only distinct query and grounded-operand neighbors, keeping the anchored action root", () => {
     const exposure = makeExp("anchor", "Tamarind");
     const anchor = admitObs(catWith(exposure, ["Tamarind"]), "a", "Tamarind");
@@ -62,7 +80,8 @@ describe("decoded marginal objective", () => {
       excess: "Porcelain inventory", other: "Unrelated inventory", pickup: "Pick up laundry", weather: "Rain in the afternoon"
     };
     const pool = new Map(Object.entries(previews).map(([root, preview]) => [root, { preview } as PoolSlot]));
-    expect([...promoteDistinctiveAdjacency(task, "", pool, incumbent, new Set(), "anchor", Object.keys(previews).slice(1))])
+    const meter = new SourceSemanticResourceLedger({ work_units: 1_000, memory_bytes: 10_000 });
+    expect([...promoteDistinctiveAdjacency(task, "", pool, incumbent, new Set(), "anchor", Object.keys(previews).slice(1), meter)])
       .toEqual(["anchor", "offer", "operand", "offer-later", "operand-later"]);
   });
 });
