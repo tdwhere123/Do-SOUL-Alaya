@@ -328,7 +328,16 @@ describe("manifest-qa execution", () => {
           navigation_stop_reason: primaryStatus === "empty" ? "empty_pool" : "no_curation_needed",
           task_evidence_outcome: { status: taskItem ? "attached" : "ordinary", attempted: taskItem, reader_synthesis_consumed: taskItem },
           observation_steps_used: 1,
-          acquisitionStats: { actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]) },
+          acquisitionStats: {
+            actionLog: expect.arrayContaining([expect.objectContaining({ kind: "primary_recall", status: primaryStatus })]),
+            candidateObligations: [], gapSummary: null, coverageSummary: null,
+            frontier: { untriedMemoryProbe: true, untriedDirectoryLabels: expect.any(Array), untriedAdjacentTargets: expect.any(Array) },
+            stepDeltas: expect.arrayContaining([expect.objectContaining({ actionKind: "primary_recall",
+              newBytes: expect.any(Number), unresolvedObligations: [] })]),
+            dependencyVerification: { allSatisfied: true, missingDependencies: [] }
+          },
+          dependencyVerification: { allSatisfied: true, missingDependencies: [] },
+          usedPartialFallback: false,
           timings: { primary_recall_ms: expect.any(Number), selector_ms: expect.any(Number),
             pointer_ms: 0, followup_recall_ms: 0, curator_ms: 0, step2_recall_ms: 0,
             task_evidence_ms: expect.any(Number), reader_ms: expect.any(Number), judge_ms: expect.any(Number) }
@@ -338,9 +347,14 @@ describe("manifest-qa execution", () => {
             navigation_stop_reason: receipt.acquisitionStats.executionStopReason,
             execution_stop_reason: receipt.task_receipt.execution_stop_reason,
             task_receipt_digest: receipt.task_receipt.receipt_digest,
+            acquisitionStats: { stepDeltas: expect.arrayContaining([expect.objectContaining({ actionKind: "task_evidence",
+              proposalsSubmitted: 1, admittedCount: 1, rejectedCount: 0, unresolvedObligations: [] })]) },
             scope_kind: "open_corpus", objective_kind: "at_least_k", threshold_k: 1,
             scope_status: "open", task_answer_bounds: { min: 1 }
           });
+          expect(receipt.dependencyVerification.checkedBundles).toBeGreaterThan(0);
+        } else {
+          expect(receipt).not.toHaveProperty("semantic_status");
         }
         const exposed = receipt.contextExposure.filter((entry: { includedContentChars: number }) => entry.includedContentChars > 0);
         expect(receipt.exposed_pinned_count).toBe(exposed.filter((entry: { pinned: boolean }) => entry.pinned).length);

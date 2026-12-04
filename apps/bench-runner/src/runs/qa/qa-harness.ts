@@ -1,6 +1,7 @@
 import { isEnvFlagDisabled, parseEnvBoolean } from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt, qaReductionPrefix, type QaContextExposure } from "./qa-answer-context.js";
 import type { QaChatFn } from "./qa-chat.js";
+import type { QaBundleDelivery, QaDependencyVerification } from "./qa-evidence-bundles.js";
 import { asPublicRecord, type QaDeliveredCandidate } from "./qa-public-recall.js";
 
 export type { QaDeliveredCandidate };
@@ -11,7 +12,8 @@ export const ANSWER_SYSTEM_UNIVERSAL = [
   'Return one JSON object with "reasoning" (string), "attested_holders" (array of strings), "insufficient" (boolean), and "final_answer" (string).',
   "In reasoning, check every memory from first to last. List every distinct qualifying item, event, date, or day across the memories, including closely related activities and varieties. Derive the count or answer directly from that list.",
   'Check speaker= and attribution carefully. Keep each person’s facts, items, and plans with that person. List the exact people (or "user") who actually hold or performed the queried fact, including when another speaker reports it about them.',
-  "Distinguish recording time from event time. Resolve relative dates against each memory’s recorded= timestamp and compare them with Current date. Past events recalled at a memory’s recording time occurred on or before it. For changing counts, attributes, or statuses, always report the value from the latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates (such as 'around', 'almost', or 'close to'); never revert to an earlier value just because it sounded exact.",
+  "Keep recorded= (recording time), event= (event time), and source_time= (source clock) distinct. Resolve relative dates against the explicit recorded= or source_time= anchor that dates the utterance and compare them with Current date. Keep relative calendar days date-only unless the evidence supplies a time. Respect qualifications in disclosure=.",
+  "For changing counts, attributes, or statuses, compare updates about the same entity or holder and attribute. Use explicit revision or supersession and event or effective time. A later recording that recalls an older event does not supersede a more recent event. With only recorded= or source_time=, use it as a recording-time bound. Preserve approximate or hedged values in a genuinely later state update, even when the earlier value sounded exact.",
   "Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
 ].join("\n");
 
@@ -54,7 +56,14 @@ export interface QaQuestionInput {
   readonly goldAnswer: string;
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly verifiedReductionBlock?: string;
-  readonly onReaderAnswered?: (exposures: readonly QaContextExposure[], replayVerified: boolean) => void;
+  readonly bundleDelivery?: QaBundleDelivery;
+  readonly onReaderAnswered?: (
+    exposures: readonly QaContextExposure[], replayVerified: boolean, delivery: {
+      readonly dependencyVerification: QaDependencyVerification;
+      readonly usedPartialFallback: boolean;
+      readonly reductionConsumed: boolean;
+    }
+  ) => void;
 }
 
 export interface QaQuestionVerdict {
@@ -244,16 +253,25 @@ export async function scoreQaQuestion(
   chat: QaChatFn,
   judgeChat: QaChatFn = chat
 ): Promise<QaQuestionVerdict> {
-  const { context, exposures, clipped, replayVerified } = buildQaAnswerContextReceipt(input.delivered, input.verifiedReductionBlock);
+  let verifiedReductionBlock = input.verifiedReductionBlock;
+  let render = buildQaAnswerContextReceipt(input.delivered, verifiedReductionBlock, input.bundleDelivery);
+  if (verifiedReductionBlock !== undefined && (render.clipped || !render.replayVerified ||
+      !render.dependencyVerification.allSatisfied || !input.bundleDelivery?.admittedBundles.some(({ authoritative }) => authoritative))) {
+    verifiedReductionBlock = undefined;
+    render = buildQaAnswerContextReceipt(input.delivered, undefined, input.bundleDelivery);
+  }
+  const { context, exposures, clipped, replayVerified, dependencyVerification, usedPartialFallback } = render;
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
     context,
     question: input.question,
-    verifiedReductionBlock: input.verifiedReductionBlock
+    verifiedReductionBlock
   });
   const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
   const modelAnswer = extractReaderFinalAnswer(rawModelReply);
-  input.onReaderAnswered?.(exposures, replayVerified);
+  input.onReaderAnswered?.(exposures, replayVerified, {
+    dependencyVerification, usedPartialFallback, reductionConsumed: verifiedReductionBlock !== undefined
+  });
   const judgePrompt = buildJudgePrompt({
     questionType: input.questionType,
     isAbstention: input.isAbstention,
@@ -271,7 +289,7 @@ export async function scoreQaQuestion(
     evaluatorValidity: parsedVerdict.evaluatorValidity,
     modelAnswer,
     judgeVerdict,
-    contextChars: context.length + qaReductionPrefix(input.verifiedReductionBlock).length,
+    contextChars: context.length + qaReductionPrefix(verifiedReductionBlock).length,
     contextExposure: exposures,
     contextClipped: clipped,
   };

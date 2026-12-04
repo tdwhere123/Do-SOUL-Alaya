@@ -120,7 +120,7 @@ function firstPageQaInput(metadata: ReturnType<typeof questionInput>["metadata"]
   const delivered = output.results.map(({ target, content_preview, source_disclosure, source_time }, index) => {
     const time = source_time ?? (source_disclosure === undefined ? undefined : sourceDisclosure(source_disclosure).source_time);
     return { objectId: target.kind === "source_evidence" ? target.root_id : target.object_id,
-      content: content_preview, sourceRank: index + 1, ...(time?.kind === "known" ? { eventDate: time.at } : {}) };
+      content: content_preview, sourceRank: index + 1, ...(time?.kind === "known" ? { sourceTime: time.at } : {}) };
   });
   const memberIndex = output.member_index ?? [];
   const renderedContext = [buildQaAnswerContext(delivered), `Member index:\n${JSON.stringify(memberIndex)}`].join("\n\n");

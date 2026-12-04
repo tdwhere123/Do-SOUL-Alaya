@@ -152,7 +152,8 @@ it("seals host round roots, publishes relation vectors and emits QA inputs from 
   expect(track1[0]).toMatchObject({ questionType: "temporal-reasoning", questionDate: "2023-05-09T15:40:00.000Z",
     pageStatus: "observed", disclosureCodec: "page_delta" });
   expect(track1[0].renderedContext).toContain("Member index:");
-  expect(track1[0].renderedContext).toContain("recorded=2023-05-0");
+  expect(track1[0].renderedContext).toContain("source_time=2023-05-0");
+  expect(track1[0].renderedContext).not.toContain("recorded=");
   expect(track1[2]).toMatchObject({ isAbstention: true });
   expect(track1[3]).toMatchObject({ isAbstention: false, goldAnswer: "No" });
   const track2 = readRows(out, "track2-questions.jsonl");

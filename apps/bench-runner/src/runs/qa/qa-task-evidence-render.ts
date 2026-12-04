@@ -1,9 +1,8 @@
-import { computeExposureSlicePin } from "@do-soul/alaya-core";
-import type { PhysicalByteInterval, SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import type { SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
-  buildQaAnswerContextReceipt, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap,
-  type QaContextExposure
+  buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap
 } from "./qa-answer-context.js";
+import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
 import { MAX_READER_PASSAGES } from "./qa-witness-curator.js";
 
@@ -54,36 +53,17 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefin
   })}`;
 }
 
-function exposesOperand(
-  exposures: readonly QaContextExposure[], operand: PhysicalByteInterval, workspaceId: string
-): boolean {
-  // Receipt operands are physical intervals. Their containing public exposure can have wider bounds.
-  return exposures.some((exposure) => exposure.pinned && exposure.byteSpans.some(([start, end], index) =>
-    start <= operand.start_byte && end >= operand.end_byte &&
-    exposure.slicePins[index] === computeExposureSlicePin({
-      ...operand, workspace_id: operand.workspace_id ?? workspaceId, start_byte: start, end_byte: end
-    })));
-}
-
-function operandsSurvivedPacking(receipt: TaskDeliveryReceipt, exposures: readonly QaContextExposure[]): boolean {
-  const hasPins = (spans: readonly PhysicalByteInterval[] | undefined) =>
-    spans !== undefined && spans.length > 0 && spans.every((span) => exposesOperand(exposures, span, receipt.workspace_id));
-  const byObservation = new Map(receipt.operand_pins?.map((pin) => [pin.observation_id, pin.spans]));
-  const byEdge = new Map(receipt.edge_pins?.map((pin) => [pin.edge_id, pin.spans]));
-  return receipt.recoverable_observation_ids.every((id) => hasPins(byObservation.get(id))) &&
-    receipt.recoverable_edge_ids.every((id) => hasPins(byEdge.get(id)));
-}
-
-type ReaderTaskContext =
-  | { readonly delivered: readonly QaDeliveredCandidate[]; readonly withheldReason: string; readonly verifiedReductionBlock?: never }
-  | { readonly delivered: readonly QaDeliveredCandidate[]; readonly verifiedReductionBlock: string; readonly withheldReason?: never };
+type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
+  | { readonly withheldReason: string; readonly verifiedReductionBlock?: never; readonly withheldDependencyVerification?: QaDependencyVerification }
+  | { readonly verifiedReductionBlock: string; readonly withheldReason?: never; readonly withheldDependencyVerification?: never }
+);
 
 export function prepareQaTaskReaderContext(
   receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
 ): ReaderTaskContext {
-  const packOptions = { maxPassages: MAX_READER_PASSAGES, allowFirstOverBudget: false };
-  const fallback = (withheldReason: string): ReaderTaskContext => ({
-    delivered: packQaPassagesWithinBudget([navigation], packOptions), withheldReason
+  const packOptions = { maxPassages: MAX_READER_PASSAGES, allowPartialFallback: false };
+  const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
+    ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
   });
   const verifiedReductionBlock = renderVerifiedReduction(receipt);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
@@ -91,9 +71,16 @@ export function prepareQaTaskReaderContext(
 
   const maxChars = resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length;
   if (maxChars <= 0) return fallback("reduction_exceeds_reader_budget");
-  const delivered = packQaPassagesWithinBudget([taskPassages, navigation], { ...packOptions, maxChars });
-  const packed = buildQaAnswerContextReceipt(delivered, verifiedReductionBlock);
+  const candidates = [...taskPassages, ...navigation];
+  const packing = packQaBundlesWithinBudget([
+    ...buildCoreProofBundles(receipt, taskPassages, navigation),
+    ...buildQaCandidateBundles(candidates, candidates)
+  ], { ...packOptions, maxChars });
+  const packed = buildQaAnswerContextReceipt(packing.delivered, verifiedReductionBlock, packing.bundleDelivery);
   if (packed.clipped || !packed.replayVerified) return fallback("reader_context_replay_failed");
-  if (!operandsSurvivedPacking(receipt, packed.exposures)) return fallback("operand_pins_missing_from_reader_context");
-  return { delivered, verifiedReductionBlock };
+  if (!packed.dependencyVerification.allSatisfied ||
+      !packing.bundleDelivery.admittedBundles.some(({ authoritative }) => authoritative)) {
+    return fallback("operand_pins_missing_from_reader_context", packed.dependencyVerification);
+  }
+  return { ...packing, verifiedReductionBlock };
 }

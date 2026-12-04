@@ -11,7 +11,7 @@ interface QaMemoryNavigationInput {
   readonly runOpenPointer: (args: Record<string, unknown>) => Promise<unknown>;
 }
 
-interface QaMemoryNavigationResult {
+export interface QaMemoryNavigationResult {
   readonly passages: readonly QaDeliveredCandidate[];
   readonly corroborated: readonly QaDeliveredCandidate[];
   readonly corroboratedCount: number;

@@ -185,8 +185,9 @@ async function verifyTaskReader(task: TaskCase, receipt: TaskDeliveryReceipt, ta
   const prepared = prepareQaTaskReaderContext(receipt, taskPassages, navigation);
   expect(prepared.withheldReason).toBeUndefined();
   expect(prepared.verifiedReductionBlock).toContain("Verified Core Evidence Reduction:");
-  const context = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock);
-  expect(context).toMatchObject({ clipped: false, replayVerified: true });
+  const context = buildQaAnswerContextReceipt(prepared.delivered, prepared.verifiedReductionBlock, prepared.bundleDelivery);
+  expect(context).toMatchObject({ clipped: false, replayVerified: true, usedPartialFallback: false,
+    dependencyVerification: { allSatisfied: true, missingDependencies: [] } });
   const verdict = await scoreQaQuestion({
     ...prepared, question: task.question, questionDate: clock,
     questionId: "fixture", questionType: "fixture", isAbstention: false, goldAnswer: "fixture only"
@@ -236,9 +237,16 @@ async function verifyFallbacks(recall: Recall, navigation: readonly QaDeliveredC
   vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(minimum - 1));
   const tooSmall = prepareQaTaskReaderContext(valid.receipt, [], [operand]);
   expect(tooSmall).toMatchObject({ withheldReason: "operand_pins_missing_from_reader_context", delivered: [operand] });
+  expect(tooSmall.withheldDependencyVerification).toMatchObject({ allSatisfied: false, checkedBundles: 1,
+    missingDependencies: expect.arrayContaining([expect.objectContaining({ dependencyId: "observation:obs-1" })]) });
   expect(tooSmall.verifiedReductionBlock).toBeUndefined();
   expect(buildQaAnswerContextReceipt(tooSmall.delivered)).toMatchObject({ clipped: false, replayVerified: true });
   vi.unstubAllEnvs();
+  const oversized = { objectId: "oversized", content: "x".repeat(20_000) };
+  const onlyOversized = prepareQaTaskReaderContext(valid.receipt, [], [oversized]);
+  expect(onlyOversized).toMatchObject({ delivered: [], bundleDelivery: { usedPartialFallback: false },
+    withheldDependencyVerification: { allSatisfied: false } });
+  expect(onlyOversized.verifiedReductionBlock).toBeUndefined();
 }
 
 it("reduces five task forms and verifies Reader delivery through SQLite and a single MCP stdio session", async () => {

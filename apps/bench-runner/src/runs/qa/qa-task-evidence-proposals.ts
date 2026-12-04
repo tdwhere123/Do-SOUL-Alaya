@@ -6,6 +6,7 @@ import {
   type CallerObservationProposal, type CallerTaskContractInput, type PublicIssuedSpan, type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
+import { qaEvidenceMetadata } from "./qa-evidence-metadata.js";
 import { parseQaReply } from "./qa-harness.js";
 import { asPublicRecord, type QaDeliveredCandidate, type QaEvidenceFragment } from "./qa-public-recall.js";
 
@@ -18,7 +19,7 @@ const PROPOSAL_SYSTEM = [
   'Every observation requires subject_match and category_match ("true", "false", or "unknown") and realization_state ("realized_current", "realized_historical", "planned_or_hypothetical", or "unknown"). Mark uncertainty explicitly and include relevant mentions that fail a required qualification.',
   "Use a short source-attested canonical_key for each identity. Keep distinct instances separate. Supply weekday (ISO 1 through 7, as a string) or shared join variable values in bindings where attested, and goal_ids for the premises each observation actually supports. For latest state, use the same key for revisions and include the verbatim state_value.",
   'For explicitly written numbers, measure is {value,unit,quantity_kind:"extensive"|"intensive"} and value_quote is the exact numeric text. Do not infer a numeric operand. Optional caller_quote must copy the entire mention row verbatim.',
-  'For a source-attested date, use temporal_reading:{kind:"interval",start_iso,end_iso,caller_time_quote} with time_row. Quote only the explicit time expression verbatim from a larger time row. Interpret relative expressions against that row’s recorded timestamp. Use full ISO instants, preserve ranges, and omit dates that cannot be grounded. For an undated state revision the host can use recording time.',
+  'For a source-attested date, use temporal_reading:{kind:"interval",start_iso,end_iso,caller_time_quote} with time_row. Quote only the explicit time expression verbatim from a larger time row. Anchor relative expressions to the row’s recorded or source_time clock when it dates the utterance. Keep event_date distinct and respect disclosure qualifications. Use full ISO instants for interval boundaries, preserve ranges, and omit dates that cannot be grounded.',
   "Optional equality_proposals and difference_proposals each reference 1-based emitted observation indices with {left,right}, only when the cited observations support the relation. Do not output source IDs, offsets, counts, totals, or answers."
 ].join("\n");
 
@@ -30,7 +31,7 @@ interface SpanRow {
   readonly address: Address;
   readonly addressKey: string;
   readonly fragment: QaEvidenceFragment;
-  readonly recordedAt?: string;
+  readonly metadata: ReturnType<typeof qaEvidenceMetadata>;
   readonly speaker?: string | null;
 }
 
@@ -50,19 +51,21 @@ function passageRows(passage: QaDeliveredCandidate): SpanRow[] {
   const address = passageAddress(passage);
   if (address === undefined || passage.pinned !== true) return [];
   const addressKey = canonicalJson(address);
+  const metadata = qaEvidenceMetadata(passage);
   return (passage.fragments ?? []).flatMap((fragment) => {
     const pin16 = fragment.slicePin;
     if (pin16 === undefined) return [];
     return (fragment.issuedSpans ?? []).flatMap((span) => parsePinnedPublicSpanPin(span.span_id) !== pin16 ? [] : [{
-      span, pin16, address, addressKey, fragment, recordedAt: passage.recordedAt ?? passage.sourceTime,
+      span, pin16, address, addressKey, fragment, metadata,
       speaker: passage.speaker ?? fragment.recordedRole
     }]);
   });
 }
 
 function renderRow(row: CatalogRow, slice: number): string {
+  const { recorded, event, source_time, disclosure } = row.metadata;
   return JSON.stringify({
-    row: row.rowId, slice, kind: row.span.kind, recorded: row.recordedAt,
+    row: row.rowId, slice, kind: row.span.kind, recorded, event_date: event, source_time, disclosure,
     speaker: row.speaker ?? undefined, text: row.span.text
   });
 }

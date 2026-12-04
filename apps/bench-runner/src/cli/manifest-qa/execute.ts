@@ -6,6 +6,7 @@ import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
 import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
+import { navigationDelta } from "../../runs/qa/qa-navigation-observer.js";
 import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
 import { qaTaskEvidenceOutcome, runQaTaskEvidence } from "../../runs/qa/qa-task-evidence.js";
@@ -291,6 +292,7 @@ async function evaluateItem(
     runOpenPointer: async (args) => callMcpTool(daemon.mcpClient, "soul.open_pointer", args)
   });
   const primary = asPublicRecord(nav.primaryRecall);
+  const acquisitionStats = { ...nav.stats, stepDeltas: [...nav.stats.stepDeltas] };
   const timings = { ...nav.stats.timings, task_evidence_ms: 0, reader_ms: 0, judge_ms: 0 };
   const timeChat = (phase: "reader_ms" | "judge_ms", chat: QaChatFn): QaChatFn => async (system, prompt, options) => {
     const start = performance.now();
@@ -308,7 +310,7 @@ async function evaluateItem(
     resource_vector: primary?.resource_vector,
     candidate_count: primary?.candidate_count,
     timings,
-    acquisitionStats: nav.stats,
+    acquisitionStats,
     delivered_count: nav.delivered.length,
     exposed_pinned_count: 0,
     exposed_unpinned_count: 0,
@@ -317,7 +319,7 @@ async function evaluateItem(
   };
   onReceipt(receiptRow);
   const taskStart = performance.now();
-  let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock"> = { delivered: nav.delivered };
+  let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery"> = nav;
   let taskOutcome;
   try {
     const { outcome, attached } = await runQaTaskEvidence({
@@ -325,6 +327,16 @@ async function evaluateItem(
     });
     taskOutcome = outcome;
     receiptRow.task_evidence_outcome = outcome;
+    if (outcome.attempted || outcome.rejected_before_transport > 0) {
+      acquisitionStats.stepDeltas.push({
+        ...navigationDelta(nav.stats.observationStepsUsed + 1, "task_evidence", nav.delivered,
+          attached?.passages ?? [], nav.stats.candidateObligations),
+        proposalsSubmitted: outcome.proposals_submitted,
+        admittedCount: outcome.accepted_observations,
+        rejectedCount: outcome.accepted_observations === null && outcome.attempted ? null
+          : outcome.rejected_before_transport + outcome.proposals_submitted - (outcome.accepted_observations ?? 0)
+      });
+    }
     if (attached !== undefined) {
       const { receipt, contract, passages } = attached;
       Object.assign(receiptRow, {
@@ -345,6 +357,9 @@ async function evaluateItem(
       const prepared = prepareQaTaskReaderContext(receipt, passages, nav.delivered);
       readerContext = prepared;
       outcome.withheld_reason = prepared.withheldReason;
+      if (prepared.withheldDependencyVerification !== undefined) {
+        receiptRow.withheldDependencyVerification = prepared.withheldDependencyVerification;
+      }
     }
   } catch (error) {
     receiptRow.task_evidence_outcome ??= qaTaskEvidenceOutcome("chat_error", {
@@ -359,8 +374,12 @@ async function evaluateItem(
     questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
     question: item.question, questionDate, goldAnswer: item.gold_answer,
     ...readerContext,
-    onReaderAnswered: (exposures, replayVerified) => {
-      taskOutcome.reader_synthesis_consumed = readerContext.verifiedReductionBlock !== undefined;
+    onReaderAnswered: (exposures, replayVerified, delivery) => {
+      taskOutcome.reader_synthesis_consumed = delivery.reductionConsumed;
+      acquisitionStats.dependencyVerification = delivery.dependencyVerification;
+      acquisitionStats.usedPartialFallback = delivery.usedPartialFallback;
+      receiptRow.dependencyVerification = delivery.dependencyVerification;
+      receiptRow.usedPartialFallback = delivery.usedPartialFallback;
       receiptRow.exposed_pinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length;
       receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length;
       receiptRow.replay_verified = replayVerified;

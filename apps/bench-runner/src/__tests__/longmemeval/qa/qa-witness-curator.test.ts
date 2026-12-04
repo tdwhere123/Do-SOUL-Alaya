@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
+import { QaOpenStateTracker } from "../../../runs/qa/qa-open-state.js";
 import { deduplicateQaPassages, type QaDeliveredCandidate } from "../../../runs/qa/qa-public-recall.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM, curateFinalQaWitnesses, curateQaWitnesses } from "../../../runs/qa/qa-witness-curator.js";
 
@@ -24,7 +25,11 @@ const pool = [
 ];
 
 function input(chat: QaChatFn) {
-  return { question, questionDate: date, pool, initialPassages: pool, chat, openedAdjacent: new Set(['["primary","R02"]']),
+  const openState = new QaOpenStateTracker();
+  openState.attempt({ deliveryId: "primary", label: "R02" }, { before: 4, after: 4 })({
+    passage: pool[1], adjacent: [-4, -3, -2, -1, 1, 2, 3, 4].map((offset) => ({ offset, passage: passage(offset) }))
+  });
+  return { question, questionDate: date, pool, initialPassages: pool, chat, openState,
     previousQueries: [question, followup] };
 }
 
@@ -33,12 +38,12 @@ it("validates IDs, preserves selection order, and caps eligible expansions by po
     keep: [7, "2", 0, 9, 7, 1.5, 1], expand_adjacent: [2, 3, 4, 8, 9, 1, 5, 6, 7], bridge_query: "  Willow  \n room "
   }) + '\n```');
   expect(await curateQaWitnesses(input(chat))).toEqual({
-    kept: [pool[6], pool[0]], usedFallback: false, bridgeQuery: "Willow room",
+    kept: [pool[6], pool[0]], usedFallback: false, bridgeQuery: "Willow room", candidateObligations: [], gapSummary: null,
     expandAdjacent: [{ deliveryId: "primary", label: "R01", direction: "both" }, { deliveryId: "followup", label: "R01", direction: "both" }]
   });
   expect(chat).toHaveBeenCalledExactlyOnceWith(CURATOR_SYSTEM, expect.stringContaining(
-    `[#1 | recorded=${date} | speaker=user | adj=-1 | can_expand] first line `
-  ), { maxOutputTokens: 320 });
+    `[#1 | recorded=${date} (2024-09-25 Wed) | speaker=user | adj=-1 | can_expand=before,after] first line `
+  ), { maxOutputTokens: 640 });
   const prompt = chat.mock.calls[0]![1];
   expect(prompt).toContain(`Previous queries: ${JSON.stringify([question, followup])}`);
   expect(prompt).toContain("[#2] Witness 2");
@@ -79,7 +84,7 @@ it("presents grounded witnesses to the final curator even when earlier acquisiti
     return '{"keep":[36],"coverage":"The grounded witness fills the earlier gap."}';
   });
   expect(await curateFinalQaWitnesses({ ...input(chat), pool: [...earlier, grounded], groundedPassages: [grounded] }))
-    .toEqual([grounded]);
+    .toMatchObject({ kept: [grounded], coverageSummary: "The grounded witness fills the earlier gap." });
 });
 
 it("reserves prompt slots for grounded, corroborated, and Selector-opened witnesses", async () => {
@@ -97,7 +102,7 @@ it("reserves prompt slots for grounded, corroborated, and Selector-opened witnes
   expect(await curateFinalQaWitnesses({
     ...input(chat), pool: [...earlier, grounded, corroborated, focal],
     groundedPassages: [grounded], protectedPassages: [corroborated, focal, grounded]
-  })).toEqual([focal, grounded, corroborated]);
+  })).toMatchObject({ kept: [focal, grounded, corroborated], coverageSummary: "The witnesses cover the earlier gap." });
 });
 
 it("keeps distinct unrooted cross-delivery passages with the same speaker, date and opening bytes", () => {
@@ -119,7 +124,9 @@ it("keeps distinct unrooted cross-delivery passages with the same speaker, date 
 
 it.each(["unparseable", "[]", '{"keep":[]}', '{"keep":[99],"expand_adjacent":[1],"bridge_query":"another clue"}'])(
   "requests incumbent fallback and suppresses acquisition with unusable reply %s", async (raw) => {
-    expect(await curateQaWitnesses(input(async () => raw))).toEqual({ kept: [], usedFallback: true, expandAdjacent: [], bridgeQuery: "" });
+    expect(await curateQaWitnesses(input(async () => raw))).toEqual({
+      kept: [], usedFallback: true, expandAdjacent: [], bridgeQuery: "", gapSummary: null, candidateObligations: []
+    });
   }
 );
 

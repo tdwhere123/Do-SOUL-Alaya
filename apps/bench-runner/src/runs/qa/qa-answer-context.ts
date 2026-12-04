@@ -1,12 +1,15 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
-import { normalizeObservationInstantToUtc } from "@do-soul/alaya-protocol";
 import {
-  deduplicateQaPassages, qaDisplayDate, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
+  buildQaCandidateBundles, bundleCanBeDelivered, verifyBundleDependencies,
+  type QaBundleDelivery, type QaEvidenceBundle
+} from "./qa-evidence-bundles.js";
+import { displaySortCoordinate, qaEvidenceHeader } from "./qa-evidence-metadata.js";
+import {
+  deduplicateQaPassages, qaPassageText, type QaDeliveredCandidate, type QaEvidenceFragment, type QaSourceDisclosureSummary
 } from "./qa-public-recall.js";
 
 export const MAX_QA_CONTEXT_CHARS = 18_000;
 const MEMORY_SEPARATOR = "\n\n";
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 export function resolveQaContextCharCap(): number {
   const configured = Number(process.env.ALAYA_BENCH_QA_CONTEXT_CHARS);
@@ -43,31 +46,8 @@ export function sliceQaText(text: string, maxChars: number): string {
   return text.slice(0, last !== undefined && last > 0xFFFF ? maxChars - 1 : maxChars);
 }
 
-function dateCoordinate(raw: string | undefined): number {
-  if (raw === undefined) return Infinity;
-  const iso = normalizeObservationInstantToUtc(raw);
-  const legacy = /^(\d{4})[/-](\d{2})[/-](\d{2})(?:\s+\([^)]*\))?(?:\s+(\d{2}:\d{2}(?::\d{2})?))?$/u.exec(raw);
-  const date = iso ?? (legacy === null ? undefined :
-    `${legacy[1]}-${legacy[2]}-${legacy[3]}T${legacy[4] ?? "00:00"}Z`);
-  const time = date === undefined ? NaN : Date.parse(date);
-  return Number.isNaN(time) ? Infinity : time;
-}
-
-function formatRecordedDate(raw: string | undefined): string | undefined {
-  const time = dateCoordinate(raw);
-  if (!Number.isFinite(time)) return undefined;
-  const date = new Date(time);
-  const day = date.toISOString().slice(0, 10);
-  return raw === day || normalizeObservationInstantToUtc(raw!) !== undefined
-    ? `${raw} (${day} ${WEEKDAYS[date.getUTCDay()]})`
-    : raw;
-}
-
 function renderHeader(candidate: QaDeliveredCandidate, memoryNumber: number): string {
-  const fields = [`Memory ${memoryNumber}`];
-  const recorded = formatRecordedDate(qaDisplayDate(candidate));
-  if (recorded !== undefined) fields.push(`recorded=${recorded}`);
-  if (candidate.speaker?.trim()) fields.push(`speaker=${candidate.speaker.trim()}`);
+  const fields = [`Memory ${memoryNumber}`, ...qaEvidenceHeader(candidate)];
   return `[${fields.join(" | ")}]\n`;
 }
 
@@ -139,7 +119,7 @@ function orderTiedPassages(passages: readonly QaDeliveredCandidate[]): QaDeliver
 function orderChronologically(delivered: readonly QaDeliveredCandidate[]): QaDeliveredCandidate[] {
   const byTime = new Map<number, QaDeliveredCandidate[]>();
   for (const passage of delivered) {
-    const time = dateCoordinate(qaDisplayDate(passage));
+    const time = displaySortCoordinate(passage);
     const ties = byTime.get(time) ?? [];
     ties.push(passage);
     byTime.set(time, ties);
@@ -147,16 +127,11 @@ function orderChronologically(delivered: readonly QaDeliveredCandidate[]): QaDel
   return [...byTime.entries()].sort(([left], [right]) => left - right).flatMap(([, ties]) => orderTiedPassages(ties));
 }
 
-function passageRenderContent(passage: QaDeliveredCandidate): string {
-  const fragments = passage.fragments ?? [];
-  return fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
-}
-
 function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number {
   let chars = 0;
   let memoryNumber = 0;
   for (const passage of ordered) {
-    const content = passageRenderContent(passage);
+    const content = qaPassageText(passage);
     if (content.length === 0) continue;
     if (memoryNumber > 0) chars += MEMORY_SEPARATOR.length;
     chars += renderHeader(passage, ++memoryNumber).length + content.length;
@@ -164,24 +139,53 @@ function measureQaContextChars(ordered: readonly QaDeliveredCandidate[]): number
   return chars;
 }
 
+type QaPackingOptions = Readonly<{ maxPassages?: number; maxChars?: number; allowPartialFallback?: boolean }>;
+
+export function packQaBundlesWithinBudget(
+  bundles: readonly QaEvidenceBundle[],
+  { maxPassages = 16, maxChars = resolveQaContextCharCap(), allowPartialFallback = true }: QaPackingOptions = {}
+) {
+  let selected: QaDeliveredCandidate[] = [];
+  let partialFallback: QaDeliveredCandidate | undefined;
+  const admittedBundles: QaEvidenceBundle[] = [];
+  const omitted: QaEvidenceBundle[] = [];
+  const alternatives = new Set<string>();
+  for (const bundle of bundles) {
+    const group = bundle.alternativeGroupId;
+    if (group !== undefined && alternatives.has(group)) continue;
+    const next = deduplicateQaPassages([...selected, ...bundle.members]);
+    const fits = next.length <= maxPassages && measureQaContextChars(orderChronologically(next)) <= maxChars;
+    if (!fits || !bundleCanBeDelivered(bundle, next) || !admittedBundles.every((admitted) => bundleCanBeDelivered(admitted, next))) {
+      if (bundle.requiredDependencies.length > 0) omitted.push(bundle);
+      if (!fits && selected.length === 0 && next.length === 1 && maxPassages >= 1 &&
+          allowPartialFallback && bundle.purpose === "standalone") partialFallback ??= next[0];
+      continue;
+    }
+    if (bundle.purpose === "standalone" && next.length === selected.length &&
+        next.every((passage, index) => passage === selected[index])) continue;
+    selected = next;
+    admittedBundles.push(bundle);
+    if (group !== undefined) alternatives.add(group);
+  }
+  const usedPartialFallback = selected.length === 0 && partialFallback !== undefined;
+  // Report one failed closure per unresolved alternative group.
+  const omittedBundles = omitted.filter(({ alternativeGroupId }) => {
+    if (alternativeGroupId === undefined) return true;
+    if (alternatives.has(alternativeGroupId)) return false;
+    alternatives.add(alternativeGroupId);
+    return true;
+  });
+  return { delivered: usedPartialFallback ? [partialFallback!] : selected,
+    bundleDelivery: { admittedBundles, omittedBundles, usedPartialFallback } satisfies QaBundleDelivery };
+}
+
 export function packQaPassagesWithinBudget(
   tiers: readonly (readonly QaDeliveredCandidate[])[],
-  { maxPassages = 16, maxChars = resolveQaContextCharCap(), allowFirstOverBudget = true }: {
-    readonly maxPassages?: number; readonly maxChars?: number; readonly allowFirstOverBudget?: boolean;
-  } = {}
-): QaDeliveredCandidate[] {
-  let selected: QaDeliveredCandidate[] = [];
-  for (const tier of tiers) {
-    for (const candidate of tier) {
-      const next = deduplicateQaPassages([...selected, candidate]);
-      if (next.length === selected.length && next.every((passage, index) => passage === selected[index])) continue;
-      if (next.length > maxPassages) continue;
-      // Preserve a best-effort witness even when it alone exceeds the Reader budget.
-      if ((allowFirstOverBudget && selected.length === 0) ||
-          measureQaContextChars(orderChronologically(next)) <= maxChars) selected = next;
-    }
-  }
-  return selected;
+  options?: QaPackingOptions,
+  pool: readonly QaDeliveredCandidate[] = []
+) {
+  const candidates = tiers.flat();
+  return packQaBundlesWithinBudget(buildQaCandidateBundles(candidates, deduplicateQaPassages([...candidates, ...pool])), options);
 }
 
 function byteSpans(passage: QaDeliveredCandidate, fragments: readonly QaEvidenceFragment[]): QaContextExposure["byteSpans"] {
@@ -216,7 +220,9 @@ function verifyContextReplay(
   return cursor === context.length && memoryIndex === texts.length;
 }
 
-export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandidate[], verifiedReductionBlock?: string) {
+export function buildQaAnswerContextReceipt(
+  delivered: readonly QaDeliveredCandidate[], verifiedReductionBlock?: string, bundleDelivery?: QaBundleDelivery
+) {
   const cap = Math.max(0, resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length);
   const exposures: QaContextExposure[] = [];
   const deliveredTexts: string[] = [];
@@ -224,7 +230,7 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   let context = "";
   for (const passage of ordered) {
     const fragments = passage.fragments ?? [];
-    const content = passageRenderContent(passage);
+    const content = qaPassageText(passage);
     const separator = context.length === 0 ? "" : MEMORY_SEPARATOR;
     const header = renderHeader(passage, deliveredTexts.length + 1);
     const remaining = Math.max(0, cap - context.length - separator.length - header.length);
@@ -251,7 +257,10 @@ export function buildQaAnswerContextReceipt(delivered: readonly QaDeliveredCandi
   }
   const clipped = exposures.some((entry) => entry.clipped);
   const replayVerified = verifyContextReplay(context, cap, ordered, exposures, deliveredTexts);
-  return { context, exposures, clipped, deliveredTexts, replayVerified };
+  const dependencyVerification = verifyBundleDependencies(bundleDelivery,
+    exposures.map((exposure, index) => ({ exposure, passage: ordered[index]! })), replayVerified);
+  return { context, exposures, clipped, deliveredTexts, replayVerified, dependencyVerification,
+    usedPartialFallback: bundleDelivery?.usedPartialFallback ?? false };
 }
 
 export function buildQaAnswerContext(delivered: readonly QaDeliveredCandidate[]): string {

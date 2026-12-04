@@ -1,7 +1,6 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   decodePageSourceDisclosure,
-  normalizeObservationInstantToUtc,
   PublicIssuedSpanSchema,
   RecallLabelSchema,
   SourceEvidenceTargetSchema,
@@ -11,6 +10,8 @@ import {
   type SourceDisclosure,
   type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
+import { compatibleQaClocks } from "./qa-evidence-metadata.js";
+import { physicalIntervals } from "./qa-open-state.js";
 
 export interface QaEvidenceFragment {
   readonly startByte: number;
@@ -65,10 +66,9 @@ export interface QaDeliveredCandidate {
   }>;
 }
 
-interface DirectoryEntry {
+interface DirectoryEntry extends Pick<QaDeliveredCandidate, "recordedAt" | "eventDate" | "sourceTime" | "sourceDisclosure"> {
   readonly label: string;
   readonly line: string;
-  readonly recordedAt: string | undefined;
   readonly speaker: string | undefined;
 }
 
@@ -103,10 +103,6 @@ function passageText(row: Record<string, unknown>, fragments: Record<string, unk
 function knownSourceTime(sourceTime: unknown): string | undefined {
   const time = asPublicRecord(sourceTime);
   return time?.kind === "known" ? firstText(time.at) : undefined;
-}
-
-export function qaDisplayDate(passage: QaDeliveredCandidate): string | undefined {
-  return passage.recordedAt ?? passage.eventDate ?? passage.sourceTime;
 }
 
 export function buildQaSourceRecallArgs(query: string, maxResults: number, isoClock?: string): Record<string, unknown> {
@@ -285,7 +281,14 @@ export function collectPublicQaEvidence(response: unknown) {
     const line = firstText(entry.line);
     if (label === undefined || line === undefined) continue;
     const role = asPublicRecord(entry.attribution ?? attribution?.[label])?.recorded_role;
-    directoryByLabel.set(label, { label, line, recordedAt: firstText(entry.recorded_at, entry.date), speaker: firstText(entry.speaker, role) });
+    const disclosure = asPublicRecord(entry.source_disclosure);
+    directoryByLabel.set(label, {
+      label, line, speaker: firstText(entry.speaker, role),
+      recordedAt: firstText(entry.recorded_at), eventDate: firstText(entry.event_date),
+      // The member index's date is the source record's event_time at day precision.
+      sourceTime: knownSourceTime(entry.source_time ?? disclosure?.source_time) ?? firstText(entry.date),
+      sourceDisclosure: summarizeDisclosure(disclosure)
+    });
   }
   const rows = [page.items, page.passage, page.results].map(records).find((entries) => entries.length > 0) ?? [];
   const shared = asPublicRecord(asPublicRecord(page.shared_qualifiers)?.source_disclosure);
@@ -332,29 +335,17 @@ export function collectOpenedQaPassages(response: unknown, deliveryId?: string, 
   return { passage: passage?.content.trim() ? passage : undefined, adjacent };
 }
 
-function recordedKey(passage: QaDeliveredCandidate): string | undefined {
-  const raw = qaDisplayDate(passage);
-  const iso = raw === undefined ? undefined : normalizeObservationInstantToUtc(raw);
-  return iso === undefined ? raw : new Date(iso).toISOString();
-}
-
 function normalized(text: string): string {
   return text.normalize("NFC").replace(/\s+/gu, " ").trim();
 }
 
 function describeDelivery<T extends QaDeliveredCandidate>(passage: T) {
-  const fragments = passage.fragments ?? [];
-  const pins = new Set(fragments.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]));
-  const extent = passage.byteSpan;
-  const extents = fragments.length > 0 ? fragments.map(({ startByte, endByte, text }) =>
-    Buffer.byteLength(text, "utf8") === endByte - startByte ? byteSpan(startByte, endByte) : undefined)
-    : [extent !== undefined && Buffer.byteLength(passage.content, "utf8") === extent[1] - extent[0]
-      ? byteSpan(...extent) : undefined];
-  const content = fragments.length > 0 ? fragments.map((fragment) => fragment.text).join("\n") : passage.content;
-  return {
-    passage, text: normalized(content), date: recordedKey(passage), pins,
-    intervals: extents.every((extent) => extent !== undefined) ? extents : []
-  };
+  const pins = new Set(passage.fragments?.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]));
+  return { passage, text: normalized(qaPassageText(passage)), pins, intervals: physicalIntervals(passage) };
+}
+
+export function qaPassageText(passage: QaDeliveredCandidate): string {
+  return passage.fragments?.length ? passage.fragments.map(({ text }) => text).join("\n") : passage.content;
 }
 
 type Delivery = ReturnType<typeof describeDelivery>;
@@ -379,11 +370,13 @@ function coversDelivery(a: Delivery, b: Delivery): boolean {
   return left.sourceVersion === undefined && right.sourceVersion === undefined && a.pins.size === 0 && b.pins.size === 0 &&
     !(left.rootId !== undefined && a.intervals.length > 0) &&
     !(right.rootId !== undefined && b.intervals.length > 0) &&
-    left.objectId === right.objectId && left.speaker === right.speaker && a.date === b.date && a.text === b.text;
+    left.objectId === right.objectId && left.speaker === right.speaker && a.text === b.text &&
+    compatibleQaClocks(left, right, sameAddress);
 }
 
 function prefersDelivery(candidate: QaDeliveredCandidate, prior: QaDeliveredCandidate): boolean {
   if (Boolean(candidate.pinned) !== Boolean(prior.pinned)) return candidate.pinned === true;
+  if (Boolean(candidate.isTruncated) !== Boolean(prior.isTruncated)) return candidate.isTruncated !== true;
   const anchored = ({ continuity }: QaDeliveredCandidate) => continuity?.anchorDeliveryId !== undefined &&
     continuity.anchorLabel !== undefined && continuity.turnOffset !== undefined;
   if (anchored(candidate) !== anchored(prior)) return anchored(candidate);

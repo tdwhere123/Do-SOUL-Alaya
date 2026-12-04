@@ -22,7 +22,7 @@ it("renders verbatim memories in recorded order and respects known same-session 
     "[Memory 1 | recorded=2023-05-25T05:26:00.000Z (2023-05-25 Thu) | speaker=User]\nExact\nline.",
     "[Memory 2 | recorded=2023-05-25T05:26:00.000Z (2023-05-25 Thu)]\nAnother turn.",
     "[Memory 3 | recorded=2023-05-25T05:26:00.000Z (2023-05-25 Thu) | speaker=Assistant]\n  Reply.\n",
-    "[Memory 4 | recorded=2023-05-26T05:26:00.000Z (2023-05-26 Fri) | speaker=Assistant]\nLate.",
+    "[Memory 4 | recorded=2023-05-26T05:26:00.000Z (2023-05-26 Fri) | event=2020-01-01 (Wed) | speaker=Assistant]\nLate.",
     "[Memory 5]\nNo known recording time."
   ].join("\n\n"));
   expect(context).not.toMatch(/\[Public calculation\]|stance=|R23@delivery_|span=/u);
@@ -129,8 +129,8 @@ it.each([0, 1])("packs pinned fragments across the tenth header boundary (charac
   const empty = { objectId: "empty", content: "" };
   const packed = packQaPassagesWithinBudget([[...passages.slice(1).reverse(), oversized, empty, passages[0]!]]);
   expect(resolveQaContextCharCap()).toBe(cap);
-  expect(packed).toHaveLength(10 - shortfall);
-  const receipt = buildQaAnswerContextReceipt(packed);
+  expect(packed.delivered).toHaveLength(10 - shortfall);
+  const receipt = buildQaAnswerContextReceipt(packed.delivered, undefined, packed.bundleDelivery);
   expect(receipt.context).toBe(rendered(items.slice(shortfall)));
   expect(receipt).toMatchObject({ clipped: false, replayVerified: true });
   expect(receipt.exposures.map(({ pinned, slicePins }) => ({ pinned, slicePins }))).toEqual(
@@ -148,20 +148,25 @@ it("continues scanning at the passage limit for an upgrade of a selected witness
   const unpinned = { ...pinned!, pinned: false, fragments: undefined };
   const unrelated = { objectId: "unrelated", content: "Other detail" };
   const packed = packQaPassagesWithinBudget([[unpinned], [unrelated, pinned!]], { maxPassages: 1 });
-  expect(packed).toEqual([pinned]);
-  expect(buildQaAnswerContextReceipt(packed)).toMatchObject({
+  expect(packed.delivered).toEqual([pinned]);
+  expect(buildQaAnswerContextReceipt(packed.delivered, undefined, packed.bundleDelivery)).toMatchObject({
     clipped: false, replayVerified: true, exposures: [{ pinned: true, slicePins: [pin] }]
   });
 });
 
-it("preserves the first witness as best effort when it alone exceeds the cap", () => {
+it("keeps a complete witness ahead of an oversized fallback across tiers", () => {
   vi.stubEnv("ALAYA_BENCH_QA_CONTEXT_CHARS", String(MAX_QA_CONTEXT_CHARS + 1));
-  const first = { objectId: "first", content: "x".repeat(MAX_QA_CONTEXT_CHARS) };
-  const second = { objectId: "second", content: "Shorter detail" };
+  const first = { objectId: "first", content: "x".repeat(20_000) };
+  const second = { objectId: "second", content: "x".repeat(1_000) };
   expect(resolveQaContextCharCap()).toBe(18_000);
-  const packed = packQaPassagesWithinBudget([[first, second]]);
-  expect(packed).toEqual([first]);
-  expect(buildQaAnswerContextReceipt(packed).clipped).toBe(true);
+  const packed = packQaPassagesWithinBudget([[first], [second]]);
+  expect(packed.delivered).toEqual([second]);
+  expect(buildQaAnswerContextReceipt(packed.delivered, undefined, packed.bundleDelivery))
+    .toMatchObject({ clipped: false, usedPartialFallback: false });
+  const fallback = packQaPassagesWithinBudget([[first]]);
+  expect(fallback.delivered).toEqual([first]);
+  expect(buildQaAnswerContextReceipt(fallback.delivered, undefined, fallback.bundleDelivery))
+    .toMatchObject({ clipped: true, usedPartialFallback: true, dependencyVerification: { allSatisfied: false } });
 });
 
 it("preserves Unicode fragment coordinates, roles and slice pin containment across deliveries", () => {
@@ -292,7 +297,7 @@ it("merges shared and item disclosure while keeping distinct source, recording, 
   expect(passages).toMatchObject([{ label: "R03", sourceTime, recordedAt, eventDate, sourceDisclosure }]);
   const receipt = buildQaAnswerContextReceipt(passages);
   expect(receipt.exposures).toMatchObject([{ sourceTime, recordedAt, eventDate, sourceDisclosure }]);
-  expect(receipt.context).toBe("[Memory 1 | recorded=2025-05-26T00:00:00.000Z (2025-05-26 Mon) | speaker=user]\nRaw source.");
+  expect(receipt.context).toBe(`[Memory 1 | recorded=${recordedAt} (2025-05-26 Mon) | event=${eventDate} (Sat) | source_time=${sourceTime} (2025-05-25 Sun) | disclosure=material_kind:retained_excerpt,validity:open,proof_use:source_only,temporal_state:within_interval | speaker=user]\nRaw source.`);
 });
 
 it("decodes full recall disclosure deltas and preserves an undisclosed source clock", () => {
@@ -318,7 +323,7 @@ it("decodes full recall disclosure deltas and preserves an undisclosed source cl
     } }
   ]);
   expect(buildQaAnswerContextReceipt(passages).context)
-    .toBe("[Memory 1 | recorded=2025-05-25T00:00:00.000Z (2025-05-25 Sun)]\nAnchor.\n\n[Memory 2]\nDelta.");
+    .toBe("[Memory 1 | source_time=2025-05-25T00:00:00.000Z (2025-05-25 Sun) | disclosure=validity:open,proof_use:source_only,temporal_state:within_interval]\nAnchor.\n\n[Memory 2 | disclosure=material_kind:retained_excerpt,validity:open,proof_use:conditional_support,temporal_state:within_interval]\nDelta.");
 });
 
 it("uses recorded roles without treating transcript prefixes as attribution", () => {
@@ -360,7 +365,7 @@ it("passes the Reader's final answer to the judge even when holder metadata name
     { maxOutputTokens: 450 }
   );
   expect(reader.mock.calls[0]?.join(" ")).toContain(
-    "latest full recorded= timestamp (comparing both date and time), including approximate or hedged updates"
+    "Preserve approximate or hedged values in a genuinely later state update"
   );
   expect(reader.mock.calls[0]?.join(" ")).not.toContain("PRIVATE_EXPLANATION");
   expect(judge).toHaveBeenCalledWith(

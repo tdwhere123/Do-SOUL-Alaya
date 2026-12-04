@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { CallerTaskEvidenceRequestSchema } from "@do-soul/alaya-protocol";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
@@ -32,7 +31,9 @@ const wrongPin = issued(PIN_B, 3, "line", 10, first);
 
 function deliveredPassages() {
   return collectPublicQaEvidence({ items: [
-    { source_target: target, fragments: [{ ...part, issued_spans: [
+    { source_target: target, event_date: "2023-09-12", source_time: { kind: "known", at: clock },
+      source_disclosure: { material_kind: "retained_excerpt", validity: { kind: "open" }, proof_use: { kind: "source_only" } },
+      fragments: [{ ...part, issued_spans: [
       ...part.issued_spans, wrongPin, { ...part.issued_spans[1], span_id: `sp_${PIN_A}_S3`, abs_start: 0 }
     ] }] },
     { delivery_id: "delivery", label: "R02", fragments: [neighboring] }
@@ -87,6 +88,11 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
       expect(prompt).not.toContain("source_target");
       const rows = (prompt.split("Span table:\n")[1] ?? "").split("\n").map((line) =>
         JSON.parse(line) as { row: string; text: string; kind: string });
+      expect(rows.find(({ text }) => text === first)).toMatchObject({
+        event_date: "2023-09-12 (Tue)", source_time: `${clock} (2023-09-13 Wed)`,
+        disclosure: "material_kind:retained_excerpt,validity:open,proof_use:source_only"
+      });
+      expect(rows.find(({ text }) => text === first)).not.toHaveProperty("recorded");
       const mention = rows.find(({ text, kind }) => text === first && kind === "sentence")?.row;
       const sameSlice = rows.find(({ text, kind }) => text === first && kind === "exposure")?.row;
       const otherSlice = rows.find(({ text }) => text === second)?.row;
@@ -144,15 +150,14 @@ it("reports task transport errors without attaching a receipt", async () => {
     accepted_observations: null, recoverable_observations: null, error: "MCP offline" });
 });
 
-it("keeps all four frozen QA system prompts byte-identical to 93babba03918", async () => {
-  const digest = (prompt: string) => createHash("sha256").update(prompt).digest("hex");
+it("gives navigation, curation, and answering distinct semantic instructions", async () => {
   const selectorChat = vi.fn(async (_system: string) => '{"relevant":[1]}');
   await runPublicQaNavigation({
     question: "What did I count?", questionDate: clock, selectorChat,
     runRecall: async () => ({ items: [{ content: first }] }), runOpenPointer: vi.fn()
   });
-  expect(digest(selectorChat.mock.calls[0]![0])).toBe("9f756fa204f00818fae96dde1dc7002b71b8f1efbbea93ae56748598ccb7add8");
-  expect(digest(CURATOR_SYSTEM)).toBe("d75a264ae683ee1e06efcc3b2e1a7bf973a3beeb8a8a00eedecd5664d6424304");
-  expect(digest(FINAL_CURATOR_SYSTEM)).toBe("b6b76cd1fb8e2b6b4856c2eaac8067b6e82581e4ca0555c6231bf0c6bba53ef7");
-  expect(digest(ANSWER_SYSTEM_UNIVERSAL)).toBe("067d379032744310e298256f12197c6829eb0e6dbaa503e0e87fe58cd0d16ca4");
+  expect(selectorChat.mock.calls[0]![0]).toContain("A later recording can describe an older event.");
+  expect(CURATOR_SYSTEM).toContain('obligations: up to 8 unresolved candidate gaps');
+  expect(FINAL_CURATOR_SYSTEM).toContain("prior gap IDs resolved by corroborating passages in keep");
+  expect(ANSWER_SYSTEM_UNIVERSAL).toContain("A later recording that recalls an older event does not supersede a more recent event.");
 });
