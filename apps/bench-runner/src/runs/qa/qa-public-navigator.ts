@@ -37,6 +37,55 @@ const ADJACENT_EXPANSION_COUNTS = {
   both: { adjacentBefore: 2, adjacentAfter: 2 }
 } satisfies Record<QaAdjacentDirection, { adjacentBefore: number; adjacentAfter: number }>;
 
+const SHORT_TURN_AVG_CHARS = 450;
+const SHORT_TURN_BUDGET_CHARS = 6_000;
+const MAX_SHORT_TURN_WINDOWS = 6;
+
+async function expandShortTurnWindows(
+  pagePassages: readonly QaDeliveredCandidate[],
+  primaryOrder: readonly QaDeliveredCandidate[],
+  knownSeed: readonly QaDeliveredCandidate[],
+  observer: Observer
+): Promise<QaDeliveredCandidate[]> {
+  if (primaryOrder.length === 0) return [];
+  const hasSessionContinuity = pagePassages.some(({ continuity }) =>
+    continuity?.hasNextTurn === true || continuity?.hasPrevTurn === true || continuity?.sessionAlias !== undefined);
+  if (!hasSessionContinuity) return [];
+  const selectedChars = primaryOrder.reduce((sum, passage) => sum + passage.content.length, 0);
+  if (selectedChars >= SHORT_TURN_BUDGET_CHARS || selectedChars / primaryOrder.length > SHORT_TURN_AVG_CHARS) return [];
+
+  const eligible = primaryOrder.flatMap((passage, rank) => {
+    const address = qaPointerAddress(passage);
+    const continuity = passage.continuity;
+    if (address === undefined || continuity === undefined) return [];
+    const target = { ...passage, ...address };
+    if (observer.openState.status(target, "after") !== undefined ||
+        observer.openState.status(target, "before") !== undefined) return [];
+    const needNext = (continuity.hasNextTurn === true || continuity.hasNextTurn === "unknown") && continuity.nextLabel === undefined;
+    const needPrev = (continuity.hasPrevTurn === true || continuity.hasPrevTurn === "unknown") && continuity.prevLabel === undefined;
+    if (!needNext && !needPrev) return [];
+    const priority = needNext && /\?\s*$/u.test(passage.content.trim()) ? 0
+      : continuity.hasNextTurn === true && continuity.nextLabel === undefined ? 1 : 2;
+    return [{ passage, address, needNext, priority, rank }];
+  }).sort((left, right) => left.priority - right.priority || left.rank - right.rank);
+
+  const windowed: QaDeliveredCandidate[] = [];
+  let addedChars = 0;
+  let openedCount = 0;
+  for (const { passage, address, needNext } of eligible) {
+    if (openedCount >= MAX_SHORT_TURN_WINDOWS || addedChars >= SHORT_TURN_BUDGET_CHARS) break;
+    const direction = needNext ? "after" : "before";
+    const opened = await observer.open({ ...passage, ...address }, { direction, ...ADJACENT_EXPANSION_COUNTS[direction] },
+      "complete_primary", [...knownSeed, ...windowed]);
+    if (opened === undefined) continue;
+    openedCount += 1;
+    const novel = novelQaPassages([...knownSeed, ...windowed], orderedOpen(opened));
+    addedChars += novel.reduce((sum, item) => sum + item.content.length, 0);
+    windowed.push(...novel);
+  }
+  return deduplicateQaPassages(windowed);
+}
+
 
 function preview(text: string): string {
   return sliceQaText(text.replace(/\s+/gu, " ").trim(), 560);
@@ -149,18 +198,22 @@ async function observeSelection(input: QaNavigationInput, page: EvidencePage, ob
     if (opened?.passage !== undefined) primaryOrder.push(expandPassage(prior, opened.passage));
   }
 
+  const shortTurnWindowed = await expandShortTurnWindows(
+    page.passages, primaryOrder, [...page.passages, ...selectorOpenOrder, ...primaryOrder], observer
+  );
+
   const { followupQuery } = selection;
-  const acquired = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder]);
+  const acquired = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder, ...shortTurnWindowed]);
   const followup = followupQuery.length > 0 && followupQuery.length <= 256 && !equivalentQuery(followupQuery, input.question)
     ? await observer.recall(1, followupQuery, acquired) : undefined;
   const novel = novelQaPassages(acquired, followup ?? []);
   const incumbent = deduplicateQaPassages([
-    ...primaryOrder, ...openedFocals, ...novel.slice(0, 4), ...selectorOpenOrder, ...novel.slice(4)
+    ...primaryOrder, ...openedFocals, ...shortTurnWindowed, ...novel.slice(0, 4), ...selectorOpenOrder, ...novel.slice(4)
   ]).slice(0, MAX_PACKED_READER_PASSAGES);
-  const pool = deduplicateQaPassages([...primaryOrder, ...selectorOpenOrder, ...novel, ...page.passages]);
+  const pool = deduplicateQaPassages([...primaryOrder, ...shortTurnWindowed, ...selectorOpenOrder, ...novel, ...page.passages]);
   const shouldCurate = pool.length > 0 && (pool.length > selected.length || selectorOpenOrder.length > 0 ||
-    novel.length > 0 || page.passages.length > selected.length);
-  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals };
+    shortTurnWindowed.length > 0 || novel.length > 0 || page.passages.length > selected.length);
+  return { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals, shortTurnWindowed };
 }
 
 type SelectionObservation = Awaited<ReturnType<typeof observeSelection>>;
@@ -210,7 +263,7 @@ function auditFinalCuration(
 async function curateObservation(
   input: QaNavigationInput, page: EvidencePage, selection: SelectionObservation, observer: Observer
 ) {
-  const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals } = selection;
+  const { incumbent, pool, shouldCurate, followupQuery, primaryOrder, openedFocals, shortTurnWindowed } = selection;
   const pack = (tiers: readonly (readonly QaDeliveredCandidate[])[], candidates = pool) =>
     packQaPassagesWithinBudget(tiers, { maxPassages: MAX_PACKED_READER_PASSAGES }, candidates);
   const stepOne = {
@@ -240,7 +293,7 @@ async function curateObservation(
   const kept = curated.usedFallback ? incumbent : curated.kept;
   if (curated.expandAdjacent.length === 0 && curated.bridgeQuery.length === 0 &&
       !(candidateObligations.length > 0 && observer.memoryProbeAvailable)) {
-    return { ...pack([kept, [...openedFocals, ...primaryOrder]]),
+    return { ...pack([kept, [...openedFocals, ...primaryOrder, ...shortTurnWindowed]]),
       executionStopReason: curated.usedFallback ? "curator_fallback" : "no_new_actions", ...stepOne, ...audit };
   }
 
@@ -259,12 +312,12 @@ async function curateObservation(
     step2ExpandCount: observer.actions.filter(({ kind }) => kind === "expand_adjacent").length, step2NovelCount: novel.length
   };
   if (novel.length === 0 && anchoredCorroborated.length === 0) {
-    return { ...pack([anchoredKept, [...openedFocals, ...anchoredPrimary]], [...pool, ...candidates]),
+    return { ...pack([anchoredKept, [...openedFocals, ...anchoredPrimary, ...shortTurnWindowed]], [...pool, ...candidates]),
       executionStopReason: "no_novel_evidence", coverageSummary: null, ...stepTwo, ...audit };
   }
 
   const priorWitnesses = [...anchoredKept, ...anchoredCorroborated, ...adjacentNovel];
-  const selectorWitnesses = [...openedFocals, ...anchoredPrimary];
+  const selectorWitnesses = [...openedFocals, ...anchoredPrimary, ...shortTurnWindowed];
   const postObservationPool = deduplicateQaPassages([
     ...priorWitnesses, ...bridgeNovel, ...groundedPassages, ...selectorWitnesses
   ]);

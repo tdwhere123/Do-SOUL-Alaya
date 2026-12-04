@@ -28,16 +28,38 @@ function nonEmpty<T>(values: readonly T[] | undefined): readonly T[] | undefined
 
 type ObjectiveKind = CallerTaskContractInput["objective"]["kind"];
 
+function compactRevisions(revisions: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>["ordered_state_revisions"]) {
+  return nonEmpty(revisions.slice(0, 6).map((item) => ({
+    effective_iso: item.effective_iso,
+    ...(item.superseded ? { superseded: true } : {}),
+    ...(item.state_value === null ? {} : { state_value: clip(item.state_value) })
+  })));
+}
+
+function compactResolutions(resolutions: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>["intensive_state_resolutions"]) {
+  return nonEmpty(resolutions.slice(0, 4).map((item) => ({
+    state_key: item.state_key,
+    status: item.status,
+    effective_iso: item.effective_iso,
+    ...(item.numeric_value === null ? {} : { numeric_value: item.numeric_value }),
+    ...(item.unit === null ? {} : { unit: item.unit }),
+    ...(item.representative_quote === null ? {} : { quote: clip(item.representative_quote) })
+  })));
+}
+
 function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: ObjectiveKind): string | undefined {
   const synthesis = receipt.evidence_synthesis;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
   if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
-  const hasFormalOperator =
+  const isStateObjective = objectiveKind === "latest" || objectiveKind === undefined;
+  const hasAlgebraicOrRelational =
     synthesis.numeric_component_sum !== null || synthesis.extensive_sums.length > 0 ||
-    synthesis.identity_quotient !== undefined || synthesis.ordered_state_revisions.length > 0 ||
-    synthesis.intensive_state_resolutions.length > 0 || synthesis.relational_join !== null ||
-    (synthesis.confirmed_component_count > 0 &&
-      (objectiveKind === undefined || objectiveKind === "exact_count" || objectiveKind === "at_least_k"));
+    synthesis.identity_quotient !== undefined || synthesis.relational_join !== null;
+  const hasGroundedRevision = isStateObjective && synthesis.confirmed_component_count > 0 &&
+    (synthesis.ordered_state_revisions.length > 0 || synthesis.intensive_state_resolutions.length > 0);
+  const hasGroundedCount = synthesis.confirmed_component_count > 0 &&
+    (objectiveKind === undefined || objectiveKind === "exact_count" || objectiveKind === "at_least_k");
+  const hasFormalOperator = hasAlgebraicOrRelational || hasGroundedRevision || hasGroundedCount;
   if (!closedScope && !hasFormalOperator) return undefined;
   if (receipt.recoverable_observation_ids.length === 0 && !hasFormalOperator &&
       synthesis.candidate_unknown_component_count === 0 && synthesis.chronological_timeline.length === 0) return undefined;
@@ -49,8 +71,9 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: O
     ...(item.speaker === null ? {} : { speaker: item.speaker }),
     reason: item.reason
   }));
-  const latest = confirmed.length === 1 && synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id
-    ? undefined : compactComponent(synthesis.latest_active_component);
+  const latest = isStateObjective && !(confirmed.length === 1 &&
+      synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id)
+    ? compactComponent(synthesis.latest_active_component) : undefined;
   const timeline = synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
     ? synthesis.chronological_timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso])
     : undefined;
@@ -67,9 +90,9 @@ function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: O
     identity_quotient: synthesis.identity_quotient,
     extensive_sums: nonEmpty(synthesis.extensive_sums),
     numeric_component_sum: synthesis.numeric_component_sum ?? undefined,
-    ordered_state_revisions: nonEmpty(synthesis.ordered_state_revisions),
+    ordered_state_revisions: isStateObjective ? compactRevisions(synthesis.ordered_state_revisions) : undefined,
     latest_active_component: latest,
-    intensive_state_resolutions: nonEmpty(synthesis.intensive_state_resolutions),
+    intensive_state_resolutions: isStateObjective ? compactResolutions(synthesis.intensive_state_resolutions) : undefined,
     chronological_timeline: timeline,
     span_days_earliest_to_latest: synthesis.span_days_earliest_to_latest ?? undefined,
     relational_join: synthesis.relational_join ?? undefined,

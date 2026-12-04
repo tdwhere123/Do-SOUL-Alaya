@@ -60,6 +60,8 @@ export interface QaDeliveredCandidate {
     sessionAlias?: string;
     prevLabel?: string;
     nextLabel?: string;
+    hasPrevTurn?: boolean | "unknown";
+    hasNextTurn?: boolean | "unknown";
     turnOffset?: number;
     anchorDeliveryId?: string;
     anchorLabel?: string;
@@ -168,14 +170,21 @@ function readFragments(
   return fragment === undefined ? [] : [fragment];
 }
 
+function triStateBool(value: unknown): boolean | "unknown" | undefined {
+  return value === true || value === false || value === "unknown" ? value : undefined;
+}
+
 function readContinuity(value: unknown): QaDeliveredCandidate["continuity"] {
   const row = asPublicRecord(value);
   if (row === undefined) return undefined;
   const sessionAlias = firstText(row.session_alias);
   const prev = RecallLabelSchema.safeParse(row.prev_label);
   const next = RecallLabelSchema.safeParse(row.next_label);
-  if (sessionAlias === undefined && !prev.success && !next.success) return undefined;
-  return { sessionAlias, prevLabel: prev.data, nextLabel: next.data };
+  const hasPrevTurn = triStateBool(row.has_prev_turn);
+  const hasNextTurn = triStateBool(row.has_next_turn);
+  if (sessionAlias === undefined && !prev.success && !next.success &&
+      hasPrevTurn === undefined && hasNextTurn === undefined) return undefined;
+  return { sessionAlias, prevLabel: prev.data, nextLabel: next.data, hasPrevTurn, hasNextTurn };
 }
 
 function readSourceTarget(raw: unknown): SourceOpenTarget | undefined {

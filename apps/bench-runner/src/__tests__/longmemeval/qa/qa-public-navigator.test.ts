@@ -423,7 +423,7 @@ it("pins the typed-clock selector, candidate-gap curator, and state-aware Reader
     gap: in 1-2 concise sentences, state whether the passages already directly answer the Question, or name the exact missing link (such as an unanswered dialogue turn whose reply is adjacent, an unresolved named clue/phrase/entity to search, or missing items in a list).
     expand_adjacent: up to 2 entries for passages marked can_expand. Each entry is { "id": <integer passage number>, "direction": "before" | "after" | "both" }. Choose "after" to read up to 4 following turns when a passage asks a question, introduces a relevant topic, event, or entity, or sets up a reply or detail that follows. Choose "before" to read up to 4 preceding turns when a passage reacts to, comments on, or refers back to an earlier item, pronoun referent, or topic. Choose "both" to read up to 2 preceding and 2 following turns when context on both sides may matter. Return [] only if no adjacent turn could help.
     bridge_query: null only if the passages already suffice or clearly rule out the queried fact. Otherwise return one concise 2–6 word keyword search query targeting the concrete unresolved clue, entity, or phrase identified in gap. Do not rephrase the Question or repeat a previous query.
-    keep: Order up to 16 passage numbers (#i) by what the reader needs to answer the Question or establish insufficiency. Preserve direct answers with their adjacent questions or replies, every distinct qualifying item, activity, event, date, person, or update, and the temporal anchors, attribution context, and latest updates. Do not drop a plausibly relevant or long session merely because its preview is truncated; omit only clearly off-topic passages.
+    keep: Order up to 16 passage numbers (#i) by what the reader needs to answer the Question or establish insufficiency. Never return an empty keep list when passages exist; keep at least the closest passages even while requesting expand_adjacent or bridge_query. Preserve direct answers with their adjacent questions or replies, every distinct qualifying item, activity, event, date, person, or update, and the temporal anchors, attribution context, and latest updates. Do not drop a plausibly relevant or long session merely because its preview is truncated; omit only clearly off-topic passages.
     obligations: up to 8 unresolved candidate gaps as {"kind": one of missing_instance, attribution, temporal_anchor, identity_distinction, conflict, missing_context, "detail": a concise description}. Use [] when the evidence suffices."
   `);
   expect(ANSWER_SYSTEM_UNIVERSAL).toMatchInlineSnapshot(`
@@ -435,4 +435,45 @@ it("pins the typed-clock selector, candidate-gap curator, and state-aware Reader
     For changing counts, attributes, or statuses, compare updates about the same entity or holder and attribute using explicit revision or event/effective time. A later recording that recalls an older event does not supersede a more recent event. With only recorded= or source_time=, use it as a recording-time bound and compare full date and time. Preserve approximate or hedged values in a genuinely later state update (such as 'around', 'almost', or 'close to'), even when the earlier value sounded exact.
     If a Verified Core Evidence Reduction appears with scope_status "open", treat it as a partial check of nominated mentions and still check every [Memory 1..K]. Set insufficient to true only if the memories contradict the premise, completely omit the queried fact, or attest it only for a different person. When insufficient is true, set final_answer to an empty string. Otherwise answer concisely and directly in the same language as the Question."
   `);
+});
+
+it("expands adjacent dialogue windows for short continuity turns but skips long passages", async () => {
+  const shortReply = "User: Caroline: Researching adoption agencies for the summer.";
+  const shortPage = {
+    delivery_id: "delivery_short",
+    items: [
+      { label: "R01", content: "User: Melanie: Any fun plans for the summer?", recorded_at: clock, speaker: "user",
+        continuity: { session_alias: "S1", has_next_turn: true } },
+      { label: "R02", content: "User: Melanie: We went camping.", recorded_at: clock, speaker: "user",
+        continuity: { session_alias: "S2", has_next_turn: "unknown" } }
+    ]
+  };
+  const openShort = vi.fn(async ({ label }: Record<string, unknown>) => ({
+    object_kind: "source_evidence",
+    content: { content: label === "R01" ? shortPage.items[0]!.content : shortPage.items[1]!.content, recorded_at: clock },
+    adjacent_context: label === "R01"
+      ? [{ step: 1, relation: "next_round_in_session", content: shortReply, recorded_at: clock }] : []
+  }));
+  const chat = vi.fn(async (system: string) => system === CURATOR_SYSTEM
+    ? '{"keep":[1,2],"expand_adjacent":[],"bridge_query":null}' : '{"relevant":[1,2]}');
+  const shortResult = await runPublicQaNavigation({
+    question: "What are Caroline's plans for the summer?", questionDate: clock, selectorChat: chat,
+    runRecall: async () => shortPage, runOpenPointer: openShort
+  });
+  expect(openShort).toHaveBeenCalledWith(expect.objectContaining({
+    delivery_id: "delivery_short", label: "R01", adjacent_before: 0, adjacent_after: 4
+  }));
+  expect(shortResult.delivered.map(({ content }) => content)).toContain(shortReply);
+
+  const openLong = vi.fn();
+  const longPage = {
+    delivery_id: "delivery_long",
+    items: [{ label: "R01", content: "Long session transcript. ".padEnd(1_500, "."), recorded_at: clock, speaker: "user",
+      continuity: { session_alias: "S1", has_next_turn: true } }]
+  };
+  await runPublicQaNavigation({
+    question: "What happened?", questionDate: clock,
+    selectorChat: async () => '{"relevant":[1]}', runRecall: async () => longPage, runOpenPointer: openLong
+  });
+  expect(openLong).not.toHaveBeenCalled();
 });

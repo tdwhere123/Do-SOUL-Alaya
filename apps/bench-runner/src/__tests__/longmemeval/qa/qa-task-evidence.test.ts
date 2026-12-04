@@ -295,6 +295,15 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
     representative_quote: first, speaker: null, state_values: [], numeric_value: null, bindings: {}, measure: null,
     effective_iso: null, recorded_at: clock, resolved_interval: null, superseded: false
   };
+  const revision = {
+    observation_id: "obs-1", state_key: "default_state", effective_iso: clock, state_value: first,
+    measure: null, superseded: false, qualification: "unknown" as const
+  };
+  const resolution = {
+    state_key: "default_state", active_component_id: "cand-1", value: "@wrong_typo",
+    numeric_value: null, unit: null, effective_iso: clock, recorded_at: clock,
+    representative_quote: first, status: "ambiguous" as const, maximal_alternatives: []
+  };
   const receipt: TaskDeliveryReceipt = {
     delivery_id: "delivery-open-cand-only", task_revision: "qa-task-1", contract_digest: "c".repeat(64),
     workspace_id: "workspace", execution_status: "partial_with_bounds", execution_stop_reason: "budget_exhausted",
@@ -309,7 +318,7 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
       task_revision: "qa-task-1", semantic_status: "partial_with_bounds", confirmed_component_count: 0,
       candidate_unknown_component_count: 1, confirmed_canonical_keys: [], confirmed_components: [],
       candidate_components: [candidate], disqualified_mentions: [], chronological_timeline: [],
-      ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: candidate,
+      ordered_state_revisions: [revision], intensive_state_resolutions: [resolution], latest_active_component: candidate,
       earliest_active_component: candidate, extensive_sums: [], relational_join: null, numeric_component_sum: null,
       numeric_component_terms: [], consecutive_date_deltas: [], span_days_earliest_to_latest: null,
       has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present"
@@ -319,10 +328,27 @@ it("withholds open-scope candidate-only and non-formal open_qa reductions cleanl
   const withheld = prepareQaTaskReaderContext(receipt, navigation, navigation);
   expect(withheld.withheldReason).toBe("no_grounded_reduction");
   expect(withheld.verifiedReductionBlock).toBeUndefined();
-  const openQaOnly = prepareQaTaskReaderContext({
+  const confirmedReceipt = {
     ...receipt,
-    evidence_synthesis: { ...receipt.evidence_synthesis!, confirmed_component_count: 1, confirmed_components: [{ ...candidate, qualification: "true" }] }
-  }, navigation, navigation, "open_qa");
-  expect(openQaOnly.withheldReason).toBe("no_grounded_reduction");
-  expect(openQaOnly.verifiedReductionBlock).toBeUndefined();
+    evidence_synthesis: {
+      ...receipt.evidence_synthesis!,
+      confirmed_component_count: 1,
+      confirmed_components: [{ ...candidate, qualification: "true" as const }],
+      ordered_state_revisions: [{ ...revision, qualification: "true" as const }]
+    }
+  };
+  for (const kind of ["open_qa", "enumerate"] as const) {
+    const gated = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, kind);
+    expect(gated.withheldReason).toBe("no_grounded_reduction");
+    expect(gated.verifiedReductionBlock).toBeUndefined();
+  }
+  const counted = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, "exact_count");
+  expect(counted.verifiedReductionBlock).toContain('"confirmed_component_count":1');
+  expect(counted.verifiedReductionBlock).not.toContain("ordered_state_revisions");
+  expect(counted.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
+  const latest = prepareQaTaskReaderContext(confirmedReceipt, navigation, navigation, "latest");
+  expect(latest.verifiedReductionBlock).toContain("ordered_state_revisions");
+  expect(latest.verifiedReductionBlock).toContain("intensive_state_resolutions");
+  expect(latest.verifiedReductionBlock).not.toContain("@wrong_typo");
+  expect(latest.verifiedReductionBlock!.length).toBeLessThan(1_000);
 });
