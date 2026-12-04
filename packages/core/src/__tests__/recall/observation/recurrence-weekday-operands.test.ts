@@ -68,6 +68,9 @@ describe("page-local weekday operands", () => {
     "I cancelled my weekly yoga class on Tuesday.",
     "I cancelled my weekly yoga class on Tuesday, 5 May 2026.",
     "I attended my weekly yoga class on Tuesday, 5 May 2026.",
+    "Assistant: OK.\rUser: I attended my weekly yoga class on Tuesday, Jan. 5.",
+    "User: I attended my weekly yoga class on Tuesday, SEPT. 5.",
+    "User: I attended my weekly yoga class on Tuesday, Jan.\n5.",
     "I paused my weekly yoga class on Fridays.",
     "I skipped my weekly yoga class on Mondays.",
     "User: Hi\rAssistant: I attend yoga classes on Mondays."

@@ -13,7 +13,7 @@ import { directoryQueryTokens, isTaskDistinctionToken, tokenizeNeutral, tokensMo
 
 const WEEKDAY = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)(s?)\b/giu;
 const RECURRENCE = /\b(?:weekly|a week|per week|every week|each week|routine|schedule|regularly)\b/iu;
-const MONTH = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
+const MONTH = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
 const DATED_WEEKDAY = new RegExp(String.raw`^\s*,?\s+(?:(?:${MONTH})\.?\s+\d{1,2}\b|\d{1,2}(?:st|nd|rd|th)?\s+(?:${MONTH})\b|\d{1,2}[/-]\d{1,2}\b)`, "iu");
 const NON_ACTIVITY = new Set("attend attends attending attended day days time times weekday weekdays weekend weekends week weeks weekly per each every often routine schedule regularly currently take takes go goes monday mondays tuesday tuesdays wednesday wednesdays thursday thursdays friday fridays saturday saturdays sunday sundays".split(" "));
 const NON_AUTHOR = /\b(?:you|your|he|she|they|their|his|her|someone|everyone)\b|\b(?:my|our|his|her|their)\s+(?:cousin|friend|sister|brother|wife|husband|partner|mom|mother|dad|father|son|daughter|kid|child|parent|colleague|coworker|boss|neighbor|roommate|coach|trainer|teacher)\b/iu;
@@ -21,7 +21,7 @@ const OTHER_POSSESSIVE_SUBJECT = /(?:^|[,:—]\s*)\b(?:my|our|his|her|their)\s+\
 const FIRST_PERSON_SUBJECT = /(?:^|[,:—]\s*)\bi(?:['’](?:m|ve|d|ll))?\b/iu;
 const NON_REALIZED = /\b(?:no|not|never|stopped|quit|cancel(?:ed|led|ling|ing)?|dropped|used to|paused|skipped|would|could|might|should|plan to|want to|hope to)\b|n['’]t\b/iu;
 const ROLE_HEADER = /(?:^|\r\n|\r|\n)[^\S\r\n]*(user|assistant|system):[^\S\r\n]*/giu;
-const CLAUSE = /[^.!?;\r\n]+[.!?;]*/gu;
+const CLAUSE = new RegExp(String.raw`(?:[^.!?;\r\n]|(?<=\b(?:${MONTH}))\.(?=[^\S\r\n]+\d))+[.!?;]*`, "giu");
 
 type RelativeSpan = Readonly<{ rel_start: number; rel_end: number }>;
 type WeekdayOccurrence = Readonly<{ key: string; weekday: string; mention: RelativeSpan; clause: RelativeSpan; quote: string }>;
@@ -139,7 +139,7 @@ function findWeekdays(exposure: SourceExposureDescriptor, activity: readonly str
       relByte = clauseEnd;
       end = index + clause.length;
       if (!qualifyingClause(clause, activity, namedSubject, meter)) continue;
-      occurrences.push(...weekdaysInClause(clause, { rel_start: clauseStart, rel_end: clauseEnd }, meter));
+      occurrences.push(...weekdaysInClause(clause, { rel_start: clauseStart, rel_end: clauseEnd }, text, index, meter));
     }
   }
   return occurrences;
@@ -182,7 +182,8 @@ function qualifyingClause(clause: string, activity: readonly string[], namedSubj
   return tokens.some((token) => activity.some((query) => tokensMorphologicallyClose(token, query)));
 }
 
-function weekdaysInClause(text: string, clause: RelativeSpan, meter: SourceSemanticResourceLedger): WeekdayOccurrence[] {
+function weekdaysInClause(text: string, clause: RelativeSpan, segment: string, clauseIndex: number,
+  meter: SourceSemanticResourceLedger): WeekdayOccurrence[] {
   const result: WeekdayOccurrence[] = [];
   const recurring = RECURRENCE.test(text);
   let end = 0, nextByte = clause.rel_start;
@@ -194,7 +195,8 @@ function weekdaysInClause(text: string, clause: RelativeSpan, meter: SourceSeman
     const rel_end = rel_start + Buffer.byteLength(quote, "utf8");
     end = start + quote.length;
     nextByte = rel_end;
-    if (/\b(?:last|next|this)\s+$/iu.test(previous) || DATED_WEEKDAY.test(text.slice(end))) continue;
+    if (/\b(?:last|next|this)\s+$/iu.test(previous) || DATED_WEEKDAY.test(text.slice(end)) ||
+        DATED_WEEKDAY.test(segment.slice(clauseIndex + end))) continue;
     if (!plural && !recurring && !/\b(?:every|each)\s+$/iu.test(previous)) continue;
     const key = raw!.toLowerCase();
     const weekday = parseWeekdayToken(key);
