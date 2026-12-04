@@ -3,7 +3,10 @@ import {
   type GapLegalAction, type RecallTaskEvidenceContext, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import { stripTurnSpeakerHeaders } from "../observation/span-catalog.js";
-import { computeCorpusTokenStats, directoryQueryTokens, isTaskDistinctionToken, scoreQueryMatch, tokenizeNeutral, tokensMorphologicallyClose } from "../observation/task-gap-routing.js";
+import {
+  computeCorpusTokenStats, directoryQueryTokens, hintDirectoryTokens, isTaskDistinctionToken, MAX_DIRECTORY_QUERY_TOKENS,
+  scoreQueryMatch, tokenizeNeutral, tokensMorphologicallyClose
+} from "../observation/task-gap-routing.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { RequestCostLedger } from "./request-cost-ledger.js";
@@ -27,18 +30,21 @@ export function withTaskDistinctionMatcher<T>(
     const frames = pool.size + fragments;
     meter.charge(1 + frames + RecallEnvelopeFraming.workForBytes(4 * corpusBytes), 64 + 96 * frames + 8 * corpusBytes,
       "discovery distinctive corpus scan");
-    const queryBytes = Buffer.byteLength(queryText, "utf8") + anchors.reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
+    const { contract, bridge_hints } = task;
+    const queryBytes = Buffer.byteLength(queryText, "utf8") + Buffer.byteLength(contract.target_subject ?? "", "utf8")
+      + utf8TextBytes(anchors) + utf8TextBytes(contract.query_tokens ?? [])
+      + (contract.premise_goals ?? []).reduce((sum, goal) => sum + utf8TextBytes(goal.focus_tokens ?? []), 0)
+      + (bridge_hints ?? []).reduce((sum, hint) => sum + Buffer.byteLength(hint.query_hint, "utf8") + utf8TextBytes(hint.bridge_tokens), 0);
     meter.charge(1 + RecallEnvelopeFraming.workForBytes(4 * queryBytes), 64 + 8 * queryBytes, "discovery distinctive query scan");
-    const explicitQuery = [...new Set([
-      ...directoryQueryTokens(task.contract), ...tokenizeNeutral(queryText)
-    ])].filter(isTaskDistinctionToken);
-    const query = [...new Set([
-      ...directoryQueryTokens(task.contract, task.bridge_hints), ...explicitQuery, ...anchors.flatMap(tokenizeNeutral)
-    ])];
+    const contractTokens = directoryQueryTokens(contract);
+    const explicitQuery = [...new Set([...contractTokens, ...tokenizeNeutral(queryText)])].filter(isTaskDistinctionToken);
+    const hintTokens = hintDirectoryTokens(bridge_hints).flatMap(tokenizeNeutral);
+    const directoryTokens = [...new Set([...contractTokens, ...hintTokens])].slice(0, MAX_DIRECTORY_QUERY_TOKENS);
+    const query = [...new Set([...directoryTokens, ...explicitQuery, ...anchors.flatMap(tokenizeNeutral)])];
     const stats = computeCorpusTokenStats([...pool.values()].map((slot) => slotTexts(slot).join("\n")));
     return select((slot) => {
       const texts = slotTexts(slot);
-      const bytes = texts.reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
+      const bytes = utf8TextBytes(texts);
       const scratch = meter.bytes;
       try {
         meter.charge(texts.length + RecallEnvelopeFraming.workForBytes(bytes * Math.max(4, query.length)),
@@ -56,6 +62,10 @@ export function withTaskDistinctionMatcher<T>(
   } finally {
     meter.bytes = before;
   }
+}
+
+function utf8TextBytes(texts: readonly string[]): number {
+  return texts.reduce((sum, text) => sum + Buffer.byteLength(text, "utf8"), 0);
 }
 
 function slotTexts(slot: PoolSlot): string[] {

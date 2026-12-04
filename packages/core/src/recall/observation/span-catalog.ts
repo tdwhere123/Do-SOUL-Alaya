@@ -432,9 +432,9 @@ function bareTurnSpeaker(match: RegExpMatchArray): string | undefined {
 
 /** Removes transcript speaker headers before lexical evidence matching. */
 export function stripTurnSpeakerHeaders(text: string): string {
-  return text.replace(ROLE_TURN_HEADER_RE, (header) => header.startsWith("\n") || header.startsWith("\r") ? "\n" : "")
-    .replace(BARE_DIALOGUE_TURN_RE, (header, name: string) =>
-      STRUCTURAL_LABEL_RE.test(name) ? header : header.startsWith("\n") || header.startsWith("\r") ? "\n" : "");
+  // Present a fragment ending at a header colon as a complete line to the shared patterns.
+  return `${text.replace(/\r\n|\r|\n/gu, "\n")}\n`.replace(ROLE_TURN_HEADER_RE, "\n")
+    .replace(BARE_DIALOGUE_TURN_RE, (header, name: string) => STRUCTURAL_LABEL_RE.test(name) ? header : "\n").trimEnd();
 }
 
 /** Projects a named speaker when the delivered source starts with a turn header and every recognized turn agrees. */

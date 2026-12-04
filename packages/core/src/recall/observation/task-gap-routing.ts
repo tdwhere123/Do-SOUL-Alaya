@@ -14,6 +14,7 @@ const NON_DISTINCTIVE_QUERY_TOKENS = new Set(
   "about after again all also am an and are as at be been before being but by can could did do does for from had has have how if in is it its many me more most much my of on one or our please said say she should some than that the their them then there these they this those to up us was we were what when where which who why will with would you your user assistant system".split(" ")
 );
 
+export const MAX_DIRECTORY_QUERY_TOKENS = 256;
 export type CorpusTokenStats = Readonly<{ n: number; df: ReadonlyMap<string, number>; idf: (t: string) => number }>;
 export type UnaddressableClue = Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>;
 export type { BridgeRecallHint };
@@ -57,7 +58,7 @@ export function directoryQueryTokens(contract: TaskContract, bridgeHints?: reado
     ...(contract.query_tokens ?? []),
     ...(contract.premise_goals ?? []).flatMap((goal) => goal.focus_tokens ?? []),
     ...hintDirectoryTokens(bridgeHints)
-  ].flatMap(tokenizeNeutral))].slice(0, 256);
+  ].flatMap(tokenizeNeutral))].slice(0, MAX_DIRECTORY_QUERY_TOKENS);
 }
 
 export function buildCorpusTokenStats(

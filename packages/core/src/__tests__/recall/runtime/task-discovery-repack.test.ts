@@ -62,6 +62,56 @@ it("matches saturated query topics in turn bodies and ignores speaker headers", 
   });
 });
 
+it.each([
+  "User: Jon:",
+  "User: Jon: \t",
+  "User: Nice weather.\rUser: Jon: Nice weather.",
+  "User: Nice weather.\r\nUser: Jon: Nice weather.",
+  "User: Nice weather.\nUser: Jon: Nice weather."
+])("rejects a speaker-name-only match against %j", (text) => {
+  const slot = (root: string, body: string) =>
+    sourceSlot({ ...makeExp(root, body), content_digest: `sha256:${"a".repeat(64)}` });
+  const pool = new Map(Array.from({ length: 12 }, (_, index) =>
+    [`turn-${index}`, slot(`turn-${index}`, "User: Jon: Nice weather.")] as const));
+  const meter = new SourceSemanticResourceLedger({ work_units: 8_000, memory_bytes: 128_000 });
+  withTaskDistinctionMatcher({ contract: contractFor({ kind: "open_qa" }) }, "Jon", pool, meter, (matches) => {
+    expect(matches(slot("speaker-header", text))).toBe(false);
+    expect(matches(slot("named-in-body", "User: Anna: Jon told me about the weather."))).toBe(true);
+  });
+});
+
+it("charges contract and bridge query bytes before tokenization and scans the contract once", () => {
+  const query_tokens = Array.from({ length: 256 }, (_, index) => String(index).padEnd(256, "x"));
+  const contract = { ...contractFor({ kind: "open_qa" }), query_tokens, target_subject: "Élodie",
+    premise_goals: [{ goal_id: "location", focus_tokens: ["臺北"] }] };
+  const task = { contract, bridge_hints: [{ query_hint: "Find the café", bridge_tokens: ["珈琲"] }] };
+  const contractTokens = vi.spyOn(routing, "directoryQueryTokens");
+  const bridgeTokens = vi.spyOn(routing, "hintDirectoryTokens");
+  const select = vi.fn(() => true);
+  try {
+    for (const limits of [{ work_units: 128, memory_bytes: 1_000_000 }, { work_units: 1_000, memory_bytes: 128_000 }]) {
+      const meter = new SourceSemanticResourceLedger(limits);
+      expect(() => withTaskDistinctionMatcher(task, "Jon", new Map(), meter, select, ["Café"]))
+        .toThrow("discovery distinctive query scan budget exhausted");
+      expect(meter.bytes).toBe(limits.memory_bytes);
+    }
+    expect(contractTokens).not.toHaveBeenCalled();
+    expect(bridgeTokens).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+
+    const meter = new SourceSemanticResourceLedger({ work_units: 1_000, memory_bytes: 1_000_000 });
+    const charge = vi.spyOn(meter, "charge");
+    expect(withTaskDistinctionMatcher(task, "Jon", new Map(), meter, select, ["Café"])).toBe(true);
+    const queryBytes = 256 * 256 + Buffer.byteLength("JonCaféÉlodie臺北Find the café珈琲");
+    expect(charge).toHaveBeenCalledWith(1 + Math.ceil(queryBytes / 256), 64 + 8 * queryBytes, "discovery distinctive query scan");
+    expect(contractTokens).toHaveBeenCalledExactlyOnceWith(contract);
+    expect(bridgeTokens).toHaveBeenCalledExactlyOnceWith(task.bridge_hints);
+  } finally {
+    contractTokens.mockRestore();
+    bridgeTokens.mockRestore();
+  }
+});
+
 it("uses opening authorization only for novel bytes from an opening action", () => {
   const body = "The locker code is 7391.";
   for (const action of ["open_directory_entry", "open_at"] as const) {
