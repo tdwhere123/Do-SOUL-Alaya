@@ -60,7 +60,7 @@ function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryRe
   const bounds = receipt.task_answer_bounds;
   const closedEmpty = closedScope && receipt.semantic_status === "certified_complete" && bounds.min === 0 && bounds.max === 0;
   const quotient = sort !== undefined && synthesis.identity_quotient?.sort === sort.kind ? synthesis.identity_quotient : undefined;
-  const witnesses = quotient?.witnessed.filter(({ observation_ids }) => observation_ids.length > 0).length ?? 0;
+  const witnesses = new Set(quotient?.witnessed.flatMap(({ observation_ids }) => observation_ids)).size;
 
   if (objective.kind === "exact_count" || objective.kind === "at_least_k") {
     const informative = receipt.observed_count_bounds.min > 0 || bounds.min > 0 ||
@@ -70,7 +70,7 @@ function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryRe
     const groundedEnumeration = sort === undefined &&
       new Set(synthesis.confirmed_components.filter(({ qualification, observation_ids }) =>
         qualification === "true" && observation_ids.length > 0).map(({ canonical_key }) => canonical_key)).size > 1;
-    if (closedEmpty || witnesses > 1 || (closedScope && witnesses === 1) || groundedEnumeration) {
+    if (closedEmpty || witnesses > 1 || (closedScope && witnesses > 0) || groundedEnumeration) {
       return { identity_quotient: quotient };
     }
   } else if (objective.kind === "latest") {
@@ -94,28 +94,21 @@ function licensedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryRe
 function licensedOpenQaReduction(
   synthesis: NonNullable<TaskDeliveryReceipt["evidence_synthesis"]>, goals: TaskContract["premise_goals"]
 ) {
-  const orderedEndpoints = goals?.some(({ endpoint_order }) => endpoint_order === 0) &&
-    goals.some(({ endpoint_order }) => endpoint_order === 1);
-  const timeline = synthesis.chronological_timeline;
-  const spanDays = orderedEndpoints && timeline.length > 1 &&
-    timeline.every(({ qualification, effective_iso }) => qualification === "true" && effective_iso !== null)
-    ? synthesis.span_days_earliest_to_latest ?? undefined : undefined;
-  const join = synthesis.relational_join;
-  const groundedJoin = goals?.length && join !== null && (join.joined_bindings.length > 0 ||
-    join.partial_bindings.some(({ status, bindings }) => status === "witnessed" && Object.keys(bindings).length > 0) ||
-    (orderedEndpoints && (join.goal_pair_day_range !== null || join.goal_pair_day_delta !== null ||
-      nonEmpty(join.conditional_endpoint_alternatives) !== undefined))) ? join : undefined;
+  if (goals !== undefined) {
+    const join = synthesis.relational_join;
+    if (goals.length === 0 || join === null) return undefined;
+    const hasEndpointResult = join.goal_pair_day_range !== null || join.goal_pair_day_delta !== null ||
+      (join.conditional_endpoint_alternatives?.length ?? 0) > 0;
+    // Partial bindings can help answer a relational question, but an ordered endpoint request needs Core's joint proof.
+    const hasWitnessedPartial = !goals.some(({ endpoint_order }) => endpoint_order !== undefined) &&
+      join.partial_bindings.some(({ status, bindings }) => status === "witnessed" && Object.keys(bindings).length > 0);
+    if (hasEndpointResult || join.joined_bindings.length > 0 || hasWitnessedPartial) return { relational_join: join };
+    return undefined;
+  }
   const sums = nonEmpty(synthesis.extensive_sums);
   const numericSum = synthesis.numeric_component_sum ?? undefined;
-  if (sums === undefined && numericSum === undefined && groundedJoin === undefined && spanDays === undefined) return undefined;
-  return {
-    extensive_sums: sums,
-    numeric_component_sum: numericSum,
-    relational_join: groundedJoin,
-    chronological_timeline: spanDays === undefined ? undefined
-      : timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso]),
-    span_days_earliest_to_latest: spanDays
-  };
+  if (sums === undefined && numericSum === undefined) return undefined;
+  return { extensive_sums: sums, numeric_component_sum: numericSum };
 }
 
 function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt): string | undefined {

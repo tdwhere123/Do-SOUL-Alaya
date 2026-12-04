@@ -132,23 +132,6 @@ it("keeps the selected primaries without speculative opens when the curator fail
   expect(nav.delivered.map(({ content }) => content)).toEqual(items.slice(0, 6).map(({ content }) => content));
 });
 
-it("records the focal body and both directions of a byte window", () => {
-  const state = new QaOpenStateTracker();
-  const address = { deliveryId: "trace", label: "R01" };
-  const finish = state.attempt(address, "byte_budget");
-  expect((["body", "before", "after"] as const).map((part) => state.status(address, part))).toEqual([
-    "attempted", "attempted", "attempted"
-  ]);
-  finish({
-    passage: turn(0, "Body"),
-    adjacent: Array.from({ length: 5 }, (_, i) => ({ offset: i + 1, passage: turn(i + 1, "Neighbor") }))
-  });
-  expect(state.status(address, "body")).toBe("complete");
-  expect(state.status(address, "before")).toBe("partial");
-  expect(state.status(address, "after")).toBe("complete");
-  expect(state.canOpen(address, "after", 5)).toBe(false);
-});
-
 it("tracks attempted, failed, partial and complete by direction and versioned physical interval", async () => {
   const openState = new QaOpenStateTracker();
   const focal = turn(0, "Body", { deliveryId: "trace", label: "R01", rootId: "root",

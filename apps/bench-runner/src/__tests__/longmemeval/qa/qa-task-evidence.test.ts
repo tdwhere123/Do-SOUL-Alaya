@@ -386,16 +386,6 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
       span_days_earliest_to_latest: 3
     }
   };
-  const stateless = prepareQaTaskReaderContext(endpoints, datedReceipt, navigation, navigation);
-  expect(stateless.verifiedReductionBlock).toContain('"confirmed_component_count":1');
-  expect(stateless.verifiedReductionBlock).not.toContain("ordered_state_revisions");
-  expect(stateless.verifiedReductionBlock).not.toContain("intensive_state_resolutions");
-  expect(stateless.verifiedReductionBlock).toContain(`"chronological_timeline":[["arrival","${clock}"],["departure","2023-09-15T00:00:00Z"]]`);
-  expect(stateless.verifiedReductionBlock).toContain('"span_days_earliest_to_latest":3');
-  expect(stateless.verifiedReductionBlock).toContain('"conditional_on_extraction":true');
-  expect(stateless.verifiedReductionBlock).not.toContain("abstention_guard");
-  expect(buildQaAnswerContextReceipt(stateless.delivered, stateless.verifiedReductionBlock, stateless.bundleDelivery))
-    .toMatchObject({ dependencyVerification: { allSatisfied: true } });
   for (const [question, days, endpointCount] of [["conv-26:153", 44, 2], ["conv-26:86", 0, 1], ["conv-26:157", 0, 1]] as const) {
     const incidentalTimeline = datedReceipt.evidence_synthesis!.chronological_timeline.slice(0, endpointCount).map((item, i) =>
       i === 0 ? item : { ...item, effective_iso: "2023-10-27T00:00:00.000Z" });
@@ -413,15 +403,16 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     relational_join: { ...emptyJoin.evidence_synthesis!.relational_join!, joined_bindings: [{ boat: "aster" }] }
   } };
   expect(prepareQaTaskReaderContext(openQa, joined, navigation, navigation).withheldReason).toBe("no_grounded_reduction");
-  const joinContext = prepareQaTaskReaderContext({ ...openQa, premise_goals: [{ goal_id: "boat" }] }, joined, navigation, navigation);
+  const joinContract = { ...openQa, premise_goals: [{ goal_id: "boat" }] };
+  const joinContext = prepareQaTaskReaderContext(joinContract, joined, navigation, navigation);
   expect(joinContext.verifiedReductionBlock).toContain('"joined_bindings":[{"boat":"aster"}]');
   expect(buildQaAnswerContextReceipt(joinContext.delivered, joinContext.verifiedReductionBlock, joinContext.bundleDelivery))
     .toMatchObject({ dependencyVerification: { allSatisfied: true } });
   const guardSpan = { ...issued(PIN_A, 1, "exposure", part.start_byte, first), workspace_id: "workspace",
     root_id: "missing-guard-root", source_version: target.source_version, content_digest: target.content_digest };
-  const guarded = { ...datedReceipt, guard_conditions: [{ expr: { op: "var", var_id: "dated" } as const,
+  const guarded = { ...joined, guard_conditions: [{ expr: { op: "var", var_id: "dated" } as const,
     provenance: { kind: "source_witness", supporting_spans: [guardSpan] } as const }] };
-  expect(prepareQaTaskReaderContext(endpoints, guarded, navigation, navigation)).toMatchObject({
+  expect(prepareQaTaskReaderContext(joinContract, guarded, navigation, navigation)).toMatchObject({
     withheldReason: "operand_pins_missing_from_reader_context",
     withheldDependencyVerification: { missingDependencies: [{ dependencyId: "guard:0" }] }
   });
