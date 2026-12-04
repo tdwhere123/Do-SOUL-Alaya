@@ -16,7 +16,7 @@ const makeSession = (name: string, texts: readonly string[]) => texts.map((text,
 }));
 
 it("delivers opt-in named speakers on recall fragments and both views of stdio session windows", async () => {
-  const caroline = "User: Caroline: Juniper almanac inventory.";
+  const caroline = "User: Caroline: Juniper almanac inventory. I quoted Bob: hello.";
   const mixed = "User: What does the saffron folio say?\nAssistant: It records an old permit.";
   const melanie = "User: Melanie: Here is the updated inventory.";
   const turns = makeSession("dialogue", [caroline, mixed, "One", "Two", "Three", melanie]);
@@ -63,6 +63,20 @@ it("delivers opt-in named speakers on recall fragments and both views of stdio s
     const neighbor = passage.adjacent?.find(({ step }) => step === 5);
     expect(neighbor?.passage.fragments).toMatchObject([{ text: melanie, speaker: "Melanie", recorded_role: "user" }]);
     expect(passage.adjacent?.[0]?.passage.fragments[0]).not.toHaveProperty("speaker");
+
+    const suffix = "Bob: hello.";
+    const start_offset = Buffer.byteLength(caroline.slice(0, caroline.indexOf(suffix)));
+    const slice = { delivery_id: issued.delivery_id, label: anchor.label, include_issued_spans: true, start_offset };
+    const fullSlice = SoulOpenPointerResponseSchema.parse(await output("soul.open_pointer", slice));
+    expect(fullSlice.content).toMatchObject({ content: suffix, span: { content_start: start_offset } });
+    expect(fullSlice.content).not.toHaveProperty("speaker");
+    const passageSlice = SoulOpenPointerPassageResponseSchema.parse(await output("soul.open_pointer", {
+      ...slice, response_view: "passage"
+    }));
+    if (passageSlice.item.kind !== "source_passage") throw new Error("Missing opened dialogue slice");
+    const fragment = passageSlice.item.fragments[0];
+    expect(fragment).toMatchObject({ text: suffix, start_byte: start_offset, issued_spans: expect.any(Array) });
+    expect(fragment).not.toHaveProperty("speaker");
   }, [turns[0]!, turns[1]!]);
 }, 60_000);
 

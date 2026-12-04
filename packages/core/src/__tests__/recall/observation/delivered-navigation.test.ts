@@ -1,19 +1,25 @@
 import {
   SourceSemanticResourceLedger,
-  projectPassageRecallResponse, sourceRecallTarget,
+  SoulRecallPassageResponseSchema, indexEntryCacheKey, projectPassageRecallResponse, projectUnenrichedRecallPassageGeometry, sourceRecallTarget,
+  type IndexEntry,
   type MemorySearchPageResultWire, type ProjectPassageRecallOptions, type RecallMemberIndexLine,
   type SoulMemorySearchResponseWire, type SourceOpenTarget, type TaskObservationSession
 } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
+import { extractPassageWire } from "../../../recall/observation/delivery-wire-extraction.js";
 import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/delivery-receipt-verifier.js";
 import { navigationActionIdentity } from "../../../recall/observation/task-navigation-settlement.js";
-import { advanceTaskObservationSession, createTaskObservationSession } from "../../../index.js";
+import {
+  advanceTaskObservationSession, createTaskObservationSession, issuePublicSpansForSlice, resolveDeliveredFragmentAttribution
+} from "../../../index.js";
 import type { SourceRootObserverRow } from "../../../recall/conditional-field/observers/observe-ports.js";
 import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
 import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
 import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
 import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
 import { admitTaskDeliveryRetention } from "../../../recall/runtime/task-delivery-retention.js";
+import { projectRecallPassageWithinAllowance } from "../../../recall/runtime/recall-final-projection.js";
+import { matchingRecallPassageProof, sealRecallWire } from "../../../recall/runtime/recall-projection-proof.js";
 import { defaultBudget, FAR_FUTURE_EXPIRY, SNAPSHOT_ID } from "../conditional-field/reference/deployment.fixture.js";
 import { admitObs, catWith, contractFor } from "./task-selector-fixtures.js";
 
@@ -68,6 +74,61 @@ function verifyPage(
 }
 
 describe("navigation from decoded passage delivery", () => {
+  it("prices the same base geometry for issued passage proofs and decoded copies at the row limit", () => {
+    const meter = () => new SourceSemanticResourceLedger({ work_units: 64_000, memory_bytes: 256_000 });
+    const opening = "User: Caroline: Inventory recorded.";
+    const row = sourceRow(source("enriched"), opening, false);
+    const entry: IndexEntry = {
+      schema_version: 1, target: row.target, hypothesis_id: "h1", output_binding: "default",
+      role: "requested", association_milligrades: 1000, claim: "unknown", explanation_ids: []
+    };
+    const wire = sealRecallWire({
+      delivery_id: "enriched-dialogue", total_count: 1, results: [row],
+      index: {
+        schema_version: 1, query_id: "enriched-query", snapshot_id: SNAPSHOT_ID, result_version: "ordinary-native-field.v16",
+        entries: [entry], continuation: null,
+        completeness: {
+          schema_version: 1, logical_index: "complete", observed_coverage: "complete",
+          transport: "complete", payload: "partial", representation: "complete"
+        },
+        representation: {
+          schema_version: 1, policy: "construct_index_then_page_then_payload", page_budget: 8, identity_tie_break: "serialization"
+        }
+      }
+    }, meter());
+    const extra = { start_byte: 100, end_byte: 105, text: "Reply", recorded_role: "assistant", content_complete: true };
+    const projection = { enrichmentByEntryKey: { [indexEntryCacheKey(entry)]: { extra_fragments: [extra] } } };
+    const options: ProjectPassageRecallOptions = {
+      ...projection, resolveFragmentAttribution: resolveDeliveredFragmentAttribution,
+      issueFragmentSpans: ({ start_byte, end_byte, text }, pin, ledger) => pin === undefined ? [] : issuePublicSpansForSlice({
+        workspaceId: WORKSPACE, rootId: pin.root_id, sourceVersion: pin.source_version, contentDigest: pin.content_digest,
+        startByte: start_byte, endByte: end_byte, text
+      }, ledger)
+    };
+    const base = projectRecallPassageWithinAllowance(wire, projection, meter());
+    const issued = projectRecallPassageWithinAllowance(wire, options, meter(), base);
+    const decoded = SoulRecallPassageResponseSchema.parse(JSON.parse(JSON.stringify(issued)));
+    expect(matchingRecallPassageProof(issued, wire, options, meter())?.base).toBe(base);
+    expect(matchingRecallPassageProof(decoded, wire, options, meter())).toBeUndefined();
+    expect(decoded.items[0]).toMatchObject({ fragments: [
+      { text: opening, speaker: "Caroline", recorded_role: "user", issued_spans: expect.any(Array) },
+      { text: extra.text, recorded_role: "assistant", issued_spans: expect.any(Array) }
+    ] });
+    const item = base.items[0];
+    if (item?.kind !== "source_passage") throw new Error("Missing base passage");
+    const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+    const geometryBytes = jsonBytes({ fragments: item.fragments, coverage: item.coverage, payload_available: item.payload_available });
+    const geometryDelta = geometryBytes - jsonBytes(projectUnenrichedRecallPassageGeometry(row));
+    expect(geometryDelta).toBeGreaterThan(Buffer.byteLength(extra.text));
+    const limit = row.budget_state.token_estimate + geometryDelta;
+    for (const passage of [issued, decoded]) {
+      expect(extractPassageWire(passage, wire, WORKSPACE, meter(), options, [], limit))
+        .toMatchObject({ disclosure_invalid: false, within_budget_rows: true });
+      expect(extractPassageWire(passage, wire, WORKSPACE, meter(), options, [], limit - 1))
+        .toMatchObject({ disclosure_invalid: false, within_budget_rows: false });
+    }
+  });
+
   it("routes structural adjacency, an interior gap at EOF, and a payload-free address independently", () => {
     const wire: SoulMemorySearchResponseWire = {
       delivery_id: "nav-page", total_count: 3,

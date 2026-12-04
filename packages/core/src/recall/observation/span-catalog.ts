@@ -376,16 +376,19 @@ function bareTurnSpeaker(match: RegExpMatchArray): string | undefined {
   return STRUCTURAL_LABEL_RE.test(candidate) ? undefined : candidate;
 }
 
-/** Projects a named speaker only when every recognized turn in the delivered slice agrees. */
+/** Projects a named speaker when the delivered source starts with a turn header and every recognized turn agrees. */
 export function resolveDeliveredFragmentAttribution(
-  text: string, meter?: SourceSemanticResourceLedger
+  text: string, startByte: number, meter?: SourceSemanticResourceLedger
 ): Readonly<{ speaker: string; recorded_role?: "user" | "assistant" | "system" }> | undefined {
+  if (startByte !== 0) return undefined;
   meter?.charge(2 * RecallEnvelopeFraming.workForBytes(text.length * 2), 0, "delivered turn attribution");
   let speaker: string | undefined;
   let role: "user" | "assistant" | "system" | undefined;
+  let hasOpeningHeader = false;
   for (const match of text.matchAll(ROLE_TURN_HEADER_RE)) {
     const turn = roleTurnAttribution(match);
     if (NON_NAMED_SPEAKER_RE.test(turn.speaker) || (speaker !== undefined && speaker !== turn.speaker)) return undefined;
+    hasOpeningHeader ||= match.index === 0 && text.startsWith(match[1]!);
     role = speaker === undefined || role === turn.host_role ? turn.host_role : undefined;
     speaker = turn.speaker;
   }
@@ -393,10 +396,11 @@ export function resolveDeliveredFragmentAttribution(
     const name = bareTurnSpeaker(match);
     if (name === undefined) continue;
     if (speaker !== undefined && speaker !== name) return undefined;
+    hasOpeningHeader ||= match.index === 0 && text.startsWith(name);
     speaker = name;
     role = undefined;
   }
-  return speaker === undefined ? undefined : { speaker, ...(role === undefined ? {} : { recorded_role: role }) };
+  return !hasOpeningHeader || speaker === undefined ? undefined : { speaker, ...(role === undefined ? {} : { recorded_role: role }) };
 }
 
 /** Resolves effective turn speaker and host_role for a grounded span from exposure metadata or transcript turn headers. */

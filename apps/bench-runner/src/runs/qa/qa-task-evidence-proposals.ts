@@ -57,7 +57,7 @@ function passageRows(passage: QaDeliveredCandidate): SpanRow[] {
     if (pin16 === undefined) return [];
     return (fragment.issuedSpans ?? []).flatMap((span) => parsePinnedPublicSpanPin(span.span_id) !== pin16 ? [] : [{
       span, pin16, address, addressKey, fragment, metadata,
-      speaker: passage.speaker ?? fragment.recordedRole
+      speaker: fragment.speaker ?? passage.speaker ?? fragment.recordedRole
     }]);
   });
 }

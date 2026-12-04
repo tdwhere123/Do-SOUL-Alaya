@@ -1,11 +1,12 @@
 import { expect, it, vi } from "vitest";
 import { computeExposureSlicePin } from "@do-soul/alaya-core";
-import { CallerTaskEvidenceRequestSchema, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import { CallerTaskContractInputSchema, CallerTaskEvidenceRequestSchema, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import { buildQaAnswerContextReceipt, qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
 import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../../runs/qa/qa-public-navigator.js";
 import { optionalQaStep, QaExitReserveProtected } from "../../../runs/qa/qa-host-task-state.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
+import { buildQaTaskProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { CURATOR_SYSTEM, FINAL_CURATOR_SYSTEM } from "../../../runs/qa/qa-witness-curator.js";
@@ -50,6 +51,26 @@ it("retains the validated same-pin public catalog and a source-only address", ()
     fragments: [{ slicePin: PIN_A, issuedSpans: part.issued_spans, issuedSpanIds: part.issued_spans.map(({ span_id }) => span_id) }]
   });
   expect(deliveredPassages()[0]?.deliveryId).toBeUndefined();
+});
+
+it("labels proposal span rows with the speaker of each pinned fragment", async () => {
+  const { passages } = collectPublicQaEvidence({ items: [{
+    source_target: target,
+    fragments: [
+      { ...part, speaker: "Caroline", recorded_role: "user" },
+      { ...neighboring, speaker: "Melanie", recorded_role: "user" }
+    ]
+  }] });
+  expect(passages[0]).toMatchObject({ pinned: true, speaker: undefined });
+  const chat = vi.fn(async (_system: string, _prompt: string) => '{"observations":[]}');
+  await buildQaTaskProposals({
+    contract: CallerTaskContractInputSchema.parse({ objective: { kind: "open_qa" } }),
+    question: "Who counted the baskets and boxes?", questionDate: clock, delivered: passages, chat
+  });
+  const table = chat.mock.calls[0]![1].split("\nSpan table:\n")[1]!;
+  const rows = table.split("\n").map((line): { text: string; speaker?: string } => JSON.parse(line));
+  expect(rows.filter(({ text }) => text === first).map(({ speaker }) => speaker)).toEqual(["Caroline", "Caroline"]);
+  expect(rows.filter(({ text }) => text === second).map(({ speaker }) => speaker)).toEqual(["Melanie", "Melanie"]);
 });
 
 it("packs attached Core proof first and retains more than sixteen short pinned navigation witnesses", async () => {

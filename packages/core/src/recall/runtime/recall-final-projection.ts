@@ -43,7 +43,7 @@ export function projectRecallPassageWithinAllowance(
   }
   const issued = projectPassageRecallResponse(wire, {
     ...(resolveFragmentAttribution === undefined ? {} : {
-      resolveFragmentAttribution: (text: string) => resolveFragmentAttribution(text, meter)
+      resolveFragmentAttribution: (text: string, startByte: number) => resolveFragmentAttribution(text, startByte, meter)
     }),
     issueFragmentSpans: (fragment, pin) => {
       const spans = issueFragmentSpans(fragment, pin, meter);
@@ -65,8 +65,7 @@ export function projectCompactRecallWithinAllowance(wire: SoulMemorySearchRespon
     beforeValidation => projectCompactRecallResponse(wire, undefined, beforeValidation));
 }
 
-/** Price only the changed JSON fields. The selected passage's other rows and
- * the companion wire stay live while each independent geometry scratch dies. */
+/** Price the changed JSON fields in the base passage projection, before issued metadata. */
 export function measurePassageEnrichmentWithinAllowance(
   passage: SoulRecallPassageResponse, wire: SoulMemorySearchResponseWire,
   enrichment: ProjectPassageRecallOptions["enrichmentByEntryKey"], meter: SourceSemanticResourceLedger
@@ -89,19 +88,13 @@ export function measurePassageEnrichmentWithinAllowance(
       const baseline = projectUnenrichedRecallPassageGeometry(row);
       const from = framing.measuredBytes;
       const prior = framing.measure(baseline);
-      const fragments = item.fragments.some(fragment => fragment.issued_spans !== undefined)
-        ? withoutIssuedFragmentSpans(item.fragments, meter) : item.fragments;
-      const deltaEnd = framing.measure({ fragments, coverage: item.coverage, payload_available: item.payload_available, open_at: item.open_at });
+      const deltaEnd = framing.measure({
+        fragments: item.fragments, coverage: item.coverage, payload_available: item.payload_available, open_at: item.open_at
+      });
       return (deltaEnd - prior) - (prior - from);
     });
   }
   return Math.max(fragBytes, delta);
-}
-
-function withoutIssuedFragmentSpans<T extends { readonly issued_spans?: unknown }>(fragments: readonly T[],
-  meter: SourceSemanticResourceLedger) {
-  meter.charge(1 + fragments.length, 24 + fragments.length * 80, "recall span-free enrichment geometry");
-  return fragments.map(({ issued_spans: _issued, ...fragment }) => fragment);
 }
 
 /** A schema copy owns containers but shares its input strings. The caller holds

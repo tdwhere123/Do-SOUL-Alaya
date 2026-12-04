@@ -19,7 +19,7 @@ export type FragmentSpanIssuer = (
 ) => readonly PublicIssuedSpan[];
 
 export type FragmentAttributionResolver = (
-  text: string, meter?: SourceSemanticResourceLedger
+  text: string, startByte: number, meter?: SourceSemanticResourceLedger
 ) => Readonly<{ speaker: string; recorded_role?: string }> | undefined;
 
 export function resolveValidOpenAt(openAt: number | undefined, coverage: PassageCoverage): number | undefined {
@@ -170,7 +170,7 @@ export function withIssuedFragmentSpans(
   resolveAttribution?: FragmentAttributionResolver
 ): PassageFragment {
   const issued = issue({ start_byte: fragment.start_byte, end_byte: fragment.end_byte, text: fragment.text }, pin);
-  const attribution = resolveAttribution?.(fragment.text);
+  const attribution = resolveAttribution?.(fragment.text, fragment.start_byte);
   if (issued.length === 0 && attribution === undefined) return fragment;
   const recordedRole = fragment.recorded_role === undefined ? attribution?.recorded_role : undefined;
   return {

@@ -157,7 +157,7 @@ function verifyCompanionWireForPassage(
     companionWire.results.length !== passage.items.length) {
     return { ok: false, withinBudget: false };
   }
-  const { issueFragmentSpans: _issue, resolveFragmentAttribution: _attribution, ...projectionData } = companionProjectionOptions ?? {};
+  const { issueFragmentSpans, resolveFragmentAttribution: _attribution, ...projectionData } = companionProjectionOptions ?? {};
   const framing = new RecallEnvelopeFraming(meter);
   const proof = matchingRecallPassageProof(passage, companionWire, companionProjectionOptions, meter);
   if (companionProjectionOptions?.enrichmentByEntryKey !== undefined) {
@@ -173,22 +173,25 @@ function verifyCompanionWireForPassage(
       }
     }
   }
-  try {
-    const matches = proof !== undefined || withRecallScratch(meter, () => {
-      const expected = projectRecallPassageWithinAllowance(companionWire, companionProjectionOptions, meter);
-      return sameRecallProjectionData(expected, passage, framing);
-    });
-    if (!matches) {
+  const verifyBaseRows = (base: SoulRecallPassageResponse) => ({
+    ok: true,
+    withinBudget: companion.within_budget_rows === true &&
+      fitsPassageEnrichmentRows(base, companionWire, projectionData, maxRowBytes, meter)
+  });
+  if (proof !== undefined) return verifyBaseRows(proof.base ?? passage);
+  return withRecallScratch(meter, () => {
+    let base: SoulRecallPassageResponse;
+    try {
+      base = projectRecallPassageWithinAllowance(companionWire, projectionData, meter);
+      const expected = issueFragmentSpans === undefined ? base
+        : projectRecallPassageWithinAllowance(companionWire, companionProjectionOptions, meter, base);
+      if (!sameRecallProjectionData(expected, passage, framing)) return { ok: false, withinBudget: false };
+    } catch (error) {
+      if (error instanceof SourceSemanticResourceExhausted) throw error;
       return { ok: false, withinBudget: false };
     }
-  } catch (error) {
-    if (error instanceof SourceSemanticResourceExhausted) throw error;
-    return { ok: false, withinBudget: false };
-  }
-  const withinBudget = companion.within_budget_rows === true && fitsPassageEnrichmentRows(
-    proof?.base ?? passage, companionWire, projectionData, maxRowBytes, meter
-  );
-  return { ok: true, withinBudget };
+    return verifyBaseRows(base);
+  });
 }
 
 function fitsPassageEnrichmentRows(

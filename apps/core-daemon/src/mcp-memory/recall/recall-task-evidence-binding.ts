@@ -127,7 +127,7 @@ function withOpenedSliceMetadata<T extends Pick<SoulOpenPointerResponse["content
     workspaceId, rootId: target.root_id, sourceVersion: target.source_version,
     contentDigest: target.content_digest, startByte: span.content_start, endByte: span.content_end, text
   });
-  const attribution = resolveDeliveredFragmentAttribution(text);
+  const attribution = resolveDeliveredFragmentAttribution(text, span.content_start);
   return {
     ...slice, issued_spans, ...attribution,
     ...(slice.recorded_role === undefined ? {} : { recorded_role: slice.recorded_role })
