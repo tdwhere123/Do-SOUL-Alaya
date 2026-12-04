@@ -56,7 +56,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
-  const curated = Array.from({ length: 20 }, (_, i) => `Curated basket delivery ${i + 1}.`.padEnd(160, "."));
+  const curated = Array.from({ length: 20 }, (_, i) => `Curated basket delivery ${i + 1}.`.padEnd(175, "."));
   const recallHits = Array.from({ length: 15 }, (_, i) => `Uncurated recall hit ${i + 1}.`.padEnd(2_000, "."));
   const curatedItems = curated.map((text, i) => ({ object_id: `curated-${i + 1}`,
     fragments: [fragment((i + 1).toString(16).padStart(16, "0"), 0, text)] }));
@@ -110,6 +110,7 @@ it("packs attached Core proof first and retains more than sixteen short pinned n
   expect(reader.exposures.filter(({ pinned }) => pinned)).toHaveLength(21);
   const withNextRecall = buildQaAnswerContextReceipt([...packed.delivered, attached.passages[6]!]);
   const prefixChars = qaReductionPrefix(packed.verifiedReductionBlock).length;
+  expect(prefixChars).toBeLessThan(1_000);
   expect(reader.context.length + prefixChars).toBeLessThanOrEqual(18_000);
   expect(withNextRecall.clipped).toBe(false);
   expect(withNextRecall.context.length + prefixChars).toBeGreaterThan(18_000);
@@ -152,7 +153,7 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
         expect(system).toContain('"subject_requirement" must be a string, never an object');
         expect(system).toContain('Its only allowed strings are "any" and "attributed_match"');
         expect(system).toContain('use "any" or omit it');
-        expect(system).toContain('{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"<Exact Person Name>","allowed_realization_states":["realized_current","realized_historical"]}}');
+        expect(system).toContain('{"status":"contract","contract":{"objective":{"kind":"enumerate"},"subject_requirement":"attributed_match","target_subject":"<Exact Person Name>","allowed_realization_states":["realized_current","realized_historical"]}}');
         expect(system).toContain('"join_vars", and "output_vars"');
         expect(system).not.toContain("shared join_vars");
         expect(system).toContain('{"kind":"at_least_k","threshold_k":1}');
@@ -281,10 +282,10 @@ it("gives navigation, curation, and answering distinct semantic instructions", a
   expect(CURATOR_SYSTEM).toContain('obligations: up to 8 unresolved candidate gaps');
   expect(FINAL_CURATOR_SYSTEM).toContain("prior gap IDs resolved by corroborating passages in keep");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("A later recording that recalls an older event does not supersede a more recent event.");
-  expect(ANSWER_SYSTEM_UNIVERSAL).toContain('treat it as a partial structural check of nominated mentions');
+  expect(ANSWER_SYSTEM_UNIVERSAL).toContain('treat it as a partial check of nominated mentions');
 });
 
-it("withholds open-scope candidate-only reductions with zero confirmed or formal synthesis", () => {
+it("withholds open-scope candidate-only and non-formal open_qa reductions cleanly", () => {
   const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
     content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
   const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
@@ -318,4 +319,10 @@ it("withholds open-scope candidate-only reductions with zero confirmed or formal
   const withheld = prepareQaTaskReaderContext(receipt, navigation, navigation);
   expect(withheld.withheldReason).toBe("no_grounded_reduction");
   expect(withheld.verifiedReductionBlock).toBeUndefined();
+  const openQaOnly = prepareQaTaskReaderContext({
+    ...receipt,
+    evidence_synthesis: { ...receipt.evidence_synthesis!, confirmed_component_count: 1, confirmed_components: [{ ...candidate, qualification: "true" }] }
+  }, navigation, navigation, "open_qa");
+  expect(openQaOnly.withheldReason).toBe("no_grounded_reduction");
+  expect(openQaOnly.verifiedReductionBlock).toBeUndefined();
 });

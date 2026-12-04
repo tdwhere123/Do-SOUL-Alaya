@@ -1,62 +1,76 @@
-import type { SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import type { CallerTaskContractInput, SynthesizedComponentSummary, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
-  buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap
+  buildQaAnswerContextReceipt, packQaBundlesWithinBudget, packQaPassagesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
 import { buildCoreProofBundles, buildQaCandidateBundles, type QaDependencyVerification } from "./qa-evidence-bundles.js";
 import type { QaDeliveredCandidate } from "./qa-public-recall.js";
 import { MAX_PACKED_READER_PASSAGES } from "./qa-witness-curator.js";
 
+function clip(text: string, max = 80): string {
+  return text.length <= max ? text : `${sliceQaText(text, max - 1)}…`;
+}
+
 function compactComponent(component: SynthesizedComponentSummary | null) {
-  if (component === null) return null;
-  const {
-    canonical_key, qualification, observation_ids, speaker, speaker_basis, state_values, effective_iso,
-    recorded_at, resolved_interval, superseded, numeric_value
-  } = component;
-  return { canonical_key, qualification, observation_ids, speaker, speaker_basis, state_values, effective_iso,
-    recorded_at, resolved_interval, superseded, numeric_value };
+  if (component === null) return undefined;
+  return {
+    canonical_key: clip(component.canonical_key),
+    ...(component.speaker === null ? {} : { speaker: component.speaker }),
+    ...(component.state_values.length === 0 ? {} : { state_values: component.state_values.slice(0, 3).map((v) => clip(v)) }),
+    ...(component.effective_iso === null ? {} : { effective_iso: component.effective_iso }),
+    ...(component.superseded ? { superseded: true } : {}),
+    ...(component.numeric_value === null ? {} : { numeric_value: component.numeric_value })
+  };
 }
 
 function nonEmpty<T>(values: readonly T[] | undefined): readonly T[] | undefined {
   return values !== undefined && values.length > 0 ? values : undefined;
 }
 
-function renderVerifiedReduction(receipt: TaskDeliveryReceipt): string | undefined {
+type ObjectiveKind = CallerTaskContractInput["objective"]["kind"];
+
+function renderVerifiedReduction(receipt: TaskDeliveryReceipt, objectiveKind?: ObjectiveKind): string | undefined {
   const synthesis = receipt.evidence_synthesis;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
   if (synthesis === undefined || (!closedScope && !synthesis.has_any_non_disqualified_evidence)) return undefined;
-  const hasFormalOpenSynthesis =
-    synthesis.confirmed_component_count > 0 || synthesis.disqualified_mentions.length > 0 ||
-    synthesis.extensive_sums.length > 0 || synthesis.numeric_component_sum !== null ||
-    synthesis.ordered_state_revisions.length > 0 || synthesis.intensive_state_resolutions.length > 0 ||
-    synthesis.relational_join !== null || synthesis.identity_quotient !== undefined ||
-    synthesis.consecutive_date_deltas.length > 0 || synthesis.span_days_earliest_to_latest !== null;
-  if (!closedScope && !hasFormalOpenSynthesis) return undefined;
-  if (receipt.recoverable_observation_ids.length === 0 && !hasFormalOpenSynthesis &&
+  const hasFormalOperator =
+    synthesis.numeric_component_sum !== null || synthesis.extensive_sums.length > 0 ||
+    synthesis.identity_quotient !== undefined || synthesis.ordered_state_revisions.length > 0 ||
+    synthesis.intensive_state_resolutions.length > 0 || synthesis.relational_join !== null ||
+    (synthesis.confirmed_component_count > 0 &&
+      (objectiveKind === undefined || objectiveKind === "exact_count" || objectiveKind === "at_least_k"));
+  if (!closedScope && !hasFormalOperator) return undefined;
+  if (receipt.recoverable_observation_ids.length === 0 && !hasFormalOperator &&
       synthesis.candidate_unknown_component_count === 0 && synthesis.chronological_timeline.length === 0) return undefined;
   if (receipt.recoverable_observation_ids.length === 0 && synthesis.abstention_guard === "abstain_no_mentions") return undefined;
+
+  const confirmed = synthesis.confirmed_components.slice(0, 8).map(compactComponent).filter((c) => c !== undefined);
+  const disqualified = synthesis.disqualified_mentions.slice(0, 6).map((item) => ({
+    canonical_key: clip(item.canonical_key),
+    ...(item.speaker === null ? {} : { speaker: item.speaker }),
+    reason: item.reason
+  }));
+  const latest = confirmed.length === 1 && synthesis.latest_active_component?.component_id === synthesis.confirmed_components[0]?.component_id
+    ? undefined : compactComponent(synthesis.latest_active_component);
+  const timeline = synthesis.chronological_timeline.length > 1 && synthesis.span_days_earliest_to_latest !== null
+    ? synthesis.chronological_timeline.slice(0, 8).map((c) => [clip(c.canonical_key, 48), c.effective_iso])
+    : undefined;
 
   return `Verified Core Evidence Reduction:\n${JSON.stringify({
     scope_status: receipt.scope_status,
     semantic_status: receipt.semantic_status,
-    conditional_on_extraction: receipt.conditional_on_extraction,
-    observed_count_bounds: receipt.observed_count_bounds,
+    observed_count_bounds: { min: receipt.observed_count_bounds.min, max: receipt.observed_count_bounds.max },
     task_answer_bounds: receipt.task_answer_bounds,
-    operand_gaps: nonEmpty(receipt.unresolved_residuals),
     target_subject: synthesis.target_subject,
-    qualification_basis: synthesis.qualification_basis,
     confirmed_component_count: synthesis.confirmed_component_count,
-    candidate_unknown_component_count: synthesis.candidate_unknown_component_count || undefined,
-    confirmed_components: nonEmpty(synthesis.confirmed_components.map(compactComponent)),
-    candidate_components: nonEmpty(synthesis.candidate_components.map(compactComponent)),
-    disqualified_mentions: nonEmpty(synthesis.disqualified_mentions),
+    confirmed_components: nonEmpty(confirmed),
+    disqualified_mentions: nonEmpty(disqualified),
     identity_quotient: synthesis.identity_quotient,
     extensive_sums: nonEmpty(synthesis.extensive_sums),
     numeric_component_sum: synthesis.numeric_component_sum ?? undefined,
     ordered_state_revisions: nonEmpty(synthesis.ordered_state_revisions),
-    latest_active_component: compactComponent(synthesis.latest_active_component) ?? undefined,
+    latest_active_component: latest,
     intensive_state_resolutions: nonEmpty(synthesis.intensive_state_resolutions),
-    chronological_timeline: nonEmpty(synthesis.chronological_timeline.map(compactComponent)),
-    consecutive_date_deltas: nonEmpty(synthesis.consecutive_date_deltas),
+    chronological_timeline: timeline,
     span_days_earliest_to_latest: synthesis.span_days_earliest_to_latest ?? undefined,
     relational_join: synthesis.relational_join ?? undefined,
     abstention_guard: closedScope || synthesis.abstention_guard === "grounded_evidence_present"
@@ -70,13 +84,14 @@ type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
 );
 
 export function prepareQaTaskReaderContext(
-  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[]
+  receipt: TaskDeliveryReceipt, taskPassages: readonly QaDeliveredCandidate[], navigation: readonly QaDeliveredCandidate[],
+  objectiveKind?: ObjectiveKind
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false };
   const fallback = (withheldReason: string, withheldDependencyVerification?: QaDependencyVerification): ReaderTaskContext => ({
     ...packQaPassagesWithinBudget([navigation], packOptions), withheldReason, withheldDependencyVerification
   });
-  const verifiedReductionBlock = renderVerifiedReduction(receipt);
+  const verifiedReductionBlock = renderVerifiedReduction(receipt, objectiveKind);
   if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
   if (!receipt.within_wire_budget) return fallback("receipt_outside_wire_budget");
 
