@@ -24,7 +24,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import type { DeliveredByteSpan, RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
 
-export type StorageAccountant = Readonly<{
+type StorageAccountant = Readonly<{
   reserveSliceBytes(bytes: number, contextLabel: string): void;
   currentStorageAllowance(requestedBytes: number): Readonly<{ workLimit: number; nativeByteLimit: number }>;
   onStorageRead(read: Readonly<{ nativeVisits: number; bytesRead: number }>): void;

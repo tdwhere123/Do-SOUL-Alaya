@@ -95,13 +95,18 @@ export function issueHostSpanCatalog(
 function buildHostSpanCatalog(
   exposureInput: SourceExposureDescriptor, options?: SpanCatalogOptions, meter?: SourceSemanticResourceLedger
 ): HostSpanCatalog {
-  const parsed = SourceExposureDescriptorSchema.parse(exposureInput);
-  const exposure: SourceExposureDescriptor = parsed;
-  meter?.retain(exposure, "host span catalog exposure");
+  meter?.retain(exposureInput, "host span catalog exposure");
+  const available = meter?.bytes;
+  const textUnits = typeof exposureInput?.text === "string" ? exposureInput.text.length : 0;
+  const maxUtf8Bytes = 3 * textUnits;
+  meter?.charge(1 + RecallEnvelopeFraming.workForBytes(maxUtf8Bytes), 128 + maxUtf8Bytes, "host span exposure validation");
+  let exposure: SourceExposureDescriptor;
+  try { exposure = SourceExposureDescriptorSchema.parse(exposureInput); }
+  finally { if (meter !== undefined) meter.bytes = available!; }
   const spans = options?.requested_span_ids === undefined
     ? materializeHostSpans(exposure, options, meter)
     : materializeReferencedSpans(exposure, options, options.requested_span_ids, meter);
-  const validated = deepFreeze(HostSpanCatalogSchema.parse({ exposure, spans }));
+  const validated = deepFreeze({ exposure, spans: HostSpanCatalogSchema.shape.spans.parse(spans) });
   verifiedCatalogs.add(validated);
   return validated;
 }

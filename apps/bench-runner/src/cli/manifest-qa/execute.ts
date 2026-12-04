@@ -6,11 +6,12 @@ import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-
 import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { navigationDelta } from "../../runs/qa/qa-navigation-observer.js";
-import { asPublicRecord, novelQaPassages } from "../../runs/qa/qa-public-recall.js";
+import { asPublicRecord, type QaDeliveredCandidate } from "../../runs/qa/qa-public-recall.js";
 import { verifyAuthorizedSourceReplay } from "../../runs/qa/qa-authoritative-replay.js";
 import { optionalQaStep, QaExitReserveProtected, QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
 import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
 import { qaTaskEvidenceOutcome, runQaTaskEvidence } from "../../runs/qa/qa-task-evidence.js";
+import { measureQaTaskPassageNovelty } from "../../runs/qa/qa-task-passage-novelty.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
 import { callMcpTool } from "../../harness/daemon/runtime/daemon-mcp-support.js";
 import type { BenchDaemonHandle } from "../../harness/daemon.js";
@@ -278,7 +279,7 @@ async function evaluateItem(
   const taskStart = performance.now();
   let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery"> = nav;
   const taskRecall = host.call("task_evidence", runRecall);
-  let novelTaskPassagePins: readonly (readonly string[])[] = [];
+  let taskDelivery: { workspaceId: string; passages: readonly QaDeliveredCandidate[] } | undefined;
   let taskOutcome;
   try {
     const { outcome, attached } = nav.stats.executionStopReason === "budget_exhausted"
@@ -307,14 +308,11 @@ async function evaluateItem(
     }
     if (attached !== undefined) {
       const { receipt, contract, passages } = attached;
-      const slicePins = ({ fragments }: typeof passages[number]) => fragments?.flatMap(({ slicePin }) => slicePin === undefined ? [] : [slicePin]) ?? [];
-      const navigationPins = new Set(nav.delivered.filter(({ pinned }) => pinned === true).flatMap(slicePins));
-      const novelPassages = novelQaPassages(nav.delivered, passages.filter(({ pinned }) => pinned === true));
-      novelTaskPassagePins = novelPassages.map((passage) => slicePins(passage).filter((pin) => !navigationPins.has(pin)));
+      taskDelivery = { workspaceId: receipt.workspace_id, passages };
       Object.assign(receiptRow, {
         task_delivery_receipt: true,
         task_passages_returned: passages.length,
-        task_novel_passages_returned: novelPassages.length,
+        ...measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, passages),
         task_open_actions_taken: receipt.resource_vector.open_actions_taken ?? 0,
         task_receipt: receipt,
         execution_stop_reason: receipt.execution_stop_reason,
@@ -352,8 +350,9 @@ async function evaluateItem(
     question: item.question, questionDate, goldAnswer: item.gold_answer,
     ...readerContext,
     onReaderAnswered: (exposures, replayVerified, delivery) => {
-      const visiblePins = new Set(exposures.filter(({ includedContentChars }) => includedContentChars > 0).flatMap(({ slicePins }) => slicePins));
-      receiptRow.task_novel_passages_reader_visible = novelTaskPassagePins.filter((pins) => pins.some((pin) => visiblePins.has(pin))).length;
+      if (taskDelivery !== undefined) {
+        Object.assign(receiptRow, measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, taskDelivery.passages, exposures));
+      }
       taskOutcome.reader_synthesis_consumed = delivery.reductionConsumed;
       acquisitionStats.dependencyVerification = delivery.dependencyVerification;
       acquisitionStats.usedPartialFallback = delivery.usedPartialFallback;
@@ -379,6 +378,9 @@ async function evaluateItem(
     }
   });
   timings.replay_ms = performance.now() - replayStart;
+  if (taskDelivery !== undefined) {
+    Object.assign(receiptRow, measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, taskDelivery.passages, contextExposure));
+  }
   receiptRow.contextExposure = contextExposure;
   if (host.mcp.callsWithResourceVector > 0) receiptRow.resource_vector = host.mcp.resourceVector;
   const verdictRow = { ...verdict, contextExposure, cohort: item.cohort, category: item.category };

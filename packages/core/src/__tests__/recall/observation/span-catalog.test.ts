@@ -1,8 +1,21 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { SourceSemanticResourceExhausted, SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
 import { issueHostSpanCatalog } from "../../../index.js";
 import { issuePublicSpansForSlice, verifyCatalogBoundToExposure } from "../../../recall/observation/span-catalog.js";
 import { makeExp } from "./task-selector-fixtures.js";
+
+it("refuses a zero allowance before encoding and validates a funded exposure once", () => {
+  const exposure = makeExp("source", "前文。Café.");
+  const meter = new SourceSemanticResourceLedger({ work_units: 0, memory_bytes: 0 });
+  const encode = vi.spyOn(TextEncoder.prototype, "encode");
+  try {
+    expect(() => issueHostSpanCatalog(exposure, { requested_span_ids: new Set() }, meter)).toThrow(SourceSemanticResourceExhausted);
+    expect(encode).not.toHaveBeenCalled();
+    const funded = new SourceSemanticResourceLedger({ work_units: 1_000, memory_bytes: 10_000 });
+    issueHostSpanCatalog(exposure, { requested_span_ids: new Set(["S1"]) }, funded);
+    expect(encode.mock.calls.filter(([text]) => text === exposure.text)).toHaveLength(1);
+  } finally { encode.mockRestore(); }
+});
 
 it("materializes only requested handles with the same IDs and UTF-8 offsets as public issuance", () => {
   const text = "前文。Café (Madrid), abierto. 東京 １２:３０。";
