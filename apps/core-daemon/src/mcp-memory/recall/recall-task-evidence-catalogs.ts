@@ -14,7 +14,6 @@ import {
   SourceSemanticResourceLedger,
   canonicalJson,
   sourceDisclosure,
-  sourceRecallTarget,
   type CallerObservationProposal,
   type CallerTaskEvidenceRequest,
   type GroundedObservation,
@@ -40,14 +39,13 @@ export function deliveredSliceInterval(workspace_id: string, target: SourceOpenT
   return { workspace_id, root_id, source_version, content_digest, start_byte: slice.startByte, end_byte: slice.endByte };
 }
 
-export async function verifyCallerCoverage(input: Readonly<{
+export function verifyCallerCoverage(input: Readonly<{
   handles: CallerTaskEvidenceRequest["caller_coverage"]; workspaceId: string; sessionKey?: string;
-  store?: RecallDeliveryLabelStore; reader?: SourceTargetOpenPort; account: StorageAccountant;
+  store?: RecallDeliveryLabelStore;
   meter: SourceSemanticResourceLedger;
-}>): Promise<readonly PhysicalByteInterval[]> {
-  const { handles, workspaceId, sessionKey, store, reader, account, meter } = input;
-  if (handles === undefined || store === undefined || sessionKey === undefined || reader?.openCurrentSourceTarget === undefined) return [];
-  const currentByPin = new Map<string, boolean>();
+}>): readonly PhysicalByteInterval[] {
+  const { handles, workspaceId, sessionKey, store, meter } = input;
+  if (handles === undefined || store === undefined || sessionKey === undefined) return [];
   const verified = new Map<string, PhysicalByteInterval>();
   for (const handle of handles) {
     meter.charge(1, 0, "caller coverage handle");
@@ -67,19 +65,9 @@ export async function verifyCallerCoverage(input: Readonly<{
     });
     if (matches.length !== 1) continue;
     const interval = deliveredSliceInterval(workspaceId, target, matches[0]!);
-    const key = versionedPinKey(interval);
-    let current = currentByPin.get(key);
-    if (current === undefined) {
-      // The session store proves the extent. The bounded source read revalidates
-      // its version and availability without reopening the delivered body.
-      const read = await reader.openCurrentSourceTarget(workspaceId, sourceRecallTarget({
-        ...target, workspace_id: workspaceId, evidence_object_id: target.evidence_object_id ?? null
-      }), 1, 0, account.onStorageRead, account.currentStorageAllowance(1));
-      current = read.status === "ok" && read.row.kind === target.root_kind && read.row.root_id === target.root_id &&
-        read.row.revision === target.source_version && read.row.digest === target.content_digest;
-      currentByPin.set(key, current);
-    }
-    if (current) verified.set(canonicalJson([key, interval.start_byte, interval.end_byte]), interval);
+    // The delivery proves these historical bytes. Core compares the full pin
+    // to candidate snapshot pins before applying coverage.
+    verified.set(canonicalJson([versionedPinKey(interval), interval.start_byte, interval.end_byte]), interval);
   }
   return [...verified.values()];
 }

@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { admitMeasureObservation, callSoulRecall, catalogForSubspans, exposureForTarget,
   makeContract, withMcpClient } from "./task-evidence-mcp.test-support.js";
 import { SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema,
   type SourceExposureDescriptor } from "@do-soul/alaya-protocol";
-import { capableRecallConsumerDeclaration, computeExposureSlicePin } from "@do-soul/alaya-core";
+import { RecallService, capableRecallConsumerDeclaration, computeExposureSlicePin } from "@do-soul/alaya-core";
+import { SqliteSourceRootRecallReader } from "@do-soul/alaya-storage";
 import { CLOCK, WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
 import { linkFixtureSessionTurns } from "./task-evidence-session.test-support.js";
 
@@ -59,7 +60,7 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
     });
   }, 30_000);
 
-  it("skips a verified covered directory opening and ignores unverifiable handles", async () => {
+  it("skips a verified covered directory opening within the source cap without reopening it during binding", async () => {
     const sources = [
       { id: "host-session:atlas-seed:r0", text: "User: The Tamarind atlas collection begins here.", vector: [1, 0, 0] },
       { id: "host-session:atlas-copper:r0", text: "User: The Tamarind atlas copper edition contains a new diagram.", vector: [0, 1, 0] },
@@ -71,7 +72,8 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
       }
       let session = "coverage-reader";
       await withMcpClient(fixture.database, await fixture.openClient(), async (client, lastError) => {
-        const args = { ...discoveryRequest, query: "Tamarind atlas copper edition", max_results: 2 };
+        const args = { ...discoveryRequest, query: "Tamarind atlas copper edition", max_results: 2,
+          task_evidence: { ...discoveryRequest.task_evidence, max_source_bytes: 1_024 } };
         const request = async (caller_coverage?: readonly Record<string, unknown>[]) => SoulRecallPassageResponseSchema.parse(
           await callSoulRecall(client, { ...args, task_evidence: { ...args.task_evidence, caller_coverage } }, lastError));
         const initial = SoulRecallPassageResponseSchema.parse(await callSoulRecall(client,
@@ -80,8 +82,10 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
         expect(first?.legal_action).toMatchObject({ kind: "open_directory_entry" });
         if (first?.legal_action.kind !== "open_directory_entry") throw new Error("Missing directory action");
         const slot = { delivery_id: initial.delivery_id, label: first.legal_action.label };
+        const daemonSourceRead = vi.spyOn(SqliteSourceRootRecallReader.prototype, "openCurrentSourceTarget");
         const opened = await client.callTool({ name: "soul.open_pointer", arguments: { ...slot, include_issued_spans: true } });
         expect(opened.isError).toBeUndefined();
+        expect(daemonSourceRead).toHaveBeenCalled();
         const body = SoulOpenPointerResponseSchema.parse((opened.structuredContent as { output: unknown }).output);
         expect(body.target?.kind).toBe("source_evidence");
         if (body.target?.kind !== "source_evidence" || body.content.span === undefined) throw new Error("Missing pinned slice");
@@ -92,8 +96,17 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
           exposure_start_byte: content_start, exposure_end_byte: content_end };
         const control = passageText(await request());
         expect(control).toContain(body.content.content!);
+        daemonSourceRead.mockClear();
+        const coreRecall = vi.spyOn(RecallService.prototype, "recall");
         const discovered = await request([handle]);
-        expect(discovered.task_delivery_receipt?.resource_vector.open_actions_taken).toBe(1);
+        expect(daemonSourceRead).not.toHaveBeenCalled();
+        expect(coreRecall).toHaveBeenLastCalledWith(expect.objectContaining({
+          proposal_admission_cost: expect.objectContaining({ native_bytes: 0 }),
+          task_evidence: expect.objectContaining({ caller_coverage: [interval], max_source_bytes: 1_024 })
+        }));
+        expect(discovered.task_delivery_receipt?.resource_vector).toMatchObject({
+          max_total_tokens: 1_024, open_actions_taken: 1
+        });
         expect(passageText(discovered)).not.toContain(body.content.content!);
         expect(passageText(discovered)).toContain(body.content.content!.includes("copper") ? "separate map" : "new diagram");
         const { delivery_id: _delivery, label: _label, ...coordinates } = handle;

@@ -179,12 +179,12 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   });
   let nativeBytesRead = 0;
   let sliceBytesRead = 0;
-  const retainBoundEvidence = async (taskEvidence: RecallTaskEvidenceContext, policyMaxSourceBytes?: number): Promise<ResolvedDaemonTaskEvidence> => {
+  const retainBoundEvidence = (taskEvidence: RecallTaskEvidenceContext, policyMaxSourceBytes?: number): ResolvedDaemonTaskEvidence => {
     let retainedMemoryBytes = measureRecallResidentBytes(taskEvidence, meter);
     try {
-      const coverage = await verifyCallerCoverage({
+      const coverage = verifyCallerCoverage({
         handles: caller.caller_coverage, workspaceId: input.workspaceId, sessionKey: input.sessionKey,
-        store: input.deliveryLabelStore, reader: input.fieldSource, account: accountSliceAndStorage, meter
+        store: input.deliveryLabelStore, meter
       });
       if (coverage.length > 0) {
         retainedMemoryBytes += measureRecallResidentBytes({ caller_coverage: coverage }, meter);
@@ -226,7 +226,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   try {
     if (!needsCatalogs) {
       const taskEvidence = bindCallerTaskEvidence(caller, { ...bindOptions, meter });
-      return await retainBoundEvidence(taskEvidence, caller.max_source_bytes);
+      return retainBoundEvidence(taskEvidence, caller.max_source_bytes);
     }
     if (input.fieldSource === undefined) {
       throw new AlayaError("UNAVAILABLE", "Source target reader is not available to resolve task_evidence proposals.");
@@ -320,14 +320,14 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       meter
     );
     if (caller.max_source_bytes === undefined) {
-      return await retainBoundEvidence(bound);
+      return retainBoundEvidence(bound);
     }
     const debitedBytes = Math.max(sliceBytesRead, nativeBytesRead);
     const remainingSourceBytes = caller.max_source_bytes - debitedBytes;
     if (remainingSourceBytes <= 0) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal SQLite reads (${debitedBytes}B) exhausted max_source_bytes (${caller.max_source_bytes}B) before recall delivery`);
     }
-    return await retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
+    return retainBoundEvidence({ ...bound, max_source_bytes: remainingSourceBytes }, remainingSourceBytes);
   } catch (error) {
     if (error instanceof SourceSemanticResourceExhausted) {
       throw new AlayaError("RESOURCE_EXHAUSTED", `task_evidence proposal resolution exhausted resource budget (${error.phase})`, { cause: error });
