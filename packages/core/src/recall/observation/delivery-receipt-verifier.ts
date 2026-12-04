@@ -34,6 +34,7 @@ import {
   mergeVersionedPhysicalIntervals, observationOperandPins, versionedPinKey, type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { indexFragmentsByPin, partitionEdges, partitionGuards, partitionObservations } from "./delivery-span-recovery.js";
+import { admitRecurrenceWeekdayOperands } from "./recurrence-weekday-operands.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
 import type { ActionCostQuoteProvider } from "./task-action-cost-quote.js";
 import type { TaskEvidenceWorkCounters } from "./task-evidence-work-counters.js";
@@ -152,6 +153,13 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     const eqPart = partitionEdges(input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const diffPart = partitionEdges(input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const guardPart = partitionGuards(input.task_evidence.guard_constraints ?? [], byPin, input.workspace_id, meter);
+    const weekdays = extracted.disclosure_invalid || extracted.unpinned_public_passage === true ? [] :
+      admitRecurrenceWeekdayOperands(input.task_evidence, extracted.exposures, recoverableObs, meter);
+    for (const observation of weekdays) {
+      meter.retain(observation, "decoded weekday operand");
+      recoverableObs.push(observation);
+      obsIdSet.add(observation.observation_id);
+    }
     byPin = undefined;
     meter.bytes += extracted.fragments.length * 48;
     recoverableEq = eqPart.recoverable;
@@ -168,7 +176,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
     verifiedSession = revalidateObservationDelivery(verifiedSession, input.navigation_gain_proof, verifiedIntervals, obsIdSet, meter);
     const forcedOpen = extracted.disclosure_invalid
       ? { status: "open" as const, reason: extracted.disclosure_error ?? "disclosure_decode_failed" }
-      : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" } : undefined;
+      : unpinnedPublic ? { status: "open" as const, reason: "public_passage_without_source_target" }
+      : weekdays.length > 0 ? { status: "open" as const, reason: "weekday_operands_are_page_local" } : undefined;
     const hasInvalidation = extracted.disclosure_invalid || droppedObsIds.length > 0 ||
       eqPart.droppedCount > 0 || diffPart.droppedCount > 0 || guardPart.droppedCount > 0 ||
       (unpinnedPublic && input.task_evidence.scope_certificate?.status === "exhausted_under_contract");

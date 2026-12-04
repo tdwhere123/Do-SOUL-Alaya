@@ -15,7 +15,7 @@ import { verifyDecodedDeliveryWithPlan } from "../../../recall/observation/deliv
 import { contractFor, makeExp } from "./task-selector-fixtures.js";
 
 describe("bridge-hint and temporal-window directory clue discovery", () => {
-  it("discovers unread directory entries via bridge_hints tokens and prioritizes them over low-value unread_spans", () => {
+  it("discovers unread directory entries via bridge hints while withholding unmatched local reads", () => {
     const fillers = Array.from({ length: 8 }, (_, i) =>
       makeExp(`r-fill-${i}`, `Routine daily check-in number ${i}`, "del-dir", `F${i}`)
     );
@@ -61,8 +61,8 @@ describe("bridge-hint and temporal-window directory clue discovery", () => {
     const adjIdx = plan.gaps.findIndex((g) => g.legal_action.kind === "adjacent_turns");
     const openAtIdx = plan.gaps.findIndex((g) => g.legal_action.kind === "open_at");
     expect(dirIdx).toBeGreaterThanOrEqual(0);
-    expect(adjIdx).toBeGreaterThan(dirIdx);
-    expect(openAtIdx).toBeGreaterThan(dirIdx);
+    expect(adjIdx).toBe(-1);
+    expect(openAtIdx).toBe(-1);
   });
 
   it("admits unread directory clues matching temporal_requirement within_window via recorded_at even with zero lexical overlap", () => {
@@ -100,7 +100,7 @@ describe("bridge-hint and temporal-window directory clue discovery", () => {
       })).not.toThrow();
     }
 
-    // Also works when contract.query_tokens is omitted/empty, and stays prioritized ahead of low-value unread_spans even with bridge_hints present.
+    // Directory timestamps can authorize a clue independently of lexical query and bridge hints.
     const emptyQueryContract: TaskContract = {
       ...contractFor({ kind: "enumerate" }),
       temporal_requirement: contract.temporal_requirement
@@ -124,7 +124,7 @@ describe("bridge-hint and temporal-window directory clue discovery", () => {
     );
     const adjIdx = plan.gaps.findIndex((g) => g.legal_action.kind === "adjacent_turns");
     expect(temporalDirIdx).toBeGreaterThanOrEqual(0);
-    expect(adjIdx).toBeGreaterThan(temporalDirIdx);
+    expect(adjIdx).toBe(-1);
   });
 
   it("extracts member_index date into recorded_at during wire verification for temporal and bridge-hinted directory clues", () => {

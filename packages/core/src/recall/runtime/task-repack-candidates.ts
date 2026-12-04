@@ -21,6 +21,7 @@ import type { RecallSourceMetadata } from "./recall-service-results.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
 import type { assembleCandidateIndex } from "./task-observation-page.js";
 import type { PoolSlot } from "./task-pinned-hydration.js";
+import { taskDistinctionMatcher } from "./task-trial-marginal-objective.js";
 import { fitSlotPrefixToAllowance, makeTrimmedSlotView } from "./task-repack-width-trials.js";
 import { fitSlotToMaxIntervals, slotWindowKey, slotWithWindow, taskWitnessRanges, witnessSlotVariants, type WitnessRange } from "./task-witness-windows.js";
 
@@ -283,12 +284,14 @@ export type DiscoveryRepackCache = Map<string, DiscoveryRepackSlot>;
 
 type DiscoveryRepackInput = Readonly<{
   input: ConditionalFieldRecallRequest; baseIndex: InformationIndex; incumbentRoots: readonly string[];
+  baseTask: RecallTaskEvidenceContext;
   pool: Readonly<{ byRoot: ReadonlyMap<string, PoolSlot> }>;
   budget: Readonly<{ max_total_tokens: number; max_encoded_bytes: number }>;
   addedRootIds: readonly string[];
   initialSeedRootIds: ReadonlySet<string>;
   continuityRoots?: ReadonlySet<string>;
   discoveryCache?: DiscoveryRepackCache; discoveryBaseline?: MergedVersionedIntervalMap;
+  preserveAdjacentDiscoverySeeds?: boolean;
   fitCandidate: (trial: ReturnType<typeof assembleCandidateIndex>, roots: readonly string[], meter: SourceSemanticResourceLedger, requireDiscovery?: boolean) => boolean;
 }>;
 
@@ -301,18 +304,23 @@ export function repackDiscovery(
 ) {
   const { input, pool, budget, addedRootIds, initialSeedRootIds, continuityRoots, discoveryCache = new Map(), discoveryBaseline } = params;
   const maxNewDiscoverySlots = Math.min(4, Math.max(2, Math.floor(maxSlots / 4)));
+  const acquired = new Set(addedRootIds);
   const retained = new Set([...params.incumbentRoots, ...initialSeedRootIds, ...(continuityRoots ?? [])]);
+  const requiredSeeds = params.preserveAdjacentDiscoverySeeds === true
+    ? params.incumbentRoots.filter((root) => initialSeedRootIds.has(root)) : [];
   const ordered = new Set([...params.incumbentRoots, ...pool.byRoot.keys()]);
   const isPassage = input.response_view === "passage";
   // Leave room for per-slot disclosure, continuity, receipt and directory frames.
   // This estimate chooses a single starting width. Only the actual encoder admits it.
   const sourceAllowance = Math.min(budget.max_total_tokens, budget.max_encoded_bytes);
   const maxWidth = Math.max(256, Math.floor(sourceAllowance / Math.max(1, maxSlots)));
+  let matchesDistinction: ReturnType<typeof taskDistinctionMatcher> | undefined;
   for (const width of [maxWidth, Math.floor(maxWidth / 2)]) {
     const before = meter.bytes;
     let fits = false;
     try {
       meter.charge(1 + ordered.size, 32 + ordered.size * 32, "discovery repack priority");
+      matchesDistinction ??= taskDistinctionMatcher(params.baseTask, input.query_text, pool.byRoot);
       const fittedSlots = new Map<string, DiscoveryRepackSlot>();
       for (const [root, slot] of pool.byRoot) {
         if (slot.entry.target.kind !== "source_evidence") continue;
@@ -334,8 +342,10 @@ export function repackDiscovery(
       const preferred = new Set(addedRootIds.filter((root) => {
         const fit = fittedSlots.get(root);
         return fit !== undefined && (discoveryBaseline === undefined ||
-          uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals(fit.intervals, input.workspace_id), discoveryBaseline) > 0);
+          uncoveredPhysicalBytes(mergeVersionedPhysicalIntervals(fit.intervals, input.workspace_id), discoveryBaseline) > 0) &&
+          matchesDistinction!(fit.fitted);
       }));
+      if (preferred.size === 0) continue;
       const selected = new Map<string, PoolSlot>();
       let left = Math.floor(sourceAllowance * 0.8);
       const admit = (root: string) => {
@@ -345,14 +355,17 @@ export function repackDiscovery(
         left -= prepared.estimate;
         selected.set(root, prepared.fitted);
       };
+      for (const root of requiredSeeds) admit(root);
+      if (requiredSeeds.some((root) => !selected.has(root))) continue;
+      const seedCount = selected.size;
       for (const root of preferred) {
-        if (selected.size === maxNewDiscoverySlots) break;
+        if (selected.size - seedCount === maxNewDiscoverySlots) break;
         admit(root);
       }
-      if (selected.size === 0) continue;
+      if (![...preferred].some((root) => selected.has(root))) continue;
       // Expanded incumbents still qualify for retention after the discovery pass fills its quota.
       for (const root of ordered) if (retained.has(root) && !selected.has(root)) admit(root);
-      for (const root of ordered) if (!retained.has(root) && !preferred.has(root) && !selected.has(root)) admit(root);
+      for (const root of ordered) if (!retained.has(root) && !acquired.has(root) && !selected.has(root)) admit(root);
       const selectedRootIds = [...selected.keys()];
       const assembly = assemble(selectedRootIds, selected, meter);
       fits = params.fitCandidate(assembly, selectedRootIds, meter, discoveryBaseline !== undefined);

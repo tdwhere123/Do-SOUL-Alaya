@@ -22,7 +22,8 @@ describe("MCP task evidence acquisition over SQLite and stdio", () => {
   it("decodes four short neighbors on both sides of a covered anchor in one native byte window", async () => {
     const turns = Array.from({ length: 20 }, (_, index) => ({
       id: `host-session:window:r${index}`, text: index === 9 ? "User: What happened at the Tamarind observatory?"
-        : index === 13 ? "User: At offset 4, the Tamarind observatory reopened."
+        : index === 13 ? "User: At offset 4, Tamarind reopened."
+          : index === 5 ? "User: At offset -4, the observatory started preparations."
           : `User: The witness at offset ${index - 9} confirms a detail.`,
       eventTime: "2026-09-14T10:00:00Z", vector: [1, 0, 0], ...(index === 9 ? {} : { indexed: false as const })
     }));

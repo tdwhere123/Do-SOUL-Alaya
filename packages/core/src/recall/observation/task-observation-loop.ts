@@ -36,6 +36,7 @@ import {
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, readJoinDomainValue, resolveObservationGoalIds } from "./premise-bindings.js";
+import { isWeekdayRecurrence } from "./recurrence-weekday-operands.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -192,9 +193,12 @@ export function bindCallerTaskEvidence(
     : Math.min(TASK_EVIDENCE_MAX_OBSERVATION_STEPS, Math.max(0, caller.max_observation_steps));
   const rawClock = options?.interpretationClock
     ?? (options?.questionTime && "interpretation_clock" in options.questionTime ? options.questionTime.interpretation_clock : undefined);
-  const derivedTokens = caller.contract.query_tokens === undefined && options?.queryText !== undefined && options.queryText.length > 0
+  const derivedTokens = options?.queryText !== undefined && options.queryText.length > 0
     ? [...new Set(tokenizeNeutral(options.queryText))].map((t) => t.slice(0, 256)).filter((t) => t.length > 0).slice(0, 64)
-    : undefined;
+    : [];
+  const queryTokens = caller.contract.query_tokens === undefined ? derivedTokens : isWeekdayRecurrence(caller.contract)
+    ? [...new Set([...derivedTokens, ...caller.contract.query_tokens])].slice(0, 256)
+    : caller.contract.query_tokens;
   const boundTemporal = caller.contract.temporal_requirement === undefined
     ? (compileQuestionTimeRequirement(options?.questionTime, rawClock) ?? { kind: "any" as const })
     : caller.contract.temporal_requirement;
@@ -212,7 +216,7 @@ export function bindCallerTaskEvidence(
     objective: boundObjective,
     temporal_requirement: boundTemporal,
     query_digest: caller.contract.query_digest ?? fieldContractSha256(canonicalJson(options?.queryText ?? "")),
-    ...(derivedTokens !== undefined && derivedTokens.length > 0 ? { query_tokens: derivedTokens } : {})
+    ...(queryTokens.length > 0 ? { query_tokens: queryTokens } : {})
   };
   const attribution = {
     ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),

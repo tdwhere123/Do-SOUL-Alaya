@@ -15,10 +15,7 @@ import {
   settleFinalObservationDelivery,
   type ObservationDeliveryAttempt
 } from "../observation/task-navigation-settlement.js";
-import {
-  initializeTaskObservationSession,
-  pickNextObservationAction
-} from "../observation/task-observation-loop.js";
+import { initializeTaskObservationSession, pickNextObservationAction } from "../observation/task-observation-loop.js";
 import type { ConditionalFieldExecutionReceipt } from "./conditional-field-execution-receipt.js";
 import type { PassageItemEnrichment } from "./passage-match-enrichment.js";
 import { attachIndexSurfaces, captureIndexPassageEnrichment, captureIndexPreviews, captureIndexSourceMetadata, discardPreparedIndexState, preparedIndexRevisionDelta, transferPreparedIndexStateWithRollback } from "./recall-index-commit.js";
@@ -29,17 +26,14 @@ import type { RequestCostLedger } from "./request-cost-ledger.js";
 import type { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 import { buildInitialPool, repackWithAcquiredCandidates } from "./task-evidence-loop-repack.js";
 import { evaluateCandidateDelivery, type TrialDelivery } from "./task-observation-delivery-evaluation.js";
-import {
-  clonePoolByRoot,
-  refreshMemberSurface,
-  restorePoolByRoot
-} from "./task-observation-page.js";
+import { clonePoolByRoot, refreshMemberSurface, restorePoolByRoot } from "./task-observation-page.js";
 import { createRecallVerificationMeter, queryContainerManifest, verifyFinalRecallDeliveryReceipt } from "./task-evidence-loop-verify.js";
 import { readSelectionDiagnostics, recordSelectionDiagnostics } from "./task-evidence-page-selection.js";
 import { availableLoopWork, hydrateCallerPinnedObservations, remainingLoopMemoryBytes, remainingRequestWorkUnits } from "./task-pinned-hydration.js";
 import { executeGapAction } from "./task-observation-actions.js";
 import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { admitTaskDeliveryRetention } from "./task-delivery-retention.js";
+import { promoteDistinctiveAdjacency, trialPreservesOrImprovesIncumbent } from "./task-trial-marginal-objective.js";
 
 export { verifyFinalRecallDeliveryReceipt };
 
@@ -212,7 +206,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
           session, acquiredRootIds, trialOverhead, trialMeter
         );
         if (fit.verification_refusal !== undefined) throw fit.verification_refusal;
-        return fit.receipt?.within_wire_budget === true;
+        return fit.receipt?.within_wire_budget === true && trialPreservesOrImprovesIncumbent(fit.receipt, initialEval.receipt);
       }
     });
     if (preRepacked.assembled !== undefined) {
@@ -222,7 +216,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       currentSurface = refreshMemberSurface(input, preRepacked.assembled.index); currentIndex = preRepacked.assembled.index;
       currentPreviews = preRepacked.assembled.previews; currentMetadata = preRepacked.assembled.metadata; currentEnrichment = preRepacked.assembled.enrichment;
       const repackedEval = runEval(session.finalization_reserve);
-      if (repackedEval.receipt?.within_wire_budget === true) latestEval = constructedDelivery(repackedEval);
+      if (repackedEval.receipt?.within_wire_budget === true &&
+          trialPreservesOrImprovesIncumbent(repackedEval.receipt, initialEval.receipt)) latestEval = constructedDelivery(repackedEval);
       else {
         restoreCheckpoint(initialCheckpoint, true);
         releasedPreLoopNativeBytes += cost.snapshot().native_bytes - beforeHydration;
@@ -286,7 +281,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       const trialAcquiredRootIds = new Set([...acquiredRootIds, ...stepOutcome.addedRootIds]);
       const { kind } = gap.legal_action;
       if (kind === "adjacent_turns") {
-        trialContinuityRoots = new Set([...continuityRoots, gap.legal_action.root_id, ...stepOutcome.addedRootIds.slice(0, 4)]);
+        trialContinuityRoots = promoteDistinctiveAdjacency(baseTask, input.query_text, pool.byRoot, stepBackupEval.receipt,
+          continuityRoots, gap.legal_action.root_id, stepOutcome.addedRootIds);
       } else if (kind === "open_directory_entry") {
         trialContinuityRoots = new Set([...continuityRoots, ...stepOutcome.addedRootIds]);
       }
@@ -299,6 +295,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         cost, releasedPreLoopNativeBytes, finalizationReserve: session.finalization_reserve, ...(manifest?.status === "verified_complete" ? { manifestPins: manifest.pins } : {}),
         addedRootIds: stepOutcome.addedRootIds, newlyCoveredBytes: stepOutcome.newlyCoveredBytes, trialAcquiredRootIds, initialSeedRootIds,
         continuityRoots, trialContinuityRoots, candidateCache, discoveryCache, discoveryBaseline: initialProgress?.intervals,
+        preserveAdjacentDiscoverySeeds: kind === "adjacent_turns",
         fitCandidate: (trial, selected, trialMeter, requireDiscovery) => {
           const trialSurface = refreshMemberSurface(input, trial.index);
           const trialOverhead = {
@@ -312,7 +309,7 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
             projectedSession, trialAcquiredRootIds, trialOverhead, trialMeter
           );
           if (fit.verification_refusal !== undefined) throw fit.verification_refusal;
-          if (fit.receipt?.within_wire_budget !== true) return false;
+          if (fit.receipt?.within_wire_budget !== true || !trialPreservesOrImprovesIncumbent(fit.receipt, stepBackupEval.receipt)) return false;
           if (requireDiscovery && readCoverage !== undefined) {
             const intervals = constructedDelivery(fit).verified_intervals;
             if (intervals === undefined) return false;
@@ -346,7 +343,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
       outcome, action_kind: gap.legal_action.kind
     });
     const evaluated = repackFit ?? runEval(session.finalization_reserve);
-    if (prevFitsBudget && evaluated.receipt?.within_wire_budget !== true) {
+    if ((prevFitsBudget && evaluated.receipt?.within_wire_budget !== true) ||
+        (evaluated.receipt !== undefined && !trialPreservesOrImprovesIncumbent(evaluated.receipt, stepBackupEval.receipt))) {
       restoreCheckpoint(stepBackup, true);
       if (repackedAccepted) {
         cost.adjustRetainedBytes(-stepBackup.assemblyBytes);
@@ -402,7 +400,8 @@ export function runTaskEvidenceObservationLoop(params: Readonly<{
         retentionDelta > 0 ? { extraWorkUnits: 0, extraMemoryBytes: retentionDelta, minStageMs: 0 } : undefined,
         undefined, session.finalization_reserve
       );
-      if (transferred === undefined || trialEval?.receipt?.within_wire_budget !== true) {
+      if (transferred === undefined || trialEval?.receipt?.within_wire_budget !== true ||
+          !trialPreservesOrImprovesIncumbent(trialEval.receipt, latestEval.receipt)) {
         if (transferred !== undefined) {
           cost.adjustRetainedBytes(-retentionDelta);
           transferred.rollback();

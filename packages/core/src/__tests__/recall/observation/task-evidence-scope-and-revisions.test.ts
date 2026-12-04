@@ -370,8 +370,7 @@ describe("Task evidence scope and source revisions", () => {
     });
     expect(planBridge.gaps.map((g) => g.legal_action)).toMatchObject([
       { kind: "open_at", root_id: "r-dist", byte_offset: 30 },
-      { kind: "bridge_recall" },
-      { kind: "open_at", root_id: "r-fill-0", byte_offset: fillers[0]!.end_byte }
+      { kind: "bridge_recall" }
     ]);
   });
 });

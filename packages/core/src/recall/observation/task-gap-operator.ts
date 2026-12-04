@@ -17,7 +17,7 @@ import { assertFiniteNonNegative, checkObservationReservation, createTaskObserva
 
 import {
   buildCorpusTokenStats, buildExposedSlotKeySet, buildUnreadTarget, byteWindowAdjacency, computeActionKey,
-  exposureHasInterrogativePrompt, isDirectoryOpeningExposed, isDistinctiveInCorpus, resolveDirectorySlotIdentity,
+  directoryQueryTokens, exposureHasInterrogativePrompt, hintDirectoryTokens, isDirectoryOpeningExposed, isDistinctiveInCorpus, resolveDirectorySlotIdentity,
   scoreQueryMatch, selectRoutableActions, tokenizeNeutral, tokensMorphologicallyClose,
   type BridgeRecallHint, type CorpusTokenStats, type DirectoryClueLike, type RouteCtx, type UnaddressableClue, type UnreadSpanLike
 } from "./task-gap-routing.js";
@@ -220,21 +220,6 @@ function planUnsettledActions(
   });
 }
 
-function hintDirectoryTokens(bridgeHints?: readonly BridgeRecallHint[]): string[] {
-  if (bridgeHints === undefined || bridgeHints.length === 0) return [];
-  return [...new Set(
-    bridgeHints.slice(0, 8).flatMap((hint) => [...hint.bridge_tokens.slice(0, 16), hint.query_hint]).flatMap(tokenizeNeutral)
-  )].slice(0, 64);
-}
-
-function directoryQueryTokens(contract: TaskContract, bridgeHints?: readonly BridgeRecallHint[]): string[] {
-  return [...new Set([
-    ...(contract.query_tokens ?? []),
-    ...(contract.premise_goals ?? []).flatMap((goal) => goal.focus_tokens ?? []),
-    ...hintDirectoryTokens(bridgeHints)
-  ].flatMap(tokenizeNeutral))].slice(0, 256);
-}
-
 function scoreResidualActions(
   route: RouteCtx, residual: ReturnType<typeof collectResidualObservationGaps>, hasTargetedProbe: boolean
 ): ObservationOpportunity[] {
@@ -368,8 +353,9 @@ function collectScoredUnreadAndDirectoryGaps(
       const pinKey = target.kind === "pinned_source" ? versionedPinKey(target, route.defaultWorkspaceId) : undefined;
       const exposures = pinKey === undefined ? [] : route.exposuresByPin.get(pinKey) ?? [];
       const obsOnPin = pinKey === undefined ? [] : obsByPin.get(pinKey) ?? [];
-      const match = scoreQueryMatch(new Set(exposures.flatMap((e) => tokenizeNeutral(e.text))), query, route.stats);
-      const incidence = !hasTargetedProbe && obsOnPin.length === 0 && match.hasDistinctive ? 0.95 : 0.35;
+      const match = scoreQueryMatch(new Set(exposures.flatMap((e) => tokenizeNeutral(e.text))), query, route.stats, "task_distinction");
+      if (obsOnPin.length === 0 && !match.hasDistinctive) continue;
+      const incidence = !hasTargetedProbe && obsOnPin.length === 0 ? 0.95 : 0.35;
       const offset = discoveryOpenOffset(unread.next_offset, pinKey, exposures, route);
       if (offset !== undefined) {
         const action = GapLegalActionSchema.parse({ kind: "open_at", root_id: unread.root_id, byte_offset: offset, target });

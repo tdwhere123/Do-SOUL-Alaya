@@ -79,3 +79,22 @@ it("drops a covered opening and keeps the covered anchor's adjacent action", () 
   ]));
   expect(plan.gaps.some(({ legal_action }) => legal_action.kind === "open_at")).toBe(false);
 });
+
+it("authorizes unbound local actions only on a distinctive query match", () => {
+  const matched = makeExp("matched", "User: The porcelain glaze is");
+  const unrelated = makeExp("unrelated", "User: The shelf is");
+  const contract = { ...contractFor({ kind: "open_qa" }), query_tokens: ["user", "the", "porcelain", "glaze"] };
+  const exposures = [matched, unrelated];
+  const { gaps } = planTaskObservations({
+    contract, reduction: reduceTaskEvidence({ contract, observations: [] }), observations: [], exposures,
+    unread_spans: exposures.map((exposure) => ({
+      root_id: exposure.root_id, workspace_id: exposure.workspace_id, source_version: exposure.source_version,
+      content_digest: exposure.content_digest, next_offset: exposure.end_byte, has_next_turn: true
+    }))
+  });
+  expect(gaps.map(({ legal_action }) => legal_action)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ kind: "open_at", root_id: "matched" }),
+    expect.objectContaining({ kind: "adjacent_turns", root_id: "matched" })
+  ]));
+  expect(gaps.every(({ legal_action }) => !("root_id" in legal_action) || legal_action.root_id !== "unrelated")).toBe(true);
+});

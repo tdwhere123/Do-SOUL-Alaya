@@ -62,6 +62,7 @@ type RepackWithAcquiredParams = Readonly<{
   candidateCache?: RepackCandidateCache;
   discoveryCache?: DiscoveryRepackCache;
   discoveryBaseline?: MergedVersionedIntervalMap;
+  preserveAdjacentDiscoverySeeds?: boolean;
   fitCandidate: (trial: RepackCandidateAssembly, selectedRootIds: readonly string[], meter: SourceSemanticResourceLedger, requireDiscovery?: boolean) => boolean;
 }>;
 

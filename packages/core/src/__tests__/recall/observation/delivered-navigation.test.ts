@@ -203,11 +203,11 @@ describe("navigation from decoded passage delivery", () => {
     }
   });
 
-  it("routes structural adjacency, an interior gap at EOF, and a payload-free address independently", () => {
+  it("routes matched adjacency and interior gaps while leaving an unbound payload-free address unopened", () => {
     const wire: SoulMemorySearchResponseWire = {
       delivery_id: "nav-page", total_count: 3,
       results: [sourceRow(source("complete"), "inventory complete"),
-        sourceRow(source("interior"), "0123456789", false), sourceRow(source("address"), null, false)]
+        sourceRow(source("interior"), "inventory!", false), sourceRow(source("address"), null, false)]
     };
     const { passage, receipt } = verifyPage(wire, {
       continuityByLabel: { R01: { has_next_turn: true } },
@@ -217,10 +217,10 @@ describe("navigation from decoded passage delivery", () => {
     expect(passage.items[2]).toMatchObject({ payload_available: false, fragments: [] });
     expect(receipt.next_actions?.map(({ legal_action }) => legal_action)).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: "adjacent_turns", root_id: "complete", adjacent_turns: 2 }),
-      expect.objectContaining({ kind: "open_at", root_id: "interior", byte_offset: 10 }),
-      expect.objectContaining({ kind: "open_at", root_id: "address", byte_offset: 0 })
+      expect.objectContaining({ kind: "open_at", root_id: "interior", byte_offset: 10 })
     ]));
     expect(receipt.next_actions?.some(({ legal_action }) => legal_action.kind === "open_at" && legal_action.root_id === "complete")).toBe(false);
+    expect(receipt.next_actions?.some(({ legal_action }) => legal_action.kind === "open_at" && legal_action.root_id === "address")).toBe(false);
   });
 
   it("remembers the host-bound opening across relabeling while shared statements, versions and windows stay independent", () => {
@@ -260,7 +260,7 @@ describe("navigation from decoded passage delivery", () => {
 
   it("publishes another executable action after a valid empty read or a failed read", () => {
     const wire: SoulMemorySearchResponseWire = { delivery_id: "attempts", total_count: 2,
-      results: [sourceRow(source("adjacent-inventory"), "inventory"), sourceRow(source("unread-inventory"), null, false)] };
+      results: [sourceRow(source("adjacent-inventory"), "inventory"), sourceRow(source("unread-inventory"), "inventory is", false)] };
     const options = { continuityByLabel: { R01: { has_next_turn: true as const } } };
     const first = verifyPage(wire, options);
     const action = first.receipt.next_actions?.find(({ legal_action }) => legal_action.kind === "adjacent_turns");

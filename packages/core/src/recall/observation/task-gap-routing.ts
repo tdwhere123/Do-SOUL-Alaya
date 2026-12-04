@@ -2,7 +2,7 @@ import {
   GapLegalActionSchema, bridgeRecallQuery, canonicalJson,
   type BridgeRecallHint, type GapLegalAction, type GroundedObservation, type MissingDistinction,
   type ObservationReadTarget, type PassageDirectoryAttribution, type PhysicalByteInterval, type RoutableObservationReadTarget,
-  type SourceExposureDescriptor
+  type SourceExposureDescriptor, type TaskContract
 } from "@do-soul/alaya-protocol";
 import { isSpanPhysicallyCovered, mergeByteRanges, versionedPinKey, type MergedVersionedIntervalMap } from "./physical-interval-coverage.js";
 
@@ -10,6 +10,9 @@ const NEUTRAL_TOKEN_RE = /\p{Script=Han}+|[\p{L}\p{N}]+/gu;
 const HAN_RE = /\p{Script=Han}/u;
 const DIGIT_RE = /\p{N}/u;
 const INTERROGATIVE_PUNCT_RE = /[?？¿؟]/u;
+const NON_DISTINCTIVE_QUERY_TOKENS = new Set(
+  "about after again all also am an and are as at be been before being but by can could did do does for from had has have how if in is it its many me more most much my of on one or our please said say she should some than that the their them then there these they this those to up us was we were what when where which who why will with would you your user assistant system".split(" ")
+);
 
 export type CorpusTokenStats = Readonly<{ n: number; df: ReadonlyMap<string, number>; idf: (t: string) => number }>;
 export type UnaddressableClue = Extract<ObservationReadTarget, { kind: "unaddressable_clue" }>;
@@ -44,10 +47,26 @@ export function tokenizeNeutral(text: string): readonly string[] {
   return (text.normalize("NFC").match(NEUTRAL_TOKEN_RE) ?? []).map((t) => t.toLowerCase()).filter((t) => t.length >= 2 || HAN_RE.test(t) || DIGIT_RE.test(t));
 }
 
+export function hintDirectoryTokens(bridgeHints?: readonly BridgeRecallHint[]): string[] {
+  return [...new Set((bridgeHints ?? []).slice(0, 8)
+    .flatMap((hint) => [...hint.bridge_tokens.slice(0, 16), hint.query_hint]).flatMap(tokenizeNeutral))].slice(0, 64);
+}
+
+export function directoryQueryTokens(contract: TaskContract, bridgeHints?: readonly BridgeRecallHint[]): string[] {
+  return [...new Set([
+    ...(contract.query_tokens ?? []),
+    ...(contract.premise_goals ?? []).flatMap((goal) => goal.focus_tokens ?? []),
+    ...hintDirectoryTokens(bridgeHints)
+  ].flatMap(tokenizeNeutral))].slice(0, 256);
+}
+
 export function buildCorpusTokenStats(
   exposures: readonly SourceExposureDescriptor[], directoryEntries: readonly DirectoryClueLike[]
 ): CorpusTokenStats {
-  const docs = [...exposures.map((e) => e.text), ...directoryEntries.map((d) => `${d.line} ${d.opening_quote ?? ""}`)];
+  return computeCorpusTokenStats([...exposures.map((e) => e.text), ...directoryEntries.map((d) => `${d.line} ${d.opening_quote ?? ""}`)]);
+}
+
+export function computeCorpusTokenStats(docs: readonly string[]): CorpusTokenStats {
   const df = new Map<string, number>();
   for (const doc of docs) for (const t of new Set(tokenizeNeutral(doc))) df.set(t, (df.get(t) ?? 0) + 1);
   const n = docs.length;
@@ -61,6 +80,10 @@ function idfScore(tokens: readonly string[], stats: CorpusTokenStats, keySet?: R
 export function isDistinctiveInCorpus(t: string, stats: CorpusTokenStats): boolean {
   if (stats.n >= 8) return (stats.df.get(t) ?? 0) * 3 < stats.n;
   return stats.n < 4 || (stats.df.get(t) ?? 0) * 2 < stats.n;
+}
+
+export function isTaskDistinctionToken(token: string): boolean {
+  return !NON_DISTINCTIVE_QUERY_TOKENS.has(token);
 }
 
 function filterDistinctive(tokens: readonly string[], stats: CorpusTokenStats): string[] {
@@ -77,14 +100,16 @@ export function tokensMorphologicallyClose(a: string, b: string): boolean {
 }
 
 export function scoreQueryMatch(
-  docTokens: ReadonlySet<string>, rawQuery: readonly string[], stats: CorpusTokenStats
+  docTokens: ReadonlySet<string>, rawQuery: readonly string[], stats: CorpusTokenStats,
+  mode: "directory" | "task_distinction" = "directory"
 ): Readonly<{ matched: string[]; score: number; hasDistinctive: boolean }> {
   const matched: string[] = [];
   let score = 0, hasDistinctive = false;
   for (const qt of rawQuery) {
     const hit = [...docTokens].find((dt) => tokensMorphologicallyClose(qt, dt));
     if (hit === undefined) continue;
-    const dist = isDistinctiveInCorpus(qt, stats);
+    const dist = isDistinctiveInCorpus(qt, stats) && (mode === "directory" ||
+      (isTaskDistinctionToken(qt) && isTaskDistinctionToken(hit) && isDistinctiveInCorpus(hit, stats)));
     if (dist) hasDistinctive = true;
     matched.push(qt);
     score += (dist ? 1 : 0.01) * stats.idf(hit);
