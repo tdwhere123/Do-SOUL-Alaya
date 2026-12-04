@@ -24,7 +24,7 @@ const SELECTOR_SYSTEM = [
   'target_person: copy the exact named person asked about from the Question alone. Never copy a name from Passages or Unread directory. Use "user" for a first-person question, or null if no specific person is asked about.',
   "relevant: read each full preview, including incidental remarks near the end. Keep up to 14 passage numbers that may contribute an item, event, date, schedule, count, update, or context. Respect speaker= and disclosure= qualifications. Omit only clearly off-topic passages.",
   "open_directory: pick up to 4 labels from Unread directory whose summary or clocks may be relevant, or from short Passages whose adjacent conversation turns may contain the answer. Return only the R label for each (such as R22).",
-  "For relative-time questions, compute the target calendar period from Current date. Use event= for event time and recorded= or source_time= to anchor relative statements when they date the utterance. A later recording can describe an older event.",
+  "For relative-time questions, compute the target calendar period from Current date. Prefer Passages and Unread directory entries whose event=, recorded=, or source_time= matches that target period over older memories that merely contain relative-time phrases. Use event= for event time and recorded= or source_time= to anchor relative statements when they date the utterance. A later recording can describe an older event.",
   "followup_query: null only if the Passages already fully answer the Question. Otherwise return a concise 2–6 word keyword search query for missing evidence, using different related concepts, synonyms, entities, or clues seen in the memories. Do not simply rephrase the Question."
 ].join("\n");
 

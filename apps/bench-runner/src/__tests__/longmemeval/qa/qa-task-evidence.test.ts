@@ -152,7 +152,7 @@ it("bounds proposal addresses, removes invalid quotes, downgrades time, and pres
         expect(system).toContain('"subject_requirement" must be a string, never an object');
         expect(system).toContain('Its only allowed strings are "any" and "attributed_match"');
         expect(system).toContain('use "any" or omit it');
-        expect(system).toContain('{"status":"contract","contract":{"objective":{"kind":"enumerate"},"subject_requirement":"attributed_match","target_subject":"<Exact Name>","allowed_realization_states":["realized_current"]}}');
+        expect(system).toContain('{"status":"contract","contract":{"objective":{"kind":"open_qa"},"subject_requirement":"attributed_match","target_subject":"<Exact Person Name>","allowed_realization_states":["realized_current","realized_historical"]}}');
         expect(system).toContain('"join_vars", and "output_vars"');
         expect(system).not.toContain("shared join_vars");
         expect(system).toContain('{"kind":"at_least_k","threshold_k":1}');
@@ -281,4 +281,41 @@ it("gives navigation, curation, and answering distinct semantic instructions", a
   expect(CURATOR_SYSTEM).toContain('obligations: up to 8 unresolved candidate gaps');
   expect(FINAL_CURATOR_SYSTEM).toContain("prior gap IDs resolved by corroborating passages in keep");
   expect(ANSWER_SYSTEM_UNIVERSAL).toContain("A later recording that recalls an older event does not supersede a more recent event.");
+  expect(ANSWER_SYSTEM_UNIVERSAL).toContain('treat it as a partial structural check of nominated mentions');
+});
+
+it("withholds open-scope candidate-only reductions with zero confirmed or formal synthesis", () => {
+  const operand = { workspace_id: "workspace", root_id: target.root_id, source_version: target.source_version,
+    content_digest: target.content_digest, start_byte: part.start_byte, end_byte: part.end_byte };
+  const proof = { source_target: target, fragments: [fragment(computeExposureSlicePin(operand), operand.start_byte, first)] };
+  const navigation = collectPublicQaEvidence({ items: [proof] }).passages;
+  const candidate = {
+    component_id: "cand-1", canonical_key: "status", qualification: "unknown" as const, observation_ids: ["obs-1"],
+    representative_quote: first, speaker: null, state_values: [], numeric_value: null, bindings: {}, measure: null,
+    effective_iso: null, recorded_at: clock, resolved_interval: null, superseded: false
+  };
+  const receipt: TaskDeliveryReceipt = {
+    delivery_id: "delivery-open-cand-only", task_revision: "qa-task-1", contract_digest: "c".repeat(64),
+    workspace_id: "workspace", execution_status: "partial_with_bounds", execution_stop_reason: "budget_exhausted",
+    semantic_status: "partial_with_bounds", scope_status: "open", guard_evaluation_mode: "exact_under_guard_model",
+    conditional_on_extraction: true, within_wire_budget: true,
+    observed_count_bounds: { min: 0, max: 1, bound_status: "exact_chromatic", bound_precision: "exact_chromatic" },
+    task_answer_bounds: { min: 0, max: "unbounded" },
+    recoverable_observation_ids: ["obs-1"], recoverable_edge_ids: [],
+    operand_pins: [{ observation_id: "obs-1", spans: [operand] }], edge_pins: [], guard_conditions: [],
+    unresolved_residuals: [],
+    evidence_synthesis: {
+      task_revision: "qa-task-1", semantic_status: "partial_with_bounds", confirmed_component_count: 0,
+      candidate_unknown_component_count: 1, confirmed_canonical_keys: [], confirmed_components: [],
+      candidate_components: [candidate], disqualified_mentions: [], chronological_timeline: [],
+      ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: candidate,
+      earliest_active_component: candidate, extensive_sums: [], relational_join: null, numeric_component_sum: null,
+      numeric_component_terms: [], consecutive_date_deltas: [], span_days_earliest_to_latest: null,
+      has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present"
+    },
+    receipt_digest: "d".repeat(64)
+  };
+  const withheld = prepareQaTaskReaderContext(receipt, navigation, navigation);
+  expect(withheld.withheldReason).toBe("no_grounded_reduction");
+  expect(withheld.verifiedReductionBlock).toBeUndefined();
 });
