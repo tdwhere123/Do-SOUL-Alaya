@@ -18,15 +18,15 @@ afterAll(() => isolation.restore());
 
 const SOURCE_CLOCK = "2023-01-01T18:12:00.000Z";
 const sources = [
-  ["filler", "For sure.\nNo problem.\nAssistant\nDune\nDo you read Dune?\nI read a thermometer.\nUser: For sure."],
-  ["dinner", "I attended a cooking class.\nI attended a wonderful dinner party: the winter banquet.\nI never did any of the following: attend a dinner party.\nI'm planning on attending the dinner party.\nI attended a dinner party before I painted the studio yesterday."],
+  ["filler", "For sure.\nNo problem.\nAssistant\nDune\nDo you read Dune?\nI read a thermometer.\nUser: For sure.\nThe thermometer broke.\nI read a book called Dune."],
+  ["dinner", "I attended a cooking class.\nI attended a wonderful dinner party: the winter banquet.\nI never did any of the following: attend a dinner party.\nI'm planning on attending the dinner party.\nI attended a dinner party before I painted the studio yesterday.\nI attended a dinner party long ago and painted the studio yesterday.\nI decided against attending the dinner party.\nI was supposed to attend the dinner party.\nI attended a cooking class instead of a dinner party."],
   ["degree", "I received a bachelor's degree in June 2021.\nI received a master's degree in June 2023."],
-  ["calendar", "Café: I took the photo at the beach last month.\nI will participate in the marathon tomorrow.\nI painted the studio."],
+  ["calendar", "Café: I took the photo at the beach last month.\nI will participate in the marathon tomorrow.\nI painted the studio.\nI took a photo twenty to thirty days ago."],
   ["different-events", "I took a photo last month. I painted the studio."],
-  ["measures", "2.\n3.\n4.\n5.\nThe course takes 5 days.\nThe trip takes 3 days.\nThe fee was over $1,000.\nThe deposit was over $1,000.\nI paid 5 dollars."]
+  ["measures", "2.\n3.\n4.\n5.\nThe course takes 5 days.\nThe trip takes 3 days.\nThe fee was over $1,000.\nThe deposit was over $1,000.\nI paid 5 dollars.\nThe fee was between 900 and 1,000 dollars."]
 ] as const;
 
-it("grounds caller categories, calendars, and measures after SQLite reopening in both MCP submission forms", async () => {
+it("grounds caller categories, calendars, and measures after SQLite reopening for abbreviated, pinned-full, and legacy-full submissions", async () => {
   await withIndexedSources(sources.map(([id, text]) => ({ id, text, eventTime: SOURCE_CLOCK, vector: [1, 0, 0] })),
     async (fixture) => await withMcpClient(fixture, async (client) => {
       const recall = async (query: string, task_evidence?: unknown) => SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", {
@@ -51,7 +51,7 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
         mode: "abbreviated" | "full" | "legacy", query: string, rows: readonly {
           id: string; mention: ReturnType<typeof find>; support?: ReturnType<typeof find>;
           measure?: GroundedObservation["measure"]; key?: string; time?: ReturnType<typeof find>;
-          state?: string; recordedAt?: string
+          state?: string; recordedAt?: string; goalIds?: readonly string[]
         }[],
         contract: Record<string, unknown> = {}
       ) => {
@@ -59,11 +59,11 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
         const proposedEnd = "2040-12-31T23:59:59.999Z";
         const entry = ({ entry }: ReturnType<typeof find>) =>
           mode === "legacy" ? { ...entry, span_id: `legacy-${entry.rel_start}-${entry.rel_end}` } : entry;
-        const observations = rows.map(({ id, mention, support, measure, key, time, state, recordedAt }) => {
+        const observations = rows.map(({ id, mention, support, measure, key, time, state, recordedAt, goalIds }) => {
           const common = {
             observation_id: id, category_match: "true", subject_match: "true", realization_state: "realized_current",
             ...(measure === undefined ? {} : { measure }), ...(key === undefined ? {} : { canonical_key: key }),
-            ...(state === undefined ? {} : { state_value: state })
+            ...(state === undefined ? {} : { state_value: state }), ...(goalIds === undefined ? {} : { goal_ids: goalIds })
           } as const;
           if (mode === "abbreviated") return {
             ...common, ...mention.proposal, ...(support === undefined ? {} : { supporting_span_ids: [support.entry.span_id] }),
@@ -91,21 +91,38 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
       };
       for (const form of ["abbreviated", "full", "legacy"] as const) {
         const item = await submit(form, "Which book did I read?", [
-          ...["For sure.", "No problem.", "Assistant", "Do you read Dune?", "I read a thermometer.", "User: For sure."]
+          ...["For sure.", "No problem.", "Assistant", "Do you read Dune?", "I read a thermometer.", "User: For sure.", "The thermometer broke."]
             .map((text, i) => ({ id: `filler-${i}`, mention: find("filler", text) })),
-          { id: "book", mention: find("filler", "Dune") }
+          { id: "book", mention: find("filler", "Dune"), key: "Dune" },
+          { id: "invented-book", mention: find("filler", "Dune"), key: "Dune-Invented" }
         ]);
+        expect(item.rejected_observation_proposals).toContainEqual({ observation_id: "invented-book", reason: "quote_mismatch" });
         expect(item.evidence_synthesis?.confirmed_components.map(({ observation_ids }) => observation_ids)).toEqual([["book"]]);
         expect(item.evidence_synthesis?.candidate_components.flatMap(({ observation_ids }) => observation_ids).sort())
-          .toEqual(["filler-0", "filler-1", "filler-2", "filler-3", "filler-4", "filler-5"]);
+          .toEqual(["filler-0", "filler-1", "filler-2", "filler-3", "filler-4", "filler-5", "filler-6"]);
+        const premise = await submit(form, "Which book did I read?", [
+          { id: "thermometer", mention: find("filler", "I read a thermometer."), goalIds: ["one"] },
+          { id: "book-read", mention: find("filler", "I read a book called Dune."), goalIds: ["one"] }
+        ], { premise_goals: [{ goal_id: "one", predicate: "read" }] });
+        expect(premise.evidence_synthesis?.confirmed_components.map(({ observation_ids }) => observation_ids)).toEqual([["book-read"]]);
+        expect(premise.evidence_synthesis?.candidate_components[0]?.observation_ids).toEqual(["thermometer"]);
         const dinner = await submit(form, "How many dinner parties did I attend?", [
           { id: "wrong-event", mention: find("dinner", "I attended a cooking class."),
             support: find("dinner", "I attended a wonderful dinner party: the winter banquet.") },
           { id: "linked-event", mention: find("dinner", "the winter banquet"),
-            support: find("dinner", "I attended a wonderful dinner party: the winter banquet.") }
+            support: find("dinner", "I attended a wonderful dinner party: the winter banquet.") },
+          { id: "decided-against", mention: find("dinner", "I decided against attending the dinner party.") },
+          { id: "supposed", mention: find("dinner", "I was supposed to attend the dinner party.") },
+          { id: "excluded", mention: find("dinner", "I attended a cooking class instead of a dinner party.") }
         ], { objective: { kind: "exact_count" } });
-        expect(dinner.evidence_synthesis?.confirmed_components[0]?.observation_ids).toEqual(["linked-event"]);
-        expect(dinner.evidence_synthesis?.candidate_components[0]?.observation_ids).toEqual(["wrong-event"]);
+        expect(dinner.observed_count_bounds.min).toBe(1);
+        expect(dinner.evidence_synthesis?.confirmed_components.map(({ observation_ids }) => observation_ids)).toEqual([["linked-event"]]);
+        expect(dinner.evidence_synthesis?.candidate_components.flatMap(({ observation_ids }) => observation_ids).sort())
+          .toEqual(["excluded", "wrong-event"]);
+        expect(dinner.evidence_synthesis?.disqualified_mentions).toEqual(expect.arrayContaining([
+          expect.objectContaining({ observation_id: "decided-against", reason: "realization_mismatch" }),
+          expect.objectContaining({ observation_id: "supposed", reason: "realization_mismatch" })
+        ]));
 
         const degree = await submit(form, "On what date did I receive my master's degree?", [
           { id: "wrong-degree", mention: find("degree", "I received a bachelor's degree in June 2021.") },
@@ -126,6 +143,10 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
           id: "dinner", mention: find("dinner", "I attended a dinner party before I painted the studio yesterday.")
         }]);
         expect(subordinate.evidence_synthesis?.confirmed_components[0]).toMatchObject({ resolved_interval: null });
+        const coordinated = await submit(form, "When did I attend a dinner party?", [{
+          id: "dinner-coordinated", mention: find("dinner", "I attended a dinner party long ago and painted the studio yesterday.")
+        }]);
+        expect(coordinated.evidence_synthesis?.confirmed_components[0]).toMatchObject({ resolved_interval: null });
 
         const photo = find("calendar", "Café: I took the photo at the beach last month.");
         const calendar = await submit(form, "When did I take the photo?", [{ id: "photo", mention: photo }]);
@@ -137,6 +158,10 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
         const forgedBounds = await submit(form, "When did I take the photo?", [{ id: "photo", mention: photo, time: photo }]);
         expect(forgedBounds.evidence_synthesis?.confirmed_components[0]?.resolved_interval)
           .toEqual(calendar.evidence_synthesis?.confirmed_components[0]?.resolved_interval);
+        const rangeDate = await submit(form, "When did I take a photo?", [{
+          id: "photo-range", mention: find("calendar", "I took a photo twenty to thirty days ago.")
+        }]);
+        expect(rangeDate.evidence_synthesis?.confirmed_components[0]).toMatchObject({ resolved_interval: null });
         const stolen = await submit(form, "When did I paint the studio?", [{
           id: "studio", mention: find("calendar", "I painted the studio."), time: photo
         }]);
@@ -165,6 +190,8 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
           { id: "floor", mention: find("measures", "The fee was over $1,000."), measure: { kind: "intensive", value: 1000, unit: "$" } },
           { id: "floor-state", mention: find("measures", "The deposit was over $1,000."), state: "1,000" },
           { id: "wrong-unit", mention: find("measures", "I paid 5 dollars."), measure: { kind: "extensive", value: 5, unit: "days" } },
+          { id: "range-upper", mention: find("measures", "The fee was between 900 and 1,000 dollars."),
+            state: "1,000", measure: { kind: "intensive", value: 1000, unit: "dollars" } },
           { id: "invented", mention: find("measures", "The trip takes 3 days."), key: "fabricated" }
         ]);
         expect(measures.rejected_observation_proposals).toEqual(expect.arrayContaining([
@@ -177,7 +204,8 @@ it("grounds caller categories, calendars, and measures after SQLite reopening in
           expect.objectContaining({ observation_ids: ["trip"], measure: expect.objectContaining({ value: 3, unit: "days" }) }),
           expect.objectContaining({ observation_ids: ["floor"], measure: null, numeric_value: null, representative_quote: "The fee was over $1,000." }),
           expect.objectContaining({ observation_ids: ["floor-state"], state_values: [], numeric_value: null }),
-          expect.objectContaining({ observation_ids: ["wrong-unit"], measure: null, numeric_value: null })
+          expect.objectContaining({ observation_ids: ["wrong-unit"], measure: null, numeric_value: null }),
+          expect.objectContaining({ observation_ids: ["range-upper"], state_values: [], measure: null, numeric_value: null })
         ]));
       }
       const photo = find("calendar", "Café: I took the photo at the beach last month.");

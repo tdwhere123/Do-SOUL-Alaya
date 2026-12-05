@@ -1,7 +1,7 @@
 import type {
   GroundedObservation, IssuedSpanEntry, SourceExposureDescriptor, SourceSemanticResourceLedger, TaskContract
 } from "@do-soul/alaya-protocol";
-import { citedClauses, enclosingCitedClause, spanReopenedIn } from "./cited-observation-clause.js";
+import { citedClauses, enclosingCitedClause, spanReopenedIn, startsWithPastVerb } from "./cited-observation-clause.js";
 import { normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
 import { resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
@@ -22,12 +22,14 @@ const QUESTION_START = /^(?:who|what|when|where|why|how|which|did|do|does|is|are
 const CONTEXT_SUFFIX = /\s+(?:in|during|since|on|at|before|after|between|from|last|this|next|per)\b/iu;
 const DETERMINER = /^(?:an?|the|my|your|his|her|their|our|some|any|currently|ever|already|actually|distinct|different|latest|current)\s+/iu;
 const OBJECT_BOUNDARY = /^(?:and|or|but|about|during|with|from|for|on|at|before|after|while|since|because|when|that|which)$/u;
+const EXCLUDED_ALTERNATIVE = /^(?:not|without|except|instead of|rather than|other than|as opposed to)\b/u;
 const COUNT_QUANTIFIER = /^(?:(?:at (?:least|most)|more than|fewer than|exactly)\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+/iu;
 const STATE_SLOT = /\s+(?:state|status|value|amount|level|name|handle|speed)(?:\s+and\s+(?:state|status|value|amount|level|name|handle|speed))*[?.!\s]*$/iu;
 const CITATION_VERB = /^(?:mention|say|state|report|write)$/iu;
 const FILLER = /^(?:yes|no|yeah|yep|yup|sure|okay|ok|fine|of course|for sure|no problem|you're welcome|thank(?:s| you)(?: so much)?|absolutely|definitely|sounds good|got it|i see|indeed|right|uh huh|mm hmm|that's (?:great|good|right|fine|what i like to hear)|i agree)(?:[, !.]+(?:yes|yeah|sure|thanks|okay|ok))*$/iu;
 const MODAL = /\b(?:will|would|might|could|should|if|hypothetically|consider(?:ing|s)?|plan(?:s|ning|ned)?\s+(?:to|on)|going\s+to|intend(?:s|ed|ing)?\s+to|hope(?:s|d)?\s+to|want(?:s|ed)?\s+to|scheduled\s+to|tomorrow|next\s+(?:week(?:end)?|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|['’]ll\b/iu;
 const NEGATION = /\b(?:not|never|no|without)\b|n['’]t\b/iu;
+const NON_OCCURRENCE = /\b(?:(?:decid(?:e|es|ed|ing)\s+against|opt(?:s|ed|ing)?\s+out\s+of)|skip(?:s|ped|ping)?|miss(?:es|ed|ing)?|cancel(?:s|l?ed|l?ing)?|(?:supposed|meant|wanted|hoped|tried|failed|forgot)\s+to|almost)\b/iu;
 const ROLES = new Set(["user", "assistant", "system", "developer", "human", "speaker", "bot"]);
 const DESSERT_HEAD = /^(?:pudding|cake|cookie|brownie|sorbet|parfait|macaron|meringue|cheesecake|cupcake)s?$/u;
 const SWEET_PASTRY = /\b(?:apple|plum|pear|peach|cherry|lemon|lime|berry|blueberry|raspberry|strawberry|chocolate|custard|caramel|pecan)\s+(?:pie|tart)s?\b/u;
@@ -114,6 +116,8 @@ function phraseAt(tokens: readonly string[], phrase: readonly string[], start: n
 }
 
 function witnessesPredicate(tokens: readonly string[], { object, relation, modifier, itemSlot }: Predicate, standalone: boolean): boolean {
+  const exclusion = tokens.findIndex((_, index) => EXCLUDED_ALTERNATIVE.test(tokens.slice(index, index + 3).join(" ")));
+  if (exclusion >= 0) tokens = tokens.slice(0, exclusion);
   if (modifier !== undefined && !containsPhrase(tokens, modifier)) return false;
   if (itemSlot && standalone) return true;
   if (relation.length === 0 || object.length === 0) return containsPhrase(tokens, object) && containsPhrase(tokens, relation);
@@ -138,6 +142,7 @@ function utteranceMode(text: string): "asserted" | "question" | "planned" | "neg
   const cleaned = stripSpeakerPrefix(text);
   if (/[?？]\s*$/u.test(cleaned) || QUESTION_START.test(cleaned) && AUXILIARY.test(cleaned)) return "question";
   if (NEGATION.test(cleaned)) return "negated";
+  if (NON_OCCURRENCE.test(cleaned)) return "planned";
   return MODAL.test(cleaned) ? "planned" : "asserted";
 }
 
@@ -159,10 +164,12 @@ function witnessClauses(
 }
 
 function isNominalItem(text: string): boolean {
-  const words = lexemes(text);
-  return words.length > 0 && words.length <= 8 && !/[!?;\n]/u.test(text) &&
-    !/^(?:i|you|he|she|we|they|it|there|this|that|my|your|our)\b/iu.test(text.trim()) &&
-    !AUXILIARY.test(text) && !MODAL.test(text);
+  const words = text.match(/[\p{L}\p{N}]+/gu) ?? [];
+  // The uncategorized slot accepts a standalone name/title, with closed-class title connectors.
+  return words.length > 0 && words.length <= 8 && !/[!?;\n]/u.test(text) && !AUXILIARY.test(text) &&
+    !/^(?:i|you|he|she|we|they|it|there|this|that|my|your|our)\b/iu.test(text) &&
+    words.every((word, index) => (/^[\p{Lu}\p{N}]/u.test(word) || /^(?:a|an|the|of|and|in|on|to|for|with)$/u.test(word)) &&
+      (index === 0 || !startsWithPastVerb(word)));
 }
 
 export function verifyPositiveConstraint(
@@ -187,13 +194,17 @@ export function verifyPositiveConstraint(
   const relevant = goals.filter(({ goal_id }) => ids?.includes(goal_id) ?? goals.length === 1);
   const predicates: Predicate[] = relevant.flatMap(({ predicate }) =>
     predicate === undefined ? [] : [{ relation: lexemes(predicate), object: [], itemSlot: false }]);
-  if (predicates.length === 0 && requirement?.predicate !== undefined) predicates.push(requirement.predicate);
-  if (predicates.length === 0 && requirement?.requiresPredicate) return { status: "unknown" };
+  const question = requirement?.predicate;
+  if (question === undefined && requirement?.requiresPredicate) return { status: "unknown" };
+  // A join premise can witness one relation. Each operand still needs the question's class and modifiers.
+  const joinPremise = goals.length > 1 && relevant.some((goal) => goal.predicate !== undefined && (goal.join_vars?.length ?? 0) > 0);
+  const category = question !== undefined && joinPremise ? { ...question, relation: [] } : question;
   const standalone = isNominalItem(stripSpeakerPrefix(mention.text)) && isNominalItem(stripSpeakerPrefix(governing));
   for (const { text, spans } of witnessClauses(mention, input.supporting_spans, exposure, bytes)) {
     const tokens = lexemes(text);
     if (utteranceMode(text) === "question" || NEGATION.test(text)) continue;
-    if (predicates.length === 0 || predicates.some((predicate) => witnessesPredicate(tokens, predicate, standalone))) {
+    if ((category === undefined || witnessesPredicate(tokens, category, standalone)) &&
+        (predicates.length === 0 || predicates.some((predicate) => witnessesPredicate(tokens, predicate, false)))) {
       return { status: "true", witnessSpans: spans };
     }
   }

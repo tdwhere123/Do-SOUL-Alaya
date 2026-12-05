@@ -56,6 +56,8 @@ describe("civil calendar derivation from reopened bytes", () => {
     ["1/2 days ago", "approximate_quantity"], ["one hundred and two days ago", "approximate_quantity"],
     ["2-3 days ago", "approximate_quantity"], ["2–3 days ago", "approximate_quantity"],
     ["about two or three days ago", "approximate_quantity"], ["almost three days ago", "approximate_quantity"],
+    ["twenty to thirty days ago", "approximate_quantity"], ["twenty or thirty days ago", "approximate_quantity"],
+    ["twenty–thirty days ago", "approximate_quantity"],
     ["I took the photo before 2023", "non_exact_temporal_relation"],
     ["We left by June 20, 2023", "non_exact_temporal_relation"],
     ["03/04/2023", "ambiguous_date"], ["2023-02-29", "invalid_calendar_date"],

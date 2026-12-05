@@ -170,14 +170,25 @@ function sameRequiredBindings(left: VariableBindings | undefined, right: Variabl
 
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
-/** Rejects hallucinated entity/canonical_key handles whose substantive tokens have no lexical match in the exposure. */
+/** Checks each substantive canonical-key token and the lexical grounding of entity bindings. */
 export function isProposalIdentifierGroundedInExposure(
   exposureText: string,
   canonicalKey: string | undefined,
-  bindings: Readonly<Record<string, string>> | undefined
+  bindings: Readonly<Record<string, string>> | undefined,
+  identitySort?: ObservationIdentitySort
 ): boolean {
-  const expTokens = ftsSurfaceTokens(exposureText.normalize("NFKC").toLowerCase()).map((t) => t.text);
-  for (const val of [canonicalKey, bindings?.entity, bindings?.event_instance]) {
+  const expTokens = ftsSurfaceTokens(normalizeBindingValue(exposureText)).map((t) => t.text);
+  if (canonicalKey !== undefined) {
+    const tokens = ftsSurfaceTokens(normalizeBindingValue(canonicalKey));
+    const weekday = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday"
+      ? parseWeekdayToken(canonicalKey) : undefined;
+    const witnessed = weekday === undefined
+      ? tokens.length > 0 && tokens.every(({ text }) =>
+          expTokens.some((token) => lexicalTokenMatches(token, text) || token === `${text}ment`))
+      : expTokens.some((token) => /\p{L}/u.test(token) && parseWeekdayToken(token.replace(/s$/u, "")) === weekday);
+    if (!witnessed) return false;
+  }
+  for (const val of [bindings?.entity, bindings?.event_instance]) {
     if (val === undefined) continue;
     const candTokens = ftsSurfaceTokens(val.normalize("NFKC").toLowerCase())
       .map((t) => t.text)

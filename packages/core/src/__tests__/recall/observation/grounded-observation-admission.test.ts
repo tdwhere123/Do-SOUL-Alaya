@@ -4,6 +4,8 @@ import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from 
 import { admitFullCallerObservation } from "../../../recall/observation/grounded-observation-admission.js";
 import { partitionObservations } from "../../../recall/observation/delivery-span-recovery.js";
 import { versionedPinKey } from "../../../recall/observation/physical-interval-coverage.js";
+import { citedClauses } from "../../../recall/observation/cited-observation-clause.js";
+import { groundObservationRealization } from "../../../recall/observation/positive-constraint-grounding.js";
 import { catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
 
 const recordedAt = "2023-06-15T19:26:00.000Z";
@@ -258,6 +260,21 @@ describe("caller state value admission", () => {
     }
   );
 
+  it.each(["between 900 and 1,000", "from 900 to 1,000", "900 to 1,000", "900-1,000", "900–1,000"])(
+    "withholds both exact endpoints of %s from state and measure", (range) => {
+      for (const [display, value] of [["900", 900], ["1,000", 1000]] as const) {
+        for (const operand of [undefined, measure(value, "dollars")]) {
+          const { proposal, fullCallerRow } = admitState(`The fee was ${range} dollars.`, display, operand);
+          for (const result of [proposal, fullCallerRow]) {
+            expect(result.status).toBe("admitted");
+            expect(result.status === "admitted" && result.observation.state_value).toBeUndefined();
+            expect(result.status === "admitted" && result.observation.measure).toBeUndefined();
+          }
+        }
+      }
+    }
+  );
+
   it("grounds qualitative state and numeric measure independently", () => {
     const text = "Pump is online at 61 rpm";
     const result = admitState(text, "online", measure(61, "rpm"), { valueQuote: "61 rpm" });
@@ -275,5 +292,31 @@ describe("caller state value admission", () => {
       expect(path).toMatchObject({ status: "admitted", observation: { state_value: "online" } });
       expect(path.status === "admitted" && path.observation.measure).toBeUndefined();
     }
+  });
+});
+
+describe("governing event clauses", () => {
+  it.each(["and", "and then", "but", "then"])("keeps time attached to a predicate after %s", (connector) => {
+    const parts = citedClauses(`I attended a dinner party long ago ${connector} painted the studio yesterday.`);
+    expect(parts.map(({ text }) => text.trim())).toEqual([
+      "I attended a dinner party long ago", `${connector} painted the studio yesterday.`
+    ]);
+  });
+
+  it("keeps a coordinated object in one event clause", () => {
+    expect(citedClauses("I bought paint and brushes yesterday.")).toHaveLength(1);
+  });
+
+  it.each([
+    "decided against attending", "opted out of attending", "skipped", "missed", "cancelled", "was supposed to attend",
+    "meant to attend", "wanted to attend", "hoped to attend", "tried to attend", "failed to attend", "forgot to attend",
+    "almost attended"
+  ])("does not realize an event governed by %s", (frame) => {
+    const exposure = makeExposure({ root_id: "event", text: `I ${frame} the dinner party.` });
+    const catalog = catalogWithSubs(exposure, ["the dinner party"]);
+    const mention = requireHostSpan(catalog, "the dinner party");
+    expect(groundObservationRealization({
+      realization_state: "realized_current", realization_guard: { op: "const", value: true }
+    }, mention, exposure)).toEqual({ realization_state: "planned_or_hypothetical" });
   });
 });

@@ -19,10 +19,12 @@ it("counts all distinct weekday operands without treating recurrence as event ti
     category_match: "true" as const, realization_state: "realized_current" as const,
     temporal_reading: { kind: "undated" as const }
   }));
-  const admission = admitGroundedObservations(catalog, proposals, {
+  const unwitnessed = { ...proposals[0]!, observation_id: "weekday-1", canonical_key: "1", bindings: { weekday: "1" } };
+  const admission = admitGroundedObservations(catalog, [...proposals, unwitnessed], {
     verify_proposal_operands: true, identity_sort: identitySort, temporal_requirement_kind: "any", target_subject: "user"
   });
   expect(admission.admitted).toHaveLength(4);
+  expect(admission.results.at(-1)).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
   expect(admission.admitted.every((obs) => obs.temporal_reading.kind === "undated")).toBe(true);
   const reduction = reduceTaskEvidence({
     contract: baseContract({

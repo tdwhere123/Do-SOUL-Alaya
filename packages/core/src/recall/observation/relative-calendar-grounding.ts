@@ -84,18 +84,22 @@ function absoluteRange(year: number, month?: number, day?: number): CivilRange |
   return { start: first, end: civilDate(year, 12, 31), granularity: "year" };
 }
 
-function exactQuantity(quantity: string): number {
+function exactQuantity(quantity: string): number | undefined {
   if (quantity === "a" || quantity === "an") return 1;
   if (/^\d+$/u.test(quantity)) return Number(quantity);
-  const [head = "", tail] = quantity.split(/[- ]/u);
+  const [head = "", tail, ...remaining] = quantity.split(/[- ]/u);
+  if (remaining.length > 0) return undefined;
   const tens = TENS.indexOf(head);
-  return tens === -1 ? INTEGERS.indexOf(quantity) : (tens + 2) * 10 + (tail === undefined ? 0 : INTEGERS.indexOf(tail));
+  const units = tail === undefined ? 0 : INTEGERS.indexOf(tail);
+  if (tens >= 0) return tail === undefined || (units >= 1 && units <= 9) ? (tens + 2) * 10 + units : undefined;
+  const small = INTEGERS.indexOf(quantity);
+  return small < 0 ? undefined : small;
 }
 
 function relativeRange(groups: Record<string, string>, clock: Clock | undefined): CivilRange | UnresolvedReason {
   const { period, day, shift, quantity, approx, unit } = groups;
   const amount = quantity === undefined ? undefined : exactQuantity(quantity);
-  if (approx !== undefined || (amount !== undefined && (!Number.isSafeInteger(amount) || amount < 0))) return "approximate_quantity";
+  if (approx !== undefined || (quantity !== undefined && (amount === undefined || !Number.isSafeInteger(amount)))) return "approximate_quantity";
   if (clock === undefined) return "missing_clock";
   const date = clock.day;
   if (day !== undefined) return dayRange(shiftDays(date, day === "yesterday" ? -1 : day === "tomorrow" ? 1 : 0));

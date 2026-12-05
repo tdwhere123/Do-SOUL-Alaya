@@ -137,7 +137,7 @@ export function admitFullCallerObservation(
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
   if (hostExposure !== undefined && obs.canonical_key !== undefined &&
-      !isProposalIdentifierGroundedInExposure(hostExposure.text, obs.canonical_key, undefined)) {
+      !isProposalIdentifierGroundedInExposure(hostExposure.text, obs.canonical_key, undefined, identitySort)) {
     return reject(id, "quote_mismatch", "proposed canonical_key has no lexical grounding in exposure text");
   }
   const temporalReading = resolveObservationCalendar({
@@ -206,7 +206,8 @@ function admitObservationWithVerifiedCatalog(
   if ("reason" in operands) return operands;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
-  if (options?.verify_proposal_operands === true && !isProposalIdentifierGroundedInExposure(exposure.text, candidate.canonical_key, bindingResult.bindings)) {
+  if (options?.verify_proposal_operands === true &&
+      !isProposalIdentifierGroundedInExposure(exposure.text, candidate.canonical_key, bindingResult.bindings, options.identity_sort)) {
     return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
   }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);

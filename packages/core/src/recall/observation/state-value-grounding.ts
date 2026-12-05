@@ -132,13 +132,20 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
 
 type MeasureGrounding = "exact" | "bounded" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
-const QUANTITY_RANGE_END = /^\s*(?:\+|(?:to|or)\s+\d|[-–—]\s*\d|(?:[\p{L}%]+\s+)?or\s+(?:more|less|fewer)\b)/iu;
+const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*[\p{L}%°]+)?`;
+const PREVIOUS_ENDPOINT = new RegExp(String.raw`(?:\bbetween\s+${ENDPOINT}\s+and|${ENDPOINT}\s*(?:\b(?:to|or)\b|[-–—]))\s*$`, "iu");
+const NEXT_ENDPOINT = new RegExp(String.raw`^\s*(?:[\p{L}%°]+\s*)?(?:\b(to|or)\s+|[-–—]\s*)${ENDPOINT}`, "iu");
+const TRANSITION = String.raw`\b(?:went|changed|rose|fell|increased|decreased|dropped|moved|shifted|climbed)\s+from`;
+const TRANSITION_FROM = new RegExp(String.raw`${TRANSITION}\s*$`, "iu");
+const TRANSITION_TO = new RegExp(String.raw`${TRANSITION}\s+${ENDPOINT}\s+to\s*$`, "iu");
 
 function isQualifiedQuantity(text: string, start: number, end: number): boolean {
-  const before = text.slice(Math.max(0, start - 40), start).replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
-  const after = text.slice(end, end + 40);
-  return QUANTITY_QUALIFIER.test(before) || QUANTITY_RANGE_END.test(after) ||
-    /\d\s*(?:to|or|[-–—])\s*$/iu.test(before);
+  const before = text.slice(Math.max(0, start - 96), start).replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
+  const after = text.slice(end, end + 96);
+  if (QUANTITY_QUALIFIER.test(before) || /^\s*(?:\+|(?:[\p{L}%]+\s+)?or\s+(?:more|less|fewer)\b)/iu.test(after)) return true;
+  if (PREVIOUS_ENDPOINT.test(before) && !TRANSITION_TO.test(before)) return true;
+  const next = NEXT_ENDPOINT.exec(after);
+  return next !== null && (next[1]?.toLowerCase() !== "to" || !TRANSITION_FROM.test(before));
 }
 
 function hasQualifiedQuantity(text: string, meter?: SourceSemanticResourceLedger): boolean {
