@@ -249,7 +249,7 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
           expect(requests[1]!.observation_proposals).toMatchObject([
             requests[0]!.observation_proposals![0]!, { observation_id: "obs-delta-1-1" }
           ]);
-          expect(receipts[1]!.operand_pins).toEqual(expect.arrayContaining(receipts[0]!.operand_pins!));
+          expect(receipts[1]!.operand_pins).toEqual(expect.arrayContaining([...(receipts[0]!.operand_pins ?? [])]));
           expect(receipts[1]!.recoverable_observation_ids).toEqual(["obs-1", "obs-delta-1-1"]);
           expect(receipts[1]!.evidence_synthesis?.identity_quotient?.witnessed.map(({ key }) => key))
             .toEqual(["copper-batch-voucher", "initial-batch-voucher"]);
@@ -483,8 +483,9 @@ it.each([true, false])("skips a narrowed label-addressed slice without novel byt
         runRecall: async (args) => {
           const task = await recall(args);
           const seed = task.items.find((row) => row.kind === "source_passage" && row.fragments.some(({ text }) => text === wide));
-          expect(seed?.label).toBeDefined();
-          return { ...task, items: [{ label: seed!.label, fragments: [makeFragment(narrow, 12)] }] };
+          if (seed?.kind !== "source_passage") throw new Error("expected source_passage seed");
+          expect(seed.label).toBeDefined();
+          return { ...task, items: [{ label: seed.label, fragments: [makeFragment(narrow, 12)] }] };
         }
       });
       expect(result.attached?.passages[0]).toMatchObject({ content: narrow, pinned: true });

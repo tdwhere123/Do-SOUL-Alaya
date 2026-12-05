@@ -18,7 +18,7 @@ const first = "I counted 7 baskets yesterday.";
 const second = "I counted 5 boxes today.";
 const clock = "2023-09-13T00:00:00.000Z";
 
-function issued(pin: string, ordinal: number, kind: string, start: number, text: string) {
+function issued(pin: string, ordinal: number, kind: "clause" | "exposure" | "line" | "sentence", start: number, text: string) {
   return { span_id: `sp_${pin}_S${ordinal}`, kind, rel_start: 0, rel_end: Buffer.byteLength(text),
     abs_start: start, abs_end: start + Buffer.byteLength(text), text };
 }
@@ -352,27 +352,36 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     maximal_alternatives: [{ observation_id: "obs-1", value: first, qualification: "unknown" as const, occurrence_interval: null }],
     superseded_observation_ids: []
   };
-  const receipt: TaskDeliveryReceipt = {
-    delivery_id: "delivery-open-cand-only", task_revision: "qa-task-1", contract_digest: "c".repeat(64),
-    workspace_id: "workspace", execution_status: "partial_with_bounds", execution_stop_reason: "budget_exhausted",
-    semantic_status: "partial_with_bounds", scope_status: "open", guard_evaluation_mode: "exact_under_guard_model",
-    conditional_on_extraction: true, within_wire_budget: true,
-    observed_count_bounds: { min: 0, max: 1, bound_status: "exact_chromatic", bound_precision: "exact_chromatic" },
-    task_answer_bounds: { min: 0, max: "unbounded" },
-    recoverable_observation_ids: ["obs-1"], recoverable_edge_ids: [],
+  const receipt = {
+    schema_version: 1 as const, receipt_digest: "d".repeat(64), workspace_id: operand.workspace_id,
+    request_digest: "request", delivery_id: "delivery-open-cand-only", snapshot_id: "snapshot",
+    program_kind: "task_evidence", task_contract_version: 1 as const, task_revision: "qa-task-1",
+    observation_producer: "caller", selector_mode: "select" as const, encoder_id: "passage_v1" as const,
+    within_wire_budget: true, exposure_digests: [], candidate_count: 1, selected_roots: [target.root_id],
+    recoverable_observation_ids: ["obs-1"], recoverable_edge_ids: [], dropped_or_stale_observation_ids: [],
+    unopened_directory_labels: [], semantic_status: "partial_with_bounds" as const, has_informative_bound: true,
+    execution_status: "budget_exhausted" as const, execution_stop_reason: "budget_exhausted" as const,
+    scope_status: "open" as const, certificate_assumptions: [], conditional_on_extraction: true,
+    observed_count_bounds: { min: 0, max: 1, bound_status: "exact_chromatic" as const },
+    task_answer_bounds: { min: 0, max: "unbounded" as const },
     operand_pins: [{ observation_id: "obs-1", spans: [operand] }], edge_pins: [], guard_conditions: [],
     unresolved_residuals: [],
     evidence_synthesis: {
-      task_revision: "qa-task-1", semantic_status: "partial_with_bounds", confirmed_component_count: 0,
+      task_revision: "qa-task-1", semantic_status: "partial_with_bounds" as const, confirmed_component_count: 0,
       candidate_unknown_component_count: 1, confirmed_canonical_keys: [], confirmed_components: [],
       candidate_components: [candidate], disqualified_mentions: [], chronological_timeline: [],
       ordered_state_revisions: [revision], intensive_state_resolutions: [resolution], latest_active_component: candidate,
       earliest_active_component: candidate, extensive_sums: [], relational_join: null, numeric_component_sum: null,
       numeric_component_terms: [], consecutive_date_deltas: [], span_days_earliest_to_latest: null,
-      has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present"
+      has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present" as const
     },
-    receipt_digest: "d".repeat(64)
-  };
+    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    resource_vector: {
+      wire_bytes: 1, max_encoded_bytes: 65_536, max_total_tokens: 65_536, max_total_tokens_unit: "utf8_bytes" as const,
+      delivered_slot_count: 1, page_budget: 65_536, interval_union_bytes: first.length, work_units_spent: 0,
+      memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0 as const, open_actions_taken: 0
+    }
+  } satisfies TaskDeliveryReceipt;
   const latest = { objective: { kind: "latest" } } as const;
   const enumerate = { objective: { kind: "enumerate" }, identity_sort: { kind: "entity" } } as const;
   const openQa = { objective: { kind: "open_qa" } } as const;

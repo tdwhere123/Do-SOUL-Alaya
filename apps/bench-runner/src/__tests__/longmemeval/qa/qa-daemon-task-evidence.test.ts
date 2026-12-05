@@ -473,7 +473,7 @@ it("delivers a step-one adjacent pin to the Reader with the original admitted op
       expect(reader(zero).exposures.flatMap(({ slicePins }) => slicePins)).not.toContain(pin);
       const context = prepareQaTaskReaderContext(one.contract, one.receipt, one.passages, navigation);
       expect(context.withheldReason).toBe("no_grounded_reduction");
-      const verdict = await scoreQaQuestion({ questionId: "vouchers", questionType: "fixture", question,
+      const verdict = await scoreQaQuestion({ questionId: "vouchers", questionType: "fixture", isAbstention: false, question,
         questionDate: CLOCK, goldAnswer: "batch voucher", ...context },
       async (_system, prompt) => {
         expect(prompt).toContain(adjacent);

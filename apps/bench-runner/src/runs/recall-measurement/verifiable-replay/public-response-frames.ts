@@ -34,6 +34,15 @@ function failFrame(message: string): never {
   throw new AlayaError(NOT_REPLAYABLE, message);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function requireRecord(value: unknown, label: string): Record<string, unknown> {
+  if (!isRecord(value)) failFrame(`${label}: expected object record`);
+  return value;
+}
+
 function bindMeta(base: FrameSpan, extra: {
   readonly source_disclosure?: unknown;
   readonly source_time?: unknown;
@@ -128,7 +137,7 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
       });
       return;
     }
-    pushGovernedText(spans, item as unknown as Record<string, unknown>, `items[${index}]`, {
+    pushGovernedText(spans, requireRecord(item, "soul.recall/passage governed item"), `items[${index}]`, {
       delivery_id: page.delivery_id,
       source_target: item.object_id,
       ...(shared !== undefined ? { shared_qualifiers: shared } : {})
@@ -156,7 +165,7 @@ function extractRecallPassage(body: unknown): FrameSpan[] {
 function extractOpenOrdinary(body: unknown): FrameSpan[] {
   const page = parseOrThrow(SoulOpenPointerResponseSchema, body, "soul.open_pointer/ordinary");
   const spans: FrameSpan[] = [];
-  const record = page.content as unknown as Record<string, unknown>;
+  const record = requireRecord(page.content, "soul.open_pointer/ordinary content");
   const sourceTarget = page.target ?? record.source_target ?? record.target ?? page.object_id;
   for (const field of ["content", "excerpt", "gist"] as const) {
     const value = record[field];
@@ -215,7 +224,7 @@ function extractOpenPassage(body: unknown): FrameSpan[] {
       });
       return;
     }
-    pushGovernedText(spans, item as unknown as Record<string, unknown>, pathPrefix, {
+    pushGovernedText(spans, requireRecord(item, "soul.open_pointer/passage item"), pathPrefix, {
       delivery_id: deliveryId,
       label,
       source_target: item.object_id ?? item.source_target

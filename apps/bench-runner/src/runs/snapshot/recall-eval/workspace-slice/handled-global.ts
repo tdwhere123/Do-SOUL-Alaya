@@ -42,6 +42,11 @@ export const GLOBAL_TABLE_POLICY: Readonly<Record<string, GlobalTablePolicy>> = 
   temporal_projection_generations: COPY_ALL,
   temporal_projection_selection_audit: COPY_ALL,
   temporal_schema_state: COPY_ALL,
+  // Dest-schema seeds a random epoch; in-place reset overwrites that page so sealed slices stay deterministic.
+  temporal_governance_watermark: Object.freeze({
+    action: "reset" as const,
+    sql: "UPDATE temporal_governance_watermark SET epoch = '00000000000000000000000000000000', generation = 0 WHERE state_id = 1"
+  }),
   relation_assertion_evidence: Object.freeze({
     action: "copy_via_fk" as const,
     references: [{

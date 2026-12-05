@@ -34,14 +34,18 @@ function component(key: string, id: string): SynthesizedComponentSummary {
 function receiptFor(components: readonly SynthesizedComponentSummary[]): TaskDeliveryReceipt {
   const ids = components.flatMap(({ observation_ids }) => observation_ids);
   return {
-    delivery_id: "delivery", task_revision: "revision", contract_digest: "c".repeat(64), workspace_id: "workspace",
-    execution_status: "partial_with_bounds", execution_stop_reason: "budget_exhausted", semantic_status: "partial_with_bounds",
-    scope_status: "open", conditional_on_extraction: true, guard_evaluation_mode: "exact_under_guard_model", within_wire_budget: true,
+    schema_version: 1, receipt_digest: "d".repeat(64), workspace_id: "workspace", request_digest: "request",
+    delivery_id: "delivery", snapshot_id: "snapshot", program_kind: "task_evidence", task_contract_version: 1,
+    task_revision: "revision", observation_producer: "caller", selector_mode: "select", encoder_id: "passage_v1",
+    within_wire_budget: true, exposure_digests: [], candidate_count: components.length, selected_roots: [target.root_id],
+    recoverable_observation_ids: ids, recoverable_edge_ids: [], dropped_or_stale_observation_ids: [],
+    unopened_directory_labels: [], semantic_status: "partial_with_bounds", has_informative_bound: true,
+    execution_status: "budget_exhausted", execution_stop_reason: "budget_exhausted", scope_status: "open",
+    certificate_assumptions: [], conditional_on_extraction: true,
     observed_count_bounds: { min: components.length, max: components.length, bound_status: "exact_chromatic" },
     task_answer_bounds: { min: components.length, max: "unbounded" },
-    recoverable_observation_ids: ids, recoverable_edge_ids: [], edge_pins: [], guard_conditions: [],
-    operand_pins: ids.map((observation_id) => ({ observation_id, spans: [operand] })),
-    unresolved_residuals: [], receipt_digest: "d".repeat(64),
+    operand_pins: ids.map((observation_id) => ({ observation_id, spans: [operand] })), edge_pins: [], guard_conditions: [],
+    unresolved_residuals: [],
     evidence_synthesis: {
       task_revision: "revision", semantic_status: "partial_with_bounds", confirmed_component_count: components.length,
       candidate_unknown_component_count: 0, confirmed_canonical_keys: components.map(({ canonical_key }) => canonical_key),
@@ -49,6 +53,13 @@ function receiptFor(components: readonly SynthesizedComponentSummary[]): TaskDel
       ordered_state_revisions: [], intensive_state_resolutions: [], latest_active_component: null, earliest_active_component: null,
       extensive_sums: [], relational_join: null, numeric_component_sum: null, numeric_component_terms: [], consecutive_date_deltas: [],
       span_days_earliest_to_latest: null, has_any_non_disqualified_evidence: true, abstention_guard: "grounded_evidence_present"
+    },
+    stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+    resource_vector: {
+      wire_bytes: 1, max_encoded_bytes: 65_536, max_total_tokens: 65_536, max_total_tokens_unit: "utf8_bytes",
+      delivered_slot_count: components.length, page_budget: 65_536, interval_union_bytes: eventText.length,
+      work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0, garden_enqueue: 0,
+      open_actions_taken: 0
     }
   };
 }

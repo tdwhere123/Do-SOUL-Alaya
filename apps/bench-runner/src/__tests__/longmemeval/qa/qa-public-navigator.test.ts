@@ -111,7 +111,7 @@ it("keeps selector previews bounded and caps opens and follow-up recalls indepen
       content: { content: preview ?? `Opened note ${args.label}.`,
         source_time: { kind: "known", at: clock } } };
   });
-  const selectorChat = vi.fn(async () => JSON.stringify({
+  const selectorChat = vi.fn<QaChatFn>(async () => JSON.stringify({
     target_person: "Ren", relevant: [...Array.from({ length: 20 }, (_, i) => i + 1), 0, 200, "20"],
     open_directory: ["R99", "R21", "R21", "R22", "R23", "R01", "R25"], followup_query: "nota relacionada"
   }));

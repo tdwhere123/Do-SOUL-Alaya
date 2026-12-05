@@ -62,7 +62,7 @@ describe("runLongMemEvalQuestion QA delivery", () => {
       .toMatch(/\[bench_profile\].*relation_projection_checkpoint=/u);
   });
 
-  it("ignores gold-only substitution and dedupes public recall passages", async () => {
+  it("ignores gold-only substitution and keeps distinct public recall identities", async () => {
     vi.stubEnv("ALAYA_BENCH_DELIVER_GOLD_ONLY", "1");
 
     const question: LongMemEvalQuestion = {
@@ -217,7 +217,7 @@ describe("runLongMemEvalQuestion QA delivery", () => {
 
     expect(answerChat).toHaveBeenCalledTimes(1);
     const answerPrompt = answerChat.mock.calls[0]?.[1] ?? "";
-    expect(countOccurrences(answerPrompt, "Duplicated gold turn.")).toBe(1);
+    expect(countOccurrences(answerPrompt, "Duplicated gold turn.")).toBe(2);
     expect(countOccurrences(answerPrompt, "Unique gold turn.")).toBe(1);
     expect(answerPrompt).not.toContain("Distractor turn.");
     expect(recall).toHaveBeenCalledWith(

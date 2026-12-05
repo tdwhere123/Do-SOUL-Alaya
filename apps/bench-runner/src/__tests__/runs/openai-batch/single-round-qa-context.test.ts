@@ -8,7 +8,7 @@ import { ANSWER_SYSTEM_UNIVERSAL } from "../../../runs/qa/qa-harness.js";
 import { BATCH_QA_LIMITS } from "./openai-batch-codecs.test-support.js";
 
 describe("single-round QA archive context", () => {
-  it("restores known recorded= dates across LME and LoCoMo single-round row shapes while leaving unknown dates omitted", () => {
+  it("restores known source_time=/event=/recorded= clocks across LME and LoCoMo single-round row shapes while leaving unknown dates omitted", () => {
     const knownDisclosure = [
       1,
       "original_body",
@@ -140,9 +140,9 @@ describe("single-round QA archive context", () => {
     expect(workset.plan.lines).toHaveLength(3);
 
     const lmeUser = workset.plan.lines[0]!.body.messages[1]!.content;
-    expect(lmeUser).toContain("[Memory 1 | recorded=2023-03-15T09:30:00.000Z (2023-03-15 Wed)]");
-    expect(lmeUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]");
-    expect(lmeUser).toContain("[Memory 3 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]");
+    expect(lmeUser).toContain("[Memory 1 | source_time=2023-03-15T09:30:00.000Z (2023-03-15 Wed)]");
+    expect(lmeUser).toContain("[Memory 2 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]");
+    expect(lmeUser).toContain("[Memory 3 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]");
     expect(lmeUser).toContain("[Memory 4 | recorded=2023-05-01T08:00:00.000Z (2023-05-01 Mon)]");
     expect(lmeUser).toContain("[Memory 5]\nunknown via delta source_time");
     expect(lmeUser).toContain("[Memory 6]\nunknown via source_time");
@@ -152,11 +152,11 @@ describe("single-round QA archive context", () => {
     expect(lmeUser).not.toContain("recorded=2023-08-10");
 
     const fpUser = workset.plan.lines[1]!.body.messages[1]!.content;
-    expect(fpUser).toContain("[Memory 1 | recorded=2023-03-15T00:00:00.000Z (2023-03-15 Wed)]");
+    expect(fpUser).toContain("[Memory 1 | source_time=2023-03-15T00:00:00.000Z (2023-03-15 Wed)]");
     expect(fpUser).toContain("[Memory 2]\nfirst_page unknown date");
 
     const locomoUser = workset.plan.lines[2]!.body.messages[1]!.content;
-    expect(locomoUser).toContain("[Memory 1 | recorded=2023-05-08T13:56:00.000Z (2023-05-08 Mon)]");
+    expect(locomoUser).toContain("[Memory 1 | event=2023-05-08T13:56:00.000Z (2023-05-08 Mon)]");
     expect(locomoUser).toContain("[Memory 2]\nUndated snippet.");
 
     // The reader system prompt is identical regardless of questionType/isAbstention
@@ -171,7 +171,7 @@ describe("single-round QA archive context", () => {
     expect(universalAbstention.plan.lines[0]!.body.messages[1]!.content).toBe(lmeUser);
   });
 
-  it("captures the page source_disclosure anchor even when result 0 carries eventDate or source_time so v2 deltas inherit recorded=", () => {
+  it("captures the page source_disclosure anchor even when result 0 carries eventDate or source_time so v2 deltas inherit source_time=", () => {
     const anchorDisclosure = [
       1,
       "original_body",
@@ -242,12 +242,12 @@ describe("single-round QA archive context", () => {
     expect(workset.plan.lines).toHaveLength(2);
 
     const caseAUser = workset.plan.lines[0]!.body.messages[1]!.content;
-    expect(caseAUser).toContain("[Memory 1 | recorded=2023-04-01T08:00:00.000Z (2023-04-01 Sat)]\nresult 0 with eventDate + v1 disclosure");
-    expect(caseAUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 1 with only v2 delta");
+    expect(caseAUser).toContain("[Memory 1 | event=2023-04-01T08:00:00.000Z (2023-04-01 Sat) | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 0 with eventDate + v1 disclosure");
+    expect(caseAUser).toContain("[Memory 2 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 1 with only v2 delta");
 
     const caseBUser = workset.plan.lines[1]!.body.messages[1]!.content;
-    expect(caseBUser).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 0 with source_time + v1 disclosure");
-    expect(caseBUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 1 with only v2 delta");
+    expect(caseBUser).toContain("[Memory 1 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 0 with source_time + v1 disclosure");
+    expect(caseBUser).toContain("[Memory 2 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 1 with only v2 delta");
   });
 
   it("tolerates malformed source_disclosure slots on JSONL intake without losing later valid anchor or delta inheritance", () => {
@@ -329,13 +329,13 @@ describe("single-round QA archive context", () => {
     expect(workset.plan.lines).toHaveLength(2);
 
     const arrayUser = workset.plan.lines[0]!.body.messages[1]!.content;
-    expect(arrayUser).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 1 valid full anchor");
-    expect(arrayUser).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 2 v2 delta inheriting anchor");
+    expect(arrayUser).toContain("[Memory 1 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 1 valid full anchor");
+    expect(arrayUser).toContain("[Memory 2 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nresult 2 v2 delta inheriting anchor");
     expect(arrayUser).toContain("[Memory 3]\nresult 0 malformed array slot");
 
     const v3User = workset.plan.lines[1]!.body.messages[1]!.content;
-    expect(v3User).toContain("[Memory 1 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 1 valid full anchor");
-    expect(v3User).toContain("[Memory 2 | recorded=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 2 v2 delta inheriting anchor");
+    expect(v3User).toContain("[Memory 1 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 1 valid full anchor");
+    expect(v3User).toContain("[Memory 2 | source_time=2023-04-02T11:00:00.000Z (2023-04-02 Sun)]\nfirst_page result 2 v2 delta inheriting anchor");
     expect(v3User).toContain("[Memory 3]\nfirst_page result 0 malformed delta v3");
   });
 
