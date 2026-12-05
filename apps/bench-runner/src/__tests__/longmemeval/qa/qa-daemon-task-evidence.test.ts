@@ -34,7 +34,6 @@ afterAll(() => {
   isolation.restore();
   expect(isolation.violations).toEqual([]);
 });
-
 const swimming = "I swim on Tuesdays and Thursdays.";
 const pine = "I collected 7 shells at Pine beach.";
 const cedar = "I collected 13 shells at Cedar beach.";
@@ -162,14 +161,15 @@ async function runTask(task: TaskCase, delivered: readonly QaDeliveredCandidate[
         expect(user).toContain(task.question);
         return JSON.stringify({ status: "contract", contract: task.contract });
       }
-      expect(options?.maxOutputTokens).toBe(700);
-      const rows = user.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line) as { row: string; text: string });
+      expect(options?.maxOutputTokens).toBe(1600);
+      const rows = user.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line) as { row: string; text: string; context_only?: boolean });
       return JSON.stringify({ observations: task.observations.map(({ text, fields }) => {
-        const span = rows.find((row) => row.text.endsWith(text));
+        const span = rows.find((row) => row.text.endsWith(text) && row.context_only !== true);
+        if (span === undefined && _system.includes("newly exposed rows")) return undefined;
         expect(span?.row).toMatch(/^S\d+$/u);
         return { mention_row: span!.row, subject_match: "true", category_match: "true",
           realization_state: "realized_current", ...fields };
-      }) });
+      }).filter(Boolean) });
     },
     runRecall: async (args) => {
       const response = SoulRecallPassageResponseSchema.parse(await recall(args));
@@ -216,7 +216,7 @@ async function verifyTaskReader(question: string, contract: Pick<TaskContract, "
   navigation: readonly QaDeliveredCandidate[], clock: string) {
   const prepared = prepareQaTaskReaderContext(contract, receipt, taskPassages, navigation);
   if (contract.objective.kind === "latest") {
-    expect(JSON.parse(prepared.verifiedReductionBlock!.split("\n")[1]!).ordered_state_revisions)
+    expect(JSON.parse(prepared.verifiedReductionBlock!.split("\n").at(-1)!).ordered_state_revisions)
       .toContainEqual(expect.objectContaining({ state_key: "humidity", state_value: "61 percent", qualification: "true" }));
   }
   expect(prepared.withheldReason).toBeUndefined();
@@ -230,7 +230,7 @@ async function verifyTaskReader(question: string, contract: Pick<TaskContract, "
     ...prepared, question, questionDate: clock,
     questionId: "fixture", questionType: "fixture", isAbstention: false, goldAnswer: "fixture only"
   }, async (_system, user) => {
-    expect(user).toContain(qaReductionPrefix(prepared.verifiedReductionBlock) + "Memory context:\n" + context.context);
+    expect(user).toContain("Memory context:\n" + context.context + "\n\n" + qaReductionPrefix(prepared.verifiedReductionBlock) + "Question:");
     expect(user).not.toContain("fixture only");
     return '{"final_answer":"witnessed"}';
   }, async () => "yes");
@@ -456,8 +456,8 @@ it("delivers a step-one adjacent pin to the Reader with the original admitted op
         observations: [countOn(seed, "batch voucher")], verify: () => {} };
       const zero = await runTask(task, navigation, CLOCK, recall, 0);
       const one = await runTask(task, navigation, CLOCK, recall, 1);
-      expect(zero.receipt.resource_vector.open_actions_taken).toBe(0);
-      expect(one.receipt.resource_vector.open_actions_taken).toBe(1);
+      expect(zero.outcome.open_actions_taken).toBe(0);
+      expect(one.outcome.open_actions_taken).toBe(1);
       expect(zero.outcome.accepted_observations).toBe(1);
       expect(one.outcome.accepted_observations).toBe(1);
       expect(one.receipt.operand_pins).toEqual(zero.receipt.operand_pins);

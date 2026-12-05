@@ -20,7 +20,7 @@ export function resolveQaContextCharCap(): number {
 }
 
 export function qaReductionPrefix(block: string | undefined): string {
-  return block === undefined ? "" : block + MEMORY_SEPARATOR;
+  return block ? block + MEMORY_SEPARATOR : "";
 }
 
 export interface QaContextExposure {

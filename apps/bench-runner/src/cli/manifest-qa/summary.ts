@@ -182,6 +182,12 @@ export function buildSummary(
         task_receipt_attached: taskReceiptCount,
         task_evidence_attempted: receipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.attempted === true).length,
         task_evidence_reader_consumed: attachedReceipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.reader_synthesis_consumed === true).length,
+        i5_delta_rounds: sum(receipts, (row) => Number(row.i5_delta_rounds ?? 0)),
+        i5_delta_submitted: sum(receipts, (row) => Number(row.i5_delta_submitted ?? 0)),
+        i5_delta_admitted: receipts.some((row) => row.i5_delta_admitted === null) ? null
+          : sum(receipts, (row) => Number(row.i5_delta_admitted ?? 0)),
+        incumbent_answers_preserved: receipts.filter((row) => row.incumbent_answer_preserved === true).length,
+        licensed_proof_upgrades: receipts.filter((row) => row.answer_replacement_reason === "licensed_proof_upgrade").length,
         certified_complete_count: taskReceiptCount > 0 ? certifiedCompleteCount : null,
         exhausted_scope_count: taskReceiptCount > 0 ? exhaustedScopeCount : null,
         certified_complete_denominator: certifiedCompleteCount,

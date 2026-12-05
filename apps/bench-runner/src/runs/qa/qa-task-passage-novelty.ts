@@ -8,7 +8,7 @@ type SourceVersion = Pick<QaDeliveredCandidate, "rootId" | "sourceVersion" | "co
 type PassageRanges = SourceVersion & { readonly ranges: readonly ByteRange[]; readonly slicePins: readonly (string | undefined)[] };
 type KeyedRange = { readonly key: string; readonly range: ByteRange };
 
-function passageRanges(passage: QaDeliveredCandidate): PassageRanges {
+function passageRanges(passage: QaDeliveredCandidate): QaDeliveredCandidate & PassageRanges {
   return { ...passage, ranges: physicalIntervals(passage), slicePins: passage.fragments?.map(({ slicePin }) => slicePin) ?? [] };
 }
 
@@ -33,6 +33,27 @@ function coverage(ranges: readonly KeyedRange[]) {
   return new Map([...grouped].map(([key, ranges]) => [key, mergeIntervals(ranges)] as const));
 }
 
+function outsideCoverage(known: ReturnType<typeof coverage>, key: string, start: number, end: number) {
+  return start < end && !known.get(key)?.some(([from, to]) => from <= start && end <= to);
+}
+
+export function newlyAcquiredQaTaskPassages(
+  workspaceId: string, prior: readonly QaDeliveredCandidate[], returned: readonly QaDeliveredCandidate[]
+): QaDeliveredCandidate[] {
+  const known = prior.filter(({ pinned }) => pinned === true).map(passageRanges);
+  const candidates = returned.filter(({ pinned }) => pinned === true).map(passageRanges);
+  const keyed = versionedRanges(workspaceId, [...known, ...candidates]);
+  const covered = coverage(known.flatMap(keyed));
+  return candidates.flatMap((passage) => {
+    const uncovered = keyed(passage).filter(({ key, range: [start, end] }) => outsideCoverage(covered, key, start, end));
+    const fragments = passage.fragments?.filter(({ startByte, endByte }) =>
+      uncovered.some(({ range: [start, end] }) => start === startByte && end === endByte));
+    return fragments === undefined || fragments.length === 0 ? [] : [{
+      ...passage, fragments, content: fragments.map(({ text }) => text).join("\n")
+    }];
+  });
+}
+
 export function measureQaTaskPassageNovelty(
   workspaceId: string, navigation: readonly QaDeliveredCandidate[], taskPassages: readonly QaDeliveredCandidate[],
   exposures: readonly QaContextExposure[] = []
@@ -44,8 +65,7 @@ export function measureQaTaskPassageNovelty(
   const keyed = versionedRanges(workspaceId, [...nav, ...task, ...reader]);
   const known = coverage(nav.flatMap(keyed));
   const visible = coverage(reader.flatMap(keyed));
-  const uncovered = (key: string, start: number, end: number) =>
-    start < end && !known.get(key)?.some(([from, to]) => from <= start && end <= to);
+  const uncovered = (key: string, start: number, end: number) => outsideCoverage(known, key, start, end);
   const taskRanges = task.map(keyed);
   return {
     task_novel_passages_returned: taskRanges.filter((ranges) =>

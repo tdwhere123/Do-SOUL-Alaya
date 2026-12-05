@@ -259,7 +259,7 @@ it.each([
   const runRecall = vi.fn(async (args: Record<string, unknown>) => {
     const task = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
     expect(task).toMatchObject({ contract: { objective: { kind },
-      declared_scope: { scope_kind: "open_corpus" } }, observation_proposals: [], max_observation_steps: 2 });
+      declared_scope: { scope_kind: "open_corpus" } }, observation_proposals: [], max_observation_steps: 1 });
     expect(task.caller_coverage).toEqual([
       { source_target: target, exposure_span_id: part.issued_spans[0]!.span_id, exposure_start_byte: 10, exposure_end_byte: part.end_byte },
       { delivery_id: "delivery", label: "R02", exposure_span_id: neighboring.issued_spans[0]!.span_id, exposure_start_byte: 45, exposure_end_byte: neighboring.end_byte }
@@ -470,13 +470,13 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
     }
   }, navigation, navigation);
   expect(withStates.verifiedReductionBlock).toContain(`"effective_iso":"${clock}","time_basis":"utterance_recording_time","qualification":"unknown"`);
-  const rendered = JSON.parse(withStates.verifiedReductionBlock!.split("\n")[1]!);
+  const rendered = JSON.parse(withStates.verifiedReductionBlock!.split("\n").at(-1)!);
   expect(rendered.intensive_state_resolutions).toEqual([{
     state_key: "default_state", status: "ambiguous",
     maximal_alternatives: [{ value: first, qualification: "unknown" }, { value: `${"x".repeat(79)}…`, qualification: "true" }]
   }]);
   expect(withStates.verifiedReductionBlock).not.toContain("latest_active_component");
-  expect(withStates.verifiedReductionBlock!.length).toBeLessThan(1_000);
+  expect("Verified Core Evidence Reduction:\n".length + JSON.stringify(rendered).length).toBeLessThan(1_000);
 
   for (const candidateOnly of [false, true]) {
     const emptyQuotient = prepareQaTaskReaderContext(enumerate, {

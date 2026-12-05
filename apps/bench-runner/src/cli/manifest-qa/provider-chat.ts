@@ -46,10 +46,10 @@ function delayMs(ms: number): Promise<void> { return new Promise((resolve) => se
 export function cachedChat(
   config: QaChatConfig, resolvedPricing: QaModelPricing | undefined, cache: CompletionCache,
   usdCap: number | undefined, defaultMaxOutputTokens: number, jsonObject: boolean
-): (host: QaHostTaskState, phase: QaChatPhase) => QaChatFn {
-  return (host, phase) => async (system, user, options) => {
-    const optional = phase === "task_contract" || phase === "task_proposal";
-    const exit = phase === "reader" || phase === "judge";
+): (host: QaHostTaskState, phase: QaChatPhase, optionalReader?: boolean) => QaChatFn {
+  return (host, phase, optionalReader) => async (system, user, options) => {
+    const optional = phase === "task_contract" || phase === "task_proposal" || (phase === "reader" && optionalReader === true);
+    const exit = !optional && (phase === "reader" || phase === "judge");
     const maxOutputTokens = options?.maxOutputTokens ?? defaultMaxOutputTokens;
     const key: CompletionCacheKey = {
       providerUrl: config.url, model: config.model, temperature: 0, maxTokens: maxOutputTokens, mode: "json", jsonObject,

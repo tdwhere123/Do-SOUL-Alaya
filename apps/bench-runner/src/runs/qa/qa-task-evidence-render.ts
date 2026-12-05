@@ -1,5 +1,5 @@
-import { normalizeBindingValue, versionedPinKey } from "@do-soul/alaya-core";
-import type { ExtensiveSum, SynthesizedComponentSummary, TaskContract, TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
+import { fieldContractSha256, normalizeBindingValue, versionedPinKey } from "@do-soul/alaya-core";
+import { canonicalJson, type ExtensiveSum, type SynthesizedComponentSummary, type TaskContract, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import {
   buildQaAnswerContextReceipt, MAX_PACKED_READER_PASSAGES, packQaBundlesWithinBudget, qaReductionPrefix, resolveQaContextCharCap, sliceQaText
 } from "./qa-answer-context.js";
@@ -196,7 +196,7 @@ function renderSum(sum: ExtensiveSum): string {
     `Distinctness: ${sum.distinctness}. Certified complete: ${sum.certified_complete}.${total}`;
 }
 
-function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt): string | undefined {
+function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeliveryReceipt) {
   const synthesis = receipt.evidence_synthesis;
   if (synthesis === undefined) return undefined;
   const closedScope = receipt.scope_status === "exhausted_under_contract" && receipt.conditional_on_extraction !== true;
@@ -219,7 +219,7 @@ function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeli
     ...synthesis.confirmed_components.filter(({ qualification }) => qualification === "true").slice(0, 8).map(renderEventTime),
     ...("extensive_sums" in reduction ? synthesis.extensive_sums.map(renderSum) : [])
   ].filter((line): line is string => line !== undefined);
-  const structured = JSON.stringify({
+  const proofSummary = {
     scope_status: receipt.scope_status,
     semantic_status: receipt.semantic_status,
     conditional_on_extraction: receipt.conditional_on_extraction ?? !closedScope,
@@ -230,17 +230,23 @@ function renderVerifiedReduction(contract: ReaderTaskContract, receipt: TaskDeli
     } : taskBounds,
     target_subject: synthesis.target_subject,
     confirmed_component_count: synthesis.confirmed_component_count,
-    confirmed_components: nonEmpty(confirmed),
-    disqualified_mentions: nonEmpty(disqualified),
-    ...reduction,
-    abstention_guard: closedScope ? synthesis.abstention_guard : undefined
-  });
-  return ["Verified Core Evidence Reduction:", structured, ...prose].join("\n");
+    confirmed_components: nonEmpty(confirmed)
+  };
+  const proofDetails = { ...reduction, abstention_guard: closedScope ? synthesis.abstention_guard : undefined };
+  const structured = JSON.stringify({ ...proofSummary, disqualified_mentions: nonEmpty(disqualified), ...proofDetails });
+  const readerCue = "[Memory 1..K] verify these findings. Check each memory for more facts. " +
+    "Keep verified components and lower bounds unless a memory explicitly contradicts or supersedes them.";
+  return {
+    block: ["Verified Core Evidence Reduction:", ...prose, readerCue, structured].join("\n"),
+    proofDigest: fieldContractSha256(canonicalJson({ ...proofSummary, ...proofDetails }))
+  };
 }
 
 type ReaderTaskContext = ReturnType<typeof packQaBundlesWithinBudget> & (
-  | { readonly withheldReason: string; readonly verifiedReductionBlock?: never; readonly withheldDependencyVerification?: QaDependencyVerification }
-  | { readonly verifiedReductionBlock: string; readonly withheldReason?: never; readonly withheldDependencyVerification?: never }
+  | { readonly withheldReason: string; readonly verifiedReductionBlock?: never; readonly withheldDependencyVerification?: QaDependencyVerification;
+      readonly licensedProofDigest?: never }
+  | { readonly verifiedReductionBlock: string; readonly withheldReason?: never; readonly withheldDependencyVerification?: never;
+      readonly licensedProofDigest: string }
 );
 
 export function prepareQaTaskReaderContext(
@@ -265,8 +271,9 @@ export function prepareQaTaskReaderContext(
       : packQaBundlesWithinBudget(covered ? buildQaCandidateBundles(navigation, navigation, receipt.workspace_id) : candidateBundles, packOptions);
     return { ...packing, withheldReason, withheldDependencyVerification };
   };
-  const verifiedReductionBlock = renderVerifiedReduction(contract, receipt);
-  if (verifiedReductionBlock === undefined) return fallback("no_grounded_reduction");
+  const reduction = renderVerifiedReduction(contract, receipt);
+  if (reduction === undefined) return fallback("no_grounded_reduction");
+  const { block: verifiedReductionBlock, proofDigest: licensedProofDigest } = reduction;
   if (!receipt.within_wire_budget) return fallback("receipt_outside_wire_budget");
 
   const maxChars = resolveQaContextCharCap() - qaReductionPrefix(verifiedReductionBlock).length;
@@ -281,5 +288,5 @@ export function prepareQaTaskReaderContext(
       !packing.bundleDelivery.admittedBundles.some(({ authoritative }) => authoritative)) {
     return fallback("operand_pins_missing_from_reader_context", packed.dependencyVerification);
   }
-  return { ...packing, verifiedReductionBlock };
+  return { ...packing, verifiedReductionBlock, licensedProofDigest };
 }

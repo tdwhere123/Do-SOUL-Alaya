@@ -83,7 +83,7 @@ function reduceForReader(contract: TaskContract, witnesses: readonly ReturnType<
   const navigation = collectPublicQaEvidence(wire).passages;
   const reader = prepareQaTaskReaderContext(contract, receipt, [], navigation);
   return { receipt, navigation, reader, reduction: reader.verifiedReductionBlock === undefined
-    ? undefined : JSON.parse(reader.verifiedReductionBlock.split("\n")[1]!) };
+    ? undefined : JSON.parse(reader.verifiedReductionBlock.split("\n").at(-1)!) };
 }
 
 const start = witness("start", "The hike began on 2023-09-01.", {

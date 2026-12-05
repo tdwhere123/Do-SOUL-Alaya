@@ -255,7 +255,7 @@ describe("manifest-qa execution", () => {
         },
         {
           question_id: "q-clock-b",
-          question: "Was at least one project mentioned?",
+          question: "Did I mention at least one project?",
           question_type: "single-session-user",
           gold_answer: "Alpha project",
           config: { ...f1.config, interpretation_clock: clockB }
@@ -299,7 +299,7 @@ describe("manifest-qa execution", () => {
             const isProposer = sysText.startsWith("Nominate grounded observations");
             expect(key).toMatchObject({
               model: isSelector || isJudge || isContract || isProposer ? "gpt-4o-mini" : "gpt-4o",
-              temperature: 0, maxTokens: isSelector ? 220 : isJudge ? 1600 : isContract ? 280 : isProposer ? 700 : 450
+              temperature: 0, maxTokens: isSelector ? 220 : isJudge || isProposer ? 1600 : isContract ? 280 : 450
             });
             const synthetic = isSelector ? selection : isJudge ? "yes"
               : isContract ? userText.includes("at least one")
@@ -333,6 +333,8 @@ describe("manifest-qa execution", () => {
         expect(receipt).toMatchObject({
           task_delivery_receipt: taskItem, scored: true, replay_verified: true,
           render_pin_consistency: true, host_task_state: { provider: { phases: { reader: { cacheHits: 1, coldApiCalls: 0 } } } },
+          i5_delta_rounds: 0, i5_delta_submitted: 0, i5_delta_admitted: 0,
+          incumbent_answer_preserved: false, answer_replacement_reason: "initial",
           navigation_stop_reason: "thin_packed",
           task_evidence_outcome: { status: taskItem ? "attached" : "ordinary", attempted: taskItem, reader_synthesis_consumed: taskItem },
           observation_steps_used: 1,

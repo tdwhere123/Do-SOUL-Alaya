@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import { CallerTaskContractInputSchema, type SynthesizedComponentSummary, type TaskDeliveryReceipt } from "@do-soul/alaya-protocol";
 import { qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
+import { ANSWER_SYSTEM_UNIVERSAL, buildAnswerPrompt, prepareQaReaderRequest } from "../../../runs/qa/qa-harness.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
 import { buildQaTaskProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
@@ -103,17 +104,34 @@ it("names verified weekdays and expresses the open task as a lower bound", () =>
   const keys = ["2", "3", "4", "6"];
   const components = keys.map((key) => component(key, `obs-${key}`));
   const receipt = receiptFor(components);
-  const block = prepareQaTaskReaderContext({
+  const context = prepareQaTaskReaderContext({
     objective: { kind: "exact_count" }, identity_sort: { kind: "recurrence_slot", projection: "weekday" }
   }, {
     ...receipt, evidence_synthesis: {
       ...receipt.evidence_synthesis!, identity_quotient: { sort: "recurrence_slot", observed_count_range: [4, 4],
         witnessed: components.map(({ canonical_key: key, observation_ids }) => ({ key, observation_ids })) }
     }
-  }, passage(eventText), []).verifiedReductionBlock;
+  }, passage(eventText), []);
+  const block = context.verifiedReductionBlock!;
   expect(block).toContain("Verified observed count: 4 distinct components — Tuesday, Wednesday, Thursday, Saturday.");
   expect(block).toContain("Observed bounds: 4..4. Task answer: at least 4 (upper bound unbounded). Scope: open. Conditional on extraction: true.");
   expect(block).not.toContain("Task answer: 4.");
+  const [heading, count, cue, structured] = block.split("\n");
+  expect(heading).toBe("Verified Core Evidence Reduction:");
+  expect(count).toMatch(/^Verified observed count: 4 distinct components/u);
+  expect(cue).toContain("Keep verified components and lower bounds");
+  expect(JSON.parse(structured!)).toMatchObject({ scope_status: "open", task_answer_bounds: { min: 4, max: "unbounded" } });
+  const question = "How many days per week did I take photographs?";
+  const rendered = prepareQaReaderRequest({ question, questionDate: clock, ...context });
+  expect(rendered.render).toMatchObject({ replayVerified: true, clipped: false, deliveredTexts: [eventText],
+    dependencyVerification: { allSatisfied: true } });
+  expect(rendered.answerPrompt.user).toBe(
+    `Current date: ${clock}\n\nMemory context:\n${rendered.render.context}\n\n${qaReductionPrefix(block)}Question: ${question}\nAnswer:`
+  );
+  expect(buildAnswerPrompt({ question, questionDate: clock, context: rendered.render.context, verifiedReductionBlock: "" })).toEqual({
+    system: ANSWER_SYSTEM_UNIVERSAL,
+    user: `Current date: ${clock}\n\nMemory context:\n${rendered.render.context}\n\nQuestion: ${question}\nAnswer:`
+  });
 });
 
 it("renders a qualified event interval separately from recording time and withholds the proof atomically", () => {
@@ -154,7 +172,7 @@ it("renders ordered revisions and preserves all maximal alternatives when state 
       }]
     }
   }, passage(eventText), []).verifiedReductionBlock;
-  const structured = JSON.parse(block!.split("\n")[1]!);
+  const structured = JSON.parse(block!.split("\n").at(-1)!);
   expect(structured.ordered_state_revisions).toMatchObject([
     { state_key: "mode", state_value: "staging", revision_order: 1, time_basis: "utterance_recording_time", superseded: true, qualification: "true" },
     { state_key: "mode", state_value: "production", revision_order: 2, time_basis: "utterance_recording_time", superseded: false, qualification: "true" }

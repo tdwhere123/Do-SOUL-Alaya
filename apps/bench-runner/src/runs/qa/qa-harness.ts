@@ -241,7 +241,7 @@ export function buildAnswerPrompt(input: Readonly<{
   questionDate: string; context: string; question: string; verifiedReductionBlock?: string;
 }>): Readonly<{ system: string; user: string }> {
   const reduction = qaReductionPrefix(input.verifiedReductionBlock);
-  return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\n${reduction}Memory context:\n${input.context}\n\nQuestion: ${input.question}\nAnswer:` };
+  return { system: ANSWER_SYSTEM_UNIVERSAL, user: `Current date: ${input.questionDate}\n\nMemory context:\n${input.context}\n\n${reduction}Question: ${input.question}\nAnswer:` };
 }
 
 export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boolean | null; evaluatorValidity: "valid" | "empty" | "malformed" }> {
@@ -249,27 +249,36 @@ export function parseJudgeVerdict(judgeVerdict: string): Readonly<{ correct: boo
   return { correct: evaluatorValidity === "valid" ? judgeIsCorrect(judgeVerdict) : null, evaluatorValidity };
 }
 
-export async function scoreQaQuestion(
-  input: QaQuestionInput,
-  chat: QaChatFn,
-  judgeChat: QaChatFn = chat
-): Promise<QaQuestionVerdict> {
-  let verifiedReductionBlock = input.verifiedReductionBlock;
+export function prepareQaReaderRequest(input: Pick<QaQuestionInput,
+  "question" | "questionDate" | "delivered" | "verifiedReductionBlock" | "bundleDelivery">) {
+  let verifiedReductionBlock = input.verifiedReductionBlock || undefined;
   let render = buildQaAnswerContextReceipt(input.delivered, verifiedReductionBlock, input.bundleDelivery);
   if (verifiedReductionBlock !== undefined && (render.clipped || !render.replayVerified ||
       !render.dependencyVerification.allSatisfied || !input.bundleDelivery?.admittedBundles.some(({ authoritative }) => authoritative))) {
     verifiedReductionBlock = undefined;
     render = buildQaAnswerContextReceipt(input.delivered, undefined, input.bundleDelivery);
   }
-  const { context, exposures, clipped, replayVerified, dependencyVerification, usedPartialFallback } = render;
   const answerPrompt = buildAnswerPrompt({
     questionDate: input.questionDate,
-    context,
+    context: render.context,
     question: input.question,
     verifiedReductionBlock
   });
-  const rawModelReply = await chat(answerPrompt.system, answerPrompt.user, { maxOutputTokens: QA_READER_MAX_TOKENS });
-  const modelAnswer = extractReaderFinalAnswer(rawModelReply);
+  return { render, answerPrompt, verifiedReductionBlock };
+}
+
+export async function answerQaReaderRequest(request: ReturnType<typeof prepareQaReaderRequest>, chat: QaChatFn) {
+  const { system, user } = request.answerPrompt;
+  const rawModelReply = await chat(system, user, { maxOutputTokens: QA_READER_MAX_TOKENS });
+  return { ...request, modelAnswer: extractReaderFinalAnswer(rawModelReply) };
+}
+
+export async function judgeQaReaderAnswer(
+  input: Omit<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery">,
+  answer: Awaited<ReturnType<typeof answerQaReaderRequest>>, judgeChat: QaChatFn
+): Promise<QaQuestionVerdict> {
+  const { render, modelAnswer, verifiedReductionBlock } = answer;
+  const { context, exposures, clipped, replayVerified, dependencyVerification, usedPartialFallback } = render;
   input.onReaderAnswered?.(exposures, replayVerified, {
     dependencyVerification, usedPartialFallback, reductionConsumed: verifiedReductionBlock !== undefined,
     deliveredTexts: render.deliveredTexts
@@ -295,6 +304,12 @@ export async function scoreQaQuestion(
     contextExposure: exposures,
     contextClipped: clipped,
   };
+}
+
+export async function scoreQaQuestion(
+  input: QaQuestionInput, chat: QaChatFn, judgeChat: QaChatFn = chat
+): Promise<QaQuestionVerdict> {
+  return judgeQaReaderAnswer(input, await answerQaReaderRequest(prepareQaReaderRequest(input), chat), judgeChat);
 }
 
 export function aggregateQaVerdicts(

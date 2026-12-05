@@ -1,13 +1,14 @@
 import {
-  CallerTaskContractInputSchema, TASK_EVIDENCE_MAX_CALLER_COVERAGE, TaskDeliveryReceiptSchema,
+  CallerTaskContractInputSchema, TASK_EVIDENCE_MAX_CALLER_COVERAGE, TaskDeliveryReceiptSchema, canonicalJson,
   type CallerTaskContractInput, type CallerTaskEvidenceRequest, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
 import type { optionalQaStep } from "./qa-host-task-state.js";
 import { parseQaReply } from "./qa-harness.js";
-import { asPublicRecord, buildQaSourceRecallArgs, collectPublicQaEvidence, type QaDeliveredCandidate } from "./qa-public-recall.js";
-import { buildQaTaskProposals } from "./qa-task-evidence-proposals.js";
+import { asPublicRecord, buildQaSourceRecallArgs, collectPublicQaEvidence, deduplicateQaPassages, type QaDeliveredCandidate } from "./qa-public-recall.js";
+import { buildQaTaskProposals, type QaProposalReplyDiagnostic } from "./qa-task-evidence-proposals.js";
 import { qaPointerAddress } from "./qa-open-state.js";
+import { newlyAcquiredQaTaskPassages } from "./qa-task-passage-novelty.js";
 
 const CONTRACT_SYSTEM = [
   'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract". Return {"status":"ordinary"} when no formal counting, enumeration, latest-state update, numeric total, time window, or linked-premise check is needed. Otherwise return {"status":"contract","contract":{...}}. Use "open_qa" and "latest" only as "contract.objective.kind", never as top-level "status".',
@@ -62,6 +63,7 @@ interface QaTaskEvidenceInput extends QuestionContractInput {
   readonly budgetGuard?: typeof optionalQaStep;
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
+  readonly onStepSettled?: (attached: QaAttachedTaskEvidence) => Promise<void>;
 }
 
 export interface QaTaskEvidenceOutcome {
@@ -73,6 +75,12 @@ export interface QaTaskEvidenceOutcome {
   readonly downgraded_temporal_count: number;
   readonly accepted_observations: number | null;
   readonly recoverable_observations: number | null;
+  readonly i5_delta_rounds: number;
+  readonly i5_delta_submitted: number;
+  readonly i5_delta_admitted: number | null;
+  readonly open_actions_taken: number;
+  readonly proposal_reply_diagnostics: readonly QaProposalReplyDiagnostic[];
+  readonly followup_stop_reason?: "budget_exhausted" | "transport_error" | "invalid_receipt";
   reader_synthesis_consumed: boolean;
   withheld_reason?: string;
   readonly error?: string;
@@ -84,14 +92,87 @@ export function qaTaskEvidenceOutcome(
   return {
     status, attempted: false, proposals_submitted: 0, rejected_before_transport: 0,
     dropped_invalid_rows: 0, downgraded_temporal_count: 0, accepted_observations: null,
-    recoverable_observations: null, reader_synthesis_consumed: false, ...detail
+    recoverable_observations: null, i5_delta_rounds: 0, i5_delta_submitted: 0, i5_delta_admitted: 0,
+    open_actions_taken: 0, proposal_reply_diagnostics: [], reader_synthesis_consumed: false, ...detail
   };
 }
 
-interface AttachedEvidence {
+export interface QaAttachedTaskEvidence {
   readonly contract: CallerTaskContractInput;
   readonly receipt: TaskDeliveryReceipt;
   readonly passages: readonly QaDeliveredCandidate[];
+}
+
+type ProposalBatch = Pick<Awaited<ReturnType<typeof buildQaTaskProposals>>, "proposals" | "equality" | "difference">;
+
+function appendProposals(prior: ProposalBatch, delta: ProposalBatch): ProposalBatch {
+  // Protocol's arrays are independently bounded. Keep all previous operands
+  // and only submit edges whose two endpoints fit in the resulting request.
+  const proposals = [...prior.proposals, ...delta.proposals].slice(0, 512);
+  const ids = new Set(proposals.map(({ observation_id }) => observation_id));
+  return {
+    proposals,
+    equality: [...prior.equality, ...delta.equality].filter(({ left_observation_id, right_observation_id }) =>
+      ids.has(left_observation_id) && ids.has(right_observation_id)).slice(0, 512),
+    difference: [...prior.difference, ...delta.difference].filter(({ left_observation_id, right_observation_id }) =>
+      ids.has(left_observation_id) && ids.has(right_observation_id)).slice(0, 512)
+  };
+}
+
+type Submission =
+  | { readonly status: "attached"; readonly attached: QaAttachedTaskEvidence }
+  | { readonly status: "budget_exhausted" | "invalid_receipt" | "transport_error"; readonly error?: string };
+
+function preservesPins(previous: TaskDeliveryReceipt, next: TaskDeliveryReceipt): boolean {
+  const operandPins = new Set(next.operand_pins?.map((pin) => canonicalJson(pin)));
+  const edgePins = new Set(next.edge_pins?.map((pin) => canonicalJson(pin)));
+  return (previous.operand_pins ?? []).every((pin) => operandPins.has(canonicalJson(pin))) &&
+    (previous.edge_pins ?? []).every((pin) => edgePins.has(canonicalJson(pin)));
+}
+
+async function submitQaTaskEvidence(input: QaTaskEvidenceInput, contract: CallerTaskContractInput, batch: ProposalBatch,
+  steps: number, known: readonly QaDeliveredCandidate[]): Promise<Submission> {
+  const guard = input.budgetGuard ?? (async (run) => await run());
+  const { question, isoClock } = input;
+  let response: unknown;
+  try {
+    response = await guard(() => input.runRecall({
+      ...buildQaSourceRecallArgs(question, 16, isoClock),
+      task_evidence: {
+        mode: "select", contract, observation_proposals: batch.proposals,
+        ...(batch.equality.length === 0 ? {} : { equality_proposals: batch.equality }),
+        ...(batch.difference.length === 0 ? {} : { difference_proposals: batch.difference }),
+        ...(steps > 0 ? { caller_coverage: callerCoverage(known) } : {}),
+        max_observation_steps: steps, max_source_bytes: 65_536, max_delivery_bytes: 65_536
+      } satisfies CallerTaskEvidenceRequest
+    }));
+  } catch (error) {
+    return { status: "transport_error", error: error instanceof Error ? error.message : String(error) };
+  }
+  if (response === "budget_exhausted") return { status: response };
+  const page = asPublicRecord(response);
+  const parsed = TaskDeliveryReceiptSchema.safeParse(page?.task_delivery_receipt);
+  if (!parsed.success) return { status: "invalid_receipt", error: "Missing or malformed public task receipt" };
+  const receipt = parsed.data;
+  if (receipt.task_revision !== contract.task_revision) return { status: "invalid_receipt", error: "Task revision mismatch" };
+  if (receipt.delivery_id !== page?.delivery_id) return { status: "invalid_receipt", error: "Task receipt delivery ID mismatch" };
+  return { status: "attached", attached: { contract, receipt, passages: collectPublicQaEvidence(response).passages } };
+}
+
+function admittedCount(receipt: TaskDeliveryReceipt, proposals: ProposalBatch["proposals"]): number | null {
+  if (!receipt.within_wire_budget && receipt.rejected_observation_proposals === undefined) return null;
+  const rejected = new Set(receipt.rejected_observation_proposals?.map(({ observation_id }) => observation_id));
+  return proposals.filter(({ observation_id }) => !rejected.has(observation_id)).length;
+}
+
+function acceptedSpanIds(receipt: TaskDeliveryReceipt, proposals: ProposalBatch["proposals"]): string[] {
+  const pinned = new Set(receipt.operand_pins?.map(({ observation_id }) => observation_id));
+  const rejected = new Set(receipt.rejected_observation_proposals?.map(({ observation_id }) => observation_id));
+  return proposals.filter(({ observation_id }) => pinned.has(observation_id) ||
+    (receipt.within_wire_budget && !rejected.has(observation_id))).flatMap((row) => [
+    row.mention_span_id, ...(row.supporting_span_ids ?? []),
+    ...(row.temporal_reading?.kind === "interval" ? [row.temporal_reading.time_span_id] : [])
+  ]);
 }
 
 function callerCoverage(delivered: readonly QaDeliveredCandidate[]): NonNullable<CallerTaskEvidenceRequest["caller_coverage"]> {
@@ -103,7 +184,7 @@ function callerCoverage(delivered: readonly QaDeliveredCandidate[]): NonNullable
       passage.sourceTarget === undefined ? undefined : { source_target: passage.sourceTarget };
     if (address === undefined) continue;
     for (const fragment of passage.fragments ?? []) {
-      if (fragment.exposureSpanId === undefined || fragment.slicePin === undefined) continue;
+      if (fragment.exposureSpanId === undefined || fragment.slicePin === undefined || handles.has(fragment.slicePin)) continue;
       handles.set(fragment.slicePin, { ...address, exposure_span_id: fragment.exposureSpanId,
         exposure_start_byte: fragment.startByte, exposure_end_byte: fragment.endByte });
       if (handles.size === TASK_EVIDENCE_MAX_CALLER_COVERAGE) return [...handles.values()];
@@ -114,7 +195,7 @@ function callerCoverage(delivered: readonly QaDeliveredCandidate[]): NonNullable
 
 export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
   readonly outcome: QaTaskEvidenceOutcome;
-  readonly attached?: AttachedEvidence;
+  readonly attached?: QaAttachedTaskEvidence;
 }> {
   const { question, questionDate, isoClock, chat, delivered } = input;
   const guard = input.budgetGuard ?? (async (run) => await run());
@@ -128,54 +209,122 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
     task_revision: "qa-task-1", objective: { kind: "open_qa" },
     declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" }
   });
-  const built = interpreted.status === "ordinary"
-    ? { proposals: [], equality: [], difference: [], rejectedBeforeTransport: 0, droppedInvalidRows: 0, downgradedTemporalCount: 0 }
-    : await guard(() => buildQaTaskProposals({ contract, question, questionDate, delivered, chat: input.proposalChat ?? chat }));
+  const proposalInput = { contract, question, questionDate, chat: input.proposalChat ?? chat };
+  const built = interpreted.status === "ordinary" ? undefined
+    : await guard(() => buildQaTaskProposals({ ...proposalInput, delivered }));
   if (built === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(built) };
-  const proposalStats = {
-    rejected_before_transport: built.rejectedBeforeTransport, dropped_invalid_rows: built.droppedInvalidRows,
-    downgraded_temporal_count: built.downgradedTemporalCount
-  };
-  if (built.proposals.length === 0 && steps === 0) return { outcome: qaTaskEvidenceOutcome("no_valid_proposals", proposalStats) };
+  const loop = new QaTaskEvidenceLoop(input, contract);
+  if (built !== undefined) loop.recordCatalog(built);
+  let batch: ProposalBatch = built ?? { proposals: [], equality: [], difference: [] };
+  if (batch.proposals.length === 0 && steps === 0) return { outcome: loop.outcome("no_valid_proposals") };
 
-  const attempt = { ...proposalStats, attempted: true, proposals_submitted: built.proposals.length };
-  let response: unknown;
-  try {
-    response = await guard(() => input.runRecall({
-      ...buildQaSourceRecallArgs(question, 16, isoClock),
-      task_evidence: {
-        mode: "select", contract, observation_proposals: built.proposals,
-        ...(built.equality.length === 0 ? {} : { equality_proposals: built.equality }),
-        ...(built.difference.length === 0 ? {} : { difference_proposals: built.difference }),
-        ...(steps > 0 ? { caller_coverage: callerCoverage(delivered) } : {}),
-        max_observation_steps: steps, max_source_bytes: 65_536, max_delivery_bytes: 65_536
+  for (let step = 1; step <= Math.max(1, steps); step++) {
+    const result = await loop.submit(batch, steps === 0 ? 0 : 1, step === 1 ? batch.proposals.length : 0);
+    if (result.status !== "attached") return loop.finish(result);
+    if (result.attached.receipt.resource_vector.open_actions_taken > 0 && batch.proposals.length < 512) {
+      const novel = newlyAcquiredQaTaskPassages(result.attached.receipt.workspace_id, loop.known, result.attached.passages);
+      const delta = await guard(() => buildQaTaskProposals({
+        ...proposalInput, delivered: novel, operandPins: result.attached.receipt.operand_pins,
+        operandSpanIds: acceptedSpanIds(result.attached.receipt, batch.proposals),
+        delta: { round: step, represented: loop.represented, retained: loop.known }
+      }));
+      loop.retain(result.attached);
+      if (delta === "budget_exhausted") {
+        await input.onStepSettled?.(loop.attached!);
+        return loop.finish({ status: delta });
       }
-    }));
-  } catch (error) {
-    return { outcome: qaTaskEvidenceOutcome("transport_error", {
-      ...attempt, error: error instanceof Error ? error.message : String(error)
-    }) };
+      loop.recordCatalog(delta);
+      if (delta.catalogInspected) loop.deltaRounds++;
+      const combined = appendProposals(batch, delta);
+      const added = combined.proposals.slice(batch.proposals.length);
+      if (added.length > 0) {
+        const reduced = await loop.submit(combined, 0, added.length);
+        if (reduced.status !== "budget_exhausted") {
+          loop.deltaSubmitted += added.length;
+          const admitted = reduced.status === "attached" ? admittedCount(reduced.attached.receipt, added) : null;
+          loop.deltaAdmitted = admitted === null || loop.deltaAdmitted === null ? null : loop.deltaAdmitted + admitted;
+        }
+        if (reduced.status !== "attached") {
+          await input.onStepSettled?.(loop.attached!);
+          return loop.finish(reduced);
+        }
+        loop.retain(reduced.attached);
+        batch = combined;
+      }
+    } else {
+      loop.retain(result.attached);
+    }
+    await input.onStepSettled?.(loop.attached!);
   }
-  if (response === "budget_exhausted") return { outcome: qaTaskEvidenceOutcome(response, proposalStats) };
-  const page = asPublicRecord(response);
-  const parsed = TaskDeliveryReceiptSchema.safeParse(page?.task_delivery_receipt);
-  if (!parsed.success || parsed.data.task_revision !== contract.task_revision) {
-    return { outcome: qaTaskEvidenceOutcome("invalid_receipt", {
-      ...attempt, error: parsed.success ? "Task revision mismatch" : "Missing or malformed public task receipt"
-    }) };
+  return loop.finish();
+}
+
+class QaTaskEvidenceLoop {
+  readonly represented = new Set<string>();
+  readonly known: QaDeliveredCandidate[];
+  attached?: QaAttachedTaskEvidence;
+  deltaRounds = 0;
+  deltaSubmitted = 0;
+  deltaAdmitted: number | null = 0;
+  private readonly diagnostics: QaProposalReplyDiagnostic[] = [];
+  private rejected = 0;
+  private dropped = 0;
+  private downgraded = 0;
+  private submitted = 0;
+  private attempted = false;
+  private accepted: number | null = null;
+  private actions = 0;
+
+  constructor(private readonly input: QaTaskEvidenceInput, private readonly contract: CallerTaskContractInput) {
+    this.known = [...input.delivered];
   }
-  const receipt = parsed.data;
-  if (receipt.delivery_id !== page?.delivery_id) {
-    return { outcome: qaTaskEvidenceOutcome("invalid_receipt", { ...attempt, error: "Task receipt delivery ID mismatch" }) };
+
+  recordCatalog(catalog: Awaited<ReturnType<typeof buildQaTaskProposals>>): void {
+    for (const key of catalog.represented) this.represented.add(key);
+    if (catalog.replyDiagnostic !== undefined) this.diagnostics.push(catalog.replyDiagnostic);
+    this.rejected += catalog.rejectedBeforeTransport;
+    this.dropped += catalog.droppedInvalidRows;
+    this.downgraded += catalog.downgradedTemporalCount;
   }
-  const rejected = new Set(receipt.rejected_observation_proposals?.map((row) => row.observation_id));
-  return {
-    outcome: qaTaskEvidenceOutcome("attached", {
-      ...attempt,
-      accepted_observations: receipt.within_wire_budget || receipt.rejected_observation_proposals !== undefined
-        ? built.proposals.filter(({ observation_id }) => !rejected.has(observation_id)).length : null,
-      recoverable_observations: receipt.recoverable_observation_ids.length
-    }),
-    attached: { contract, receipt, passages: collectPublicQaEvidence(response).passages }
-  };
+
+  async submit(batch: ProposalBatch, steps: number, newProposals: number): Promise<Submission> {
+    const result = await submitQaTaskEvidence(this.input, this.contract, batch, steps, this.known);
+    if (result.status === "budget_exhausted") return result;
+    this.attempted = true;
+    this.submitted += newProposals;
+    if (result.status === "attached") {
+      const { receipt } = result.attached;
+      this.actions += receipt.resource_vector.open_actions_taken;
+      if (this.attached !== undefined && (receipt.workspace_id !== this.attached.receipt.workspace_id ||
+          !preservesPins(this.attached.receipt, receipt))) {
+        return { status: "invalid_receipt", error: "Task evidence continuation lost previously verified pins" };
+      }
+      this.accepted = admittedCount(receipt, batch.proposals);
+    }
+    return result;
+  }
+
+  retain(attached: QaAttachedTaskEvidence): void {
+    this.known.unshift(...attached.passages);
+    const passages = deduplicateQaPassages([...(this.attached?.passages ?? []), ...attached.passages], attached.receipt.workspace_id);
+    this.attached = { ...attached, passages };
+  }
+
+  outcome(status: QaTaskEvidenceOutcome["status"]): QaTaskEvidenceOutcome {
+    return qaTaskEvidenceOutcome(status, {
+      attempted: this.attempted, proposals_submitted: this.submitted, rejected_before_transport: this.rejected,
+      dropped_invalid_rows: this.dropped, downgraded_temporal_count: this.downgraded,
+      accepted_observations: this.accepted, recoverable_observations: this.attached?.receipt.recoverable_observation_ids.length ?? null,
+      i5_delta_rounds: this.deltaRounds, i5_delta_submitted: this.deltaSubmitted, i5_delta_admitted: this.deltaAdmitted,
+      open_actions_taken: this.actions, proposal_reply_diagnostics: this.diagnostics
+    });
+  }
+
+  finish(stopped?: Exclude<Submission, { status: "attached" }>) {
+    const outcome = this.outcome(this.attached === undefined ? (stopped?.status ?? "no_valid_proposals") : "attached");
+    return {
+      outcome: { ...outcome, followup_stop_reason: this.attached === undefined ? undefined : stopped?.status, error: stopped?.error },
+      attached: this.attached
+    };
+  }
 }

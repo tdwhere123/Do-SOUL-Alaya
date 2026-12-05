@@ -3,13 +3,12 @@ import { join } from "node:path";
 import { AlayaError, IsoDatetimeStringSchema } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaChatConfig, resolveQaJudgeChatConfig } from "../../runs/qa/qa-chat.js";
-import { QA_READER_MAX_TOKENS, scoreQaQuestion, type QaQuestionInput } from "../../runs/qa/qa-harness.js";
+import { judgeQaReaderAnswer, QA_READER_MAX_TOKENS } from "../../runs/qa/qa-harness.js";
 import { runPublicQaNavigation } from "../../runs/qa/qa-public-navigator.js";
 import { navigationDelta } from "../../runs/qa/qa-navigation-observer.js";
-import { asPublicRecord, type QaDeliveredCandidate } from "../../runs/qa/qa-public-recall.js";
-import { verifyAuthorizedSourceReplay } from "../../runs/qa/qa-authoritative-replay.js";
+import { asPublicRecord } from "../../runs/qa/qa-public-recall.js";
 import { optionalQaStep, QaExitReserveProtected, QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
-import { prepareQaTaskReaderContext } from "../../runs/qa/qa-task-evidence-render.js";
+import { createQaTaskReader } from "../../runs/qa/qa-task-reader.js";
 import { qaTaskEvidenceOutcome, runQaTaskEvidence } from "../../runs/qa/qa-task-evidence.js";
 import { measureQaTaskPassageNovelty } from "../../runs/qa/qa-task-passage-novelty.js";
 import { chainIdentity, withSemanticChainDaemon } from "../../runs/recall-measurement/contract.js";
@@ -260,6 +259,11 @@ async function evaluateItem(
     try { return await chat(system, prompt, options); }
     finally { timings[phase] += performance.now() - start; }
   };
+  const reader = createQaTaskReader({
+    question: item.question, questionDate, navigation: nav,
+    chat: timeChat("reader_ms", answer(host, "reader")), upgradeChat: timeChat("reader_ms", answer(host, "reader", true)),
+    runOpenPointer: host.call("authorized_source_replay", runOpenPointer)
+  });
   Object.assign(receiptRow, {
     execution_stop_reason: nav.stats.executionStopReason,
     navigation_stop_reason: nav.stats.executionStopReason,
@@ -273,111 +277,84 @@ async function evaluateItem(
     delivered_count: nav.delivered.length
   });
   const taskStart = performance.now();
-  let readerContext: Pick<QaQuestionInput, "delivered" | "verifiedReductionBlock" | "bundleDelivery"> = nav;
   const taskRecall = host.call("task_evidence", runRecall);
-  let taskDelivery: { workspaceId: string; passages: readonly QaDeliveredCandidate[] } | undefined;
-  let taskOutcome;
+  let task: Awaited<ReturnType<typeof runQaTaskEvidence>>;
   try {
-    const { outcome, attached } = nav.stats.executionStopReason === "budget_exhausted"
+    task = nav.stats.executionStopReason === "budget_exhausted"
       ? { outcome: qaTaskEvidenceOutcome("budget_exhausted"), attached: undefined }
       : await runQaTaskEvidence({
         question: item.question, questionDate, isoClock, chat: selector(host, "task_contract"),
         proposalChat: selector(host, "task_proposal"), budgetGuard: optionalQaStep, delivered: nav.delivered,
-        maxObservationSteps: taskObservationSteps,
+        maxObservationSteps: taskObservationSteps, onStepSettled: reader.settle,
         runRecall: async (args) => {
           if (!host.canAffordOptionalStep(0).allowed) throw new QaExitReserveProtected();
           return taskRecall(args);
         }
       });
-    taskOutcome = outcome;
-    receiptRow.task_evidence_outcome = outcome;
-    if (outcome.status === "budget_exhausted") receiptRow.execution_stop_reason = "budget_exhausted";
-    if (outcome.attempted || outcome.rejected_before_transport > 0) {
-      acquisitionStats.stepDeltas.push({
-        ...navigationDelta(nav.stats.observationStepsUsed + 1, "task_evidence", nav.delivered,
-          attached?.passages ?? []),
-        proposalsSubmitted: outcome.proposals_submitted,
-        admittedCount: outcome.accepted_observations,
-        rejectedCount: outcome.accepted_observations === null && outcome.attempted ? null
-          : outcome.rejected_before_transport + outcome.proposals_submitted - (outcome.accepted_observations ?? 0)
-      });
-    }
-    if (attached !== undefined) {
-      const { receipt, contract, passages } = attached;
-      taskDelivery = { workspaceId: receipt.workspace_id, passages };
-      Object.assign(receiptRow, {
-        task_delivery_receipt: true,
-        task_passages_returned: passages.length,
-        ...measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, passages),
-        task_open_actions_taken: receipt.resource_vector.open_actions_taken ?? 0,
-        task_receipt: receipt,
-        execution_stop_reason: receipt.execution_stop_reason,
-        semantic_status: receipt.semantic_status,
-        execution_status: receipt.execution_status,
-        within_wire_budget: receipt.within_wire_budget,
-        scope_status: receipt.scope_status,
-        task_answer_bounds: receipt.task_answer_bounds,
-        observed_count_bounds: receipt.observed_count_bounds,
-        scope_kind: contract.declared_scope.scope_kind,
-        objective_kind: contract.objective.kind,
-        threshold_k: contract.objective.kind === "at_least_k" ? contract.objective.threshold_k : undefined,
-        task_receipt_digest: receipt.receipt_digest
-      });
-      const prepared = prepareQaTaskReaderContext(contract, receipt, passages, nav.delivered, nav);
-      readerContext = prepared;
-      outcome.withheld_reason = prepared.withheldReason;
-      if (prepared.withheldDependencyVerification !== undefined) {
-        receiptRow.withheldDependencyVerification = prepared.withheldDependencyVerification;
-      }
-    }
   } catch (error) {
     receiptRow.task_evidence_outcome ??= qaTaskEvidenceOutcome("chat_error", {
       error: error instanceof Error ? error.message : String(error)
     });
     throw error;
   } finally {
-    timings.task_evidence_ms = performance.now() - taskStart;
+    timings.task_evidence_ms = performance.now() - taskStart - timings.reader_ms;
     receiptRow.task_evidence_work = host.taskEvidenceWork;
   }
-  receiptRow.delivered_count = readerContext.delivered.length;
-  let deliveredTexts: readonly string[] = [];
-  const verdict = await scoreQaQuestion({
-    questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
-    question: item.question, questionDate, goldAnswer: item.gold_answer,
-    ...readerContext,
-    onReaderAnswered: (exposures, replayVerified, delivery) => {
-      if (taskDelivery !== undefined) {
-        Object.assign(receiptRow, measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, taskDelivery.passages, exposures));
-      }
-      taskOutcome.reader_synthesis_consumed = delivery.reductionConsumed;
-      acquisitionStats.dependencyVerification = delivery.dependencyVerification;
-      acquisitionStats.usedPartialFallback = delivery.usedPartialFallback;
-      receiptRow.dependencyVerification = delivery.dependencyVerification;
-      receiptRow.usedPartialFallback = delivery.usedPartialFallback;
-      receiptRow.exposed_pinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length;
-      receiptRow.exposed_unpinned_count = exposures.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length;
-      receiptRow.replay_verified = replayVerified;
-      receiptRow.render_pin_consistency = replayVerified;
-      receiptRow.contextExposure = exposures;
-      deliveredTexts = delivery.deliveredTexts;
-    }
-  }, timeChat("reader_ms", answer(host, "reader")), timeChat("judge_ms", judge(host, "judge")));
-  const replayStart = performance.now();
-  const contextExposure = [...verdict.contextExposure];
-  receiptRow.authorized_source_replay = await verifyAuthorizedSourceReplay({
-    exposures: verdict.contextExposure, deliveredTexts, runOpenPointer: host.call("authorized_source_replay", runOpenPointer),
-    onVerifiedSourceTarget: (index, sourceTarget) => {
-      contextExposure[index] = {
-        ...contextExposure[index]!, sourceTarget, rootId: sourceTarget.root_id,
-        sourceVersion: sourceTarget.source_version, contentDigest: sourceTarget.content_digest
-      };
-    }
+  const { outcome } = task;
+  receiptRow.task_evidence_outcome = outcome;
+  const settled = await reader.finish();
+  timings.replay_ms = settled.replayMs;
+  if (task.attached !== undefined) timings.task_evidence_ms -= settled.replayMs;
+  const { contextExposure, attached, reason } = settled;
+  const { dependencyVerification, usedPartialFallback, replayVerified } = settled.answer.render;
+  outcome.reader_synthesis_consumed = settled.answer.verifiedReductionBlock !== undefined;
+  outcome.withheld_reason = settled.withheldReason;
+  Object.assign(acquisitionStats, { dependencyVerification, usedPartialFallback });
+  Object.assign(receiptRow, {
+    i5_delta_rounds: outcome.i5_delta_rounds, i5_delta_submitted: outcome.i5_delta_submitted, i5_delta_admitted: outcome.i5_delta_admitted,
+    incumbent_answer_preserved: reason === "incumbent_preserved", answer_replacement_reason: reason,
+    licensed_proof_digest: settled.proofDigest,
+    task_open_actions_taken: outcome.open_actions_taken,
+    delivered_count: settled.deliveredCount, dependencyVerification, usedPartialFallback,
+    withheldDependencyVerification: settled.withheldDependencyVerification,
+    exposed_pinned_count: contextExposure.filter((entry) => entry.includedContentChars > 0 && entry.pinned).length,
+    exposed_unpinned_count: contextExposure.filter((entry) => entry.includedContentChars > 0 && !entry.pinned).length,
+    replay_verified: replayVerified, render_pin_consistency: replayVerified, contextExposure,
+    authorized_source_replay: settled.authorizedReplay
   });
-  timings.replay_ms = performance.now() - replayStart;
-  if (taskDelivery !== undefined) {
-    Object.assign(receiptRow, measureQaTaskPassageNovelty(taskDelivery.workspaceId, nav.delivered, taskDelivery.passages, contextExposure));
+  if (task.attached !== undefined) {
+    const { receipt, passages } = task.attached;
+    Object.assign(receiptRow, { task_passages_returned: passages.length,
+      ...measureQaTaskPassageNovelty(receipt.workspace_id, nav.delivered, passages, contextExposure) });
   }
-  receiptRow.contextExposure = contextExposure;
+  if (outcome.attempted || outcome.rejected_before_transport > 0) {
+    acquisitionStats.stepDeltas.push({
+      ...navigationDelta(nav.stats.observationStepsUsed + 1, "task_evidence", nav.delivered, task.attached?.passages ?? []),
+      proposalsSubmitted: outcome.proposals_submitted,
+      admittedCount: outcome.accepted_observations,
+      rejectedCount: outcome.accepted_observations === null && outcome.attempted ? null
+        : outcome.rejected_before_transport + outcome.proposals_submitted - (outcome.accepted_observations ?? 0)
+    });
+  }
+  if (attached !== undefined) {
+    const { receipt, contract } = attached;
+    Object.assign(receiptRow, {
+      task_delivery_receipt: true,
+      task_receipt: receipt, execution_stop_reason: receipt.execution_stop_reason,
+      semantic_status: receipt.semantic_status, execution_status: receipt.execution_status, within_wire_budget: receipt.within_wire_budget,
+      scope_status: receipt.scope_status, task_answer_bounds: receipt.task_answer_bounds, observed_count_bounds: receipt.observed_count_bounds,
+      scope_kind: contract.declared_scope.scope_kind, objective_kind: contract.objective.kind,
+      threshold_k: contract.objective.kind === "at_least_k" ? contract.objective.threshold_k : undefined,
+      task_receipt_digest: receipt.receipt_digest, latest_task_receipt_digest: task.attached?.receipt.receipt_digest
+    });
+  }
+  if (outcome.status === "budget_exhausted") {
+    receiptRow.execution_stop_reason = "budget_exhausted";
+  }
+  const verdict = await judgeQaReaderAnswer({
+    questionId: item.question_id, questionType: item.question_type, isAbstention: item.is_abstention,
+    question: item.question, questionDate, goldAnswer: item.gold_answer
+  }, settled.answer, timeChat("judge_ms", judge(host, "judge")));
   if (host.mcp.callsWithResourceVector > 0) receiptRow.resource_vector = host.mcp.resourceVector;
   const verdictRow = { ...verdict, contextExposure, cohort: item.cohort, category: item.category };
   receiptRow.scored = isValidEvaluatedVerdict(verdictRow);
