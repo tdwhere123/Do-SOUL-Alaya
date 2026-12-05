@@ -456,8 +456,10 @@ describe("preproduce-manifest overlay security and publication boundaries", () =
         seenCacheDir = (this as unknown as { cacheDir: string | null }).cacheDir;
         const stagedConfig = join(seenCacheDir!, "Xenova", "bge-m3", "config.json");
         expect(seenCacheDir).not.toBe(modelCacheDir);
-        expect(lstatSync(seenCacheDir!).mode & 0o777).toBe(0o700);
-        expect(lstatSync(stagedConfig).mode & 0o777).toBe(0o600);
+        if (process.platform !== "win32") {
+          expect(lstatSync(seenCacheDir!).mode & 0o777).toBe(0o700);
+          expect(lstatSync(stagedConfig).mode & 0o777).toBe(0o600);
+        }
         expect(lstatSync(stagedConfig).nlink).toBe(1);
         expect(readFileSync(stagedConfig, "utf8")).toBe("{\"model_type\":\"bert\",\"verified\":true}");
         return {

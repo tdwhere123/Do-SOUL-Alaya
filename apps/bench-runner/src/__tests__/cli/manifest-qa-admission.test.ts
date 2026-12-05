@@ -140,8 +140,12 @@ describe("manifest-qa admission", () => {
       writeFileSync(fileInDir, "immutable-bytes");
       const openedInDir = openAndHashAdmittedRegularFile(fileInDir, "snapshot_path");
       try {
-        renameSync(dirBefore, dirAfter);
-        expect(() => copyFromOpenAdmittedFile(openedInDir, join(parentMoveBase, "copy.bin"), "snapshot_path")).toThrow(/path drifted|pathname no longer binds/);
+        if (process.platform === "win32") {
+          expect(() => renameSync(dirBefore, dirAfter)).toThrow(/EPERM|EACCES|EBUSY/u);
+        } else {
+          renameSync(dirBefore, dirAfter);
+          expect(() => copyFromOpenAdmittedFile(openedInDir, join(parentMoveBase, "copy.bin"), "snapshot_path")).toThrow(/path drifted|pathname no longer binds/u);
+        }
       } finally {
         try { closeSync(openedInDir.fd); } catch { /* Closed */ }
       }

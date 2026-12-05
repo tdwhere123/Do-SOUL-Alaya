@@ -302,35 +302,36 @@ describe("completion cache", () => {
     expect(replay.stats.cache_hits).toBe(1);
     replay.close();
 
-    // Neutral symlink/../file probe selects kernel right target rather than lexical left target, and POSIX backslash cache filename stays a single file
-    const leftDir = join(root, "left-holder");
-    const rightSub = join(root, "right-holder", "sub");
-    mkdirSync(leftDir, { recursive: true });
-    mkdirSync(rightSub, { recursive: true });
-    writeFileSync(join(leftDir, "target.txt"), "left");
-    writeFileSync(join(root, "right-holder", "target.txt"), "right");
-    symlinkSync(rightSub, join(leftDir, "sym"));
-    const probePath = `${join(leftDir, "sym")}/../target.txt`;
-    expect(readAdmittedRegularUtf8File(probePath, "probe").text).toBe("right");
-    expect(admitExistingRegularInputFile(probePath, "probe").realPath).toBe(resolveKernelPath(probePath));
-    expect(resolveKernelPath(probePath)).toContain("right-holder");
-
-    // CLI parser preserves raw --manifest / --out / --cache-sqlite strings without lexical resolve() collapsing symlink/..
-    const rawCliParsed = parseManifestQaArgs(["--manifest", probePath, "--out", `${join(leftDir, "sym")}/../out`, "--cache-sqlite", `${join(leftDir, "sym")}/../c.db`]);
-    expect(rawCliParsed.manifest).toBe(probePath);
-    expect(rawCliParsed.out).toBe(`${join(leftDir, "sym")}/../out`);
-    expect(rawCliParsed.cacheSqlite).toBe(`${join(leftDir, "sym")}/../c.db`);
-    const manifestLeftDir = join(root, "manifest-left");
-    const manifestRightSub = join(root, "manifest-right", "sub");
-    mkdirSync(manifestLeftDir, { recursive: true });
-    mkdirSync(manifestRightSub, { recursive: true });
-    writeFileSync(join(manifestLeftDir, "m.json"), JSON.stringify({ items: [{ question_id: "left-q", question: "Left?", gold_answer: "Left" }] }));
-    writeFileSync(join(root, "manifest-right", "m.json"), JSON.stringify({ items: [{ question_id: "right-q", question: "Right?", gold_answer: "Right" }] }));
-    symlinkSync(manifestRightSub, join(manifestLeftDir, "sym"));
-    const symDotDotManifest = `${join(manifestLeftDir, "sym")}/../m.json`;
-    expect(loadManifestItems(parseManifestQaArgs(["--manifest", symDotDotManifest, "--out", join(root, "o")])).map((i) => i.question_id)).toEqual(["right-q"]);
-
+    // Neutral symlink/../file probe selects kernel right target rather than lexical left target.
+    // Win32 directory symlinks do not apply POSIX symlink-before-`..` traversal.
     if (process.platform !== "win32") {
+      const leftDir = join(root, "left-holder");
+      const rightSub = join(root, "right-holder", "sub");
+      mkdirSync(leftDir, { recursive: true });
+      mkdirSync(rightSub, { recursive: true });
+      writeFileSync(join(leftDir, "target.txt"), "left");
+      writeFileSync(join(root, "right-holder", "target.txt"), "right");
+      symlinkSync(rightSub, join(leftDir, "sym"));
+      const probePath = `${join(leftDir, "sym")}/../target.txt`;
+      expect(readAdmittedRegularUtf8File(probePath, "probe").text).toBe("right");
+      expect(admitExistingRegularInputFile(probePath, "probe").realPath).toBe(resolveKernelPath(probePath));
+      expect(resolveKernelPath(probePath)).toContain("right-holder");
+
+      // CLI parser preserves raw --manifest / --out / --cache-sqlite strings without lexical resolve() collapsing symlink/..
+      const rawCliParsed = parseManifestQaArgs(["--manifest", probePath, "--out", `${join(leftDir, "sym")}/../out`, "--cache-sqlite", `${join(leftDir, "sym")}/../c.db`]);
+      expect(rawCliParsed.manifest).toBe(probePath);
+      expect(rawCliParsed.out).toBe(`${join(leftDir, "sym")}/../out`);
+      expect(rawCliParsed.cacheSqlite).toBe(`${join(leftDir, "sym")}/../c.db`);
+      const manifestLeftDir = join(root, "manifest-left");
+      const manifestRightSub = join(root, "manifest-right", "sub");
+      mkdirSync(manifestLeftDir, { recursive: true });
+      mkdirSync(manifestRightSub, { recursive: true });
+      writeFileSync(join(manifestLeftDir, "m.json"), JSON.stringify({ items: [{ question_id: "left-q", question: "Left?", gold_answer: "Left" }] }));
+      writeFileSync(join(root, "manifest-right", "m.json"), JSON.stringify({ items: [{ question_id: "right-q", question: "Right?", gold_answer: "Right" }] }));
+      symlinkSync(manifestRightSub, join(manifestLeftDir, "sym"));
+      const symDotDotManifest = `${join(manifestLeftDir, "sym")}/../m.json`;
+      expect(loadManifestItems(parseManifestQaArgs(["--manifest", symDotDotManifest, "--out", join(root, "o")])).map((i) => i.question_id)).toEqual(["right-q"]);
+
       const backslashCachePath = join(root, "left\\cache.sqlite");
       const bsCache = openCompletionCache(backslashCachePath);
       bsCache.close();

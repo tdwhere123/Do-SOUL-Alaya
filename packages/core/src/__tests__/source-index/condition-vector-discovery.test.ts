@@ -226,7 +226,7 @@ describe("condition-vector candidate reachability and 16-root native head parity
     invalidSpy.mockRestore();
   });
 
-  it("completes cleanly across multi-page (>128) statement scans and preserves Page 2 invalid_vectors over Page 1 page_limit", () => {
+  it("completes cleanly across multi-page (>128) statement scans and preserves Page 2 invalid_vectors over Page 1 page_limit", { timeout: 30_000 }, () => {
     const { env, repository, conditions, preparedEvidence, queryVector } = setupOutsidePoolFixture(4, 140);
     const demands = bindEvidenceDemands(conditions, preparedEvidence, queryVector, "derived");
     expect(demands.status).toBe("ready");

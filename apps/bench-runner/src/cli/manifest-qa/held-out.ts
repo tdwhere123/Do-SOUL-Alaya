@@ -1,5 +1,5 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { AlayaError } from "@do-soul/alaya-protocol";
 
 const HELD_OUT_MARKERS = ["recall-baseline-parity", "heldout", "held-out", "held_out"] as const;
@@ -64,10 +64,33 @@ function walkKernelSegments(
   return current;
 }
 
+function canonicalizeExistingPrefix(
+  walked: string,
+  onStep: ((resolvedStep: string) => void) | undefined
+): string {
+  const missing: string[] = [];
+  let current = walked;
+  while (true) {
+    try {
+      const nativePrefix = realpathSync.native(current);
+      onStep?.(nativePrefix);
+      return missing.reduce((acc, seg) => join(acc, seg), nativePrefix);
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return walked;
+      const name = basename(current);
+      if (name.length > 0) missing.unshift(name);
+      current = parent;
+    }
+  }
+}
+
 /**
  * Resolves `filePath` left-to-right matching OS kernel traversal (expanding symlinks via
  * `readlinkSync` BEFORE applying subsequent `..` segments, and using `realpathSync.native`
  * rather than Node's lexical JS `realpathSync`). Preserves `\` in POSIX filenames.
+ * Missing tails keep the native realpath of the longest existing prefix so Win32 8.3
+ * names and macOS `/var` → `/private/var` match an existing sibling path.
  */
 export function resolveKernelPath(filePath: string, onStep?: (resolvedStep: string) => void): string {
   onStep?.(filePath);
@@ -78,7 +101,7 @@ export function resolveKernelPath(filePath: string, onStep?: (resolvedStep: stri
     onStep?.(nativeResolved);
     return nativeResolved;
   } catch {
-    return walked;
+    return canonicalizeExistingPrefix(walked, onStep);
   }
 }
 

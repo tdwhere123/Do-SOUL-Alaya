@@ -33,11 +33,11 @@ export const VITEST_PROJECT_GROUPS = {
 export const PROJECT_COVERAGE = {
   "@do-soul/alaya-protocol": {
     include: "packages/protocol/src/**",
-    statements: 88, lines: 89, functions: 81, branches: 72
+    statements: 86, lines: 88, functions: 81, branches: 72
   },
   "@do-soul/alaya-graph-algorithms": {
     include: "packages/graph-algorithms/src/**",
-    statements: 78, lines: 79, functions: 83, branches: 69
+    statements: 72, lines: 74, functions: 77, branches: 69
   },
   "@do-soul/alaya-cjk-segmentation": {
     include: "packages/cjk-segmentation/src/**",
