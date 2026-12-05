@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import BetterSqlite3 from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
-import { initDatabase, type StorageDatabase } from "../../../sqlite/db.js";
+import { initDatabase, StorageDatabase } from "../../../sqlite/db.js";
 import { prepareIndexedRecallProjection, SqliteIndexedRecallProjection } from "../../../repos/garden/indexed-recall-projection.js";
 import { assertSemanticArtifactCandidateSchema } from "../../../repos/garden/semantic-artifact-schema.js";
 
@@ -116,6 +117,95 @@ describe("indexed Recall isolated migration and rollback", () => {
     const projection = new SqliteIndexedRecallProjection(database.connection);
     expect(projection.freshness("workspace", "memory").lexical).toBe("tombstoned");
     expect(projection.freshness("workspace", "absent")).toMatchObject({ sourceEventRevision: null, lexical: "missing" });
-    expect(projection.observablePin("absent")).toEqual({ source_revision: expect.stringMatching(/^uninitialized:[a-f0-9]{64}$/u) });
+    expect(projection.observablePin("absent")).toEqual({ source_revision: expect.stringMatching(/^uninitialized:tgov:[a-f0-9]{32}:\d+$/u) });
+  });
+
+  it("advances observable and temporal governance watermarks in O(1) across governance mutations and falls back cleanly on read-only legacy DBs", () => {
+    const { directory, database } = fixture();
+    const projection = new SqliteIndexedRecallProjection(database.connection);
+    database.connection.prepare(`
+      INSERT INTO workspaces (
+        workspace_id, name, root_path, workspace_kind, default_engine_binding,
+        workspace_state, created_at, archived_at, default_engine_class
+      ) VALUES ('workspace', 'ws', '/tmp/ws', 'local_repo', NULL, 'active', '2026-09-06T00:00:00.000Z', NULL, NULL)
+    `).run();
+
+    const p0 = projection.observablePin("workspace").source_revision;
+    expect(p0).toMatch(/^[a-f0-9]{32}:\d+:tgov:[a-f0-9]{32}:\d+$/u);
+
+    // 1. Mutate temporal_projection_generations -> temporal watermark advances.
+    database.connection.exec(`
+      INSERT INTO temporal_projection_generations (
+        generation, assertion_schema_generation, assertion_event_contract_generation,
+        projection_schema_generation, projection_policy_id, projection_policy_sha256,
+        history_digest, as_of, projection_count, projection_digest, status, created_at, verified_at
+      ) VALUES ('tgen-1', '1', '1', '1', 'p1', 's1', 'h1', '2026-09-06T00:00:00.000Z', 0, 'd1', 'verified', '2026-09-06T00:00:00.000Z', '2026-09-06T00:00:00.000Z');
+    `);
+    const p1 = projection.observablePin("workspace").source_revision;
+    expect(p1).not.toBe(p0);
+
+    // 2. Mutate temporal_schema_state -> temporal watermark advances.
+    database.connection.exec(`
+      UPDATE temporal_schema_state
+      SET active_projection_generation = 'tgen-1', projection_refresh_required = 1
+      WHERE state_id = 1;
+    `);
+    const p2 = projection.observablePin("workspace").source_revision;
+    expect(p2).not.toBe(p1);
+
+    // 3. Mutate projection_erase_barriers, proof_effect_decisions, and projection_generation_pointer -> workspace observable_generation advances.
+    database.connection.exec(`
+      INSERT INTO projection_generations (
+        workspace_id, generation_id, operator_manifest_digest, operator_versions_json,
+        schema_version, input_event_frontier, governance_frontier, status, recorded_at
+      ) VALUES ('workspace', 'fg-1', 'm1', '[]', '1', 'ev1', 'g1', 'verified', '2026-09-06T00:00:00.000Z');
+      INSERT INTO projection_generation_pointer (workspace_id, active_generation_id, activated_at)
+      VALUES ('workspace', 'fg-1', '2026-09-06T00:00:00.000Z');
+    `);
+    const p3 = projection.observablePin("workspace").source_revision;
+    expect(p3).not.toBe(p2);
+
+    database.connection.exec(`
+      INSERT INTO projection_erase_barriers (
+        workspace_id, barrier_id, receipt_identity, generation_id, subject_kind, subject_id, erased_at
+      ) VALUES ('workspace', 'bar-1', 'rec-1', NULL, 'source_record', 'src-1', '2026-09-06T00:00:00.000Z');
+    `);
+    const p4 = projection.observablePin("workspace").source_revision;
+    expect(p4).not.toBe(p3);
+
+    database.connection.exec(`
+      INSERT INTO proof_effect_decisions (
+        workspace_id, request_digest, schema_version, actor_id, run_id, delivery_id,
+        action, target, scope, effective_as_of, decision, supporting_receipt_ids_json,
+        supporting_proof_witnesses_json, governance_frontier, policy_operator_id,
+        policy_operator_version, recorded_at
+      ) VALUES (
+        'workspace', 'eff-1', 2, 'actor-1', 'run-1', 'deliv-1',
+        'act', 'tgt', 'workspace', '2026-09-06T00:00:00.000Z', 'allow', '[]',
+        '[]', 'gov', 'op', '1', '2026-09-06T00:00:00.000Z'
+      );
+    `);
+    const p5 = projection.observablePin("workspace").source_revision;
+    expect(p5).not.toBe(p4);
+
+    // 4. Legacy DB without temporal_governance_watermark opened read-only falls back cleanly to SHA-256.
+    const legacyPath = join(directory, "legacy-ro.db");
+    const legacyDb = open(legacyPath);
+    prepareIndexedRecallProjection(legacyDb);
+    legacyDb.connection.exec(`
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_schema_state_ai;
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_schema_state_au;
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_schema_state_ad;
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_projection_generations_ai;
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_projection_generations_au;
+      DROP TRIGGER IF EXISTS temporal_governance_temporal_projection_generations_ad;
+      DROP TABLE IF EXISTS temporal_governance_watermark;
+    `);
+    legacyDb.close();
+    const roConn = new BetterSqlite3(legacyPath, { readonly: true });
+    databases.push(new StorageDatabase(legacyPath, roConn));
+    const roProjection = new SqliteIndexedRecallProjection(roConn);
+    expect(roProjection.observablePin("workspace").source_revision).toMatch(/^uninitialized:[a-f0-9]{64}$/u);
+    expect(roProjection.observablePin("absent").source_revision).toMatch(/^uninitialized:[a-f0-9]{64}$/u);
   });
 });

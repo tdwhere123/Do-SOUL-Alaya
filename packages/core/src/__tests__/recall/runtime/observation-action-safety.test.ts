@@ -1,0 +1,439 @@
+import { describe, expect, it, vi } from "vitest";
+import { CONDITIONAL_FIELD_SCHEMA_VERSION, sourceIndexEntry, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import { CoreError } from "../../../shared/errors.js";
+import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
+import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
+import type { ConditionalFieldRecallRequest } from "../../../recall/runtime/recall-service-runner-types.js";
+import { RequestCostLedger } from "../../../recall/runtime/request-cost-ledger.js";
+import { runTaskEvidenceObservationLoop } from "../../../recall/runtime/task-evidence-observation-loop.js";
+import { executeGapAction, type PoolSlot } from "../../../recall/runtime/task-observation-actions.js";
+import { defaultBudget, FAR_FUTURE_EXPIRY, INTERPRETATION_CLOCK, SNAPSHOT_ID }
+  from "../conditional-field/reference/deployment.fixture.js";
+
+function makeBaseInput(readers: ConditionalFieldRecallRequest["readers"]): ConditionalFieldRecallRequest {
+  return {
+    workspace_id: "ws-safety",
+    query_text: "bridge anchor",
+    authorized_scopes: ["project"],
+    budget: defaultBudget({ work_units: 64, memory_bytes: 16_384, page_budget: 2 }),
+    snapshot_id: SNAPSHOT_ID,
+    interpretation_clock: INTERPRETATION_CLOCK,
+    as_of: INTERPRETATION_CLOCK,
+    expires_at: FAR_FUTURE_EXPIRY,
+    readers,
+    interpretation_proposal: { schema_version: 1, evidence_conditions: [] }
+  } as unknown as ConditionalFieldRecallRequest;
+}
+
+const DIG_U = `sha256:${"a".repeat(64)}`;
+
+const DIG_P = `sha256:${"b".repeat(64)}`;
+
+const DIG_C = `sha256:${"c".repeat(64)}`;
+
+type SourceRootRequest = Parameters<NonNullable<ConditionalFieldRecallRequest["readers"]["sourceRoot"]>>[0];
+
+describe("observation action scope and source pin safety", () => {
+  it("rejects unclassified (undefined scope_class) bridge_recall targets under named scopes", () => {
+    const unclassifiedTarget = sourceRecallTarget({
+      workspace_id: "ws-safety",
+      root_kind: "source_record",
+      root_id: "root-unclassified",
+      source_version: "v1",
+      content_digest: DIG_U,
+      evidence_object_id: null
+    });
+    const projectTarget = sourceRecallTarget({
+      workspace_id: "ws-safety",
+      root_kind: "source_record",
+      root_id: "root-project",
+      source_version: "v1",
+      content_digest: DIG_P,
+      evidence_object_id: null
+    });
+    const hydrated: string[] = [];
+    const input = makeBaseInput({
+      sourceRoots: () => ({
+        rows: [
+          {
+            kind: "source_record",
+            workspace_id: "ws-safety",
+            root_id: "root-unclassified",
+            revision: "v1",
+            digest: DIG_U,
+            evidence_object_id: null,
+            scope_class: undefined,
+            content: "bridge unclassified row",
+            event_time: INTERPRETATION_CLOCK
+          },
+          {
+            kind: "source_record",
+            workspace_id: "ws-safety",
+            root_id: "root-project",
+            revision: "v1",
+            digest: DIG_P,
+            evidence_object_id: null,
+            scope_class: "project",
+            content: "bridge project row",
+            event_time: INTERPRETATION_CLOCK
+          }
+        ],
+        nativeVisits: 2,
+        nativeBytes: 44,
+        truncated: false,
+        unavailable: false,
+        rowsRead: 2,
+        bytesRead: 44
+      }),
+      sourceRoot: (req) => {
+        hydrated.push(req.rootId);
+        const isUnclassified = req.rootId === unclassifiedTarget.root_id;
+        return {
+          row: {
+            kind: "source_record",
+            workspace_id: "ws-safety",
+            root_id: req.rootId,
+            revision: "v1",
+            digest: isUnclassified ? DIG_U : DIG_P,
+            evidence_object_id: null,
+            scope_class: isUnclassified ? undefined : "project",
+            content: isUnclassified ? "bridge unclassified row" : "bridge project row",
+            content_start: 0,
+            content_end: isUnclassified ? 23 : 18,
+            content_complete: true,
+            original_complete: true,
+            event_time: INTERPRETATION_CLOCK
+          },
+          unavailable: false,
+          rowsRead: 1,
+          bytesRead: 24
+        };
+      }
+    });
+    const pool = { byRoot: new Map<string, PoolSlot>() };
+    const result = executeGapAction({
+      input,
+      gap: {
+        kind: "bridge_recall",
+        query_hint: "bridge",
+        bridge_tokens: ["bridge"]
+      },
+      pool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(result.outcome).toBe("observed");
+    expect(result.addedRootIds).toEqual([projectTarget.root_id]);
+    expect(pool.byRoot.has(unclassifiedTarget.root_id)).toBe(false);
+    expect(hydrated).toEqual([projectTarget.root_id]);
+  });
+
+  it("fails closed with CONFLICT when overlapping open_at UTF-8 bytes disagree under one version pin", () => {
+    const target = sourceRecallTarget({
+      workspace_id: "ws-safety",
+      root_kind: "source_record",
+      root_id: "root-conflict",
+      source_version: "v1",
+      content_digest: DIG_C,
+      evidence_object_id: null
+    });
+    const input = makeBaseInput({
+      sourceRoot: () => ({
+        row: {
+          kind: "source_record",
+          workspace_id: "ws-safety",
+          root_id: "root-conflict",
+          revision: "v1",
+          digest: DIG_C,
+          evidence_object_id: null,
+          scope_class: "project",
+          content: "TAMPERED_BYTES",
+          content_start: 2,
+          content_end: 16,
+          content_complete: true,
+          original_complete: true
+        },
+        unavailable: false,
+        rowsRead: 1,
+        bytesRead: 14
+      })
+    });
+    const slot: PoolSlot = {
+      entry: sourceIndexEntry({
+        workspace_id: target.workspace_id,
+        root_kind: target.root_kind,
+        root_id: target.root_id,
+        source_version: target.source_version,
+        content_digest: target.content_digest,
+        evidence_object_id: target.evidence_object_id,
+        association_milligrades: 500
+      }),
+      preview: "hello world",
+      start_byte: 0,
+      end_byte: 11,
+      retained_extent: "body",
+      content_complete: true,
+      original_complete: true
+    };
+    const pool = { byRoot: new Map([[target.root_id, slot]]) };
+    expect(() => executeGapAction({
+      input,
+      gap: {
+        kind: "open_at",
+        root_id: target.root_id,
+        byte_offset: 2,
+        target: {
+          kind: "pinned_source",
+          workspace_id: "ws-safety",
+          root_id: target.root_id,
+          source_version: "v1",
+          content_digest: DIG_C,
+          delivery_id: "del-1",
+          label: "R01"
+        }
+      },
+      pool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    })).toThrow(CoreError);
+  });
+
+  it("rejects expired (valid_to <= as_of) and future (valid_from > as_of) hydrated rows in executeBridgeRecall", () => {
+    const expiredTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-expired",
+      source_version: "v1", content_digest: DIG_U, evidence_object_id: null
+    });
+    const futureTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-future",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const activeTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-active",
+      source_version: "v1", content_digest: DIG_C, evidence_object_id: null
+    });
+    const input = makeBaseInput({
+      nominateSources: () => ({
+        result: null,
+        witness: [],
+        admitted_roots: [expiredTarget, futureTarget, activeTarget]
+      }),
+      sourceRoot: (req) => ({
+        row: {
+          kind: "source_record", workspace_id: "ws-safety", root_id: req.rootId,
+          revision: "v1",
+          digest: req.rootId === expiredTarget.root_id ? DIG_U : req.rootId === futureTarget.root_id ? DIG_P : DIG_C,
+          evidence_object_id: null, scope_class: "project",
+          content: "bridge active text", content_start: 0, content_end: 18,
+          content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK,
+          valid_from: req.rootId === futureTarget.root_id ? "2099-01-01T00:00:00.000Z" : "2020-01-01T00:00:00.000Z",
+          valid_to: req.rootId === expiredTarget.root_id ? "2020-06-01T00:00:00.000Z" : null
+        },
+        unavailable: false, rowsRead: 1, bytesRead: 18
+      })
+    });
+    const pool = { byRoot: new Map<string, PoolSlot>() };
+    const result = executeGapAction({
+      input,
+      gap: { kind: "bridge_recall", query_hint: "bridge", bridge_tokens: ["bridge"] },
+      pool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger(),
+      effectiveAsOf: INTERPRETATION_CLOCK
+    });
+    expect(result.outcome).toBe("observed");
+    expect(result.addedRootIds).toEqual([activeTarget.root_id]);
+    expect(pool.byRoot.has(expiredTarget.root_id)).toBe(false);
+    expect(pool.byRoot.has(futureTarget.root_id)).toBe(false);
+  });
+
+  it("hydrates the usable bridge prefix of interrupted enumeration with the reserved work", () => {
+    const row = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-partial",
+      revision: "v1", digest: DIG_C, evidence_object_id: null, scope_class: "project" as const,
+      content: "bridge partial", event_time: INTERPRETATION_CLOCK
+    };
+    const sourceRootSpy = vi.fn((_req: SourceRootRequest) => ({
+      row, rowsRead: 1, bytesRead: 14, nativeWork: 5, unavailable: false
+    }));
+    const cost = new RequestCostLedger();
+    const input = makeBaseInput({
+      sourceRoots: () => ({
+        rows: [row],
+        nativeVisits: 58, nativeBytes: 14, rowsRead: 1, bytesRead: 14, metadataBytes: 240,
+        truncated: true, unavailable: false, resourceLimited: true
+      }),
+      sourceRoot: sourceRootSpy
+    });
+    const result = executeGapAction({
+      input,
+      gap: { kind: "bridge_recall", query_hint: "bridge", bridge_tokens: ["bridge"] },
+      pool: { byRoot: new Map<string, PoolSlot>() },
+      budgetMaxTokens: 4096,
+      cost
+    });
+    expect(result).toEqual({
+      outcome: "observed", interruptedByResourceLimit: true, workCost: 63,
+      newlyCoveredBytes: 14, addedRootIds: [row.root_id]
+    });
+    expect(cost.snapshot().native_bytes).toBe(268);
+    expect(sourceRootSpy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ rootId: row.root_id, workLimit: 6 }));
+  });
+
+  it("hydrates missing pool slot in executeOpenAt when pin matches and fails closed on pin mismatch", () => {
+    const target = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-open-missing",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const gap = {
+      kind: "open_at" as const,
+      root_id: target.root_id,
+      byte_offset: 0,
+      target: {
+        kind: "pinned_source" as const,
+        workspace_id: "ws-safety",
+        root_id: target.root_id,
+        source_version: "v1",
+        content_digest: DIG_P,
+        delivery_id: "del-1",
+        label: "R01"
+      }
+    };
+    const mismatchPool = { byRoot: new Map<string, PoolSlot>() };
+    const mismatchRes = executeGapAction({
+      input: makeBaseInput({
+        sourceRoot: () => ({
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: target.root_id,
+            revision: "v2", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+            content: "stale revision text", content_start: 0, content_end: 19,
+            content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+          },
+          unavailable: false, rowsRead: 1, bytesRead: 19
+        })
+      }),
+      gap,
+      pool: mismatchPool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(mismatchRes.outcome).toBe("read_failed");
+    expect(mismatchPool.byRoot.has(target.root_id)).toBe(false);
+
+    const okPool = { byRoot: new Map<string, PoolSlot>() };
+    const okRes = executeGapAction({
+      input: makeBaseInput({
+        sourceRoot: () => ({
+          row: {
+            kind: "source_record", workspace_id: "ws-safety", root_id: target.root_id,
+            revision: "v1", digest: DIG_P, evidence_object_id: null, scope_class: "project",
+            content: "hydrated missing slot", content_start: 0, content_end: 21,
+            content_complete: true, original_complete: true, event_time: INTERPRETATION_CLOCK
+          },
+          unavailable: false, rowsRead: 1, bytesRead: 21
+        })
+      }),
+      gap,
+      pool: okPool,
+      budgetMaxTokens: 4096,
+      cost: new RequestCostLedger()
+    });
+    expect(okRes.outcome).toBe("observed");
+    expect(okRes.addedRootIds).toEqual([target.root_id]);
+    expect(okPool.byRoot.get(target.root_id)?.preview).toBe("hydrated missing slot");
+  });
+
+  it("enforces result_kind_view=memory_only and since filter across prehydration and gap hydration (Sol #1)", () => {
+    const seedText = "bridge anchor note";
+    const otherText = "bridge late target";
+    const expSeed = {
+      workspace_id: "ws-safety", root_id: "root-seed", source_version: "v1",
+      content_digest: DIG_U, start_byte: 0, end_byte: Buffer.byteLength(seedText, "utf8"), text: seedText
+    };
+    const catSeed = issueHostSpanCatalog(expSeed, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(seedText, "utf8") }] });
+    const obsSeed = admitGroundedObservation(catSeed, {
+      observation_id: "obs-sol1-seed", task_revision: "rev-sol1", root_id: "root-seed",
+      source_version: "v1", content_digest: DIG_U, mention_span_id: requireHostSpan(catSeed, seedText).span_id,
+      canonical_key: "anchor", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "unknown", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    const expOther = {
+      workspace_id: "ws-safety", root_id: "root-sol1-other", source_version: "v1",
+      content_digest: DIG_P, start_byte: 0, end_byte: Buffer.byteLength(otherText, "utf8"), text: otherText
+    };
+    const catOther = issueHostSpanCatalog(expOther, { requested_subspans: [{ rel_start: 0, rel_end: Buffer.byteLength(otherText, "utf8") }] });
+    const obsOther = admitGroundedObservation(catOther, {
+      observation_id: "obs-sol1-other", task_revision: "rev-sol1", root_id: "root-sol1-other",
+      source_version: "v1", content_digest: DIG_P, mention_span_id: requireHostSpan(catOther, otherText).span_id,
+      canonical_key: "other", compatibility_keys: ["bridge"],
+      subject_match: "true", category_match: "true", realization_state: "realized_current", temporal_reading: { kind: "undated" }
+    });
+    if (obsSeed.status !== "admitted" || obsOther.status !== "admitted") throw new Error("admit failed");
+    const contract: TaskContract = {
+      contract_version: 1, task_revision: "rev-sol1", query_digest: "qd-sol1",
+      query_tokens: ["bridge"], objective: { kind: "exact_count" },
+      subject_requirement: "any", temporal_requirement: { kind: "any" },
+      allowed_realization_states: ["realized_current"], declared_scope: { domain_id: "dom-sol1", scope_kind: "open_corpus" }
+    };
+    const seedRow = {
+      kind: "source_record" as const, workspace_id: "ws-safety", root_id: "root-seed",
+      revision: "v1", digest: DIG_U, evidence_object_id: null, scope_class: "project",
+      content: seedText, content_start: 0, content_end: Buffer.byteLength(seedText, "utf8"),
+      content_complete: true, original_complete: true, event_time: "2023-09-25T00:00:00.000Z"
+    };
+    const otherTarget = sourceRecallTarget({
+      workspace_id: "ws-safety", root_kind: "source_record", root_id: "root-sol1-other",
+      source_version: "v1", content_digest: DIG_P, evidence_object_id: null
+    });
+    const seedRun = runConditionalFieldRecallWithReceipt({
+      workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+      budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 50, min_envelope: 5 },
+      delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+      snapshot_id: SNAPSHOT_ID, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+      enumeration_policy: "native_query", response_view: "full",
+      readers: {
+        sourceRoots: () => ({ rows: [seedRow], nativeVisits: 1, nativeBytes: 18, rowsRead: 1, bytesRead: 18, truncated: false, unavailable: false }),
+        sourceRoot: () => ({ row: seedRow, unavailable: false, rowsRead: 1, bytesRead: 18 })
+      },
+      task_evidence: { mode: "select", contract, observations: [obsSeed.observation], max_observation_steps: 0 }
+    } as unknown as ConditionalFieldRecallRequest);
+
+    const readers = {
+      nominateSources: () => ({ result: null, witness: [], admitted_roots: [otherTarget] }),
+      sourceRoot: (req: { rootId: string }) => ({
+        row: {
+          kind: "source_record" as const, workspace_id: "ws-safety", root_id: req.rootId,
+          revision: "v1", digest: req.rootId === "root-seed" ? DIG_U : DIG_P, evidence_object_id: null, scope_class: "project",
+          content: req.rootId === "root-seed" ? seedText : otherText,
+          content_start: 0, content_end: req.rootId === "root-seed" ? 18 : 18,
+          content_complete: true, original_complete: true, event_time: "2023-09-15T00:00:00.000Z"
+        },
+        unavailable: false, rowsRead: 1, bytesRead: 18
+      })
+    };
+
+    for (const extra of [{ result_kind_view: "memory_only" as const }, { since: "2023-09-22T00:00:00.000Z" }]) {
+      const preRes = runTaskEvidenceObservationLoop({
+        input: {
+          workspace_id: "ws-safety", query_text: "bridge", authorized_scopes: ["project"],
+          budget: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 10, min_envelope: 2 },
+          delivery_budget: { max_total_tokens: 8192, max_encoded_bytes: 32_768 },
+          snapshot_id: seedRun.index.snapshot_id, interpretation_clock: "2023-10-01T00:00:00.000Z", as_of: "2023-10-01T00:00:00.000Z", expires_at: FAR_FUTURE_EXPIRY,
+          enumeration_policy: "native_query", response_view: "full", readers, ...extra,
+          task_evidence: { mode: "select", contract, observations: [obsSeed.observation, obsOther.observation], max_observation_steps: 2 }
+        } as unknown as ConditionalFieldRecallRequest,
+        initialIndex: seedRun.index, cost: new RequestCostLedger(), executionReceipt: seedRun.execution_receipt,
+        deliveryId: "del-sol1-pre", requestDigest: "req-sol1-pre"
+      });
+      expect(preRes.index.entries.map((e) => e.target.kind === "source_evidence" ? e.target.root_id : "")).toEqual(["root-seed"]);
+
+      const gapPool = { byRoot: new Map<string, PoolSlot>() };
+      const gapRes = executeGapAction({
+        input: { ...makeBaseInput(readers), ...extra } as unknown as ConditionalFieldRecallRequest,
+        gap: { kind: "bridge_recall", query_hint: "bridge", bridge_tokens: ["bridge"] },
+        pool: gapPool, budgetMaxTokens: 4096, cost: new RequestCostLedger()
+      });
+      expect(gapRes.addedRootIds).toEqual([]);
+      expect(gapPool.byRoot.has("root-sol1-other")).toBe(false);
+    }
+  });
+});

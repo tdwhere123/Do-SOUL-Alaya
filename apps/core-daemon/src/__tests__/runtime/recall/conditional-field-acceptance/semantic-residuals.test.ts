@@ -10,6 +10,40 @@ import { defaultBudget, INTERPRETATION_CLOCK, YESTERDAY_INSTANT, SNAPSHOT_ID } f
 import { compileConditionalFieldQuery } from "../../../../../../../packages/core/src/recall/conditional-field/query/compile-query.js";
 
 import { deploymentProposal, deploymentClaimDemands } from "../../../../../../../packages/core/src/__tests__/recall/conditional-field/reference/deployment-proposal.fixture.js";
+import { YESTERDAY_END, YESTERDAY_START } from "../../../../../../../packages/core/src/__tests__/recall/conditional-field/reference/deployment.fixture.js";
+
+function residualDeploymentProposal(query: string) {
+  const base = deploymentProposal(query);
+  const program = base.program!;
+  if (program.kind !== "alternative") return base;
+  return {
+    ...base,
+    program: {
+      ...program,
+      options: [
+        ...program.options,
+        {
+          schema_version: 1 as const,
+          kind: "relation" as const,
+          relation_kind: "config_via_log",
+          source_variable: "r",
+          target_variable: "c",
+          guard: {
+            schema_version: 1 as const,
+            kind: "interval_relation" as const,
+            variable: "r",
+            time_scope: "anchor" as const,
+            interval: { start: YESTERDAY_START, end: YESTERDAY_END, time_domain: "calendar_day" },
+            predicate_name: "source.role.v1",
+            entity_id: "user"
+          },
+          facet_mode: "same_path" as const,
+          threshold_milligrades: 0
+        }
+      ]
+    }
+  };
+}
 
 const databases = new Set<StorageDatabase>();
 const COMPLETE_FINALIZATION_RESERVE = 512;
@@ -39,7 +73,7 @@ function session(slice: Awaited<ReturnType<typeof planted>>, readers: ObserverRe
     warn: () => undefined, generateId: () => "00000000-0000-4000-8000-000000000001" });
   return async (width = 800, continuation?: InformationIndex["continuation"]) => {
     const result = await handler(SoulMemorySearchRequestSchema.parse({ query: "yesterday failed deployment", scope_class: null, dimension: null,
-      interpretation_proposal: deploymentProposal("yesterday failed deployment"), claim_demands: deploymentClaimDemands,
+      interpretation_proposal: residualDeploymentProposal("yesterday failed deployment"), claim_demands: deploymentClaimDemands,
       domain_tags: null, max_results: width,
       protocol_version: 1, supports_source_evidence: true, supports_product_updates: true,
       supported_result_kinds: ["memory_entry", "source_evidence"],
@@ -74,7 +108,7 @@ describe("bounded semantic residual producer-consumer regressions", () => {
   it("separates ambiguous ordinary identities and rejects a cross-query continuation", async () => {
     const slice = await planted();
     const queries = ["yesterday failure of checkout", "yesterday failure of payments"];
-    const proposals = queries.map(text => ({ ...deploymentProposal(text), hypotheses: [
+    const proposals = queries.map(text => ({ ...residualDeploymentProposal(text), hypotheses: [
       { schema_version: 1 as const, hypothesis_id: "authored-failure", bindings: [
         { schema_version: 1 as const, variable: "event", value: "failed_deployment" }] },
       { schema_version: 1 as const, hypothesis_id: "authored-unresolved-event", bindings: [
@@ -107,7 +141,7 @@ describe("bounded semantic residual producer-consumer regressions", () => {
     const requests = relation.mock.calls.map(([input]) => JSON.stringify(input));
     expect(new Set(requests).size).toBe(requests.length);
     const query = compileConditionalFieldQuery({ source: "ordinary", text: "yesterday failed deployment",
-      interpretation_proposal: deploymentProposal("yesterday failed deployment"),
+      interpretation_proposal: residualDeploymentProposal("yesterday failed deployment"),
       interpretation_clock: INTERPRETATION_CLOCK, snapshot_id: SNAPSHOT_ID, budget: defaultBudget() });
     const observed = observeProgram(slice, query.program, { query_text: "yesterday failed deployment" });
     expect(observed.field.observations.find((row) => row.object_id === MEM.l)?.applicability.verdict).toBe("unresolved");

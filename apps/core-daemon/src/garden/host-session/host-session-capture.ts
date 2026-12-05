@@ -68,6 +68,7 @@ export function createDaemonHostSessionCapture(input: Readonly<{
           workspaceId: evt.workspaceId,
           containerKey: evt.containerKey,
           includeStatements: false,
+          admittedAt: input.now(),
           warn: input.warn
         });
       }

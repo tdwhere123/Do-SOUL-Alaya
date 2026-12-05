@@ -9,10 +9,10 @@ import {
   type ParsedWorkerOperation
 } from "./operation-schemas.js";
 import { createBoundedActiveConstraintsReader, runWorkerActiveConstraints } from "./active-constraints.js";
-import { runConditionalFieldWorkerRecall } from "./observer-operations.js";
+import { runConditionalFieldWorkerRecall, WORKER_STRUCTURAL_DISCOVERY } from "./observer-operations.js";
 import { runSourceSemanticWorker } from "./source-semantic-reasoning.js";
 import type { RecallReadWorkerRuntime } from "./runtime.js";
-import { acknowledgeWorkerDelivery, discardWorkerDelivery } from "./prepared-delivery.js";
+import { acknowledgeWorkerDeliveryWithSettlement, discardWorkerDelivery } from "./prepared-delivery.js";
 
 import type { SourceSemanticObserver } from "./source-semantic-observation.js";
 import { readSourceIndexSnapshotFact } from "./source-index-measurement.js";
@@ -62,7 +62,7 @@ export async function runOperation(
     observer?.context(runtime, () => ({ ...context, snapshot_revision: null, index: null }));
     try {
       return parseWorkerOperationResult(parsed.operation,
-        runConditionalFieldWorkerRecall(runtime, payload, { structural_discovery: "member_index", observer }));
+        runConditionalFieldWorkerRecall(runtime, payload, { structural_discovery: WORKER_STRUCTURAL_DISCOVERY, observer }));
     } finally {
       // Observe the already pinned snapshot only after the native operation has read it.
       if (runtime.database.connection.inTransaction) observer?.context(runtime, () => ({ ...context,
@@ -71,13 +71,14 @@ export async function runOperation(
   }
   if (parsed.operation === "conditionalField.acknowledge") {
     const { payload } = parsed;
-    const receipt = acknowledgeWorkerDelivery(runtime, payload);
-    // Settlement owns the final receipt. Preserve it separately through the bounded
-    // diagnostic channel: preparation totals and the fitted public bytes stay intact.
+    const settled = acknowledgeWorkerDeliveryWithSettlement(runtime, payload);
+    // Settlement owns the final receipt and authorized passage settlement.
     observer?.event("delivery_settlement", "delivery", () => ({
-      preparation_id: payload.preparation_id, execution_receipt: receipt
+      preparation_id: payload.preparation_id,
+      execution_receipt: settled.receipt,
+      ...(settled.passage_settlement === undefined ? {} : { passage_settlement: settled.passage_settlement })
     }));
-    return parseWorkerOperationResult(parsed.operation, receipt);
+    return parseWorkerOperationResult(parsed.operation, settled.receipt);
   }
   if (parsed.operation === "conditionalField.discard") {
     return parseWorkerOperationResult(

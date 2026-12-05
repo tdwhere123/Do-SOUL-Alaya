@@ -56,10 +56,13 @@ export const SourceSemanticNominationOccurrenceSchema = z.object({
   view: View,
   /** Absent means the unrestricted native capture; ranks are local to this domain. */
   domain: QuestionTimeCaptureDomainSchema.optional(),
+  /** Admission after the protected native prefix. */
+  residual: z.literal(true).optional(),
   route: z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("lexical"), native_rank: Rank, lane: z.enum(["unicode61", "trigram"]),
       lane_rank: Rank, bm25: z.number().finite(), hit: Hit.optional() }).strict().readonly(),
-    z.object({ kind: z.literal("vector"), native_rank: Rank, cosine: z.number().finite(), window: Window.optional() }).strict().readonly()
+    z.object({ kind: z.literal("vector"), native_rank: Rank, cosine: z.number().finite(), window: Window.optional(),
+      representation: z.enum(["raw", "statement"]).optional() }).strict().readonly()
   ])
 }).strict().readonly().superRefine((value, ctx) => {
   if (!Sha256DigestSchema.safeParse(value.source.target.root_id).success ||

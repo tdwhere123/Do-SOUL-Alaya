@@ -6,6 +6,9 @@ import { CoreError } from "../../shared/errors.js";
 /** A frozen nomination inventory is a read frontier, never a new discovery cursor. */
 export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSourceNomination | null,
   meter: SourceSemanticResourceLedger): ObserverReaders {
+  const readerFrameBytes = 64 + Object.keys(readers).length * 8;
+  // Both resources are mandatory, even if the first witness cannot be visited.
+  meter.reserve(1, 16 + readerFrameBytes, "native source reader frame");
   const witnesses = new Map<string, RecallNavigationWitness>();
   const positions = { lexical: 0, vector: 0 };
   for (const occurrence of captured?.witness ?? []) {
@@ -25,7 +28,10 @@ export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSo
       query_digest: digest,
       view: occurrence.view,
       operator: route.kind === "lexical" ? "source_lexical" : "source_vector",
-      ordinal, native_rank: route.native_rank, reference: occurrence.reference,
+      ordinal: occurrence.residual === true ? route.native_rank - 1 : ordinal,
+      native_rank: route.native_rank, reference: occurrence.reference,
+      ...(occurrence.domain === undefined ? {} : { domain: occurrence.domain }),
+      ...(route.kind !== "vector" || route.representation === undefined ? {} : { vector_representation: route.representation }),
       ...(location === undefined ? {} : { location })
     };
     meter.retain(navigation, "native observation navigation");
@@ -33,10 +39,12 @@ export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSo
     witnesses.set(key, navigation);
   }
   const roots = captured?.admitted_roots, nominations = captured?.result?.nominations;
+  const bracket = captured?.short_turn_bracket;
+  const bracketKey = bracket === undefined ? undefined : sourceGoldRootIdentity(bracket.target);
   // Retain the producer's arrays; do not construct another target-only inventory.
   meter.charge(0, 16, "native source frontier references");
   const rootCount = roots?.length ?? nominations?.length ?? 0;
-  meter.charge(1, 64 + Object.keys(readers).length * 8, "native source reader frame");
+  meter.charge(1, readerFrameBytes, "native source reader frame");
   // A failed nomination has no frozen inventory to enumerate. Source discovery is
   // then explicitly unavailable (the observation residual owns that fact), and the
   // independently supported memory lane must keep running instead of being closed
@@ -61,20 +69,24 @@ export function nativeSourceReaders(readers: ObserverReaders, captured: NativeSo
       if (target === undefined) return empty;
       const key = roots === undefined ? sourceIndexNativeRootKey(nominations![offset]!.source) : sourceGoldRootIdentity(target);
       const navigation = witnesses.get(key);
+      const bracketed = key === bracketKey;
       if (navigation === undefined && captured.admitted_roots === undefined) {
         throw new CoreError("OBLIGATION_VIOLATION", "Native nomination lacks its retained witness");
       }
       const page = readers.sourceRoot({ purpose: "observation", workspaceId: input.workspaceId, rootKind: target.root_kind,
         rootId: target.root_id, revision: target.source_version, digest: target.content_digest,
         evidenceObjectId: target.evidence_object_id, offset: pin?.offset ?? 0,
-        byteLimit: input.byteLimit, nativeByteLimit: input.nativeByteLimit, workLimit: input.workLimit });
+        // Observation verifies the bracket's pinned identity. Its body belongs to the fitter.
+        byteLimit: bracketed ? 4 : input.byteLimit, nativeByteLimit: input.nativeByteLimit, workLimit: input.workLimit });
       const retry = page.resourceLimited === true && page.row === null;
-      return { rows: page.row === null ? [] : [{ ...page.row, navigation }],
+      const row = page.row === null ? null : { ...page.row, navigation };
+      if (bracketed && row !== null) delete row.content;
+      return { rows: row === null ? [] : [row],
         nativeVisits: page.nativeWork ?? page.rowsRead, nativeWork: page.nativeWork ?? page.rowsRead,
         nativeBytes: page.bytesRead + (page.metadataBytes ?? 0), rowsRead: page.rowsRead,
         bytesRead: page.bytesRead, metadataBytes: page.metadataBytes,
         unavailable: page.unavailable, resourceLimited: retry,
-        truncated: retry || page.row?.content_complete === false || offset + 1 < rootCount,
+        truncated: retry || !bracketed && page.row?.content_complete === false || offset + 1 < rootCount,
         committedThrough: retry ? input.afterCursor : String(offset + 1) };
     }
   };

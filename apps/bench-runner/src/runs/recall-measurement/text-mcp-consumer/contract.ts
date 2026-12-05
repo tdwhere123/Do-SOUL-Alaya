@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { OrdinaryRecallEntryQuerySchema } from "../ordinary/ordinary-entry-contract.js";
 
-/** Text-mediated MCP consumer. Not a generic agent, native tool-calling adapter, or paid QA entry. */
+/** Bounded read-only MCP consumer contract. */
 export const TEXT_MCP_CONSUMER_CONTRACT = "text-mcp-consumer-v1" as const;
 export const TEXT_MCP_SCRIPTED_MODEL = "text-mcp-consumer-scripted" as const;
 export const TEXT_MCP_ALLOWED_READ_TOOLS = ["soul.recall", "soul.open_pointer"] as const;
@@ -23,6 +23,14 @@ export const TEXT_MCP_PLAIN_QUERY_RESTRICTION = [
   ...READ_TOOL_RESTRICTIONS,
   "The displayed Recall instructions and schema reflect the plain-query capability profile."
 ].join(" ");
+export const TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION = [
+  ...READ_TOOL_RESTRICTIONS,
+  "LIVE_INSTRUCTIONS and LIVE_TOOLS are projected to the callable read-only subset (soul.recall, soul.open_pointer)."
+].join(" ");
+export const TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION = [
+  ...READ_TOOL_RESTRICTIONS,
+  "LIVE_INSTRUCTIONS and LIVE_TOOLS are projected to the callable read-only subset (soul.recall, soul.open_pointer) for the plain-query capability profile."
+].join(" ");
 
 export const TEXT_MCP_ACTION_PROTOCOL = [
   "Return only a JSON object, one of:",
@@ -30,6 +38,31 @@ export const TEXT_MCP_ACTION_PROTOCOL = [
   '{"action":"answer","text":"..."}',
   "Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes."
 ].join(" ");
+
+export const TEXT_MCP_ANSWER_DISCIPLINE = [
+  "Answer the user's question grounded strictly in the recalled sources.",
+  "1. Verify exact speaker, entity, and person attribution; if the recalled evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.",
+  "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
+  "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
+  "4. Before giving up or answering from a truncated preview or incomplete clue, inspect listed `member_index` entries, open relevant lines or `adjacent_turns` via `soul.open_pointer`, or run a focused follow-up `soul.recall` for a missing bridge clue."
+].join("\n");
+
+export const TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL = [
+  "Return ONLY one JSON object, either:",
+  '{"action":"read","tool":"soul.recall","arguments":{"query":"..."}}',
+  '{"action":"read","tool":"soul.open_pointer","arguments":{"delivery_id":"...","label":"R01","start_offset":171}} (or {"delivery_id":"...","label":"R17","adjacent_turns":2})',
+  '{"action":"answer","text":"..."}',
+  'Always wrap tool calls in {"action":"read","tool":...,"arguments":...}. Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes.'
+].join("\n");
+
+export const TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE = [
+  "Answer the user's question grounded strictly in the recalled sources.",
+  '1. Verify exact speaker, entity, and person attribution. For factual questions about an event, attribute, or specific person not supported by the sources (or attributed to a different person), clearly say you don\'t know rather than guessing or substituting another person. When the question explicitly asks what a person would likely think, prefer, or do (e.g., "would ... likely", preferences, or recommendations), give a concise inference grounded strictly in THAT specific person\'s stated traits, interests, or experiences in the sources.',
+  "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
+  "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
+  "4. Always call `soul.recall` first before answering. When a relevant result is truncated (`span.content_complete: false`, for example showing only the user's question without the assistant's reply, or `match.start_byte >= span.content_end`), do NOT answer \"I don't know\" yet — call `soul.open_pointer` with `{\"delivery_id\":\"<delivery_id>\",\"label\":\"<label>\",\"start_offset\":<span.content_end>}` to read the rest.",
+  "5. Before giving up on missing details or multi-hop clues, inspect listed `member_index` entries and open the best matching `label` via `soul.open_pointer` (using `\"adjacent_turns\": 2` when nearby rounds in the same session may hold the answer), or run a focused follow-up `soul.recall` using a bridge entity or clue from the recalled text."
+].join("\n");
 
 /** Frozen-answer grants cover static windows. Adaptive MCP turns have no grant in this slice. */
 export const TEXT_MCP_WALL_MS_MEANING = "admission_and_model_wait_budget" as const;
@@ -81,9 +114,16 @@ export const TextMcpCeilingsSchema = z.object({
 export const TextMcpConsumerQuerySchema = OrdinaryRecallEntryQuerySchema;
 export const TextMcpCallerCapabilityProfileSchema = z.enum(["plain_query", "caller_coordinates"]);
 export type TextMcpCallerCapabilityProfile = z.infer<typeof TextMcpCallerCapabilityProfileSchema>;
+export const TextMcpToolCatalogViewSchema = z.enum(["full", "callable_read_only"]);
+export type TextMcpToolCatalogView = z.infer<typeof TextMcpToolCatalogViewSchema>;
+export const TextMcpJsonActionProtocolSchema = z.enum(["json_object", "strict_json_schema"]);
+export const TextMcpActionProtocolSchema = z.enum([...TextMcpJsonActionProtocolSchema.options, "native_tools"]);
+export type TextMcpActionProtocol = z.infer<typeof TextMcpActionProtocolSchema>;
 export const TextMcpRecallDispatchDefaultsSchema = z.object({
   result_kind_view: z.literal("source_only").optional(),
-  source_observed_at: z.string().min(1).optional()
+  source_observed_at: z.string().min(1).optional(),
+  response_view: z.enum(["full", "compact", "passage"]).optional(),
+  pin_response_view: z.boolean().optional()
 }).strict();
 export type TextMcpRecallDispatchDefaults = z.infer<typeof TextMcpRecallDispatchDefaultsSchema>;
 export const TextMcpConsumerInputSchema = z.object({
@@ -91,7 +131,9 @@ export const TextMcpConsumerInputSchema = z.object({
   host_issued_initial_recall: z.boolean(), model_kind: z.enum(["scripted", "remote"]),
   ceilings: TextMcpCeilingsSchema,
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
+  action_protocol: TextMcpActionProtocolSchema.optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional()
 }).strict();
 export type TextMcpConsumerInput = z.infer<typeof TextMcpConsumerInputSchema>;
@@ -136,7 +178,7 @@ export const TextMcpConsumerExecutionSchema = z.object({
   consumer_kind: z.literal("text_mediated_mcp"),
   model_kind: z.literal("scripted"),
   claims: z.object({
-    native_provider_tool_calling: z.literal(false),
+    native_provider_tool_calling: z.boolean(),
     cli_host_equivalence: z.literal(false),
     answer_quality: z.literal("not_verified")
   }).strict(),
@@ -160,8 +202,12 @@ export const TextMcpConsumerExecutionSchema = z.object({
   events: z.array(z.record(z.string(), z.unknown())),
   terminal: TextMcpConsumerTerminalSchema,
   original_snapshot_sha256: Digest,
-  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional()
-}).strict();
+  caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
+  action_protocol: TextMcpActionProtocolSchema.optional()
+}).strict().refine(value => value.claims.native_provider_tool_calling === (value.action_protocol === "native_tools"), {
+  path: ["claims", "native_provider_tool_calling"], message: "claim must match the selected action protocol"
+});
 export type TextMcpConsumerExecution = z.infer<typeof TextMcpConsumerExecutionSchema>;
 
 export type TextMcpDecodedAction =
@@ -175,10 +221,20 @@ export type TextMcpModelRequest = Readonly<{
   systemPrompt: string;
   userPrompt: string;
   gatewayBody: Readonly<Record<string, unknown>>;
+  messages?: readonly Record<string, unknown>[];
+  responseFormat?: Readonly<Record<string, unknown>>;
+  tools?: readonly Record<string, unknown>[];
+  toolChoice?: "none";
+  parallelToolCalls?: false;
   /** Turn abort. Cooperative ports may ack; uncooperative work is reported unsettled_unknown. */
   abortSignal?: AbortSignal;
 }>;
-export type TextMcpModelResult = Readonly<{ text: string; finishReason: string | null }>;
+export type TextMcpModelResult = Readonly<{
+  text: string; finishReason: string | null;
+  toolCalls?: unknown;
+  messageContent?: string | null;
+  refusal?: string | null;
+}>;
 export type TextMcpScriptedPort = Readonly<{
   complete(request: TextMcpModelRequest): TextMcpModelResult | Promise<TextMcpModelResult>;
 }>;

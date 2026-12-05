@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ANSWER_SYSTEM_UNIVERSAL,
   aggregateQaVerdicts,
+  buildAnswerPrompt,
   judgeIsCorrect,
   scoreQaQuestion,
   type QaQuestionVerdict
 } from "../../../runs/qa/qa-harness.js";
-import { buildQaAnswerContext } from "../../../runs/qa/qa-answer-context.js";
 import type { QaChatFn } from "../../../runs/qa/qa-chat.js";
 import {
   QA_ENV_API_KEY,
@@ -37,42 +38,6 @@ function fakeChat(replies: readonly string[]): {
   return { chat, calls };
 }
 
-describe("qa-harness context stitching", () => {
-  it("joins delivered top-k content in rank order and caps length", () => {
-    const ctx = buildQaAnswerContext([
-      { objectId: "a", content: "first fact" },
-      { objectId: "b", content: "" },
-      { objectId: "c", content: "second fact" }
-    ]);
-    // empty content is dropped; order preserved; each survivor gets a header.
-    expect(ctx).toBe("[Memory 1 | rank=1]\nfirst fact\n\n[Memory 2 | rank=2]\nsecond fact");
-  });
-
-  it("caps the stitched context at 60000 chars by default", () => {
-    const long = "x".repeat(80_000);
-    const ctx = buildQaAnswerContext([{ objectId: "a", content: long }]);
-    expect(ctx.length).toBe(60_000);
-  });
-
-  it("headers each candidate with recorded date, session, and rank; drops empty", () => {
-    const ctx = buildQaAnswerContext([
-      {
-        objectId: "a",
-        content: "visited MoMA",
-        eventDate: "2023/01/08 (Sun) 12:49",
-        sessionId: "session-3",
-        sourceRank: 7
-      },
-      { objectId: "b", content: "", eventDate: "2023/01/10 (Tue) 09:00" },
-      { objectId: "c", content: "no date fact" }
-    ]);
-    // header carries the present fields; empty content is dropped even with a
-    // date; an undated/sessionless candidate still gets a positional rank.
-    expect(ctx).toBe(
-      "[Memory 1 | recorded=2023/01/08 (Sun) 12:49 | session=session-3 | rank=7]\nvisited MoMA\n\n[Memory 2 | rank=2]\nno date fact"
-    );
-  });
-});
 
 describe("qa-harness judge verdict (one-word yes/no)", () => {
   it("treats yes-only as correct, no or yes+no as wrong", () => {
@@ -172,7 +137,7 @@ describe("scoreQaQuestion (answerable, factual)", () => {
 });
 
 describe("scoreQaQuestion (preference uses rubric template)", () => {
-  it("picks the preference answer prompt and grades against a rubric", async () => {
+  it("keeps the reader label-blind and grades preference against a rubric", async () => {
     const { chat, calls } = fakeChat(["Try Adobe Premiere Pro tutorials.", "yes"]);
     const verdict = await scoreQaQuestion(
       {
@@ -188,13 +153,12 @@ describe("scoreQaQuestion (preference uses rubric template)", () => {
     );
     expect(verdict.correct).toBe(true);
     expect(verdict.questionType).toBe("single-session-preference");
-    // answer side uses the personalization prompt, not the abstain-friendly one.
-    expect(calls[0]?.system).toContain("personalizing");
+    expect(calls[0]?.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
     // judge side frames gold as a Rubric, not a Correct Answer.
     expect(calls[1]?.user).toContain("Rubric: The user would prefer");
   });
 
-  it("routes LoCoMo aggregation questions through the aggregation answer prompt", async () => {
+  it("keeps the reader label-blind for aggregation questions", async () => {
     const { chat, calls } = fakeChat(["There are 2 projects.", "yes"]);
     const verdict = await scoreQaQuestion(
       {
@@ -212,7 +176,7 @@ describe("scoreQaQuestion (preference uses rubric template)", () => {
       chat
     );
     expect(verdict.correct).toBe(true);
-    expect(calls[0]?.system).toContain("aggregate across the whole history");
+    expect(calls[0]?.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
   });
 });
 
@@ -393,3 +357,23 @@ function qaChatResponse(content: string): Response {
     choices: [{ message: { content }, finish_reason: "stop" }]
   }), { headers: { "content-type": "application/json" } });
 }
+
+describe("buildAnswerPrompt reader invariance", () => {
+  it("uses one label-blind reader prompt regardless of questionType or abstention", () => {
+    const base = {
+      questionDate: "2023/08/10",
+      context: "[Memory 1 | recorded=2023-05-08T13:56:00.000Z]\nCaroline went yesterday.",
+      question: "When did Caroline go?"
+    };
+    const variants = [
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base),
+      buildAnswerPrompt(base)
+    ];
+    for (const v of variants) {
+      expect(v.system).toBe(ANSWER_SYSTEM_UNIVERSAL);
+      expect(v.user).toBe(variants[0]!.user);
+    }
+  });
+});

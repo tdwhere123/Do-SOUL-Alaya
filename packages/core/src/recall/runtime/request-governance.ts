@@ -1,5 +1,6 @@
 import {
   PathRelationSchema,
+  SnapshotIdSchema,
   SoulActiveConstraintSchema,
   normalizeActiveConstraintAdmission,
   type BoundedActiveConstraintsResult,
@@ -62,7 +63,7 @@ function assertBoundedGovernance(
   const counts = [work.native_visits, work.bytes_read, work.retained_bytes];
   if (result.binding.workspace_id !== input.workspace_id || result.binding.as_of !== input.as_of
     || (!discoverSnapshot && result.binding.snapshot_id !== input.snapshot_id)
-    || !/^sha256:[0-9a-f]{64}$/.test(result.binding.snapshot_id)
+    || !SnapshotIdSchema.safeParse(result.binding.snapshot_id).success
     || JSON.stringify(result.binding.authorized_scopes) !== JSON.stringify(authorizedScopes)
     || counts.some((count) => !Number.isSafeInteger(count) || count < 0)
     || work.native_visits > nativeLimit || work.bytes_read > byteLimit || work.retained_bytes > byteLimit

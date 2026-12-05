@@ -266,6 +266,10 @@ export class RelationAssertionService {
     return this.dependencies.repo.readActiveProjectionGenerationInCurrentTransaction?.();
   }
 
+  public readVerifiedProjectionGeneration(asOf: string): string | null | undefined {
+    return this.dependencies.repo.readVerifiedProjectionGenerationInCurrentTransaction?.(asOf);
+  }
+
   private refreshProjectionDecision(
     asOf: string,
     activate: boolean

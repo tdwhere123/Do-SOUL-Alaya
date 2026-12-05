@@ -6,8 +6,9 @@ const isolation = await vi.hoisted(async () => {
 });
 afterEach(() => { expect(isolation.violations).toEqual([]); vi.restoreAllMocks(); });
 afterAll(() => isolation.restore());
-import { RecallService, capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
-import { SOURCE_TEMPLATE_PROPOSAL_PRODUCER_ID, QUESTION_TIME_PROPOSAL_PRODUCER_ID,
+import { RecallService, capableRecallConsumerDeclaration, fieldContractSha256 } from "@do-soul/alaya-core";
+import { SqliteFieldSourceSpanRepo } from "@do-soul/alaya-storage";
+import { SOURCE_TEMPLATE_PROPOSAL_PRODUCER_ID, QUESTION_TIME_PROPOSAL_PRODUCER_ID, hashAddressableSourceSpanId,
   SoulMemorySearchResponseSchema } from "@do-soul/alaya-protocol";
 import { fixture as storageFixture } from "../../../../../../packages/storage/src/__tests__/repos/source-index/source-index-fixture.js";
 import { publishMessages, publishStatement } from "../../../../../../packages/storage/src/__tests__/repos/source-index/source-template-fixture.js";
@@ -86,6 +87,75 @@ it("restores a current statement-bound source through real SQLite, built Worker 
         const published = publishMessages(environment, [{ role: "user", text: source.message }], source.id, WS,
           source.eventTime, "project");
         if (source.id === "original-0") publishStatement(environment, published, "game-statement");
+      }
+    } finally { environment.database.close({ optimize: false }); }
+  });
+}, 30_000);
+
+it.each([
+  { query: "needle details", relocateLaterSlot: true },
+  { query: "needle", relocateLaterSlot: false }
+])("frames first-page speaker openings for '$query' and replays membership continuation", async ({ query, relocateLaterSlot }) => {
+  const turns = Array.from({ length: 6 }, (_, i) => ({
+    id: `turn-${i}`, user: `needle question ${i}`,
+    assistant: `Réponse ${i}. needle ${"details ".repeat(100)}`
+  }));
+  const rows = turns.map(turn => ({
+    id: turn.id, text: `user: ${turn.user}\nassistant: ${turn.assistant}\n`,
+    eventTime: "2020-01-01T00:00:00.000Z", vector: [1, 0, 0]
+  }));
+  await withIndexedSources(rows, async fixture => {
+    const client = await fixture.openClient(), service = new RecallService({ ...createDependencies().dependencies,
+      now: () => CLOCK, readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort,
+      activeConstraintsPort: client.activeConstraintsPort });
+    const handler = createMcpMemoryToolHandler({ ...createDeps(), now: () => CLOCK, recallService: service });
+    const { question_time: _questionTime, ...speakerProposal } = proposal;
+    const call = async (continuation?: unknown, speaker: "assistant" | "user" | "unhinted" = "assistant") => {
+      const output = await handler.call({ toolName: "soul.recall", arguments: { ...capableRecallConsumerDeclaration(),
+        query, max_results: 2, scope_class: "project", result_kind_view: "source_only",
+        ...(speaker === "unhinted" ? {} : { interpretation_proposal: { ...speakerProposal, original_query_digest: digest(query),
+          source_template: { interpretation_clock: CLOCK, asked_speaker: speaker, evidence_statements: ["The reply gave details."] } } }),
+        ...(continuation === undefined ? {} : { continuation }) }, context: { workspaceId: WS, runId: "run-1",
+        sessionId: "speaker-opening-session", agentTarget: "codex" } });
+      if (!output.ok) throw new Error(JSON.stringify(output.error));
+      return SoulMemorySearchResponseSchema.parse(output.output);
+    };
+    const first = await call();
+    expect(first.results).toHaveLength(2);
+    for (const row of relocateLaterSlot ? first.results : []) {
+      const root = fixture.targets.find(target => row.target.kind === "source_evidence" && target.target.root_id === row.target.root_id)!;
+      const turn = turns.find(item => item.id === root.source_id)!;
+      const start = Buffer.byteLength(`user: ${turn.user}\nassistant: `);
+      expect(row.content_preview).toBe(turn.assistant);
+      expect(row.target).toMatchObject({ span: { content_start: start, content_end: start + Buffer.byteLength(turn.assistant) } });
+    }
+    if (!relocateLaterSlot) for (const row of first.results) expect(row.target).toMatchObject({ span: { content_start: 0 } });
+    if (relocateLaterSlot) {
+      for (const speaker of ["user", "unhinted"] as const) {
+        const control = await call(undefined, speaker);
+        expect(control.results).toHaveLength(2);
+        for (const row of control.results) expect(row.target).toMatchObject({ span: { content_start: 0 } });
+      }
+    }
+    const continuation = first.index!.continuation!;
+    expect(continuation).not.toBeNull();
+    const next = await call(continuation);
+    expect(next.results).toHaveLength(2);
+    for (const row of next.results) expect(row.content_preview).toMatch(/^user: needle question \d$/u);
+    expect((await call(continuation)).results).toEqual(next.results);
+  }, { ...SIMULATED_CONFIGURATION, profile: { ...SIMULATED_CONFIGURATION.profile, max_input_tokens: 4096 } }, async directory => {
+    const environment = storageFixture(join(directory, "alaya.db"));
+    try {
+      const spans = new SqliteFieldSourceSpanRepo(environment.database, fieldContractSha256);
+      for (const turn of turns) {
+        const { record, inventory } = publishMessages(environment, [
+          { role: "user", text: turn.user }, { role: "assistant", text: turn.assistant }
+        ], turn.id, WS, "2020-01-01T00:00:00.000Z", "project");
+        for (const { utf8_span: [start_offset, end_offset] } of inventory.occurrences) {
+          const span = { workspace_id: WS, record_id: record.record_id, start_offset, end_offset,
+            purpose: "message" as const, producer_version: "fixture-v1", recorded_at: CLOCK };
+          spans.insert({ ...span, span_id: hashAddressableSourceSpanId(span, fieldContractSha256) });
+        }
       }
     } finally { environment.database.close({ optimize: false }); }
   });

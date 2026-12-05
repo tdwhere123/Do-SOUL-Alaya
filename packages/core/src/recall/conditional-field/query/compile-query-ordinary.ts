@@ -6,7 +6,7 @@ import {
 import { identityFor, type QueryDenotationParts } from "./compile-query-identity.js";
 import type { OrdinaryLanguageCompileInput } from "./compile-query.js";
 import {
-  attachSourceFilters, associatedItemGuard, encodeSourceFilters, normalizeOrdinaryText, proposeOrdinaryRelations,
+  attachSourceFilters, associatedItemGuard, encodeSourceFilters, normalizeOrdinaryText,
   programFromOpenRelations, SourceFilterCapacityError, uninterpretedQueryHole, anchorTimeGuard,
   type OrdinarySourceFilters
 } from "./ordinary-language.js";
@@ -73,7 +73,7 @@ export function compileOrdinary(input: OrdinaryLanguageCompileInput, snapshotId:
       snapshot_id: snapshotId, program: EPSILON, view, interpretation_clock: input.interpretation_clock,
       authorized_scopes: input.authorized_scopes, ...ordinaryRestriction(input), lexical_text: input.text });
   }
-  const relations = input.relations ?? proposeOrdinaryRelations(input.text);
+  const relations = input.relations ?? [];
   const structuralKinds = input.relations === undefined
     && relations.length === 0
     && proposal.kind === "admitted"

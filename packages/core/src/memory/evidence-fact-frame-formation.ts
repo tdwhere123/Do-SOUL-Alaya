@@ -13,7 +13,7 @@ import {
   type EvidenceFactFrameFormationStatus,
   type EvidenceSearchProjection
 } from "@do-soul/alaya-protocol";
-import { factFramePreservesSourceObligations, type EvidenceFactFrameProposalNormalizer } from "@do-soul/alaya-protocol/node/source-frame";
+import { groundCompleteAssociativeFactFrameSlots, type EvidenceFactFrameProposalNormalizer } from "@do-soul/alaya-protocol/node/source-frame";
 
 export type MaterializedEvidenceFactFrameFormation = Readonly<{
   readonly capture: Readonly<EvidenceFactFrameFormationCapture>;
@@ -51,7 +51,7 @@ export function materializeEvidenceFactFrameFormation(params: Readonly<{
     return emptyFormation("rejected", sourceHash, normalized.expectedProducer);
   }
   const frame = groundAssociativeFactFrame(parsed.data.fact_frame, assertion);
-  if (frame === null || !factFramePreservesSourceObligations(assertion, frame)) {
+  if (frame === null || groundCompleteAssociativeFactFrameSlots(frame, assertion) === null) {
     return emptyFormation("rejected", sourceHash, parsed.data.producer_operator_id);
   }
   const capture = createCapture({
@@ -124,7 +124,7 @@ export function replayEvidenceFactFrameFormationCapture(params: Readonly<{
   const assertion = normalizeText(params.sourceAssertion);
   if (assertion === null || sourceHash === null ||
       groundAssociativeFactFrame(capture.fact_frame, assertion) === null ||
-      !factFramePreservesSourceObligations(assertion, capture.fact_frame)) {
+      groundCompleteAssociativeFactFrameSlots(capture.fact_frame, assertion) === null) {
     throw new Error("formed fact-frame capture is not grounded in its evidence assertion");
   }
   return Object.freeze({

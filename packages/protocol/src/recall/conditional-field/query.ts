@@ -11,6 +11,7 @@ import {
   MilligradeSchema,
   SchemaVersionSchema,
   Sha256DigestSchema,
+  SnapshotIdSchema,
   type FacetMode
 } from "./common.js";
 import { QueryFacetObligationListSchema } from "./facet-obligation.js";
@@ -404,7 +405,7 @@ export const QueryInterpretationSchema = z
     schema_version: SchemaVersionSchema,
     query_id: ConditionalFieldIdSchema,
     status: QueryInterpretationStatusSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     program: QueryProgramSchema,
     source_guard: GuardSchema.optional(),
     view: QueryViewSchema,

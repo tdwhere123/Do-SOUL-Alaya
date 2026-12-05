@@ -1,11 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { recallOptionsForPolicyShape } from "../../../datasets/longmemeval/runner/runner-helpers.js";
 import {
-  dedupeQaDeliveredCandidates,
   resolveQaDeliveryBudget,
-  shouldDedupQaDelivery,
-  WIDE_QA_DELIVERY_QUESTION_TYPES
+  shouldDedupQaDelivery
 } from "../../../datasets/longmemeval/runner/question/runner-question.js";
+import { deduplicateQaPassages } from "../../../runs/qa/qa-public-recall.js";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -32,49 +31,25 @@ describe("recallOptionsForPolicyShape", () => {
 });
 
 describe("resolveQaDeliveryBudget", () => {
-  it("keeps precise question types at the default narrow budget", () => {
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+  it("uses a uniform label-blind budget of 10", () => {
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 10,
       useWideDelivery: false
     });
   });
 
-  it("widens aggregation-style question types to 20 when ALAYA_BENCH_QA_WIDE_AGG is enabled", () => {
+  it("does not widen on ALAYA_BENCH_QA_WIDE_AGG", () => {
     vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
-    expect(resolveQaDeliveryBudget("multi-session")).toEqual({
-      deliverK: 20,
-      useWideDelivery: true
-    });
-    expect(resolveQaDeliveryBudget("knowledge-update")).toEqual({
-      deliverK: 20,
-      useWideDelivery: true
-    });
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 10,
       useWideDelivery: false
     });
   });
 
-  it("lets the global ALAYA_BENCH_QA_DELIVER_K override every type", () => {
+  it("lets the global ALAYA_BENCH_QA_DELIVER_K override the whole run", () => {
     vi.stubEnv("ALAYA_BENCH_QA_DELIVER_K", "17");
-    expect(resolveQaDeliveryBudget("temporal-reasoning")).toEqual({
+    expect(resolveQaDeliveryBudget()).toEqual({
       deliverK: 17,
-      useWideDelivery: true
-    });
-  });
-
-  it("includes locomo-aggregation in the wide-delivery set", () => {
-    expect(WIDE_QA_DELIVERY_QUESTION_TYPES.has("locomo-aggregation")).toBe(true);
-  });
-
-  it("widens locomo-aggregation only when ALAYA_BENCH_QA_WIDE_AGG is set", () => {
-    expect(resolveQaDeliveryBudget("locomo-aggregation")).toEqual({
-      deliverK: 10,
-      useWideDelivery: false
-    });
-    vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
-    expect(resolveQaDeliveryBudget("locomo-aggregation")).toEqual({
-      deliverK: 20,
       useWideDelivery: true
     });
   });
@@ -89,15 +64,17 @@ describe("QA delivery dedup", () => {
     expect(shouldDedupQaDelivery()).toBe(false);
   });
 
-  it("drops duplicate delivered turn content while keeping distinct memories", () => {
+  it("drops normalized copies of the same object and preserves distinct objects with the same text", () => {
     expect(
-      dedupeQaDeliveredCandidates([
+      deduplicateQaPassages([
         { objectId: "m1", content: "Alice fixed the violin project." },
-        { objectId: "m2", content: " Alice   fixed  the violin project. " },
+        { objectId: "m1", content: " Alice   fixed  the violin project. " },
+        { objectId: "m2", content: "Alice fixed the violin project." },
         { objectId: "m3", content: "Bob started the mural project." }
       ])
     ).toEqual([
       { objectId: "m1", content: "Alice fixed the violin project." },
+      { objectId: "m2", content: "Alice fixed the violin project." },
       { objectId: "m3", content: "Bob started the mural project." }
     ]);
   });
@@ -105,7 +82,7 @@ describe("QA delivery dedup", () => {
   it("keeps long same-prefix memories distinct and backfills from deeper unique candidates", () => {
     const sharedPrefix = "A".repeat(240);
     expect(
-      dedupeQaDeliveredCandidates(
+      deduplicateQaPassages(
         [
           {
             objectId: "m1",
@@ -113,7 +90,7 @@ describe("QA delivery dedup", () => {
             content: `${sharedPrefix} first distinct ending`
           },
           {
-            objectId: "m2",
+            objectId: "m1",
             eventDate: "2026-01-01",
             content: ` ${sharedPrefix} first distinct ending `
           },
@@ -127,9 +104,8 @@ describe("QA delivery dedup", () => {
             eventDate: "2026-01-02",
             content: "Tail unique memory that should refill the budget."
           }
-        ],
-        3
-      )
+        ]
+      ).slice(0, 3)
     ).toEqual([
       {
         objectId: "m1",
@@ -151,14 +127,14 @@ describe("QA delivery dedup", () => {
 
   it("treats identical text on different dates as distinct delivered evidence", () => {
     expect(
-      dedupeQaDeliveredCandidates([
+      deduplicateQaPassages([
         {
           objectId: "m1",
           eventDate: "2026-01-01",
           content: "Alice visited the museum."
         },
         {
-          objectId: "m2",
+          objectId: "m1",
           eventDate: "2026-02-01",
           content: "Alice visited the museum."
         }
@@ -170,7 +146,7 @@ describe("QA delivery dedup", () => {
         content: "Alice visited the museum."
       },
       {
-        objectId: "m2",
+        objectId: "m1",
         eventDate: "2026-02-01",
         content: "Alice visited the museum."
       }

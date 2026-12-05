@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { evaluateBooleanHypergraph, type BooleanHyperedge } from "@do-soul/alaya-graph-algorithms";
+import { evaluateBooleanHypergraph, type BooleanHyperedge } from "../../boolean-hypergraph-oracle.test-support.js";
 import { productSubjectId, type ObserverPage, type QueryInterpretation, type QueryProgram, type SeedActivation, type Transition } from "@do-soul/alaya-protocol";
 import { applyObserverPage, createConditionalField, withdrawDerivationLeaves, type FieldEngineState } from "../../../../recall/conditional-field/engine/field-engine.js";
 import { bindEngineState } from "../../../../recall/conditional-field/engine/field-update.js";

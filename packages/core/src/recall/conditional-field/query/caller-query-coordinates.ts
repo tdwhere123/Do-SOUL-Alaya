@@ -11,6 +11,7 @@ import {
   type QuestionTimePreference
 } from "@do-soul/alaya-protocol";
 import { digestOriginalQuery } from "./compile-query-identity.js";
+import { literalCalendarDay } from "./literal-calendar-day.js";
 
 /**
  * Deterministic ingress binder for caller-supplied query coordinates.
@@ -21,11 +22,11 @@ export function bindCallerQueryCoordinates(input: Readonly<{
   readonly queryText: string;
   readonly interpretationClock: string;
   readonly coordinates?: CallerQueryCoordinates;
+  readonly recognizeLiteralDay?: boolean;
 }>): QueryInterpretationProposal | undefined {
-  if (input.coordinates === undefined) return undefined;
-
-  const questionTime = normalizeQuestionTime(input.coordinates.question_time, input.interpretationClock);
-  const conditions = normalizeEvidenceConditions(input.coordinates.evidence_conditions, input.queryText);
+  const literalDay = input.recognizeLiteralDay === true ? literalCalendarDay(input.queryText) : undefined;
+  const questionTime = normalizeQuestionTime(input.coordinates?.question_time, input.interpretationClock, literalDay);
+  const conditions = normalizeEvidenceConditions(input.coordinates?.evidence_conditions, input.queryText);
   if (questionTime === undefined && conditions.length === 0) return undefined;
 
   const candidate = {
@@ -36,7 +37,7 @@ export function bindCallerQueryCoordinates(input: Readonly<{
     ...(questionTime === undefined ? {} : { question_time: questionTime }),
     ...(conditions.length === 0 ? {} : {
       evidence_conditions: conditions,
-      ...(input.coordinates.evidence_relation === "derived" ? { evidence_relation: "derived" as const } : {})
+      ...(input.coordinates?.evidence_relation === "derived" ? { evidence_relation: "derived" as const } : {})
     })
   };
   const parsed = QueryInterpretationProposalSchema.safeParse(candidate);
@@ -45,16 +46,17 @@ export function bindCallerQueryCoordinates(input: Readonly<{
 
 function normalizeQuestionTime(
   questionTime: CallerQueryCoordinates["question_time"],
-  interpretationClock: string
+  interpretationClock: string,
+  literalDay: string | undefined
 ): QuestionTimePreference | undefined {
-  if (questionTime === undefined) return undefined;
-  const intervals = questionTime.intervals.filter((interval) =>
+  const intervals = (questionTime?.intervals ?? []).filter((interval) =>
     QuestionTimeIntervalSchema.safeParse(interval).success
   );
-  if (intervals.length === 0) return undefined;
+  if (intervals.length === 0 && literalDay === undefined) return undefined;
   const parsed = QuestionTimePreferenceSchema.safeParse({
     interpretation_clock: interpretationClock,
-    intervals
+    intervals,
+    ...(literalDay === undefined ? {} : { literal_day: literalDay })
   });
   return parsed.success ? parsed.data : undefined;
 }

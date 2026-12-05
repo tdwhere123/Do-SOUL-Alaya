@@ -66,23 +66,59 @@ describe("auditOfficialApiSignalFormation", () => {
     });
   });
 
-  it("anchors relative time paths to source observation instead of creation time", () => {
+  it("forms a time concern from an explicit source calendar date", () => {
+    const text = "We decided on 2026-07-13.";
+    const datedSignal = withOpenSemanticFactorGraph({ ...validSignal, matched_text: text });
+    const result = auditOfficialApiSignalFormation(auditInput({
+      raw_json: JSON.stringify({ signals: [datedSignal] }),
+      turn_content: text
+    }));
+
+    expect(result.entries[0]).toMatchObject({
+      disposition: "admitted",
+      signal: {
+        raw_payload: {
+          time_concern: {
+            matched_text: "2026-07-13",
+            window_digest: createTimeConcernWindowDigest(
+              "2026-07-13T00:00:00.000Z",
+              "2026-07-13T23:59:59.999Z"
+            )
+          },
+          time_concern_projection_audit: {
+            status: "formed",
+            reason: "source_temporal_term_verified"
+          }
+        }
+      }
+    });
+  });
+
+  it("admits a relative source statement without deriving a calendar window", () => {
+    const text = "We decided yesterday.";
     const relativeSignal = withOpenSemanticFactorGraph({
       ...validSignal,
-      matched_text: "We decided yesterday."
+      matched_text: text
     });
     const result = auditOfficialApiSignalFormation(auditInput({
       raw_json: JSON.stringify({ signals: [relativeSignal] }),
-      turn_content: "We decided yesterday."
+      turn_content: text
     }));
 
-    expect(result.entries[0]?.signal?.raw_payload.time_concern).toEqual({
-      matched_text: "yesterday",
-      window_digest: createTimeConcernWindowDigest(
-        "2026-07-15T00:00:00.000Z",
-        "2026-07-15T23:59:59.999Z"
-      )
+    expect(result.entries[0]).toMatchObject({
+      disposition: "admitted",
+      signal: {
+        raw_payload: {
+          matched_text: text,
+          time_concern_projection_audit: {
+            status: "unavailable",
+            reason: "event_time_unavailable"
+          }
+        }
+      }
     });
+    expect(result.entries[0]?.signal?.raw_payload).not.toHaveProperty("time_concern");
+    expect(result.entries[0]?.signal?.raw_payload).not.toHaveProperty("temporal_projection");
   });
 
   it("uses salvage accounting when the envelope is malformed but complete elements remain", () => {

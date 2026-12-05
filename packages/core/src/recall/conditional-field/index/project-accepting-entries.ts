@@ -11,6 +11,8 @@ import {
   type IndexEntry,
   type ProductStateKey
 } from "@do-soul/alaya-protocol";
+import { stableStringify } from "../../../shared/stable-stringify.js";
+import { viewIdentityMaterial } from "../query/compile-query-identity.js";
 import { claimObligationAccepts } from "./claim-obligation.js";
 import {
   facetObligationsAccept,
@@ -24,7 +26,9 @@ import {
 } from "./facet-visit-accounting.js";
 import {
   PROJECTION_CURSOR,
-  indexEntryRevision,
+  cursorNextRevisionOrdinal,
+  identityDigest,
+  revisionMatchesEntry,
   sortFieldValues,
   type EmittedRevisions
 } from "../../runtime/index-continuation.js";
@@ -35,9 +39,9 @@ import {
 } from "./explanation.js";
 import type { AcceptingProjectionInput } from "./project-accepting-index.js";
 import {
-  committedProductStatesOf,
   productComponentState,
-  productUpdatesBetween
+  productUpdatesBetween,
+  type EmittedProductLedger
 } from "./product-component-diff.js";
 
 export {
@@ -45,9 +49,34 @@ export {
   evaluateSamePathPredicate
 } from "../engine/facet-predicates.js";
 
+function projectionValuesOf(input: AcceptingProjectionInput, useEmittedSet: boolean) {
+  const policy = useEmittedSet ? input.view.enumeration_policy ?? "canonical" : "canonical";
+  if (input.ordered_values !== undefined && (!useEmittedSet || policy === "native_query")) return input.ordered_values;
+  const sorted = sortFieldValues(input.snapshot.values, policy);
+  return { size: sorted.length, at: (index: number) => sorted[index] };
+}
+
+export function projectionPrefixIdentity(
+  input: AcceptingProjectionInput,
+  offset: number,
+  useEmittedSet: boolean,
+  values = projectionValuesOf(input, useEmittedSet)
+): string {
+  const prefix = [stableStringify(viewIdentityMaterial(input.view))];
+  for (let index = 0; index < offset; index += 1) {
+    const value = values.at(index);
+    if (value === undefined) break;
+    const node = productStateNodeId(value.state);
+    prefix.push(stableStringify([value, input.roles?.get(node) ?? "associated", input.claims?.get(node) ?? "unknown",
+      facetsForCandidate(value, input), facetModeForValue(value, input)]));
+  }
+  return `projection-${identityDigest(prefix)}`;
+}
+
 export function acceptingEntries(
   input: AcceptingProjectionInput,
   emitted: EmittedRevisions | undefined,
+  ledger: EmittedProductLedger,
   pageEnd: number
 ): {
   readonly entries: IndexEntry[];
@@ -68,18 +97,14 @@ export function acceptingEntries(
   let allowance = input.remaining_reserve ?? input.budget.finalization_reserve;
   let truncated = false;
   let groundingDeferred = false;
-  const policy = input.view.enumeration_policy ?? "canonical";
   const cursorMatch = PROJECTION_CURSOR.exec(input.prior_continuation?.cursor ?? "");
-  const start = emitted !== undefined && Object.keys(emitted).length > 0
-    ? 0
-    : input.projection_scan_offset
-      ?? Number(cursorMatch?.[1] ?? 0);
-  let values: NonNullable<AcceptingProjectionInput["ordered_values"]>;
-  if (input.ordered_values !== undefined && (emitted === undefined || policy === "native_query")) values = input.ordered_values;
-  else {
-    const sorted = sortFieldValues(input.snapshot.values, emitted === undefined ? "canonical" : policy);
-    values = { size: sorted.length, at: (index: number) => sorted[index] };
-  }
+  const cursorOffset = Number(cursorMatch?.[1] ?? 0);
+  const hasDeliveryHistory = (emitted !== undefined && Object.keys(emitted).length > 0)
+    || Object.keys(ledger).length > 0
+    || (input.revision_allocator?.next_revision_ordinal ?? 1) > 1
+    || cursorNextRevisionOrdinal(input.prior_continuation?.cursor) > 1;
+  let start = hasDeliveryHistory ? 0 : input.projection_scan_offset ?? cursorOffset;
+  const values = projectionValuesOf(input, emitted !== undefined);
   const payloadWork = input.finalize_payload === undefined ? 0 : input.payload_work_per_entry ?? 1;
   const pageLimited = input.projection_scan_offset !== undefined || input.delivered_product_ids !== undefined
     || input.delivered_entry_revisions !== undefined || input.grounding_complete === false
@@ -112,10 +137,19 @@ export function acceptingEntries(
       truncated: true, next: start, remaining: allowance, facet
     };
   }
-  let next = start;
   let encounteredConflict = false;
+  const targetOffset = input.projection_scan_offset === undefined
+    ? cursorOffset
+    : Math.min(input.projection_scan_offset, cursorOffset);
+  if (hasDeliveryHistory && targetOffset > 0 && cursorOffset > 0 && cursorOffset <= values.size
+    && input.prior_continuation?.continuation_id === projectionPrefixIdentity(indexed, cursorOffset, emitted !== undefined, values)) {
+    const prefix = settledProjectionPrefix(indexed, values, targetOffset, emitted, ledger);
+    start = prefix.end;
+    encounteredConflict = prefix.hasIncomparable;
+  }
+  let next = start;
   ({ next, truncated, groundingDeferred, allowance, facet } = scanAcceptingValues({
-    input: indexed, emitted, pageEnd, pageLimited, values, start, next, truncated,
+    input: indexed, emitted, ledger, pageEnd, pageLimited, values, start, next, truncated,
     groundingDeferred, allowance, facet, entries, members, updates,
     onConflict: () => { encounteredConflict = true; }
   }));
@@ -123,7 +157,7 @@ export function acceptingEntries(
     ? Math.max(0, entries.length)
     : members.length + (truncated ? 1 : 0);
   if (emitted !== undefined && input.budget.page_budget > 0) {
-    collectRetractions(emitted, values, indexed, retracted);
+    collectRetractions(emitted, ledger, values, indexed, retracted);
   }
   return {
     entries,
@@ -136,13 +170,46 @@ export function acceptingEntries(
     remaining: allowance,
     facet,
     has_incomparable_activations: encounteredConflict ? true : input.snapshot.has_incomparable_activations
-      ?? (start === 0 && next === values.size && !truncated ? false : undefined)
+      ?? ((start === 0 || hasDeliveryHistory) && next === values.size && !truncated ? false : undefined)
   };
+}
+
+function settledProjectionPrefix(
+  input: AcceptingProjectionInput,
+  values: NonNullable<AcceptingProjectionInput["ordered_values"]>,
+  offset: number,
+  emitted: EmittedRevisions | undefined,
+  ledger: EmittedProductLedger
+): { end: number; hasIncomparable: boolean } {
+  let end = 0;
+  let hasIncomparable = false;
+  for (; end < offset; end += 1) {
+    const value = values.at(end);
+    if (value === undefined) break;
+    const key = sharedProductIdentity(value.state);
+    const prior = emitted?.[key];
+    const previousState = ledger[key];
+    const delivered = prior !== undefined && previousState?.membership_present !== false;
+    const grounded = input.grounding_complete !== false || groundedSeedAccepts(value, input);
+    const entry = grounded ? indexEntryForValue(value, input) : null;
+    const couldBeEligible = grounded
+      ? entry !== null
+      : value.accepting && indexEntryForValue(value, input, { holdIncompleteFacets: true }) !== null;
+    // The cursor records scans. An earlier row can still be waiting for a delivery slot.
+    if (!couldBeEligible) {
+      if (delivered) break;
+    } else if (!grounded || entry === null || !delivered || !productUnchanged(entry, prior, previousState)) {
+      break;
+    }
+    hasIncomparable ||= value.activation?.kind === "incomparable";
+  }
+  return { end, hasIncomparable };
 }
 
 function scanAcceptingValues(scan: {
   readonly input: AcceptingProjectionInput;
   readonly emitted: EmittedRevisions | undefined;
+  readonly ledger: EmittedProductLedger;
   readonly pageEnd: number;
   readonly pageLimited: boolean;
   readonly values: { readonly size: number; at(index: number): FieldValue | undefined };
@@ -163,7 +230,7 @@ function scanAcceptingValues(scan: {
   allowance: number;
   facet: FacetVisitProgress;
 } {
-  const { input, emitted, pageEnd, pageLimited, values, entries, members, updates } = scan;
+  const { input, emitted, ledger, pageEnd, pageLimited, values, entries, members, updates } = scan;
   let { next, truncated, groundingDeferred, allowance, facet } = scan;
   for (let index = scan.start; index < values.size; index += 1) {
     const value = values.at(index);
@@ -174,12 +241,11 @@ function scanAcceptingValues(scan: {
     const key = sharedProductIdentity(value.state);
     if (emitted !== undefined) {
       const prior = emitted[key];
-      const previousState = input.delivered_product_states?.[key]
-        ?? committedProductStatesOf(input.prior_continuation)?.[key];
+      const previousState = ledger[key];
       if (prior !== undefined && previousState?.membership_present !== false) {
         const grounded = input.grounding_complete !== false || groundedSeedAccepts(value, input);
         const entry = grounded ? indexEntryForValue(value, input) : null;
-        if (entry === null || productUnchanged(entry, prior, input, key)) {
+        if (entry === null || productUnchanged(entry, prior, previousState)) {
           next += 1;
           continue;
         }
@@ -208,7 +274,7 @@ function scanAcceptingValues(scan: {
       truncated = true;
       break;
     }
-    if (entry !== null && input.delivered_entry_revisions?.[key] === indexEntryRevision(entry)) {
+    if (entry !== null && revisionMatchesEntry(input.delivered_entry_revisions?.[key], entry)) {
       next += 1; facet = { ...facet, scan_offset: 0 };
       continue;
     }
@@ -269,12 +335,9 @@ function groundedSeedAccepts(value: FieldValue, input: AcceptingProjectionInput)
 function productUnchanged(
   entry: IndexEntry,
   prior: string,
-  input: AcceptingProjectionInput,
-  key: string
+  previous: EmittedProductLedger[string] | undefined
 ): boolean {
-  const previous = input.delivered_product_states?.[key]
-    ?? committedProductStatesOf(input.prior_continuation)?.[key];
-  if (previous === undefined) return prior === indexEntryRevision(entry);
+  if (previous === undefined) return revisionMatchesEntry(prior, entry);
   return productUpdatesBetween(
     productStateKeyFromIndexEntry(entry),
     previous,
@@ -284,13 +347,11 @@ function productUnchanged(
 
 function collectRetractions(
   emitted: EmittedRevisions,
+  ledger: EmittedProductLedger,
   values: Readonly<{ size: number; at(index: number): FieldValue | undefined }>,
   input: AcceptingProjectionInput,
   retracted: ProductStateKey[]
 ): void {
-  const ledger = input.delivered_product_states
-    ?? committedProductStatesOf(input.prior_continuation)
-    ?? {};
   for (let index = 0; index < values.size; index += 1) {
     const value = values.at(index);
     if (value === undefined) continue;
@@ -373,7 +434,7 @@ function facetsAccept(
   );
 }
 
-export function facetsForCandidate(
+function facetsForCandidate(
   value: FieldValue,
   input: AcceptingProjectionInput
 ): readonly FacetVector[] {
@@ -381,7 +442,7 @@ export function facetsForCandidate(
   return indexedFacetsForCandidate(value, input.projection_facet_index, input.snapshot.facets);
 }
 
-export function facetModeForValue(value: FieldValue, input: AcceptingProjectionInput): FacetMode {
+function facetModeForValue(value: FieldValue, input: AcceptingProjectionInput): FacetMode {
   for (const transition of input.snapshot.retained_transitions) {
     if (productStateNodeId(transition.to) !== productStateNodeId(value.state)) continue;
     const override = input.relation_facet_modes?.get(transition.relation_kind);

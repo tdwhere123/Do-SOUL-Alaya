@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { SourceIndexAcquisition, authorizeSourceIndexScope, fieldContractSha256 } from "@do-soul/alaya-core";
 import { StorageDatabase, SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
-import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey } from "@do-soul/alaya-protocol";
+import { AlayaError, hashContentDigest, SourceIndexTargetSchema, sourceIndexRootKey, structuralStamp } from "@do-soul/alaya-protocol";
 import { readCjkSegmentationStatus, warmCjkSegmentation } from "@do-soul/alaya-cjk-segmentation";
+import { reconcileSettledPassageEnrichmentCapture } from "../../../packages/core/dist/recall/runtime/passage-match-replay.js";
+import { NATIVE_SOURCE_NOMINATION_ALLOWANCE, PASSAGE_SOURCE_NOMINATION_ALLOWANCE } from "../../core-daemon/dist/runtime/recall-read-worker/observer-operations.js";
 import { withRecallSnapshot } from "./recall-bound-snapshot.mjs";
 import { projectHostContainer } from "./recall-host-container.mjs";
 
@@ -112,7 +114,7 @@ function routeRows(events, inventory, witness) {
 }
 
 /** These facts are emitted before optional task/template inspection, never reconstructed from ranks. */
-function taskInventory(events, observation, rejected) {
+function taskInventory(events, observation, rejected, rootCeiling) {
   const facts = events.filter(event => event.kind === "source_index_acquisition"
     && event.data?.kind === "source_task_inventory" && event.data.invocation === "original");
   if (facts.length !== 1) return { status: "unavailable", reason: facts.length ? "ambiguous_inventory" : "inventory_not_observed" };
@@ -122,10 +124,10 @@ function taskInventory(events, observation, rejected) {
   if (!context || !(context.source_id === null || typeof context.source_id === "string") ||
       !(context.block === null || typeof context.block === "string") ||
       !["active", "inactive", "unavailable"].includes(fact.state) ||
-      !["complete", "partial"].includes(fact.coverage) || !validSources(fact.original) || fact.original.length > 16 ||
+      !["complete", "partial"].includes(fact.coverage) || !validSources(fact.original) || fact.original.length > rootCeiling ||
       !fact.native || !fact.native.lexical || !fact.native.vector || !Array.isArray(fact.native.resource_refusals) || !fact.native.accounting ||
-      fact.state === "active" && (!validSources(fact.incumbent) || fact.incumbent.length > 16 ||
-        !validSources(fact.eligible) || fact.eligible.length > 32 ||
+      fact.state === "active" && (!validSources(fact.incumbent) || fact.incumbent.length > rootCeiling ||
+        !validSources(fact.eligible) || fact.eligible.length > 2 * rootCeiling ||
         context.source_id !== null && fact.eligible.some(source => source.source_id !== context.source_id))) {
     return { status: "unavailable", reason: "inventory_invalid" };
   }
@@ -223,13 +225,16 @@ export async function captureRecallPool({ row, query, observation, generation, c
     task_observation_inventory: { status: "unavailable", reason: "ordinary_observation_missing" } };
   if (query.pages[0]?.request.scope_class !== "project") return { status: "unavailable", issues: ["unsupported_scope"],
     task_observation_inventory: { status: "unavailable", reason: "unsupported_scope" } };
+  const rootCeiling = (query.pages[0].request.response_view === "passage"
+    ? PASSAGE_SOURCE_NOMINATION_ALLOWANCE : NATIVE_SOURCE_NOMINATION_ALLOWANCE).max_roots;
   if (observation.observations.some(frame => frame.events.some(event =>
     event.kind === "source_query_vector" && event.data?.status === "available"))) await warmCjkSegmentation();
   return withRecallSnapshot(row, snapshot => {
     const db = new Database(snapshot, { readonly: true, fileMustExist: true });
     try {
     const inventory = readInventory(db, row.workspace), allEvents = listEvents(observation);
-    const events = allEvents.filter(event => activeFrame(event, row.workspace, query.snapshot_identity?.as_of));
+    const expectedAsOf = query.snapshot_identity?.as_of ?? query.pages[0]?.passage_output?.as_of;
+    const events = allEvents.filter(event => activeFrame(event, row.workspace, expectedAsOf));
     const rejected = observation.observations.filter(frame => (frame.execution !== "success" || frame.dropped_events > 0 || frame.events.some(event =>
       event.kind === "field_nomination" || event.kind === "field_access_order" || event.kind === "source_index_routes"
         || event.kind === "source_index_acquisition" && ["source_template_restoration", "source_task_inventory"].includes(event.data?.kind)
@@ -237,7 +242,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
       && !frame.events.some(event => activeFrame({ ...event, binding: frame.facts?.binding ?? null,
         frame_status: frame.status, execution: frame.execution, facts_complete: frame.facts?.complete === true,
         dropped_events: frame.dropped_events,
-        aggregates_complete: frame.aggregates_complete, issues: frame.issues }, row.workspace, query.snapshot_identity?.as_of)))
+        aggregates_complete: frame.aggregates_complete, issues: frame.issues }, row.workspace, expectedAsOf)))
       .map(frame => ({ request_id: frame.request_id, status: frame.status, execution: frame.execution,
         binding: frame.facts?.binding ?? null, fact_issues: frame.facts?.issues ?? null,
         issues: frame.issues, dropped_events: frame.dropped_events }));
@@ -249,7 +254,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
     if (rejected.length > 0) issues.push("ordinary_capture_frame_rejected");
     if (nomination === undefined) issues.push("field_nomination_not_observed");
     else if (nomination.result === null) issues.push("native_nomination_unavailable");
-    if (nominated.length > 16) issues.push("native_nomination_exceeds_bound");
+    if (nominated.length > rootCeiling) issues.push("native_nomination_exceeds_bound");
     if (nominated.some(item => !inventory.has(item.source.target.root_id))) issues.push("nominated_root_metadata_unavailable");
     if (observation.observations.some(frame => frame.dropped_events > 0)) issues.push("native_progress_events_dropped");
     const templateEvents = events.filter(event => event.kind === "source_index_acquisition"
@@ -265,11 +270,69 @@ export async function captureRecallPool({ row, query, observation, generation, c
     }
     const orders = events.filter(event => event.kind === "field_access_order").map(event => ({
       request_id: event.request_id, ...event.data }));
+    const settledPassageByPrep = new Map();
+    const conflictedPreps = new Set();
+    for (const event of allEvents) {
+      if (event.kind !== "delivery_settlement" || event.execution !== "success") continue;
+      const prepId = event.data?.preparation_id;
+      if (typeof prepId !== "string") continue;
+      const hasSettlement =
+        Object.prototype.hasOwnProperty.call(event.data, "passage_settlement") &&
+        event.data.passage_settlement !== undefined;
+      const entry = hasSettlement
+        ? { present: true, value: event.data.passage_settlement }
+        : { present: false, value: undefined };
+      if (settledPassageByPrep.has(prepId)) {
+        if (!isDeepStrictEqual(settledPassageByPrep.get(prepId), entry)) {
+          issues.push("conflicting_delivery_settlement");
+          conflictedPreps.add(prepId);
+        }
+      } else {
+        settledPassageByPrep.set(prepId, entry);
+      }
+    }
     const pageMetadata = events.filter(event => event.kind === "field_page_metadata").map(event => ({
       request_id: event.request_id, ...event.data }));
     const attemptEvents = events.filter(event => event.kind === "field_page_attempt");
-    const pageAttempts = pageMetadata.map(page => ({ request_id: page.request_id,
-      attempts: attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data) }));
+    const pageAttempts = pageMetadata.map(page => {
+      const attempts = attemptEvents.filter(event => event.request_id === page.request_id).map(event => event.data);
+      const settled = typeof page.preparation_id === "string" ? settledPassageByPrep.get(page.preparation_id) : undefined;
+      const conflicted = typeof page.preparation_id === "string" && conflictedPreps.has(page.preparation_id);
+      for (let idx = 0; idx < attempts.length; idx += 1) {
+        const candidate = attempts[idx];
+        if (candidate?.passage_enrichment === undefined) continue;
+        if (idx !== attempts.length - 1) {
+          issues.push("unexpected_unfitted_passage_enrichment");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        if (conflicted) {
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        if (settled?.present !== true) {
+          issues.push("passage_delivery_settlement_missing");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+          continue;
+        }
+        try {
+          attempts[idx] = {
+            ...candidate,
+            passage_enrichment: reconcileSettledPassageEnrichmentCapture(
+              candidate.passage_enrichment, settled.value, candidate.request, candidate.request_digest
+            )
+          };
+        } catch {
+          issues.push("conflicting_delivery_settlement");
+          const { passage_enrichment: _drop, ...withoutEnrichment } = candidate;
+          attempts[idx] = withoutEnrichment;
+        }
+      }
+      return { request_id: page.request_id, attempts };
+    });
     const observedPages = query.pages.filter(page => page.observation === "observed");
     if (orders.length === 0) issues.push("field_access_order_not_observed");
     if (pageMetadata.length === 0) issues.push("field_page_metadata_not_observed");
@@ -277,10 +340,38 @@ export async function captureRecallPool({ row, query, observation, generation, c
       || attemptEvents.some(event => !pageMetadata.some(page => page.request_id === event.request_id))) {
       issues.push("field_page_attempts_incomplete");
     }
+    if (pageAttempts.length === observedPages.length) {
+      for (let pageIdx = 0; pageIdx < observedPages.length; pageIdx += 1) {
+        const livePassage = observedPages[pageIdx]?.passage_output;
+        if (livePassage == null) continue;
+        if (pageMetadata[pageIdx]?.passage_fit_request === undefined) {
+          issues.push("passage_fit_request_missing");
+        }
+        const lastAttempt = pageAttempts[pageIdx]?.attempts?.at(-1);
+        const reconciled = lastAttempt?.passage_enrichment;
+        if (reconciled === undefined) {
+          if (!issues.includes("passage_delivery_settlement_missing") && !issues.includes("conflicting_delivery_settlement")) {
+            issues.push("passage_enrichment_capture_missing");
+          }
+          continue;
+        }
+        const liveTextBlock = observedPages[pageIdx]?.envelope?.content?.[0];
+        const liveText = liveTextBlock?.type === "text" ? liveTextBlock.text : null;
+        if (
+          structuralStamp("pm-v1", JSON.stringify(livePassage)) !== reconciled.representation.final_passage_stamp ||
+          liveText === null ||
+          structuralStamp("pm-v1", liveText) !== reconciled.representation.final_passage_text_stamp
+        ) {
+          issues.push("passage_live_output_mismatch");
+        }
+      }
+    }
     if (orders.some(order => order.truncated || order.status !== "ordered" || !Array.isArray(order.entries)
       || order.total !== order.entries.length)) issues.push("field_access_order_incomplete");
     const selected = new Set(nominated.map(item => item.source.target.root_id));
-    const firstRoots = query.source_intervals.filter(item => item.slot_index < 5).map(item => keyOf(item.target));
+    const firstRoots = query.pages[0]?.request.response_view === "passage"
+      ? pageMetadata.flatMap(page => page.entries).slice(0, 5).map(item => keyOf(item?.entry?.target)).filter(Boolean)
+      : query.source_intervals.filter(item => item.slot_index < 5).map(item => keyOf(item.target));
     const missingContainers = firstRoots.filter(id => !inventory.get(id)?.container);
     const firstContainers = new Set(firstRoots.map(id => inventory.get(id)?.container).filter(Boolean));
     const siblings = [...inventory.values()].filter(item => firstContainers.has(item.container) && !selected.has(item.record_id));
@@ -294,7 +385,7 @@ export async function captureRecallPool({ row, query, observation, generation, c
     return { status: issues.length ? "partial" : "captured", issues, observation_status: observation.status,
       source_revision: query.snapshot_identity, generation, routes: routeRows(events, inventory, witness),
       route_phases: events.filter(event => event.kind === "source_index_routes").map(event => event.data),
-      task_observation_inventory: taskInventory(events, observation, rejected),
+      task_observation_inventory: taskInventory(events, observation, rejected, rootCeiling),
       pool: nominated.map(item => ({ ...item, host: sourceFact(inventory.get(item.source.target.root_id)) })), rejected_frames: rejected,
       access_orders: orders, page_metadata: pageMetadata, page_attempts: pageAttempts, witness,
       source_template_restoration: {
@@ -312,7 +403,9 @@ export async function captureRecallPool({ row, query, observation, generation, c
       observation_limits: observation.observations.map(frame => ({ request_id: frame.request_id,
         dropped_events: frame.dropped_events, diagnostics: frame.diagnostics ?? null })),
       pages: observedPages.map(page => ({
-        request: page.request, output: page.output, occupied_slots: page.occupied_slots })) };
+        request: page.request, output: page.output,
+        ...(page.passage_output === undefined ? {} : { passage_output: page.passage_output }),
+        occupied_slots: page.occupied_slots })) };
     } finally { db.close(); }
   });
 }

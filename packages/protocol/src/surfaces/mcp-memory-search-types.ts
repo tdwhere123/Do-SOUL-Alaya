@@ -4,6 +4,7 @@ import { QuestionTimeIntervalSchema } from "../recall/conditional-field/question
 import { CaptureExecutionSchema } from "../recall/selection/capture/capture-execution.js";
 import {
   BOUNDED_DEFAULT_ARRAY_MAX,
+  BoundedIdSchema,
   BoundedLabelSchema,
   BoundedQuerySchema,
   BoundedReasonSchema,
@@ -15,6 +16,8 @@ import { MemoryDimensionSchema } from "../memory/memory-entry.js";
 import { ScopeClassSchema } from "../memory/object-kind.js";
 import { ClaimLifecycleStateSchema } from "../memory/claim-form.js";
 import {
+  SourceDisclosedTimeSchema,
+  validateDisclosedSourceTime,
   SourceDisclosurePageSlotSchema,
   SourceDisclosureSchema,
   decodePageSourceDisclosure,
@@ -35,8 +38,13 @@ import {
   OrderStatusSchema,
   PagePurposeSchema,
   PayloadContinuationRequestSchema,
-  ProductUpdateSchema
+  ProductUpdateSchema,
+  payloadContinuationSharedFields,
+  refinePayloadContinuationRequest
 } from "../recall/conditional-field/index-view.js";
+import { CallerTaskEvidenceRequestSchema, PublicIssuedSpanSchema, TaskDeliveryReceiptSchema } from "../recall/task-delivery-receipt.js";
+import { RecallLabelSchema, SourceOpenTargetSchema, type SourceOpenTarget } from "../recall/task-observation-planning.js";
+export { RecallLabelSchema, SourceOpenTargetSchema, type SourceOpenTarget };
 import {
   AssociationCapContractSchema,
   ClaimDemandSchema,
@@ -47,13 +55,9 @@ import {
   ResultKindViewSchema
 } from "../recall/conditional-field/query.js";
 import {
-  ConditionalFieldIdSchema,
-  Sha256DigestSchema
-} from "../recall/conditional-field/common.js";
-import {
   RecallTargetKindSchema,
   RecallTargetRefSchema,
-  SourceEvidenceRootKindSchema
+  SourceDeliveredSpanSchema
 } from "../recall/conditional-field/product-identity.js";
 
 export const SoulMemorySearchDegradationReasonSchema = z.enum([
@@ -99,7 +103,9 @@ const memorySearchResultFields = {
   // Health Inbox branch on the listed kind / severity / policy.
   // see also: staged-warning.ts (schema),
   // recall-candidate.ts (producer-side field).
-  staged_warnings: StagedWarningArraySchema.optional()
+  staged_warnings: StagedWarningArraySchema.optional(),
+  source_time: SourceDisclosedTimeSchema.optional(),
+  issued_spans: z.array(PublicIssuedSpanSchema).readonly().optional()
 } as const;
 
 function refineMemorySearchResultTarget(
@@ -153,11 +159,19 @@ export const MemorySearchResultSchema = z
   .strict()
   .superRefine((value, context) => {
     const kind = refineMemorySearchResultTarget(value, context);
-    if (kind !== "source_evidence") return;
+    if (kind !== "source_evidence") {
+      validateDisclosedSourceTime(value.source_time,
+        value.source_disclosure === undefined ? undefined : sourceDisclosure(value.source_disclosure).source_time, context);
+      return;
+    }
     if (value.source_disclosure === undefined) {
       context.addIssue({ code: "custom", path: ["source_disclosure"], message: "source result requires disclosure" });
-    } else if (sourceDisclosure(value.source_disclosure).proof_use.kind !== (value.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND ? "conditional_support" : "source_only")) {
-      context.addIssue({ code: "custom", path: ["source_disclosure", "proof_use"], message: "disclosure must match delivered proof kind" });
+    } else {
+      const decoded = sourceDisclosure(value.source_disclosure);
+      if (decoded.proof_use.kind !== (value.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND ? "conditional_support" : "source_only")) {
+        context.addIssue({ code: "custom", path: ["source_disclosure", "proof_use"], message: "disclosure must match delivered proof kind" });
+      }
+      validateDisclosedSourceTime(value.source_time, decoded.source_time, context);
     }
   })
   .readonly();
@@ -256,18 +270,61 @@ export const CallerQueryCoordinatesSchema = z
   .readonly();
 export type CallerQueryCoordinates = z.infer<typeof CallerQueryCoordinatesSchema>;
 
-/** Workspace-omitted source target handle for opening a member_index root via soul.open_pointer. */
-export const SourceOpenTargetSchema = z
+/** Compact workspace-omitted payload expansion request using `results[i].source_target`. */
+export const CompactPayloadContinuationRequestSchema = z
   .object({
-    root_kind: SourceEvidenceRootKindSchema,
-    root_id: ConditionalFieldIdSchema,
-    source_version: ConditionalFieldIdSchema,
-    content_digest: Sha256DigestSchema,
-    evidence_object_id: ConditionalFieldIdSchema.nullable().optional()
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
+    source_target: SourceOpenTargetSchema,
+    span: SourceDeliveredSpanSchema.optional(),
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
   })
   .strict()
+  .superRefine((value, context) => {
+    refinePayloadContinuationRequest({
+      isSourceTarget: true,
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
+  })
   .readonly();
-export type SourceOpenTarget = z.infer<typeof SourceOpenTargetSchema>;
+export type CompactPayloadContinuationRequest = z.infer<typeof CompactPayloadContinuationRequestSchema>;
+
+/** Compact delivery-label payload expansion request using `{ delivery_id, label }`. */
+export const DeliveryLabelPayloadContinuationRequestSchema = z
+  .object({
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
+    delivery_id: BoundedIdSchema,
+    label: RecallLabelSchema,
+    span: SourceDeliveredSpanSchema.optional(),
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
+  })
+  .strict()
+  .superRefine((value, context) => {
+    refinePayloadContinuationRequest({
+      isSourceTarget: true,
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
+  })
+  .readonly();
+export type DeliveryLabelPayloadContinuationRequest = z.infer<typeof DeliveryLabelPayloadContinuationRequestSchema>;
+
+export const SoulRecallPayloadContinuationSchema = z.union([
+  PayloadContinuationRequestSchema,
+  CompactPayloadContinuationRequestSchema,
+  DeliveryLabelPayloadContinuationRequestSchema
+]);
+export type SoulRecallPayloadContinuation = z.infer<typeof SoulRecallPayloadContinuationSchema>;
 
 const SoulMemorySearchRequestShape = z
   .object({
@@ -277,6 +334,8 @@ const SoulMemorySearchRequestShape = z
     domain_tags: z.array(BoundedLabelSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().nullable().default(null),
     // Page budget for the information index, not a ranking tau.
     max_results: NonNegativeIntSchema.max(1000).default(10),
+    response_view: z.enum(["full", "compact", "passage"]).optional(),
+    include_issued_spans: z.boolean().optional(),
     // Compiler hints for the ordinary-language query; not global associated-item predicates.
     since: IsoDatetimeStringSchema.nullable().optional(),
     until: IsoDatetimeStringSchema.nullable().optional(),
@@ -287,21 +346,22 @@ const SoulMemorySearchRequestShape = z
     // Maps to the query interpretation clock.
     source_observed_at: IsoDatetimeStringSchema.optional(),
     active_constraints_cap: NonNegativeIntSchema.max(50).optional(),
-    // Resume a previously issued index page. Identity must match query/snapshot/result.
-    continuation: ContinuationSchema.optional(),
+    // Resume a previously issued index page by Continuation object or delivery_id handle.
+    continuation: z.union([ContinuationSchema, BoundedIdSchema]).optional(),
     // The live ordinary route is native query navigation. The legacy values stay
     // parseable for historical readers but are rejected by live execution.
     enumeration_policy: EnumerationPolicySchema.default("native_query"),
     result_kind_view: ResultKindViewSchema.default("mixed"),
     query_coordinates: CallerQueryCoordinatesSchema.optional(),
     interpretation_proposal: QueryInterpretationProposalSchema.optional(),
-    payload_continuation: PayloadContinuationRequestSchema.optional(),
+    payload_continuation: SoulRecallPayloadContinuationSchema.optional(),
     protocol_version: NonNegativeIntSchema.min(1).optional(),
     supported_result_kinds: z.array(RecallTargetKindSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     supports_source_evidence: z.boolean().optional(),
     supports_product_updates: z.boolean().optional(),
     cap_contracts: z.array(AssociationCapContractSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-    claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional()
+    claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
+    task_evidence: CallerTaskEvidenceRequestSchema.optional()
   })
   .strict()
   .superRefine((value, context) => {
@@ -395,15 +455,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 
 /** First page only: one source-bound line per further member after the ranked results (pool members
  * not on this page, then roots refused only by the nomination limit). A line is an interpretation of the
- * listed statements, never ranking evidence; `statement_ids` or `source_target` open with soul.open_pointer. */
+ * listed statements, never ranking evidence; `source_target` opens with soul.open_pointer. */
 export const RecallMemberIndexLineSchema = z
   .object({
-    label: z.string().regex(/^R\d{2,3}$/u),
+    label: RecallLabelSchema,
     root_id: NonEmptyStringSchema,
     date: z.string().max(64).nullable(),
     line: z.string().max(4096),
     producer: z.enum(["source-statements-v1", "first-message"]),
-    statement_ids: z.array(NonEmptyStringSchema).max(64).readonly(),
+    statement_ids: z.array(NonEmptyStringSchema).max(64).readonly().optional(),
     in_pool: z.boolean(),
     source_target: SourceOpenTargetSchema.optional()
   })
@@ -436,7 +496,8 @@ const soulMemorySearchResponseCommonFields = {
   order_status: OrderStatusSchema.optional(),
   page_purpose: PagePurposeSchema.optional(),
   product_updates: z.array(ProductUpdateSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-  member_index: z.array(RecallMemberIndexLineSchema).max(128).readonly().optional()
+  member_index: z.array(RecallMemberIndexLineSchema).max(128).readonly().optional(),
+  task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
 } as const;
 
 const DecodedSoulMemorySearchResponseSchema = z
@@ -447,6 +508,70 @@ const DecodedSoulMemorySearchResponseSchema = z
   .strict()
   .readonly();
 
+export function validateRecallPageDisclosures(
+  input: Readonly<{
+    readonly deltaAllowed: boolean;
+    readonly deltaRequiredMessage: string;
+    readonly results: readonly {
+      readonly source_disclosure?: z.infer<typeof SourceDisclosurePageSlotSchema>;
+      readonly source_time?: z.infer<typeof SourceDisclosedTimeSchema>;
+      readonly object_kind: string;
+      readonly isSource: boolean;
+    }[];
+  }>,
+  context: z.RefinementCtx
+): void {
+  let anchor: SourceDisclosure | undefined;
+  for (let index = 0; index < input.results.length; index++) {
+    const row = input.results[index]!;
+    const slot = row.source_disclosure;
+    if (slot === undefined) {
+      validateDisclosedSourceTime(row.source_time, undefined, context, ["results", index, "source_time"]);
+      continue;
+    }
+    if (!input.deltaAllowed && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: input.deltaRequiredMessage
+      });
+      return;
+    }
+    if (anchor === undefined && !Array.isArray(slot)) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: "first disclosed row on page must carry a full source disclosure tuple"
+      });
+      return;
+    }
+    try {
+      const decoded = decodePageSourceDisclosure(slot, anchor);
+      anchor ??= decoded;
+      const semantic = sourceDisclosure(decoded);
+      validateDisclosedSourceTime(row.source_time, semantic.source_time, context, ["results", index, "source_time"]);
+      if (row.isSource) {
+        const expected = row.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND
+          ? "conditional_support"
+          : "source_only";
+        if (semantic.proof_use.kind !== expected) {
+          context.addIssue({
+            code: "custom",
+            path: ["results", index, "source_disclosure", "proof_use"],
+            message: "disclosure must match delivered proof kind"
+          });
+        }
+      }
+    } catch (error) {
+      context.addIssue({
+        code: "custom",
+        path: ["results", index, "source_disclosure"],
+        message: error instanceof Error ? error.message : "invalid page source disclosure"
+      });
+    }
+  }
+}
+
 export const SoulMemorySearchResponseWireSchema = z
   .object({
     ...soulMemorySearchResponseCommonFields,
@@ -454,52 +579,17 @@ export const SoulMemorySearchResponseWireSchema = z
   })
   .strict()
   .superRefine((response, context) => {
-    const deltaAllowed = response.index === undefined
-      || response.index.representation.disclosure_codec === "page_delta";
-    let anchor: SourceDisclosure | undefined;
-    for (let index = 0; index < response.results.length; index++) {
-      const row = response.results[index]!;
-      const slot = row.source_disclosure;
-      if (slot === undefined) continue;
-      if (!deltaAllowed && !Array.isArray(slot)) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: "source disclosure delta requires representation.disclosure_codec === 'page_delta'"
-        });
-        return;
-      }
-      if (anchor === undefined && !Array.isArray(slot)) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: "first disclosed row on page must carry a full source disclosure tuple"
-        });
-        return;
-      }
-      try {
-        const decoded = decodePageSourceDisclosure(slot, anchor);
-        anchor ??= decoded;
-        if (row.target.kind === "source_evidence") {
-          const expected = row.object_kind === SOURCE_SEMANTIC_PROOF_OBJECT_KIND
-            ? "conditional_support"
-            : "source_only";
-          if (sourceDisclosure(decoded).proof_use.kind !== expected) {
-            context.addIssue({
-              code: "custom",
-              path: ["results", index, "source_disclosure", "proof_use"],
-              message: "disclosure must match delivered proof kind"
-            });
-          }
-        }
-      } catch (error) {
-        context.addIssue({
-          code: "custom",
-          path: ["results", index, "source_disclosure"],
-          message: error instanceof Error ? error.message : "invalid page source disclosure"
-        });
-      }
-    }
+    validateRecallPageDisclosures({
+      deltaAllowed: response.index === undefined
+        || response.index.representation.disclosure_codec === "page_delta",
+      deltaRequiredMessage: "source disclosure delta requires representation.disclosure_codec === 'page_delta'",
+      results: response.results.map((row) => ({
+        source_disclosure: row.source_disclosure,
+        source_time: row.source_time,
+        object_kind: row.object_kind,
+        isSource: row.target.kind === "source_evidence"
+      }))
+    }, context);
   })
   .readonly();
 

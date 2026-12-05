@@ -10,8 +10,17 @@ const repo = fileURLToPath(new URL("../../../../../", import.meta.url));
 const tripwire = new URL("../support/cli-bootstrap-tripwire.mjs", import.meta.url).href;
 const dirs: string[] = [];
 afterAll(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
+function shortSocketBase(): string {
+  // Linux SUN_LEN is 108 bytes; keep socket path under 104 bytes when TMPDIR is long (e.g. sandboxed runners).
+  const candidate = path.join(tmpdir(), "alaya-native-config-123456", "config", "daemon.sock");
+  if (process.platform !== "win32" && Buffer.byteLength(candidate, "utf8") >= 104 && existsSync("/tmp")) {
+    return "/tmp";
+  }
+  return tmpdir();
+}
+
 function fixture() {
-  const dir = mkdtempSync(path.join(tmpdir(), "alaya-native-config-"));
+  const dir = mkdtempSync(path.join(shortSocketBase(), "alaya-cfg-"));
   dirs.push(dir);
   const config = path.join(dir, "config");
   const home = path.join(dir, "home");

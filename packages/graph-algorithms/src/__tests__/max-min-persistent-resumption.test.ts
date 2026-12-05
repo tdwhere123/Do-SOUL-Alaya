@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { extendMaxMinGraph, solveMaxMinField, type MaxMinInput } from "../max-min-field.js";
-import { MonotonicHypergraphMaintainer } from "../bottleneck-hypergraph-maintainer.js";
 import { enumerateMaxMinField } from "./max-min-enumerate.js";
 
 describe("persistent max-min resumption", () => {
@@ -35,12 +34,10 @@ describe("persistent max-min resumption", () => {
     expect(resumed.values).toBe(prior.values);
   });
 
-  it.each([NaN, -1, 1001])("rejects grade %s in the solver and maintainer", grade => {
+  it.each([NaN, -1, 1001])("rejects grade %s in the solver", grade => {
     const input: MaxMinInput = { nodeIds: ["a", "b"], bottom: 0, top: 1000, seeds: new Map(), transitions: [] };
     const seeds = new Map([["a", grade]]);
-    const maintainer = new MonotonicHypergraphMaintainer(input);
     expect(() => solveMaxMinField({ ...input, seeds })).toThrow(/max-min grade/u);
-    expect(() => maintainer.raiseSeed("a", grade)).toThrow(/max-min grade/u);
     const transitions = [{ from: "a", to: "b", strength: grade }];
     expect(() => solveMaxMinField({ ...input, transitions })).toThrow(/max-min grade/u);
     expect(() => solveMaxMinField({ ...input, preparedGraph: extendMaxMinGraph(undefined, input.nodeIds, transitions) }))

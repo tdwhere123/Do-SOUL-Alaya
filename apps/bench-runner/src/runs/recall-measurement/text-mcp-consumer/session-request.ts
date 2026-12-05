@@ -9,10 +9,11 @@ import { ExtractionTransportProvenanceSchema } from "../../extraction/transport-
 import { bindSemanticProviderRequest, semanticProviderRequestCacheKey } from "../../provider-request/request-binding.js";
 import { TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA, TEXT_MCP_ACTION_SCHEMA_NAME, encodeTextMcpRequest, textMcpUtf8Bytes } from "./codec.js";
 import {
-  TextMcpCallerCapabilityProfileSchema, TextMcpLiveSurfaceSchema, TextMcpRecallDispatchDefaultsSchema,
-  type TextMcpLiveSurface
+  TextMcpCallerCapabilityProfileSchema, TextMcpJsonActionProtocolSchema, TextMcpLiveSurfaceSchema, TextMcpRecallDispatchDefaultsSchema,
+  TextMcpToolCatalogViewSchema, type TextMcpLiveSurface
 } from "./contract.js";
 import { textMcpPromptOptions, type TextMcpPromptOptions } from "./caller-capability-profile.js";
+import { strictActionSchema } from "./action-protocol.js";
 import {
   TEXT_MCP_PROVIDER_SESSION_CONTRACT, check, type TextMcpProviderSessionGrant
 } from "./session-authority.js";
@@ -41,7 +42,9 @@ const Transcript = z.object({
   host_setup: z.boolean(),
   events: z.array(z.record(z.string(), z.unknown())),
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
+  action_protocol: TextMcpJsonActionProtocolSchema.optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional()
 }).strict();
 export type TextMcpProviderSessionTranscript = z.infer<typeof Transcript>;
@@ -67,6 +70,7 @@ export function materializeTextMcpProviderSessionRequest(input: Readonly<{
   events: readonly Record<string, unknown>[];
 } & TextMcpPromptOptions>): Omit<TextMcpProviderSessionLine, "turn"> {
   const prompt = textMcpPromptOptions(input);
+  check(prompt.action_protocol === input.grant.action_protocol, "session action protocol differs from its grant");
   const usedToolCalls = input.events.filter(event => event.kind === "host_setup" || event.kind === "mcp_call").length;
   const remainingToolCalls = Math.max(0, input.grant.limits.max_tool_calls - usedToolCalls);
   const encoded = encodeTextMcpRequest({
@@ -76,7 +80,7 @@ export function materializeTextMcpProviderSessionRequest(input: Readonly<{
   if (textMcpUtf8Bytes(encoded) > input.grant.limits.max_input_bytes) {
     throw new AlayaError("CONFLICT", "session request exceeds granted input byte ceiling");
   }
-  const responseJsonSchema = TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA;
+  const responseJsonSchema = sessionActionSchema(input.grant);
   const request = Object.freeze({
     systemPrompt: encoded.systemPrompt, userPrompt: encoded.userPrompt,
     responseJsonSchema, maxOutputTokens: input.grant.limits.max_output_tokens
@@ -108,7 +112,7 @@ export function admitTextMcpProviderSessionRequest(root: string, grant: TextMcpP
   turn: number, derived: Omit<TextMcpProviderSessionLine, "turn">): TextMcpProviderSessionLine {
   check(turn >= 1 && turn <= grant.limits.max_model_turns, "session turn exceeds granted model-turn ceiling");
   check(!grant.history.closed_keys.includes(derived.key), "known closed session request");
-  const existing = readAdmittedSessionRequest(root, turn);
+  const existing = readAdmittedSessionRequest(root, turn, grant);
   const line = Object.freeze({ ...derived, turn });
   if (existing !== undefined) {
     check(canonicalJson(existing) === canonicalJson(line), "session request drifted from its admitted transcript binding");
@@ -123,10 +127,10 @@ export function admitTextMcpProviderSessionRequest(root: string, grant: TextMcpP
   return line;
 }
 
-export function listAdmittedSessionRequests(root: string): TextMcpProviderSessionLine[] {
+export function listAdmittedSessionRequests(root: string, grant: TextMcpProviderSessionGrant): TextMcpProviderSessionLine[] {
   const lines: TextMcpProviderSessionLine[] = [];
   for (let turn = 1; turn <= 16; turn += 1) {
-    const line = readAdmittedSessionRequest(root, turn);
+    const line = readAdmittedSessionRequest(root, turn, grant);
     if (line === undefined) break;
     check(line.turn === turn, "admitted session request ordinal drift");
     lines.push(line);
@@ -134,15 +138,21 @@ export function listAdmittedSessionRequests(root: string): TextMcpProviderSessio
   return lines;
 }
 
-export function readAdmittedSessionRequest(root: string, turn: number): TextMcpProviderSessionLine | undefined {
+function readAdmittedSessionRequest(root: string, turn: number, grant: TextMcpProviderSessionGrant): TextMcpProviderSessionLine | undefined {
   const path = admittedPath(root, turn);
   if (!boundedArtifactEntryExists(path)) return undefined;
   const parsed = Admitted.parse(JSON.parse(readBoundedCanonicalUtf8Artifact({
     path, maxBytes: 8 * 1024 * 1024, label: "admitted provider session request"
   })));
-  check(canonicalJson(parsed.responseJsonSchema) === canonicalJson(TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA),
+  const responseJsonSchema = sessionActionSchema(grant);
+  check(canonicalJson(parsed.responseJsonSchema) === canonicalJson(responseJsonSchema),
     "admitted session schema drifted");
-  return Object.freeze({ ...parsed, responseJsonSchema: TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA });
+  return Object.freeze({ ...parsed, responseJsonSchema });
+}
+
+function sessionActionSchema(grant: TextMcpProviderSessionGrant): object {
+  return grant.action_protocol === "strict_json_schema"
+    ? strictActionSchema(grant.caller_capability_profile) : TEXT_MCP_ACTION_RESPONSE_JSON_SCHEMA;
 }
 
 export function readSessionTranscript(root: string): TextMcpProviderSessionTranscript | undefined {

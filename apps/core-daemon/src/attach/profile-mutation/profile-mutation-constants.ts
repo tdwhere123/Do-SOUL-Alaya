@@ -14,7 +14,7 @@ export const ALAYA_OPERATOR_INSTRUCTIONS = [
   ...SOUL_RECALL_CALLER_GUIDANCE,
   "You SHOULD call soul.recall when the user message touches: personal preferences, working style, or past corrections; prior decisions, architecture choices, or project context; or any \"do you remember / last time / we agreed\" reference.",
   "Workflow: soul.recall -> continue cut sources (payload_continuation) -> soul.open_pointer (only if the preview is insufficient) -> answer -> soul.report_context_usage -> soul.capture_host_session.",
-  "Before answering, selectively read only relevant cut sources. For a relevant result with target.span.content_complete false, repeat soul.recall with the returned index.continuation and payload_continuation {schema_version:1, purpose:\"payload_expansion\", target: that source's index entry target, start_offset: span.content_end}. For a relevant member_index line outside page 1, open its statement_ids or source_target via soul.open_pointer.",
+  "For replayable passage expansion, repeat soul.recall with the returned index.continuation and payload_continuation {schema_version:1, purpose:\"payload_expansion\", target: that source's index entry target, start_offset: span.content_end}.",
   "After each turn, call soul.capture_host_session with the turn's messages so Alaya retains the conversation as source; captured messages are input, not claims of truth.",
   "When you detect possible durable memory, call soul.emit_candidate_signal first; signal emission is candidate-only and not durable by itself.",
   "For durable edits, call soul.propose_memory_update then soul.list_pending_proposals. Review and apply are human-only (HTTP reviewer or alaya review); attached agents cannot review.",

@@ -60,6 +60,7 @@ describe("bench-runner CLI", () => {
     expect(stdoutBuf).not.toContain("semantic-proposal-fill");
     expect(stdoutBuf).not.toContain("recover-extraction-attempt-ledger");
     expect(stdoutBuf).toContain("recall-eval --snapshot <db>");
+    expect(stdoutBuf).toContain("manifest-qa --manifest <path>");
     expect(stdoutBuf).toContain("--experiment");
     expect(stdoutBuf).toContain("--embedding-cache-overlay <receipt.json>");
     expect(stdoutBuf).toContain("emit-embedding-cache-overlay --snapshot");

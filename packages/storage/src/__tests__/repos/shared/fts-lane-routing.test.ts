@@ -21,7 +21,7 @@ afterEach(() => {
 });
 
 describe("buildFtsMatchExpression", () => {
-  it("ORs quoted tokens and escapes embedded quotes", () => {
+  it("ORs quoted tokens and escapes embedded quotes without double-scoring prefix stems", () => {
     expect(buildFtsMatchExpression(["alpha", "beta"])).toBe('"alpha" OR "beta"');
     expect(buildFtsMatchExpression(['a"b'])).toBe('"a""b"');
   });

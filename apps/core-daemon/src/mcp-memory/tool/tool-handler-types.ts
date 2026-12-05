@@ -13,6 +13,7 @@ import {
   type MemoryEntryMutableFields,
   type MemoryGraphEdgeTypeValue,
   type Proposal,
+  type PublicErrorCode,
   type SoulBatchReviewEdgeProposalsRequest,
   type SoulListPendingEdgeProposalsRequest,
   type SoulListPendingProposalsRequest,
@@ -26,8 +27,11 @@ import {
   type SoulExploreGraphResponse,
   type SoulListPendingEdgeProposalsResponse,
   type SoulListPendingProposalsResponse,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchResponseWire,
+  type SoulOpenPointerPassageResponse,
   type SoulOpenPointerResponse,
+  type SoulRecallPassageResponse,
   type SoulProposeEdgeResponse,
   type SoulProposeMemoryUpdateRequest,
   type SoulProposeMemoryUpdateResponse,
@@ -78,6 +82,7 @@ export interface McpMemoryToolCallContext {
   readonly sessionId: string;
   readonly surfaceId?: string | null;
   readonly abortSignal?: AbortSignal;
+  readonly observePointerRead?: NonNullable<Parameters<typeof import("@do-soul/alaya-core").openWorkspaceSourceTarget>[0]["onRead"]>;
 }
 
 export interface McpMemoryToolHandlerDependencies {
@@ -321,8 +326,8 @@ export interface McpMemoryToolHandlerDependencies {
 }
 
 export type McpMemoryToolResponseByName = {
-  readonly "soul.recall": SoulMemorySearchResponseWire;
-  readonly "soul.open_pointer": SoulOpenPointerResponse;
+  readonly "soul.recall": SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse | SoulRecallPassageResponse;
+  readonly "soul.open_pointer": SoulOpenPointerResponse | SoulOpenPointerPassageResponse;
   readonly "soul.emit_candidate_signal": SoulEmitCandidateSignalResponse;
   readonly "soul.propose_memory_update": SoulProposeMemoryUpdateResponse;
   readonly "soul.review_memory_proposal": SoulReviewMemoryProposalResponse;
@@ -355,7 +360,7 @@ export type McpMemoryToolCallResult =
       readonly ok: false;
       readonly tool_name: string;
       readonly error: Readonly<{
-        readonly code: "UNKNOWN_TOOL" | "VALIDATION" | "UNAVAILABLE" | "NOT_FOUND" | "NEEDS_CONTEXT" | "CONFLICT" | "INTERNAL";
+        readonly code: PublicErrorCode;
         readonly message: string;
         readonly details?: readonly { readonly path: readonly (string | number)[]; readonly code: string }[];
       }>;

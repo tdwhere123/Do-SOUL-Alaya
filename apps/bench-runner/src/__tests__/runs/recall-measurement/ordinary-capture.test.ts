@@ -8,7 +8,8 @@ const isolation = await vi.hoisted(async () => {
 import { cpSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { encodeSourceDisclosure, sourceDisclosure, SourceDisclosureSchema, SoulMemorySearchResponseSchema } from "@do-soul/alaya-protocol";
+import { encodeSourceDisclosure, renderPassageRecallText, sourceDisclosure, SourceDisclosureSchema, SoulMemorySearchResponseSchema,
+  SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { chainIdentity } from "../../../runs/recall-measurement/contract.js";
 import { admitOrdinaryRecallObservation, inspectOrdinaryRecallObservation } from "../../../runs/recall-measurement/ordinary/ordinary-recall.js";
 import { installedRecallProtocolVersion, ORDINARY_RECALL_NATIVE_PROTOCOL_VERSION, OrdinaryRecallContextSchema, OrdinaryRecallEnvelopeSchema, OrdinaryRecallObservationSchema,
@@ -19,13 +20,14 @@ import { HIDDEN_GOLD, HIDDEN_SOURCE } from "./native-recall.test-support.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
 import { captureFailedCallFixture, captureOrdinaryFixture, readJson, writeJson } from "./ordinary-capture.test-support.js";
 import { authorHistoricalOrdinaryCapture } from "./historical-ordinary-capture.test-support.js";
+import { passageEnvelope, passagePage } from "./passage-fixtures.test-support.js";
 
 let base: Awaited<ReturnType<typeof ordinaryIndexedSnapshot>>;
-const captures = {} as Record<"complete" | "prefix" | "prefix_error" | "error", Awaited<ReturnType<typeof captureOrdinaryFixture>>>;
+const captures = {} as Record<"complete" | "prefix" | "prefix_error" | "error" | "passage", Awaited<ReturnType<typeof captureOrdinaryFixture>>>;
 beforeAll(async () => {
   simulateIndexedQueryPreparation();
   base = await ordinaryIndexedSnapshot([`Project Aster was mentioned. ${"Other project context. ".repeat(160)}${HIDDEN_SOURCE}`]);
-  for (const mode of ["complete", "prefix", "prefix_error", "error"] as const) captures[mode] = await captureOrdinaryFixture(base, mode);
+  for (const mode of ["complete", "prefix", "prefix_error", "error", "passage"] as const) captures[mode] = await captureOrdinaryFixture(base, mode);
 }, 120000);
 afterAll(() => {
   vi.restoreAllMocks();
@@ -61,6 +63,224 @@ it.each(["complete", "prefix", "prefix_error"] as const)("readmits the exact ord
   expect(JSON.stringify(observation.evidence).includes(HIDDEN_SOURCE)).toBe(mode === "complete");
   if (mode === "prefix_error") expect(observation.evidence.calls.at(-1)).toMatchObject({ response_state: "public_error" });
 });
+
+it("validates real passage capture bytes, retaining the original envelope and typed sidecar", () => {
+  const capture = captures.passage;
+  const envelope = readJson(join(capture.execution, "01-public-envelope.json"));
+  const inspected = inspectOrdinaryRecallObservation(capture.root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  const call = inspected.evidence.calls[0]!;
+  expect(call).toMatchObject({ envelope, response_state: "success", passageOutput: envelope.structuredContent.output });
+  const item = call.passageOutput!.items[0]!;
+  expect(item.kind).toBe("source_passage");
+  if (item.kind !== "source_passage") throw new Error("source passage expected");
+  const expected = Buffer.from(capture.body);
+  for (const fragment of item.fragments) {
+    expect(Buffer.from(fragment.text)).toEqual(expected.subarray(fragment.start_byte, fragment.end_byte));
+  }
+  expect(envelope.content).toEqual([{ type: "text", text: renderPassageRecallText(call.passageOutput!) }]);
+});
+
+it.each(["changed text", "extra block", "missing block", "malformed output", "legacy reply", "unnegotiated", "text-only JSON"] as const)(
+  "rejects %s after the physical passage reply and archived envelope agree", kind => {
+    const from = kind === "unnegotiated" || kind === "text-only JSON" ? captures.prefix : captures.passage;
+    const root = join(base.root, `passage-conflict-${kind}`);
+    cpSync(from.root, root, { recursive: true });
+    rewriteCapturedEnvelope(root, 1, envelope => {
+      if (kind === "unnegotiated") return readJson(join(captures.passage.execution, "01-public-envelope.json"));
+      if (kind === "text-only JSON") return { content: [{ type: "text",
+        text: JSON.stringify({ ok: true, output: passagePage([]) }) }] };
+      if (kind === "legacy reply") return readJson(join(captures.prefix.execution, "01-public-envelope.json"));
+      if (kind === "extra block") return { ...envelope, content: [...envelope.content, ...envelope.content] };
+      if (kind === "missing block") return { ...envelope, content: [] };
+      if (kind === "changed text") return { ...envelope, content: [{ type: "text", text: `${envelope.content[0]!.text}\n` }] };
+      const structuredContent = envelope.structuredContent as { output: object };
+      structuredContent.output = { ...structuredContent.output, passage_version: 2 };
+      return { ...envelope, structuredContent };
+    });
+    expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+  }
+);
+
+function rewritePassageConfig(root: string, change: (config: ReturnType<typeof readJson>) => void): void {
+  const path = join(root, "config.json"), config = readJson(path);
+  change(config);
+  writeJson(path, config);
+  for (const name of ["preparation.json", "execution/reservation.json"]) {
+    const path = join(root, name), receipt = readJson(path);
+    writeJson(path, { ...receipt, config_identity: chainIdentity(config) });
+  }
+}
+
+it.each([
+  ["47.0.0", "ordinary-native-field.v16"], ["33.0.0", "ordinary-native-field.v8"]
+])("rejects a passage response attributed to the pre-passage %s producer", (version, semantics) => {
+  const root = join(base.root, `pre-passage-${version}`);
+  cpSync(captures.passage.root, root, { recursive: true });
+  rewritePassageConfig(root, config => {
+    config.protocol_package_version = version;
+    config.public_semantics = semantics;
+  });
+  expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({
+    code: "CONFLICT", message: expect.stringContaining("producer does not support passage")
+  }));
+});
+
+it.each(["47.1.0", "47.2.0"] as const)(
+  "admits a %s passage archive using its legacy_v1 wire format and rejects mismatched compact_v1 or tampered bytes",
+  version => {
+    const legacyRoot = join(base.root, `legacy-passage-${version}`);
+    cpSync(captures.passage.root, legacyRoot, { recursive: true });
+    rewritePassageConfig(legacyRoot, config => {
+      config.protocol_package_version = version;
+    });
+    // Current compact_v1 text must be rejected when attributed to legacy producer 47.1.0/47.2.0.
+    expect(() => inspectOrdinaryRecallObservation(legacyRoot)).toThrow(expect.objectContaining({
+      code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+    }));
+    // Re-render envelope text with legacy_v1 matching the archived structured output -> admitted!
+    rewriteCapturedEnvelope(legacyRoot, 1, envelope => {
+      const output = SoulRecallPassageResponseSchema.parse(
+        (envelope.structuredContent as { output: unknown }).output
+      );
+      return { ...envelope, content: [{ type: "text", text: renderPassageRecallText(output, { format: "legacy_v1" }) }] };
+    });
+    const inspected = inspectOrdinaryRecallObservation(legacyRoot);
+    expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+    expect(inspected.binding.protocol_package_version).toBe(version);
+    expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+    // One-byte tampering on legacy_v1 text must still fail exact-byte validation.
+    rewriteCapturedEnvelope(legacyRoot, 1, envelope => ({
+      ...envelope,
+      content: [{ type: "text", text: `${envelope.content[0]!.text} ` }]
+    }));
+    expect(() => inspectOrdinaryRecallObservation(legacyRoot)).toThrow(expect.objectContaining({
+      code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+    }));
+  }
+);
+
+it("admits a 48.0.0 passage archive using compact_v1 wire bytes and rejects compact_v2 wire bytes", () => {
+  const v48Root = join(base.root, "compact-v1-passage-48.0.0");
+  cpSync(captures.passage.root, v48Root, { recursive: true });
+  rewritePassageConfig(v48Root, config => {
+    config.protocol_package_version = "48.0.0";
+  });
+  // Current compact_v2 text must be rejected when attributed to 48.0.0.
+  expect(() => inspectOrdinaryRecallObservation(v48Root)).toThrow(expect.objectContaining({
+    code: "CONFLICT", message: expect.stringContaining("invalid negotiated passage response")
+  }));
+  // Re-render envelope text with 48.0.0 compact_v1 -> admitted!
+  rewriteCapturedEnvelope(v48Root, 1, envelope => {
+    const output = SoulRecallPassageResponseSchema.parse(
+      (envelope.structuredContent as { output: unknown }).output
+    );
+    return { ...envelope, content: [{ type: "text", text: renderPassageRecallText(output, { format: "compact_v1" }) }] };
+  });
+  const inspected = inspectOrdinaryRecallObservation(v48Root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  expect(inspected.binding.protocol_package_version).toBe("48.0.0");
+  expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+});
+
+it("admits a 48.1.0 passage archive using compact_v2 wire bytes", () => {
+  const v481Root = join(base.root, "compact-v2-passage-48.1.0");
+  cpSync(captures.passage.root, v481Root, { recursive: true });
+  rewritePassageConfig(v481Root, config => {
+    config.protocol_package_version = "48.1.0";
+  });
+  const inspected = inspectOrdinaryRecallObservation(v481Root);
+  expect(inspected).toMatchObject({ closed: true, successfulExposures: 0 });
+  expect(inspected.binding.protocol_package_version).toBe("48.1.0");
+  expect(inspected.evidence.calls[0]?.response_state).toBe("success");
+});
+
+it.each(["result_version", "enumeration_policy", "result_kind_view", "protocol_version", "fragment"] as const)(
+  "rejects a negotiated passage page with forged %s and matching physical wire", field => {
+    const root = join(base.root, `passage-forged-${field}`);
+    cpSync(captures.passage.root, root, { recursive: true });
+    rewriteCapturedEnvelope(root, 1, envelope => {
+      const output = (envelope.structuredContent as { output: ReturnType<typeof readJson> }).output;
+      if (field === "fragment") {
+        const fragment = output.items[0].fragments[0];
+        fragment.text = "x".repeat(Buffer.byteLength(fragment.text));
+      } else if (field === "protocol_version") {
+        output.protocol_version = 2;
+      } else {
+        output.continuation = { ...output.continuation, [field]: {
+          result_version: "ordinary-native-field.v8", enumeration_policy: "canonical", result_kind_view: "mixed"
+        }[field] };
+      }
+      return passageEnvelope(SoulRecallPassageResponseSchema.parse(output));
+    });
+    expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({ code: "CONFLICT",
+      message: expect.stringContaining(field === "fragment" ? "differs from sealed source bytes" : "supported public contract") }));
+  }
+);
+
+function appendPassageMembership(root: string, kind: "valid" | "forged" | "expired" | "expired-send" | "multi-source" | "multi-source-unbound"): void {
+  const execution = join(root, "execution");
+  const first = readJson(join(execution, "01-request.json"));
+  const page = SoulRecallPassageResponseSchema.parse(readJson(join(execution, "01-public-envelope.json")).structuredContent.output);
+  expect(page.continuation).toBeTruthy();
+  if (kind === "multi-source") {
+    rewriteCapturedEnvelope(root, 1, () => passageEnvelope({ ...page, items: [], directory: [] }));
+  }
+  const continuation = { ...page.continuation!, ...(kind === "forged" ? { cursor: "forged-cursor" } : {}) };
+  const wirePath = join(execution, "public-mcp-messages.jsonl");
+  const wire = readFileSync(wirePath, "utf8").trimEnd().split("\n").map(line => OrdinaryRecallWireRecordSchema.parse(JSON.parse(line)));
+  const last = wire.at(-1)!;
+  const reservedAt = kind === "expired" ? continuation.expires_at : last.at;
+  const sentAt = kind === "expired" || kind === "expired-send" ? continuation.expires_at : last.at;
+  const args = { ...first.arguments, continuation };
+  const envelope = passageEnvelope(passagePage([], { as_of: page.as_of, continuation: null, delivery_id: "second-delivery" }));
+  const id = "passage-follow-up";
+  wire.push(
+    { ordinal: last.ordinal + 1, at: sentAt, direction: "client_to_server",
+      message: { jsonrpc: "2.0", id, method: "tools/call", params: { name: "soul.recall", arguments: args } } },
+    { ordinal: last.ordinal + 2, at: sentAt, direction: "server_to_client", message: { jsonrpc: "2.0", id, result: envelope } }
+  );
+  writeFileSync(wirePath, `${wire.map(row => JSON.stringify(row)).join("\n")}\n`);
+  writeJson(join(execution, "02-request.json"), { ...first, ordinal: 2, reserved_at: reservedAt, arguments: args });
+  writeJson(join(execution, "02-public-envelope.json"), envelope);
+  writeJson(join(execution, "02-trusted-contexts.json"), readJson(join(execution, "01-trusted-contexts.json")));
+  const { contiguous_delivered_bytes, remaining_tail_bytes, ...initial } = captures.passage.observation;
+  const multiSource = kind === "multi-source" || kind === "multi-source-unbound";
+  const observation = { ...initial, calls: 2, membership_calls: 2,
+    ...(multiSource ? { source_states: [], membership_complete: false } : { contiguous_delivered_bytes, remaining_tail_bytes }) };
+  writeJson(join(execution, "observation-final-state.json"), observation);
+  writeJson(join(execution, "observation.json"), observation);
+  rewritePassageConfig(root, config => {
+    config.bounds.membership_calls = 2;
+    if (multiSource) {
+      config.capture_contract = "ordinary-recall-local-capture-v2";
+      delete config.expected_target;
+      delete config.expected_source_bytes;
+    }
+  });
+}
+
+it.each(["valid", "forged", "expired", "expired-send", "multi-source", "multi-source-unbound"] as const)(
+  "checks a %s passage continuation across two matching archived calls", kind => {
+    const root = join(base.root, `passage-continuation-${kind}`);
+    cpSync(captures.passage.root, root, { recursive: true });
+    appendPassageMembership(root, kind);
+    if (kind === "multi-source-unbound") {
+      expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({
+        code: "CONFLICT", message: expect.stringContaining("fragments lack sealed source bindings")
+      }));
+    } else if (kind === "forged" || kind === "expired" || kind === "expired-send") {
+      expect(() => inspectOrdinaryRecallObservation(root)).toThrow(expect.objectContaining({
+        code: "CONFLICT", message: expect.stringContaining(kind === "forged" ? "did not use the issued" : "expired continuation")
+      }));
+    } else {
+      const inspected = inspectOrdinaryRecallObservation(root);
+      expect(inspected).toMatchObject({ closed: true, successfulExposures: 0, firstExposure: null });
+      expect(inspected.evidence.calls.map(call => call.response_state)).toEqual(["success", "success"]);
+      expect(() => admitOrdinaryRecallObservation(root)).toThrow("successful public source exposure");
+    }
+  }
+);
 
 it.each(["14.1.0", "15.0.0", "16.0.0", "17.0.0", "18.0.0", "18.1.0", "19.0.0", "19.1.0", "20.0.0", "27.0.0", "28.0.0", "29.0.0", "30.0.0", "31.0.0", "32.0.0", "33.0.0"])("admits an authored %s format control without rewriting its declared provenance", protocolVersion => {
   const { root, config } = authoredHistoricalCapture(`authored-historical-${protocolVersion}`, protocolVersion);

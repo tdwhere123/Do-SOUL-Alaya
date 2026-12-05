@@ -17,6 +17,10 @@ import {
 
 export { RECALL_TOTAL_CANDIDATE_CAP };
 
+// The memory search content encoder charges UTF-8 bytes under this budget field.
+export const DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS = 3_000;
+export const PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS = 6_000;
+
 export type RecallPolicyFilterSpec = Readonly<{
   readonly scopeFilter: readonly ScopeClass[] | null;
   readonly dimensionFilter: readonly MemoryDimension[] | null;
@@ -46,7 +50,10 @@ export type RecallPolicyEmbeddingStateInput = Readonly<{
 export type MemorySearchRecallPolicyInput = Readonly<Pick<
   RecallPolicyBuilderInput,
   "runtimeId" | "taskSurfaceId" | "maxResults" | "filters" | "deliveryPath"
->>;
+> & {
+  readonly responseView?: SoulMemorySearchRequest["response_view"];
+  readonly maxTotalTokens?: number;
+}>;
 
 export function buildMemorySearchRecallPolicy(
   input: MemorySearchRecallPolicyInput
@@ -54,7 +61,8 @@ export function buildMemorySearchRecallPolicy(
   const policy = buildRecallPolicy({
     ...input,
     conflictAwareness: true,
-    maxTotalTokens: 2_000
+    maxTotalTokens: input.maxTotalTokens ?? (input.responseView === "passage"
+      ? PASSAGE_MEMORY_SEARCH_MAX_TOTAL_TOKENS : DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS)
   });
   return applyRecallPolicyEmbeddingState(policy, { embeddingEnabled: false });
 }

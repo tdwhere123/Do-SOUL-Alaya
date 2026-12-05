@@ -295,3 +295,76 @@ it("reclaims overlay rows with the retired generation", () => {
   expect(environment.database.connection.prepare(
     "SELECT count(*) AS n FROM source_statement_relation_vectors").get()).toEqual({ n: 0 });
 });
+
+it("pages statement relation vector candidates with paired key vectors and skips overlayed rows on the key lane", () => {
+  const environment = fixture(); opened.push(environment);
+  const pubA = publishMessages(environment, [{ role: "user", text: "Alpha planted basil." }], "session-alpha");
+  const stA = publishStatement(environment, pubA, "stmt-alpha", 0, {
+    statement: { text: "Alpha planted basil.", relation: "planted basil" }
+  });
+  const pubB = publishMessages(environment, [{ role: "user", text: "Beta adopted a cat." }], "session-beta");
+  publishStatement(environment, pubB, "stmt-beta", 0, {
+    statement: { text: "Beta adopted a cat.", relation: "adopted cat" }
+  });
+  const generation = environment.index.begin(environment.index.select(WORKSPACE, configuration()));
+  environment.index.capturePage(WORKSPACE, generation.generation_id, 16, BUDGET);
+  const targets = environment.index.listTargets(WORKSPACE, generation.generation_id, null, 16);
+  const keyVec = new Float32Array([1, 0, 0]);
+  const relVec = new Float32Array([0, 1, 0]);
+  for (const target of targets) {
+    const read = environment.index.readDocument(WORKSPACE, generation.generation_id, target.root_key, 65_536, BUDGET);
+    if (read.status !== "ready") throw new Error(read.reason);
+    const document = prepareSourceIndexDocument({ source: target, body: read.body, profile: configuration().profile }, fieldSha256);
+    expect(environment.index.writeDocument(WORKSPACE, generation.generation_id, document, BUDGET).status).toBe("accepted");
+    for (const window of document.windows) {
+      expect(environment.index.writeVector(WORKSPACE, generation.generation_id, {
+        window_id: window.window_id, input_digest: window.content_digest, embedding: keyVec, token_count: 2, truncated: false
+      })).toMatchObject({ status: "accepted" });
+    }
+  }
+  const targetA = stA.source;
+  const targetB = targets.find(row => row.auxiliary !== undefined && row.root_key !== targetA.root_key)!;
+  expect(environment.index.writeStatementRelationVector(WORKSPACE, generation.generation_id, {
+    root_key: targetA.root_key,
+    input_digest: hashContentDigest("planted basil", fieldSha256),
+    embedding: relVec,
+    token_count: 2
+  })).toMatchObject({ status: "accepted" });
+  expect(environment.index.activate(WORKSPACE, generation.generation_id)).toEqual({ status: "accepted" });
+
+  const relPage = environment.index.readStatementRelationVectorCandidates(WORKSPACE, null, 16, QUERY);
+  expect(relPage.completion).toBe("complete");
+  expect(relPage.candidates).toHaveLength(1);
+  expect(relPage.candidates[0]!.source.root_key).toBe(targetA.root_key);
+  expect(relPage.candidates[0]!.embedding).toEqual(relVec);
+  expect(relPage.candidates[0]!.keyEmbedding).toEqual(keyVec);
+
+  const keyPage = environment.index.readStatementKeyVectorCandidates(WORKSPACE, null, 16, QUERY);
+  expect(keyPage.completion).toBe("complete");
+  expect(keyPage.candidates.map(row => row.source.root_key)).toEqual([targetB.root_key]);
+});
+
+it("batches readStatementRelationVectors across >64 keys while preserving duplicates, invalid key order, and read_budget accounting", () => {
+  const { environment, generation, source, digest } = setupStatement();
+  expect(environment.index.writeStatementRelationVector(WORKSPACE, generation.generation_id, {
+    root_key: source.root_key, input_digest: digest, embedding: VECTOR, token_count: 2
+  })).toEqual({ status: "accepted" });
+  expect(environment.index.activate(WORKSPACE, generation.generation_id)).toEqual({ status: "accepted" });
+
+  const manyMissing = Array.from({ length: 70 }, (_, i) => `missing-key-${i}`);
+  const mixedKeys = [source.root_key, ...manyMissing, source.root_key];
+  const batched = environment.index.readStatementRelationVectors(WORKSPACE, mixedKeys, QUERY);
+  expect(batched.status).toBe("ready");
+  if (batched.status !== "ready") throw new Error(batched.reason);
+  expect(batched.vectors).toHaveLength(mixedKeys.length);
+  expect(batched.vectors[0]).toEqual(VECTOR);
+  expect(batched.vectors[mixedKeys.length - 1]).toEqual(VECTOR);
+  expect(batched.vectors.slice(1, -1).every(v => v === null)).toBe(true);
+
+  const singleHit = environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key], QUERY);
+  expect(environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key, ""], QUERY))
+    .toMatchObject({ status: "unknown", reason: "invalid_relation_key", resources: singleHit.resources });
+  expect(environment.index.readStatementRelationVectors(WORKSPACE, [source.root_key, source.root_key], {
+    work_units: singleHit.resources.work, memory_bytes: singleHit.resources.memory_bytes + 32
+  })).toMatchObject({ status: "unknown", reason: "read_budget", resources: singleHit.resources });
+});

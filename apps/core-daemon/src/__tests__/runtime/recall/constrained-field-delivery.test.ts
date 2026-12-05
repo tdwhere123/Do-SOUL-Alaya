@@ -16,7 +16,7 @@ import { createTaskSurface } from "../../../../../../packages/core/src/__tests__
 import { createRecallReadWorkerClient } from "../../../runtime/recall/recall-read-worker-client.js";
 import { assertBuiltWorker, builtWorkerUrl } from "./recall-read-worker-client-fixture.js";
 
-it("acknowledges paid computation progress at 120 work through SQLite and the built worker, then delivers every member once", async () => {
+it("acknowledges paid computation progress at tight work through SQLite and the built worker, then delivers every member once", async () => {
   assertBuiltWorker();
   const directory = await mkdtemp(join(tmpdir(), "constrained-field-delivery-")), filename = join(directory, "alaya.db");
   let database: StorageDatabase | undefined;
@@ -28,9 +28,20 @@ it("acknowledges paid computation progress at 120 work through SQLite and the bu
     await client.ready();
     const service = new RecallService({ now: () => NOW, generateRuntimeId: () => "aaaaaaaa-aaaa-4aaa-8aaa-999999999999",
       readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort, activeConstraintsPort: client.activeConstraintsPort });
-    const params = { workspaceId: WS, taskSurface: createTaskSurface(), strategy: "chat" as const,
-      queryText: "graduation degree", result_kind_view: "memory_only" as const, ...capableRecallConsumerDeclaration(),
-      budget: { schema_version: 1 as const, work_units: 120, finalization_reserve: 30, min_envelope: 1,
+    // At 120 work, metered framing on a 3-entry page exhausts worker preview lookup before issuance.
+    const unframedWork = 120;
+    const baseParams = { workspaceId: WS, taskSurface: createTaskSurface(), strategy: "chat" as const,
+      queryText: "graduation degree", result_kind_view: "memory_only" as const, ...capableRecallConsumerDeclaration() };
+    await expect(service.recall({
+      ...baseParams,
+      budget: { schema_version: 1 as const, work_units: unframedWork, finalization_reserve: 30, min_envelope: 1,
+        page_budget: 3, memory_bytes: 10_000_000 }
+    })).rejects.toMatchObject({ code: "CONFLICT", details: {
+      outcome: "resource_exhausted", resource: "framing_work", reason: "framing_interrupted"
+    } });
+    const tightWorkBudget = 500;
+    const params = { ...baseParams,
+      budget: { schema_version: 1 as const, work_units: tightWorkBudget, finalization_reserve: 90, min_envelope: 1,
         page_budget: 3, memory_bytes: 10_000_000 } };
     let continuation: Continuation | null = null;
     const ids: string[] = [], cursors = new Set<string>();
@@ -39,8 +50,8 @@ it("acknowledges paid computation progress at 120 work through SQLite and the bu
       const incoming = continuation;
       const result = await service.recall({ ...params, continuation: incoming });
       ids.push(...result.index.entries.map(entry => entry.object_id!));
-      expect(result.execution_receipt?.requested_budget.work_units).toBe(120);
-      expect(result.execution_receipt?.actual?.native_visits).toBeLessThanOrEqual(120);
+      expect(result.execution_receipt?.requested_budget.work_units).toBe(tightWorkBudget);
+      expect(result.execution_receipt?.actual?.native_visits).toBeLessThanOrEqual(tightWorkBudget);
       expect(result.execution_receipt?.actual?.phases.index.budget_work).toBeGreaterThan(0);
       expect(result.issued_delivery_id).toBeDefined();
       continuation = result.index.continuation;

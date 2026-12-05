@@ -43,8 +43,8 @@ it("refuses a historical frame that loses modality while its v1 source proof sti
 
 it.each([
   { source: "I can enter the lab or use the equipment.", subject: "I", qualifier: "can", relation: "use" },
-  { source: "Alice enters the lab or uses the equipment.", subject: "Alice enters the lab or", relation: "uses" }
-])("refuses historical frames whose proposed anchors skip the primary source predicate: $subject", async (entry) => {
+  { source: "Alice enters the lab or uses the equipment.", subject: "Alice", relation: "uses" }
+])("refuses historical frames whose proposed anchors skip ungrounded source tokens: $subject", async (entry) => {
   await assertHistoricalRead(entry.source, { schema_version: 1, slots: [
     { role: "subject", text: entry.subject },
     ...(entry.qualifier === undefined ? [] : [{ role: "qualifier" as const, text: entry.qualifier }]),
@@ -53,9 +53,10 @@ it.each([
 });
 
 it.each(["I can enter the lab.", "I have entered the lab."])(
-  "keeps supported historical source frames and normalized auxiliaries readable: %s", async (source) => {
+  "keeps structurally complete historical source frames readable: %s", async (source) => {
     await assertHistoricalRead(source, source.includes("entered") ? { schema_version: 1, slots: [
-      { role: "subject", text: "I" }, { role: "relation", text: "entered" }, { role: "value", text: "the lab" }
+      { role: "subject", text: "I" }, { role: "qualifier", text: "have" },
+      { role: "relation", text: "entered" }, { role: "value", text: "the lab" }
     ] } : frame, true);
   });
 

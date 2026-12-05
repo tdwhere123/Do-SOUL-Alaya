@@ -1,4 +1,15 @@
-import { authorizeSourceIndexScope, fieldContractSha256, RecallService } from "@do-soul/alaya-core";
+import {
+  authorizeSourceIndexScope,
+  extractDiscourseTurnSignals,
+  fieldContractSha256,
+  rankFieldSessionNeighbors,
+  RecallService,
+  sourceFactsSatisfyFilters,
+  type DiscourseAnchorSeed,
+  type DiscourseRoundEdge,
+  type DiscourseTurnSignals,
+  type OrdinarySourceFilters
+} from "@do-soul/alaya-core";
 import {
   compareUtcInstants, isRelationValidityActiveAt, sourceIndexTarget, sourceRecallTarget,
   SourceSemanticResourceExhausted, SourceSemanticResourceLedger, type SourceIndexTarget
@@ -6,8 +17,11 @@ import {
 import { SqliteFieldSourceRecordRepo, SqliteRelationRecallReader, type StorageDatabase } from "@do-soul/alaya-storage";
 
 const ANCHOR_CAP = 16;
+const FRONTIER_CAP = 12;
+const MEMBER_MAX_HOPS = 4;
 const NEIGHBOR_CAP = 6;
 const RELATION_PAGE = 16;
+const SIGNAL_SNIPPET_BYTES = 192;
 const NO_TIMELESS_POLICIES = new Set<string>();
 
 export type StructuralMemberScope = Readonly<{
@@ -15,41 +29,84 @@ export type StructuralMemberScope = Readonly<{
   asOf: string;
   authorizedScopes?: readonly string[] | null;
   sourceId?: string;
+  sourceFilters?: OrdinarySourceFilters;
 }>;
 
 type NeighborInput = StructuralMemberScope & Readonly<{
   anchors: readonly string[];
   exclude: ReadonlySet<string>;
+  limit?: number;
 }>;
 
-/** The optional member listing reads one bounded relation page per admitted anchor and predicate. */
+type StructuralTarget = Readonly<{ source: SourceIndexTarget; eventTime: string | null }>;
+
+/** Propagates session discourse hyperedges under the same bounded read ledger at every hop. */
 export function collectSoftStructuralNeighbors(database: StorageDatabase, input: NeighborInput): readonly SourceIndexTarget[] {
   if (input.authorizedScopes === undefined || input.authorizedScopes?.length === 0 || input.anchors.length === 0) return [];
   const sessionGrades = Object.entries(RecallService.sessionStructuralGrades ?? {});
   if (sessionGrades.length === 0) return [];
   const relations = new SqliteRelationRecallReader(database);
   const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256);
-  const ledger = new SourceSemanticResourceLedger({ work_units: 2048, memory_bytes: 2 * 1024 * 1024 });
-  const best = new Map<string, number>();
+  const ledger = new SourceSemanticResourceLedger({ work_units: 4096, memory_bytes: 4 * 1024 * 1024 });
+  const anchors: DiscourseAnchorSeed[] = [];
+  const edges: DiscourseRoundEdge[] = [];
+  const turns = new Map<string, DiscourseTurnSignals>();
   const neighbors: SourceIndexTarget[] = [];
+  const targets = new Map<string, StructuralTarget>();
+  const targetCap = input.limit ?? NEIGHBOR_CAP;
   try {
-    for (const anchor of [...new Set(input.anchors)].slice(0, ANCHOR_CAP)) {
-      ledger.charge(1, 0, "member structural anchor currentness");
-      if (records.readTargetAvailability(input.workspaceId, anchor) !== "ok") continue;
-      for (const [kind, grade] of sessionGrades) {
-        const page = relations.read(input.workspaceId, anchor, kind, RELATION_PAGE, RELATION_PAGE, null, input.asOf);
-        ledger.charge(1 + page.nativeVisits, page.nativeBytes, "member structural adjacency");
-        for (const row of page.observations) {
-          if (input.exclude.has(row.targetObjectId) || row.resolvedAt !== null || row.resolutionKind !== null ||
-              !isRelationValidityActiveAt(row.validity, input.asOf, NO_TIMELESS_POLICIES)) continue;
-          best.set(row.targetObjectId, Math.max(best.get(row.targetObjectId) ?? 0, grade));
-        }
-      }
+    for (const [anchorRank, anchor] of [...new Set(input.anchors)].slice(0, ANCHOR_CAP).entries()) {
+      if (readTurnSignals(records, input, anchor, turns, targets, ledger) === null) continue;
+      anchors.push({ root_id: anchor, anchor_rank: anchorRank, base_grade: 960 });
     }
-    for (const [root] of [...best].sort(([a, left], [b, right]) => right - left || (a < b ? -1 : 1))) {
-      const source = readNeighbor(records, input, root, ledger);
-      if (source !== null) neighbors.push(source);
-      if (neighbors.length === NEIGHBOR_CAP) break;
+    let frontier = anchors.map(({ root_id }) => root_id);
+    const expanded = new Set(frontier);
+    try {
+      for (let depth = 0; depth < MEMBER_MAX_HOPS && frontier.length > 0; depth += 1) {
+        const next = new Set<string>();
+        for (const root of frontier) {
+          for (const [kind, grade] of sessionGrades) {
+            if (kind !== "prev_round_in_session" && kind !== "next_round_in_session") continue;
+            const page = relations.read(input.workspaceId, root, kind, RELATION_PAGE, RELATION_PAGE, null, input.asOf);
+            ledger.charge(1 + page.nativeVisits, page.nativeBytes, "member structural adjacency");
+            for (const row of page.observations) {
+              if (row.resolvedAt !== null || row.resolutionKind !== null ||
+                  !isRelationValidityActiveAt(row.validity, input.asOf, NO_TIMELESS_POLICIES)) continue;
+              const target = row.targetObjectId;
+              const signals = readTurnSignals(records, input, target, turns, targets, ledger);
+              if (signals === null) continue;
+              edges.push({ from_root_id: root, to_root_id: target, relation_kind: kind, grade });
+              if (!input.exclude.has(target) && !expanded.has(target) && next.size < FRONTIER_CAP) {
+                next.add(target);
+              }
+            }
+          }
+        }
+        frontier = [...next];
+        for (const root of frontier) expanded.add(root);
+      }
+    } catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
+    }
+    let exclude = input.exclude;
+    // A turn can connect the bounded traversal even if it cannot appear in the directory.
+    if (input.sourceFilters !== undefined) {
+      ledger.charge(input.exclude.size + targets.size, (input.exclude.size + targets.size) * 32, "member source filter candidates");
+      const filtered = new Set(exclude);
+      for (const [rootId, target] of targets) {
+        if (sourceFactsSatisfyFilters(input.sourceFilters, {
+          root_kind: "source_record", event_time: target.eventTime
+        }) !== "true") filtered.add(rootId);
+      }
+      exclude = filtered;
+    }
+    const ranked = rankFieldSessionNeighbors({
+      anchors, turns, edges, exclude, limit: targetCap * 2, max_hops: MEMBER_MAX_HOPS, meter: ledger
+    });
+    for (const candidate of ranked) {
+      const target = targets.get(candidate.root_id);
+      if (target !== undefined) neighbors.push(target.source);
+      if (neighbors.length === targetCap) break;
     }
   } catch (error) {
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
@@ -57,18 +114,25 @@ export function collectSoftStructuralNeighbors(database: StorageDatabase, input:
   return neighbors;
 }
 
-function readNeighbor(records: SqliteFieldSourceRecordRepo, input: NeighborInput, root: string,
-  ledger: SourceSemanticResourceLedger): SourceIndexTarget | null {
-  ledger.charge(1, 0, "member structural target currentness");
-  if (records.readTargetAvailability(input.workspaceId, root) !== "ok") return null;
-  const read = records.findByIdBounded(input.workspaceId, root, 1, 0, {
+function readTurnSignals(
+  records: SqliteFieldSourceRecordRepo,
+  input: NeighborInput,
+  rootId: string,
+  cache: Map<string, DiscourseTurnSignals>,
+  targets: Map<string, StructuralTarget>,
+  ledger: SourceSemanticResourceLedger
+): DiscourseTurnSignals | null {
+  const cached = cache.get(rootId);
+  if (cached !== undefined) return cached;
+  ledger.charge(1, 0, "member structural turn currentness");
+  if (records.readTargetAvailability(input.workspaceId, rootId) !== "ok") return null;
+  const read = records.findByIdBounded(input.workspaceId, rootId, SIGNAL_SNIPPET_BYTES, 0, {
     workLimit: ledger.work, nativeByteLimit: ledger.bytes
   });
-  if (read === null) return null;
-  ledger.charge(1 + read.dependencyWork, read.nativeBytes + read.metadataBytes, "member structural target identity");
+  if (read === null || read.resourceLimited || read.record === null || read.record.source_body === null) return null;
+  ledger.charge(1 + read.dependencyWork, read.nativeBytes + read.metadataBytes, "member structural turn signals");
   const row = read.record;
-  if (read.resourceLimited || row === null || row.source_body === null
-    || (input.sourceId !== undefined && row.source_id !== input.sourceId)
+  if ((input.sourceId !== undefined && row.source_id !== input.sourceId)
     || (row.valid_from !== null && (compareUtcInstants(row.valid_from, input.asOf) ?? 1) > 0)
     || (row.valid_to !== null && (compareUtcInstants(input.asOf, row.valid_to) ?? 0) >= 0)) return null;
   const source = sourceIndexTarget(sourceRecallTarget({
@@ -77,5 +141,9 @@ function readNeighbor(records: SqliteFieldSourceRecordRepo, input: NeighborInput
   }), row.source_id, read.bodyBytes);
   try { authorizeSourceIndexScope(row.scope_class, source, input.authorizedScopes ?? null); }
   catch { return null; }
-  return source;
+
+  targets.set(rootId, { source, eventTime: row.event_time });
+  const signals = extractDiscourseTurnSignals(rootId, read.record.source_body, read.bodyBytes, row.speaker);
+  cache.set(rootId, signals);
+  return signals;
 }

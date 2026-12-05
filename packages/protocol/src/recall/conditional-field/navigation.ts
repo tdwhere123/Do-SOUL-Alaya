@@ -15,6 +15,7 @@ export const RecallNavigationWitnessSchema = z.object({
   ordinal: z.number().int().nonnegative(),
   access_ordinal: z.number().int().nonnegative().optional(),
   native_rank: z.number().int().positive().optional(),
+  vector_representation: z.enum(["raw", "statement"]).optional(),
   /** Restricted lexical capture; does not change the factual native rank. */
   domain: QuestionTimeCaptureDomainSchema.optional(),
   reference: ConditionalFieldIdSchema,

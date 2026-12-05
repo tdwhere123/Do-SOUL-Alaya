@@ -2,7 +2,7 @@ import { meterReaders } from "./observer-reader-budget.js";
 import { nativeSourceReaders } from "./native-source-observer.js";
 import { nominationScopes } from "./captured-recall-request.js";
 import { observationSettled } from "./index-continuation.js";
-import { sourceDeliveryConditions } from "./source-delivery-prefix.js";
+import { sourceNominationCoordinates } from "./source-delivery-prefix.js";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
@@ -83,9 +83,11 @@ export type ObserveFieldInput = Readonly<{
   readonly repeated_setup_work?: number;
   /** Payload expansion owes the restored frontier, not a new observation round. */
   readonly payload_expansion?: boolean;
+  readonly initial_passage_page?: boolean;
 }>;
 
 const MAX_FINALIZATION_MEMORY_BYTES = 65_536;
+const MAX_PASSAGE_FINALIZATION_MEMORY_BYTES = 3 * MAX_FINALIZATION_MEMORY_BYTES;
 
 export function observeField(
   interpretation: QueryInterpretation,
@@ -98,8 +100,12 @@ export function observeField(
   );
   let initial = startObservedField(interpretation, input, residuals);
   const initialWork = initial.remaining_exploration + initial.remaining_reserve;
-  // Use the field's existing finalization reserve, not a second acquisition quota.
-  const finalizationBytes = Math.min(initial.remaining_memory_bytes, MAX_FINALIZATION_MEMORY_BYTES,
+  let nativeReaderBytes = 0;
+  // A wider passage page must leave room for grounding, hydration and the delivery
+  // ledger before observation can spend the field's remaining memory.
+  const finalizationLimit = input.initial_passage_page === true
+    ? MAX_PASSAGE_FINALIZATION_MEMORY_BYTES : MAX_FINALIZATION_MEMORY_BYTES;
+  const finalizationBytes = Math.min(initial.remaining_memory_bytes, finalizationLimit,
     Math.max(0, Math.floor((input.budget.memory_bytes - input.budget.min_envelope) / 4)));
   initial = { ...initial, remaining_memory_bytes: initial.remaining_memory_bytes - finalizationBytes };
   if (interpretation.view.enumeration_policy === "native_query" && !input.cancelled
@@ -126,6 +132,7 @@ export function observeField(
         initial = { ...initial, last_observer_status: "interrupted",
           memory_exhausted: initial.memory_exhausted || error.constraints?.memory !== undefined };
       } finally {
+        nativeReaderBytes = bridge.spentBytes;
         input.cost?.add("observe", { budget_work: bridge.spentWork });
         initial = { ...initial, remaining_exploration: Math.max(0, initial.remaining_exploration - bridge.spentWork),
           remaining_memory_bytes: bridge.bytes,
@@ -143,7 +150,8 @@ export function observeField(
   // would restart a settled membership scan and charge it again.
   const unchangedNative = observed.residuals.some(row => row.region_id === "native-source-membership"
     && row.status === nativeStatus);
-  const completed = { ...observed, remaining_memory_bytes: observed.remaining_memory_bytes + finalizationBytes,
+  // The frozen lookup dies here. Observation state already owns its admitted witnesses.
+  const completed = { ...observed, remaining_memory_bytes: observed.remaining_memory_bytes + finalizationBytes + nativeReaderBytes,
     ...(incompleteNative && !unchangedNative ? { residuals: [...observed.residuals.filter(row => row.region_id !== "native-source-membership"),
       { schema_version: 1 as const, region_id: "native-source-membership", kind: "source_domain" as const,
         status: nativeStatus, semantic_effects: ["membership" as const, "order" as const] }] } : {}) };
@@ -164,13 +172,7 @@ function acquireNativeSources(initial: FieldEngineState, input: ObserveFieldInpu
     query: input.query_text, authorizedScopes: nominationScopes(input.authorized_scopes),
     ...(input.source_id === undefined ? {} : { sourceId: input.source_id }),
     ...(input.access_hint === undefined ? {} : { hint: input.access_hint }),
-    ...(interpretation.interpretation_proposal?.question_time === undefined ? {}
-      : { questionTime: interpretation.interpretation_proposal.question_time }),
-    // A question window becomes the conditions' time dimension; a query window alone has no witness rule.
-    ...(sourceDeliveryConditions(interpretation) === undefined ? {}
-      : { evidenceConditions: sourceDeliveryConditions(interpretation),
-        ...(interpretation.interpretation_proposal?.evidence_relation === undefined ? {}
-          : { evidenceRelation: interpretation.interpretation_proposal.evidence_relation }) }),
+    ...sourceNominationCoordinates(interpretation),
     // Hard source guards require Field-owned facts unavailable at the acquisition seam.
     // Abstain instead of allowing a later-ineligible restoration to evict an incumbent.
     ...(interpretation.source_guard !== undefined || interpretation.interpretation_proposal?.source_template === undefined ? {}
@@ -196,8 +198,13 @@ function acquireNativeSources(initial: FieldEngineState, input: ObserveFieldInpu
     }
   }
   const resources = captured?.result?.resources;
-  const fresh = captured?.acquisition_resources ?? (captured?.charged_by_caller ? undefined : resources);
-  input.cost?.add("acquire", { budget_work: fresh?.work ?? 0, native_bytes: fresh?.native_bytes ?? 0 });
+  const acquisition = captured?.acquisition_resources;
+  if (captured?.charged_by_caller && acquisition !== undefined) {
+    input.cost?.recordOrdinaryAcquisitionWork(acquisition.work, acquisition.native_bytes);
+  } else if (!captured?.charged_by_caller) {
+    const fresh = acquisition ?? resources;
+    input.cost?.add("acquire", { budget_work: fresh?.work ?? 0, native_bytes: fresh?.native_bytes ?? 0 });
+  }
   const work = captured?.charged_by_caller ? 0 : resources?.work ?? 0;
   const retained = captured?.retained_bytes ?? resources?.memory_bytes ?? 0;
   const bytes = captured?.charged_by_caller ? captured.retained_bytes ?? 0 : resources?.memory_bytes ?? 0;

@@ -12,9 +12,21 @@ describe("mcp memory tool catalog", () => {
     const byName = new Map(listAlayaMemoryTools().map((tool) => [tool.name, tool] as const));
 
     expect(byName.get("soul.recall")?.annotations.readOnlyHint).toBe(false);
-    expect(byName.get("soul.recall")?.description).toContain("information index");
-    expect(byName.get("soul.recall")?.description).toContain("`max_results` defaults to 10 and sets the page budget");
-    expect(byName.get("soul.recall")?.description).toContain("`recent_turn` is ignored for extraction");
+    expect(byName.get("soul.recall")?.description).toContain("Recall prior memory as an index");
+    expect(byName.get("soul.recall")?.description).toContain("6,000 B page budget");
+    expect(byName.get("soul.recall")?.description).toContain("`max_results` defaults to 10 across all views");
+    expect(byName.get("soul.recall")?.description).toContain("`recent_turn` is ignored");
+    const recallInputSchema = byName.get("soul.recall")?.inputSchema as {
+      readonly required?: readonly string[];
+      readonly properties?: Readonly<Record<string, Readonly<Record<string, unknown>>>>;
+    };
+    expect(recallInputSchema.properties?.max_results).toMatchObject({
+      type: "integer",
+      minimum: 0,
+      maximum: 1000,
+      default: 10
+    });
+    expect(recallInputSchema.required ?? []).not.toContain("max_results");
     expect(byName.get("soul.recall")?.description).not.toContain("POST_TURN_EXTRACT");
     expect(byName.get("soul.recall")?.description).not.toContain("ranked candidates");
     expect(byName.get("soul.open_pointer")?.annotations.readOnlyHint).toBe(true);
@@ -52,12 +64,13 @@ describe("mcp memory tool catalog", () => {
     expect(recallDescription).toContain('"evidence_conditions": [{"statement":');
     expect(recallDescription).toContain('"evidence_relation": "derived"');
     const description = tools.get("soul.open_pointer")?.description;
-    expect(description).toContain("`member_index[i].source_target` directly");
-    expect(description).toContain("`source_target: { root_kind, root_id, source_version, content_digest, evidence_object_id }`");
-    expect(description).toContain("`workspace_id`, `kind`, and `span`");
-    expect(description).toContain("`target.span.content_end` as top-level `start_offset` instead of rereading from `0`");
-    expect(description).toContain("do not reopen an already-read range or a ranked result whose `target.span.content_start === 0` and `target.span.content_complete === true`");
-    expect(description).toContain("Never put a source `root_id` in `object_id`");
+    expect(description).toContain('{"delivery_id":"...","label":"R01","start_offset":0}');
+    expect(description).toContain("adjacent_turns");
+    expect(description).toContain("source_target");
+    expect(description).toContain("omitting `workspace_id`/`kind`/`span`");
+    expect(description).toContain("pass `content_end` as `start_offset` instead of `0`");
+    expect(description).toContain("do not reopen `content_start === 0` with `content_complete === true`");
+    expect(description).toContain("Never pass a source `root_id` in `object_id`");
   });
 
   it("guards supported tool names", () => {
@@ -104,8 +117,10 @@ describe("mcp memory tool catalog", () => {
     expect(daemonCatalog.find((tool) => tool.name === "garden.claim_task")?.description).toContain(
       "already_claimed"
     );
-    expect(recallSpec?.description).toContain("information index");
-    expect(recallSpec?.description).toContain("`recent_turn` is ignored for extraction");
+    expect(recallSpec?.description).toContain("Recall prior memory as an index");
+    expect(recallSpec?.description).toContain("6,000 B page budget");
+    expect(recallSpec?.description).toContain("`max_results` defaults to 10 across all views");
+    expect(recallSpec?.description).toContain("`recent_turn` is ignored");
     expect(recallSpec?.description).not.toContain("ranked candidates");
   });
 });

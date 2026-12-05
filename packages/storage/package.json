@@ -38,6 +38,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./adjacent-source-root-reader": {
+      "types": "./src/repos/field/adjacent-source-root-reader.ts",
+      "import": "./dist/repos/field/adjacent-source-root-reader.js"
+    },
     "./lru-cache": {
       "types": "./src/sqlite/lru-cache.ts",
       "import": "./dist/sqlite/lru-cache.js"

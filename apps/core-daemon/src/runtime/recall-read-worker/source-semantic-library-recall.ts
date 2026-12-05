@@ -15,13 +15,13 @@ import { executeLibraryField } from "./library-field-execution.js";
 import { LibraryFieldObserver } from "./library-field-observation.js";
 import type { ConditionalFieldRecallWorkerPayload } from "./protocol.js";
 import { workOf, type SourceSemanticWorkerPayload } from "./source-semantic-discovery.js";
-import { sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
+import { nominationFromCaptures, sourceSemanticAcquisitionOutcome } from "./source-semantic-index-acquisition.js";
 import { accessInputIdentity } from "./source-semantic-candidate-access.js";
 import type { SourceSemanticReadBudget } from "../field/source-semantic-read-stores.js";
 import { readSemanticLease, issueSemanticLease, semanticLeaseExpiry, sourceSemanticLifetimeNow,
   sourceSemanticQueryInputIdentity, sourceSemanticRevision, type SourceSemanticLease } from "./source-semantic-leases.js";
 import { createConditionalFieldObserverReaders, NATIVE_SOURCE_NOMINATION_ALLOWANCE,
-  nominationFromCaptures, runConditionalFieldWorkerRecall } from "./observer-operations.js";
+  runConditionalFieldWorkerRecall } from "./observer-operations.js";
 import { observeSourceQueryProofs, proofSupportFor, type SourceQueryProofObservation } from "./source-query-proof-observation.js";
 import { LIBRARY_PAYLOAD_TOKENS, fitFinalLibraryFieldDelivery, libraryFieldDelivery, libraryFitEnvelope, libraryWorkerResult,
   reservedLibraryWork, type LibraryFieldContext } from "./source-semantic-library-field-page.js";
@@ -182,6 +182,7 @@ function libraryReaders(runtime: RecallReadWorkerRuntime, payload: SourceSemanti
   const adapter: ObserverReaders = {
     ...base,
     nominateSources: input => {
+      if (input.funding === "request") return base.nominateSources!(input);
       const reused = reusedNomination(boundPool, input.sourceId, meter);
       const nomination = reused ?? base.nominateSources!(input);
       if (nomination.result !== null && reused === undefined) capture.result = nomination.result;

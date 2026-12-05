@@ -1,13 +1,11 @@
 import { z } from "zod";
-import { EvidenceTextDisclosuresSchema, SourceDisclosureSchema } from "../recall/source-disclosure.js";
-import { RecallTargetRefSchema, SourceDeliveredSpanSchema } from "../recall/conditional-field/product-identity.js";
+import { SoulOpenPointerRequestSchema } from "./mcp-open-pointer-types.js";
 import {
   EmitCandidateSignalResponseSchema,
   McpEmitCandidateSignalRequestSchema
 } from "../signals/candidate-memory-signal.js";
 import {
   BOUNDED_EVIDENCE_ARRAY_MAX,
-  BoundedContentSchema,
   BoundedIdSchema,
   BoundedReasonSchema,
   IsoDatetimeStringSchema,
@@ -59,12 +57,93 @@ import { deriveJsonSchema } from "./mcp-json-schema.js";
 import {
   SoulMemorySearchRequestSchema,
   SoulMemorySearchResponseSchema,
-  SoulMemorySearchResponseWireSchema,
-  SourceOpenTargetSchema
+  SoulMemorySearchResponseWireSchema
 } from "./mcp-memory-search-types.js";
 import { SoulInterpretationRequestSchema } from "./mcp-interpretation-types.js";
 
 export { SoulMemorySearchResponseSchema, SoulMemorySearchResponseWireSchema };
+
+export {
+  CompactByteSpanSchema,
+  CompactMemoryEntryTargetSchema,
+  CompactMemorySearchResultSchema,
+  CompactProductUpdateSchema,
+  CompactRecallMemberIndexLineSchema,
+  SoulMemorySearchCompactResponseSchema,
+  projectCompactRecallResponse,
+  alignedRecallIndexEntries,
+  type CompactByteSpan,
+  type CompactMemoryEntryTarget,
+  type CompactMemorySearchResult,
+  type CompactProductUpdate,
+  type CompactRecallMemberIndexLine,
+  type SoulMemorySearchCompactResponse
+} from "./mcp-memory-search-compact.js";
+export { sameRecallProjectionData } from "./mcp-recall-projection-data.js";
+export { JSON_STRING_CHUNK_UNITS, jsonStringChunks } from "../shared/json-string-chunks.js";
+
+export {
+  PassageAdjacentItemSchema,
+  PassageByteIntervalSchema,
+  PassageContinuitySchema,
+  PassageCoverageSchema,
+  PassageDependencyExposureSchema,
+  PassageDirectoryAttributionSchema,
+  PassageDirectoryEntrySchema,
+  PassageFragmentSchema,
+  PassageGovernedItemSchema,
+  PassageItemSchema,
+  PassageOriginalFidelitySchema,
+  PassageProductUpdateSchema,
+  PassageRetainedExtentSchema,
+  PassageSharedQualifiersSchema,
+  PassageSourceDependencyRefSchema,
+  PassageSourceDisclosureSchema,
+  PassageSourceItemSchema,
+  PassageSourceLookupReasonSchema,
+  PassageSourceLookupReasonsSchema,
+  PassageSourceProductTargetSchema,
+  PassageSourceRepresentationSchema,
+  PassageTriStateBoolSchema,
+  SoulOpenPointerPassageResponseSchema,
+  SoulRecallPassageResponseSchema,
+  isPassageToolOutput,
+  type PassageAdjacentItem,
+  type PassageByteInterval,
+  type PassageContinuity,
+  type PassageCoverage,
+  type PassageDependencyExposure,
+  type PassageDirectoryAttribution,
+  type PassageDirectoryEntry,
+  type PassageFragment,
+  type PassageGovernedItem,
+  type PassageItem,
+  type PassageProductUpdate,
+  type PassageSharedQualifiers,
+  type PassageSourceDisclosure,
+  type PassageSourceItem,
+  type PassageSourceLookupReason,
+  type PassageSourceProductTarget,
+  type SoulOpenPointerPassageResponse,
+  type SoulRecallPassageResponse
+} from "./mcp-passage.js";
+
+export {
+  projectPassageOpenPointerResponse,
+  projectPassageRecallResponse,
+  projectUnenrichedRecallPassageGeometry,
+  type FragmentSpanIssuer,
+  type ProjectPassageOpenPointerOptions,
+  type ProjectPassageRecallOptions
+} from "./mcp-passage-projection.js";
+
+export {
+  quotePassageText,
+  renderPassageOpenPointerText,
+  renderPassageRecallText,
+  renderValidatedPassageRecallText,
+  renderPassageToolOutputText
+} from "./mcp-passage-render.js";
 
 export {
   SOUL_INTERPRETATION_TOOL_NAME,
@@ -90,6 +169,8 @@ export {
   CallerQueryCoordinatesSchema,
   CallerQuestionTimeIntervalSchema,
   CallerQuestionTimeSchema,
+  CompactPayloadContinuationRequestSchema,
+  DeliveryLabelPayloadContinuationRequestSchema,
   SoulMemorySearchDegradationReasonSchema,
   MemorySearchResultSchema,
   MemorySearchPageResultWireSchema,
@@ -99,9 +180,13 @@ export {
   SoulRecallTokenizerHintSchema,
   SoulRecallHostContextSchema,
   SoulMemorySearchRequestSchema,
+  SoulRecallPayloadContinuationSchema,
+  RecallLabelSchema,
   RecallMemberIndexLineSchema,
   SourceOpenTargetSchema,
   type CallerQueryCoordinates,
+  type CompactPayloadContinuationRequest,
+  type DeliveryLabelPayloadContinuationRequest,
   type RecallMemberIndexLine,
   type MemorySearchResult,
   type MemorySearchPageResultWire,
@@ -113,6 +198,7 @@ export {
   type SoulMemorySearchRequest,
   type SoulMemorySearchResponseWire,
   type SoulMemorySearchResponse,
+  type SoulRecallPayloadContinuation,
   type SourceOpenTarget
 } from "./mcp-memory-search-types.js";
 
@@ -141,106 +227,7 @@ export {
   SoulReportContextUsageResponseSchema
 } from "./mcp-context-usage-types.js";
 
-// workspace_id is intentionally omitted from source_target: the daemon binds
-// workspace from the trusted MCP call context per invariants §29 Default Scope.
-export const SoulOpenPointerRequestSchema = z
-  .object({
-    object_id: BoundedIdSchema.optional(),
-    source_target: z.preprocess((raw: unknown) => {
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return raw;
-      const prototype: unknown = Object.getPrototypeOf(raw);
-      if (prototype !== Object.prototype && prototype !== null) return raw;
-      const record = raw as Record<string, unknown>;
-      if (!Object.hasOwn(record, "kind") || record.kind !== "source_evidence") return raw;
-      const { kind, ...target } = record;
-      return target;
-    }, SourceOpenTargetSchema).optional(),
-    start_offset: NonNegativeIntSchema.optional(),
-    byte_budget: z.number().int().min(1).max(65536).optional()
-  })
-  .strict()
-  .superRefine((value, context) => {
-    const hasObjectId = value.object_id !== undefined;
-    const hasSourceTarget = value.source_target !== undefined;
-    if (hasObjectId === hasSourceTarget) {
-      context.addIssue({
-        code: "custom",
-        path: [hasObjectId ? "source_target" : "object_id"],
-        message: "soul.open_pointer requires exactly one of object_id or source_target"
-      });
-      return;
-    }
-    if (hasObjectId && (value.start_offset !== undefined || value.byte_budget !== undefined)) {
-      context.addIssue({
-        code: "custom",
-        path: [value.start_offset !== undefined ? "start_offset" : "byte_budget"],
-        message: "start_offset and byte_budget are only valid with source_target"
-      });
-    }
-  })
-  .readonly();
-
-// Public projection: only the fields agents may read. MemoryEntry internals
-// (lifecycle_state, created_by, storage_tier, workspace_id, ...) are not
-// exposed (invariants §29 Default Scope). EvidenceCapsule projection adds
-// gist / excerpt so attached agents can inspect retained evidence reductions.
-// Source_evidence reads stay bounded and never mint a memory or capsule object_id.
-export const SoulOpenPointerContentSchema = z
-  .object({
-    object_id: NonEmptyStringSchema.optional(),
-    object_kind: NonEmptyStringSchema,
-    schema_version: z.number().int().min(1),
-    content: BoundedContentSchema.nullable(),
-    domain_tags: z.array(NonEmptyStringSchema).readonly(),
-    evidence_refs: z.array(NonEmptyStringSchema).readonly(),
-    gist: BoundedContentSchema.nullable().optional(),
-    excerpt: BoundedContentSchema.nullable().optional(),
-    text_disclosures: EvidenceTextDisclosuresSchema.optional(),
-    source_disclosure: SourceDisclosureSchema.optional(),
-    span: SourceDeliveredSpanSchema.optional()
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.object_kind === "evidence_capsule" && value.text_disclosures === undefined) {
-      context.addIssue({ code: "custom", path: ["text_disclosures"], message: "evidence pointer requires text disclosure" });
-    }
-    if (value.object_kind === "source_evidence") {
-      if (value.object_id !== undefined) {
-        context.addIssue({ code: "custom", path: ["object_id"], message: "source_evidence must not fill object_id" });
-      }
-      if (value.text_disclosures === undefined && value.source_disclosure === undefined) {
-        context.addIssue({ code: "custom", path: ["text_disclosures"], message: "source_evidence pointer requires disclosure" });
-      }
-      if (value.span === undefined) {
-        context.addIssue({ code: "custom", path: ["span"], message: "source_evidence pointer requires span" });
-      }
-    } else if (value.object_id === undefined) {
-      context.addIssue({ code: "custom", path: ["object_id"], message: "memory or capsule pointer requires object_id" });
-    }
-  })
-  .readonly();
-
-export const SoulOpenPointerResponseSchema = z
-  .object({
-    object_id: NonEmptyStringSchema.optional(),
-    object_kind: NonEmptyStringSchema,
-    target: RecallTargetRefSchema.optional(),
-    content: SoulOpenPointerContentSchema
-  })
-  .strict()
-  .superRefine((value, context) => {
-    if (value.object_kind === "source_evidence") {
-      if (value.object_id !== undefined) {
-        context.addIssue({ code: "custom", path: ["object_id"], message: "source_evidence must not fill object_id" });
-      }
-      if (value.target?.kind !== "source_evidence") {
-        context.addIssue({ code: "custom", path: ["target"], message: "source_evidence pointer requires target" });
-      }
-    } else if (value.object_id === undefined) {
-      context.addIssue({ code: "custom", path: ["object_id"], message: "memory or capsule pointer requires object_id" });
-    }
-  })
-  .readonly();
+export * from "./mcp-open-pointer-types.js";
 
 export const SoulExploreGraphRequestSchema = z
   .object({
@@ -386,8 +373,6 @@ export const SoulApplyOverrideResponseSchema = z
   .strict()
   .readonly();
 
-export type SoulOpenPointerRequest = z.infer<typeof SoulOpenPointerRequestSchema>;
-export type SoulOpenPointerResponse = z.infer<typeof SoulOpenPointerResponseSchema>;
 export type SoulExploreGraphRequest = z.infer<typeof SoulExploreGraphRequestSchema>;
 export type SoulExploreGraphResponse = z.infer<typeof SoulExploreGraphResponseSchema>;
 export type SoulProposeMemoryUpdateRequest = z.infer<typeof SoulProposeMemoryUpdateRequestSchema>;

@@ -102,16 +102,28 @@ export function sourceFactEligible(
   return sourceScopeEligible(authorizedScopes, row.scope_class);
 }
 
+/** Shared eligibility owner for hydrated or enumerated source-root observation rows. */
+export function sourceObservationRowEligible(
+  authorizedScopes: readonly string[] | null | undefined,
+  asOf: string | undefined,
+  row: SourceRootObserverRow
+): boolean {
+  const principal = scopePrincipal(authorizedScopes);
+  if (principal.kind === "denied") return false;
+  if (row.body_erased === true) return false;
+  if (!sourceValidityActiveAt(row, asOf)) return false;
+  return sourceScopeEligible(authorizedScopes, row.scope_class);
+}
+
 export function sourceRootEligible(
   input: ObserveConditionalFieldInput,
   row: SourceRootObserverRow
 ): boolean {
-  const principal = scopePrincipal(input.authorized_scopes);
-  if (principal.kind === "denied") return false;
-  if (row.body_erased === true) return false;
-  const asOf = input.as_of ?? input.query.interpretation_clock;
-  if (!sourceValidityActiveAt(row, asOf)) return false;
-  return sourceScopeEligible(input.authorized_scopes, row.scope_class);
+  return sourceObservationRowEligible(
+    input.authorized_scopes,
+    input.as_of ?? input.query.interpretation_clock,
+    row
+  );
 }
 
 /** One hypothesis packet admits only its own interpretation rows. */
@@ -307,14 +319,9 @@ function evaluateApplicableGuard(
   if (guard.kind === "authorization") return undefined;
   if (guard.kind === "interval_relation") {
     if (!appliesTimeGuard(input, guard, objectId)) return undefined;
-    const filters = decodeSourceFilters(guard.predicate_name);
-    let filtered: Guard | undefined;
-    if (filters !== undefined && (filters.event_kind === undefined || input.action.action === "seed")) {
-      const verdict = sourceRoot === undefined
-        ? sourceFactsSatisfyFilters(filters, sourceRow)
-        : sourceRootFilters(filters, sourceRoot);
-      filtered = { ...guard, verdict };
-    }
+    const filtered = guard.predicate_name === undefined
+      ? undefined
+      : evaluateNamedGuardPredicate(guard, input, sourceRoot, sourceRow);
     const stamp = sourceRoot === undefined
       ? (input.object_observed_at?.[objectId] ?? observedAt ?? sourceRow?.observed_at)
       : (sourceRoot.event_time ?? undefined);
@@ -324,27 +331,36 @@ function evaluateApplicableGuard(
   }
   if (!guardBindsSubject(guard, subject)) return undefined;
   if (guard.kind === "query_predicate") {
-    const classified = classifyQueryPredicate(guard.predicate_name);
-    if (classified.kind === "frozen") {
-      return {
-        ...guard,
-        verdict: evaluateFrozenSourcePredicate(
-          classified.name,
-          guard,
-          predicateSubject(sourceRoot, sourceRow)
-        )
-      };
-    }
-    if (classified.kind === "unknown") return { ...guard, verdict: "unresolved" };
-    const filters = decodeSourceFilters(guard.predicate_name);
-    if (filters === undefined) return undefined;
-    if (filters.event_kind !== undefined && input.action.action !== "seed") return undefined;
-    const verdict = sourceRoot === undefined
-      ? sourceFactsSatisfyFilters(filters, sourceRow)
-      : sourceRootFilters(filters, sourceRoot);
-    return { ...guard, verdict };
+    return evaluateNamedGuardPredicate(guard, input, sourceRoot, sourceRow);
   }
   return { ...guard, verdict: "unresolved" };
+}
+
+function evaluateNamedGuardPredicate(
+  guard: Guard,
+  input: ObserveConditionalFieldInput,
+  sourceRoot: SourceRootObserverRow | undefined,
+  sourceRow: SourceObserverRow | undefined
+): Guard | undefined {
+  const classified = classifyQueryPredicate(guard.predicate_name);
+  if (classified.kind === "frozen") {
+    return {
+      ...guard,
+      verdict: evaluateFrozenSourcePredicate(
+        classified.name,
+        guard,
+        predicateSubject(sourceRoot, sourceRow)
+      )
+    };
+  }
+  if (classified.kind === "unknown") return { ...guard, verdict: "unresolved" };
+  const filters = decodeSourceFilters(guard.predicate_name);
+  if (filters === undefined) return undefined;
+  if (filters.event_kind !== undefined && input.action.action !== "seed") return undefined;
+  const verdict = sourceRoot === undefined
+    ? sourceFactsSatisfyFilters(filters, sourceRow)
+    : sourceRootFilters(filters, sourceRoot);
+  return { ...guard, verdict };
 }
 
 function guardBindsSubject(guard: Guard, subject: string | ReadonlySet<string>): boolean {

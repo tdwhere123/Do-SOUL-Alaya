@@ -1,44 +1,72 @@
 import {
   assertRecallProductUpdateCompatibility,
-  encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex,
+  encodeIndexResults, frameEncodedIndex,
+  attachIncurredExecutionReceipt,
+  CoreError,
+  isRecallFramingResourceInterruption,
+  recallFramingInterruption,
+  recordRecallFinalizationCost,
+  resumeRecallFinalization,
+  verifyFinalRecallDelivery,
   type AsyncSideEffectAuditEventLogPort,
   type AsyncSideEffectAuditNotifierPort,
+  type ConditionalFieldRecallResult,
   type EventPublisher,
   type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
 import {
+  AlayaError,
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   SNAPSHOT_PIN_NATIVE_WORK,
   ControlPlaneObjectKind,
   RetentionPolicy,
   SoulReportContextUsageResponseSchema,
+  SourceSemanticResourceExhausted,
   TaskObjectSurfaceSchema,
   UsageReportSchema,
   indexEntryCacheKey,
+  type projectPassageRecallResponse,
   type ContextDeliveryRecord,
   type MemoryEntry,
+  type PassageContinuity,
+  type PassageDirectoryAttribution,
+  type ProjectPassageRecallOptions,
   type RecallCandidate,
   type RecallPolicy,
   type SoulActiveConstraint,
+  type SoulMemorySearchCompactResponse,
   type SoulMemorySearchDegradationReason,
   type SoulMemorySearchRequest,
   type SoulMemorySearchResponse,
   type SoulMemorySearchResponseWire,
   type SoulRecallHostContext,
+  type SoulRecallPassageResponse,
+  type SourceSemanticResourceLedger,
   type SoulReportContextUsageRequest,
+  type TaskDeliveryReceipt,
   type UsageProofRecord,
   type UsageReport
 } from "@do-soul/alaya-protocol";
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
 import { requireUsageDeliveryScope } from "../../trust/state.js";
 import {
+  prepareRecallAcknowledgmentPreviews,
   sourceMetadataForRecallResult,
-  resolveMcpDegradationReason,
-  selectRecallMcpHonestyDiagnostics,
   type RecallMcpHonestyDiagnostics
 } from "./recall-result.js";
-import { buildRecallPolicy, dedupeDeliveredObjectIdentities, uniqueObjectIds } from "./recall-usage-recall-support.js";
+import {
+  buildRecallPolicy,
+  buildRecallResponse,
+  buildSourceTargetPayloadContinuation,
+  dedupeDeliveredObjectIdentities,
+  prepareFinalPassageResponse,
+  prepareFinalStandardResponse,
+  uniqueObjectIds
+} from "./recall-usage-recall-support.js";
 import { runProductionBoundRecall } from "./recall-bound-service.js";
+import type { RecallDeliveryLabelStore } from "./recall-delivery-label-store.js";
+import { recallSessionScopeKey, resolveDaemonCallerTaskEvidence } from "./recall-task-evidence-binding.js";
+import { ToolNotFoundError } from "../tool/mcp-tool-error.js";
 import {
   emitContextUsageReportedTelemetry,
   emitRecallDeliveredTelemetry
@@ -66,6 +94,7 @@ export interface RecallUsageHandlerDependencies {
     recall(params: {
       readonly abortSignal?: AbortSignal;
       readonly defer_delivery?: boolean;
+      readonly proposal_admission_cost?: Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
       readonly taskSurface: ReturnType<typeof TaskObjectSurfaceSchema.parse>;
       readonly workspaceId: string;
       readonly strategy: "chat" | "analyze" | "build" | "govern";
@@ -79,6 +108,9 @@ export interface RecallUsageHandlerDependencies {
       readonly hostContext?: Readonly<SoulRecallHostContext>;
       readonly activeConstraintsCap?: number | null;
       readonly pageBudget?: number;
+      readonly supports_source_evidence?: boolean;
+      readonly supports_product_updates?: boolean;
+      readonly response_view?: "full" | "compact" | "passage";
       readonly queryText?: string;
       readonly interpretationClock?: string;
       readonly since?: string;
@@ -88,6 +120,7 @@ export interface RecallUsageHandlerDependencies {
       readonly result_kind_view?: import("@do-soul/alaya-protocol").ResultKindView;
       readonly interpretation_proposal?: import("@do-soul/alaya-protocol").QueryInterpretationProposal;
       readonly payload_continuation?: import("@do-soul/alaya-protocol").PayloadContinuationRequest;
+      readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
     }): Promise<Readonly<{
       readonly candidates: readonly Readonly<RecallCandidate>[];
       readonly active_constraints: readonly Readonly<SoulActiveConstraint>[];
@@ -102,9 +135,25 @@ export interface RecallUsageHandlerDependencies {
       readonly provider_calls?: number | null;
       readonly garden_enqueue?: 0;
       readonly issued_delivery_id?: string;
+      readonly prepared_preview_keys?: ConditionalFieldRecallResult["prepared_preview_keys"];
       readonly member_index?: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
+      readonly passage_enrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"];
+      readonly continuity_by_label?: Readonly<Record<string, PassageContinuity>>;
+      readonly directory_attribution_by_label?: Readonly<Record<string, PassageDirectoryAttribution>>;
       readonly execution_receipt?: import("@do-soul/alaya-core").ConditionalFieldExecutionReceipt;
-      readonly acknowledge_delivery?: (index: import("@do-soul/alaya-protocol").InformationIndex, previews: ReadonlyMap<string, string>) => Promise<void>;
+      readonly acknowledge_delivery?: (
+        index: import("@do-soul/alaya-protocol").InformationIndex,
+        previews: ReadonlyMap<string, string>,
+        passageEnrichment?: NonNullable<Parameters<typeof projectPassageRecallResponse>[1]>["enrichmentByEntryKey"] | null,
+        passageProjection?: Readonly<{
+          readonly include_directory: boolean;
+          readonly include_continuity: boolean;
+          readonly include_attribution: boolean;
+          readonly delivery_id?: string;
+          readonly degradation_reason?: SoulMemorySearchDegradationReason | null;
+        }>,
+        verifiedDelivery?: VerifiedRecallDelivery
+      ) => Promise<void>;
       readonly discard_delivery?: () => Promise<void>;
     }>>;
   };
@@ -152,62 +201,233 @@ export interface RecallUsageHandlerDependencies {
 
 export type WarnPort = (message: string, meta: Record<string, unknown>) => void;
 
+export interface RecallHandler {
+  (
+    request: SoulMemorySearchRequest & { readonly response_view: "compact" },
+    context: RecallUsageToolCallContext
+  ): Promise<SoulMemorySearchCompactResponse>;
+  (
+    request: SoulMemorySearchRequest & { readonly response_view: "passage" },
+    context: RecallUsageToolCallContext
+  ): Promise<SoulRecallPassageResponse>;
+  (
+    request: SoulMemorySearchRequest,
+    context: RecallUsageToolCallContext
+  ): Promise<SoulMemorySearchResponseWire>;
+}
+
 export function createRecallHandler(params: Readonly<{
   readonly deps: RecallUsageHandlerDependencies;
   readonly now: () => string;
   readonly warn: WarnPort;
   readonly generateId: () => string;
-}>) {
-  return async function recall(
+  readonly deliveryLabelStore?: RecallDeliveryLabelStore;
+}>): RecallHandler {
+  return (async function recall(
     request: SoulMemorySearchRequest,
     context: RecallUsageToolCallContext
   ) {
-    return await executeRecall(params, request, context);
-  };
+    try {
+      return await executeRecall(params, request, context);
+    } catch (error) {
+      if (isRecallFramingResourceInterruption(error)) {
+        throw new AlayaError("RESOURCE_EXHAUSTED", "Recall exhausted its allowance before issuing the page", { cause: error });
+      }
+      throw error;
+    }
+  }) as RecallHandler;
 }
 
 type RecallHandlerParams = Parameters<typeof createRecallHandler>[0];
+type VerifiedRecallDelivery = NonNullable<Parameters<NonNullable<ConditionalFieldRecallResult["acknowledge_delivery"]>>[4]>;
 type RecallServiceResult = Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>;
-type RecallSearchResult = SoulMemorySearchResponse["results"][number];
 
 async function executeRecall(
   params: RecallHandlerParams,
   request: SoulMemorySearchRequest,
   context: RecallUsageToolCallContext
-): Promise<SoulMemorySearchResponseWire> {
+): Promise<SoulMemorySearchResponseWire | SoulMemorySearchCompactResponse | SoulRecallPassageResponse> {
   const recallStartedAt = Date.now();
-  const taskSurface = buildTaskSurface(request, params.generateId);
-  const policyOverride = buildRecallPolicy(request, taskSurface.runtime_id, params.generateId());
-  const recallResult = await runProductionBoundRecall({
-    deps: params.deps,
-    request,
-    context,
-    taskSurface,
-    policyOverride,
-    now: params.now
+  if (request.response_view === "compact" && request.include_issued_spans === true) {
+    throw new AlayaError("VALIDATION", 'include_issued_spans is only supported on "full" and "passage" response_view');
+  }
+  const sessionKey = recallSessionScopeKey(context);
+  const resolvedRequest = resolveRecallContinuation(
+    resolveRecallPayloadContinuation(
+      request,
+      context.workspaceId,
+      sessionKey,
+      params.deliveryLabelStore
+    ),
+    context.workspaceId,
+    sessionKey,
+    params.deliveryLabelStore
+  );
+  const taskSurface = buildTaskSurface(resolvedRequest, params.generateId);
+  const resolvedEvidenceBundle = await resolveDaemonCallerTaskEvidence({
+    request: resolvedRequest, workspaceId: context.workspaceId, sessionKey, now: params.now,
+    fieldSource: params.deps.fieldSource, deliveryLabelStore: params.deliveryLabelStore
   });
+  const resolvedTaskEvidence = resolvedEvidenceBundle?.taskEvidence;
+  const requestForPolicy = resolvedEvidenceBundle?.policyMaxSourceBytes === undefined || resolvedRequest.task_evidence === undefined
+    ? resolvedRequest
+    : {
+        ...resolvedRequest,
+        task_evidence: { ...resolvedRequest.task_evidence, max_source_bytes: resolvedEvidenceBundle.policyMaxSourceBytes }
+      };
+  const policyOverride = buildRecallPolicy(requestForPolicy, taskSurface.runtime_id, params.generateId());
+  const recallResult = await runProductionBoundRecall({
+    deps: params.deps, request: resolvedRequest, context, taskSurface, policyOverride, now: params.now,
+    ...(resolvedEvidenceBundle === undefined ? {} : { resolvedTaskEvidence, proposalAdmissionCost: {
+      work_units: resolvedEvidenceBundle.workUnitsSpent, memory_bytes: resolvedEvidenceBundle.retainedMemoryBytes,
+      native_bytes: resolvedEvidenceBundle.nativeBytesRead
+    } })
+  });
+  const { priorWork: priorWorkUnits, meter: verificationMeter, taskPrior: basePriorReceipt } =
+    resumeRecallFinalization(recallResult.execution_receipt, undefined, { takeTaskPrior: resolvedTaskEvidence !== undefined });
+  let finalizationRecorded = false;
   try {
     throwIfAborted(context.abortSignal);
-    const encoded = encodeRecallHandlerResults(recallResult, policyOverride);
-    assertRecallProductUpdateCompatibility(request, encoded.index.product_updates);
-    const delivery = buildRecallDelivery(params, context, encoded.results, { ...recallResult, index: encoded.index });
-    const response = buildRecallResponse(delivery.deliveryId, encoded.results,
-      { ...recallResult, index: encoded.index }, encoded.explainabilityPartial);
+    const deliveryId = recallResult.issued_delivery_id === undefined
+      ? `delivery_${params.generateId()}` : `delivery_${recallResult.issued_delivery_id}`;
+    const baseWire = encodeRecallHandlerWire(recallResult, policyOverride, verificationMeter, deliveryId);
+    const index = baseWire.index!;
+    assertRecallProductUpdateCompatibility(request, index.product_updates);
+    const compileBudget = recallResult.execution_receipt?.compile_input.view?.delivery_budget;
+    const mergedPriorReceipt = resolvedEvidenceBundle === undefined || (
+      resolvedEvidenceBundle.nativeBytesRead === 0 && resolvedEvidenceBundle.workUnitsSpent === 0 && resolvedEvidenceBundle.memoryBytesSpent === 0
+    )
+      ? basePriorReceipt
+      : {
+          request_digest: basePriorReceipt?.request_digest ?? "final_delivery",
+          program_kind: basePriorReceipt?.program_kind ?? "native_query",
+          selector_mode: basePriorReceipt?.selector_mode ?? resolvedTaskEvidence!.mode,
+          candidate_count: basePriorReceipt?.candidate_count ?? baseWire.results.length,
+          selected_roots: basePriorReceipt?.selected_roots ?? [],
+          ...(basePriorReceipt?.anytime_bounds === undefined ? {} : { anytime_bounds: basePriorReceipt.anytime_bounds }),
+          ...(basePriorReceipt?.stage_timings_ms === undefined ? {} : { stage_timings_ms: basePriorReceipt.stage_timings_ms }),
+          resource_vector: {
+            wire_bytes: basePriorReceipt?.resource_vector?.wire_bytes ?? 0,
+            max_encoded_bytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+            max_total_tokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+            max_total_tokens_unit: "utf8_bytes" as const,
+            delivered_slot_count: basePriorReceipt?.resource_vector?.delivered_slot_count ?? baseWire.results.length,
+            interval_union_bytes: basePriorReceipt?.resource_vector?.interval_union_bytes ?? 0,
+            page_budget: request.max_results,
+            work_units_spent: priorWorkUnits,
+            memory_bytes_spent: (basePriorReceipt?.resource_vector?.memory_bytes_spent ?? 0) + resolvedEvidenceBundle.memoryBytesSpent,
+            native_bytes_read: (basePriorReceipt?.resource_vector?.native_bytes_read ?? 0) + resolvedEvidenceBundle.nativeBytesRead,
+            provider_calls: recallResult.provider_calls ?? null,
+            garden_enqueue: 0 as const,
+            open_actions_taken: basePriorReceipt?.resource_vector?.open_actions_taken ?? 0
+          }
+        };
+    const includeIssuedSpans = request.include_issued_spans === true;
+    const verifiedDeliveries = new WeakMap<TaskDeliveryReceipt, VerifiedRecallDelivery>();
+    const buildReceipt = (
+      payload: SoulMemorySearchResponseWire | SoulRecallPassageResponse | SoulMemorySearchCompactResponse,
+      companionWire: SoulMemorySearchResponseWire,
+      companionProjectionOptions?: ProjectPassageRecallOptions
+    ) => {
+      let verifiedSession: VerifiedRecallDelivery["verified_session"];
+      const verification = verifyFinalRecallDelivery({
+        payload,
+        companionWire,
+        ...(companionProjectionOptions === undefined ? {} : { companionProjectionOptions }),
+        workspaceId: context.workspaceId,
+        snapshotId: index.snapshot_id,
+        taskEvidence: resolvedTaskEvidence!,
+        priorReceipt: mergedPriorReceipt,
+        verifiedScopeCertificate: recallResult.execution_receipt?.verified_scope_certificate,
+        verifiedSession: recallResult.execution_receipt?.verified_session,
+        verifiedNavigationGains: recallResult.execution_receipt?.verified_navigation_gains,
+        captureVerifiedSession: (session) => { verifiedSession = session; },
+        maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+        maxTotalTokens: compileBudget?.max_total_tokens ?? policyOverride.fine_assessment.budgets.max_total_tokens,
+        pageBudget: request.max_results,
+        providerCalls: recallResult.provider_calls ?? null,
+        priorWorkUnits,
+        meter: verificationMeter,
+        expectIssuedSpanOverlay: includeIssuedSpans
+      });
+      if (verification.status === "fit") {
+        const { receipt } = verification;
+        verifiedDeliveries.set(receipt, { task_delivery_receipt: receipt, verified_session: verifiedSession });
+      }
+      return verification;
+    };
+    const preparedPassage = request.response_view === "passage"
+      ? prepareFinalPassageResponse({
+          baseWire, recallResult, policyOverride,
+          workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
+          ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
+        })
+      : undefined;
+    const preparedStandard = preparedPassage === undefined
+      ? prepareFinalStandardResponse({
+          baseWire, recallResult,
+          isCompact: request.response_view === "compact",
+          workspaceId: context.workspaceId, includeIssuedSpans, verificationMeter,
+          maxEncodedBytes: compileBudget?.max_encoded_bytes ?? 1_000_000,
+          ...(resolvedTaskEvidence === undefined ? {} : { buildReceipt })
+        })
+      : undefined;
+    const response = preparedPassage?.wire ?? preparedStandard!.wire;
+    const finalEnvelope = preparedPassage !== undefined
+      ? (preparedPassage.receipt === undefined ? preparedPassage.passage : { ...preparedPassage.passage, task_delivery_receipt: preparedPassage.receipt })
+      : preparedStandard!.envelope;
+    const finalReceipt = finalEnvelope.task_delivery_receipt;
+    const verifiedDelivery = finalReceipt === undefined ? undefined : verifiedDeliveries.get(finalReceipt);
+    if (finalReceipt !== undefined && verifiedDelivery === undefined) {
+      throw new CoreError("CONFLICT", "Recall selected a task receipt without its final verification");
+    }
     throwIfAborted(context.abortSignal);
-    await recallResult.acknowledge_delivery?.(encoded.index, new Map(encoded.index.entries.flatMap((entry, offset) => {
-      const result = encoded.results[offset];
-      return result?.payload_available !== true ? [] : [[indexEntryCacheKey(entry), result.content_preview] as const];
-    })));
+    const deliveryRows = response.results.length + recallResult.active_constraints.length;
+    verificationMeter.charge(1 + deliveryRows, 192 + deliveryRows * 64, "recall public delivery record");
+    const ackPreviews = recallResult.acknowledge_delivery === undefined ? undefined :
+      prepareRecallAcknowledgmentPreviews(recallResult.index, response.results, verificationMeter, recallResult.prepared_preview_keys);
+    const delivery = buildRecallDelivery(params, context, response.results, { ...recallResult, index }, deliveryId);
+    recordRecallFinalizationCost(recallResult.execution_receipt, priorWorkUnits, verificationMeter.spentWork, verificationMeter.spentBytes);
+    finalizationRecorded = true;
+    await recallResult.acknowledge_delivery?.(
+      index,
+      ackPreviews!,
+      preparedPassage === undefined ? undefined : (preparedPassage.enrichment ?? null),
+      preparedPassage === undefined
+        ? undefined
+        : {
+            include_directory: preparedPassage.includeDirectory,
+            include_continuity: preparedPassage.includeContinuity,
+            include_attribution: preparedPassage.includeAttribution,
+            delivery_id: delivery.deliveryId,
+            ...(preparedPassage.wire.degradation_reason === null
+              ? {}
+              : { degradation_reason: preparedPassage.wire.degradation_reason })
+          },
+      verifiedDelivery
+    );
     const replayed = recallResult.issued_delivery_id === undefined ? null
       : await params.deps.trustStateRecorder.findDeliveryById(delivery.deliveryId);
     if (replayed === null) {
       throwIfAborted(context.abortSignal);
       if (recallResult.acknowledge_delivery === undefined) await params.deps.trustStateRecorder.recordDelivery(delivery.record);
       else await params.deps.trustStateRecorder.recordDelivery(delivery.record, {
-          expected_snapshot_id: encoded.index.snapshot_id,
+          expected_snapshot_id: index.snapshot_id,
           onSnapshotChecked: () => recordDeliveryPinCost(recallResult)
         });
     }
+    throwIfAborted(context.abortSignal);
+    const recordedContinuation = response.index?.continuation;
+    params.deliveryLabelStore?.record({
+      workspaceId: context.workspaceId,
+      sessionKey,
+      deliveryId: delivery.deliveryId,
+      asOf: response.index?.as_of ?? response.results[0]?.time_state ?? params.now(),
+      results: response.results,
+      ...(preparedPassage === undefined ? {} : { passageItems: preparedPassage.passage.items }),
+      ...(response.member_index === undefined ? {} : { memberIndex: response.member_index }),
+      ...(recordedContinuation === undefined ? {} : { continuation: recordedContinuation })
+    });
     await emitRecallDeliveredTelemetry(params, {
       deliveryId: delivery.deliveryId,
       query: request.query,
@@ -215,11 +435,62 @@ async function executeRecall(
       latencyMs: Date.now() - recallStartedAt,
       context
     });
-    return response;
+    return finalEnvelope;
   } catch (error) {
     try { await recallResult.discard_delivery?.(); } catch { /* Preserve the original delivery failure. */ }
-    throw error;
+    if (error instanceof SourceSemanticResourceExhausted) {
+      error = recallFramingInterruption(error.constraints?.memory === undefined ? "work" : "memory", undefined, error);
+    }
+    if (!finalizationRecorded) recordRecallFinalizationCost(recallResult.execution_receipt, priorWorkUnits,
+      verificationMeter.spentWork, verificationMeter.spentBytes);
+    throw recallResult.execution_receipt === undefined ? error : attachIncurredExecutionReceipt(error, recallResult.execution_receipt);
   }
+}
+
+function resolveRecallContinuation(
+  request: SoulMemorySearchRequest,
+  workspaceId: string,
+  sessionKey: string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
+): SoulMemorySearchRequest {
+  if (typeof request.continuation !== "string") return request;
+  const resolved =
+    deliveryLabelStore?.resolveContinuation(workspaceId, request.continuation, sessionKey) ??
+    ({ status: "delivery_not_found" } as const);
+  if (resolved.status === "delivery_not_found") {
+    throw new ToolNotFoundError(`Recall delivery not found or expired: ${request.continuation}`);
+  }
+  if (resolved.status === "no_continuation") {
+    throw new ToolNotFoundError(`Recall delivery has no continuation: ${request.continuation}`);
+  }
+  return {
+    ...request,
+    continuation: resolved.continuation
+  };
+}
+
+function resolveRecallPayloadContinuation(
+  request: SoulMemorySearchRequest,
+  workspaceId: string,
+  sessionKey: string,
+  deliveryLabelStore?: RecallDeliveryLabelStore
+): SoulMemorySearchRequest {
+  const cont = request.payload_continuation;
+  if (cont === undefined || !("delivery_id" in cont)) return request;
+  const resolved =
+    deliveryLabelStore?.resolve(workspaceId, cont.delivery_id, cont.label, sessionKey) ??
+    ({ status: "delivery_not_found" } as const);
+  if (resolved.status === "delivery_not_found") {
+    throw new ToolNotFoundError(`Recall delivery not found or expired: ${cont.delivery_id}`);
+  }
+  if (resolved.status === "label_not_found") {
+    throw new ToolNotFoundError(`Recall label not found in delivery ${cont.delivery_id}: ${cont.label}`);
+  }
+  const { delivery_id: _deliveryId, label: _label, ...rest } = cont;
+  return {
+    ...request,
+    payload_continuation: buildSourceTargetPayloadContinuation(rest, resolved.sourceTarget, workspaceId)
+  };
 }
 
 function recordDeliveryPinCost(result: RecallServiceResult): void {
@@ -246,35 +517,52 @@ function buildTaskSurface(request: SoulMemorySearchRequest, generateId: () => st
   });
 }
 
-function encodeRecallHandlerResults(recallResult: RecallServiceResult, policy: RecallPolicy) {
+function encodeRecallHandlerWire(recallResult: RecallServiceResult, policy: RecallPolicy, meter: SourceSemanticResourceLedger, deliveryId: string) {
   const index = recallResult.index;
   if (index === undefined) throw new Error("conditional-field Recall requires an authoritative index");
-  const previews = new Map(index.entries.flatMap((entry, offset) => {
-    const candidate = recallResult.candidates[offset];
-    // Older in-process producers lack availability metadata; retain their text
-    // contract. Current producers distinguish unavailable payload explicitly.
-    return candidate === undefined || candidate.payload_available === false ? []
-      : [[indexEntryCacheKey(entry), candidate.content_preview] as const];
-  }));
-  const maxTotalTokens = policy.fine_assessment.budgets.max_total_tokens;
-  const metadata = sourceMetadataForRecallResult(recallResult);
-  const results = encodeIndexResults(index, previews, maxTotalTokens, metadata);
-  return {
-    index: frameEncodedIndex(index, results),
-    results,
-    explainabilityPartial: false
-  };
+  const before = meter.bytes;
+  const scratch = 128 + index.entries.length * 80;
+  meter.charge(1 + index.entries.length, scratch, "MCP recall encoding inputs");
+  try {
+    const previews = new Map(index.entries.flatMap((entry, offset) => {
+      const candidate = recallResult.candidates[offset];
+      // Older in-process producers lack availability metadata; retain their text
+      // contract. Current producers distinguish unavailable payload explicitly.
+      return candidate === undefined || candidate.payload_available === false ? []
+        : [[indexEntryCacheKey(entry), candidate.content_preview] as const];
+    }));
+    const maxTotalTokens = policy.fine_assessment.budgets.max_total_tokens;
+    const metadata = sourceMetadataForRecallResult(recallResult, meter);
+    const results = encodeIndexResults(index, previews, maxTotalTokens, metadata, undefined, undefined, { meter });
+    const framed = frameEncodedIndex(index, results, meter);
+    const intermediate = before - meter.bytes;
+    const beforeWire = meter.bytes;
+    const ownedIndex = recallResult.execution_receipt?.actual !== undefined &&
+      recallResult.prepared_preview_keys?.entries === index.entries ? index : undefined;
+    let wire;
+    try { wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed }, false, meter, ownedIndex); }
+    catch (error) {
+      if (!(error instanceof SourceSemanticResourceExhausted) || recallResult.member_index === undefined) throw error;
+      meter.bytes = beforeWire;
+      wire = buildRecallResponse(deliveryId, results, { ...recallResult, index: framed, member_index: undefined }, false, meter, ownedIndex);
+    }
+    const strings = results.reduce((sum, row, i) => sum + row.selection_reason.length * 2 +
+      (row.payload_available && row.content_preview !== recallResult.candidates[i]?.content_preview ? row.content_preview.length * 2 : 0), 0);
+    meter.bytes += Math.max(0, intermediate - strings);
+    return wire;
+  } catch (error) {
+    meter.bytes = before;
+    throw error;
+  }
 }
 
 function buildRecallDelivery(
   params: RecallHandlerParams,
   context: RecallUsageToolCallContext,
-  results: readonly RecallSearchResult[],
-  recallResult: RecallServiceResult
+  results: SoulMemorySearchResponseWire["results"],
+  recallResult: RecallServiceResult,
+  deliveryId: string
 ) {
-  const deliveryId = recallResult.issued_delivery_id === undefined
-    ? `delivery_${params.generateId()}`
-    : `delivery_${recallResult.issued_delivery_id}`;
   const deliveredObjects = dedupeDeliveredObjectIdentities([
     ...results.map((result) => ({
       ...(result.object_id === undefined ? {} : { object_id: result.object_id }),
@@ -311,33 +599,6 @@ function recallDeliveryRunId(context: RecallUsageToolCallContext): string | null
   // Local tools generate a fresh invocation ID on every command. Their runless
   // deliveries are bound to the workspace and agent by the opaque delivery ID.
   return context.runId ?? (context.sessionId.startsWith("tools-cli-") ? null : context.sessionId);
-}
-
-function buildRecallResponse(
-  deliveryId: string,
-  results: readonly RecallSearchResult[],
-  recallResult: RecallServiceResult,
-  explainabilityPartial: boolean
-): SoulMemorySearchResponseWire {
-  const honestyDiagnostics = selectRecallMcpHonestyDiagnostics(recallResult.diagnostics);
-  return encodeRecallPageResponse({
-    delivery_id: deliveryId,
-    results,
-    active_constraints: recallResult.active_constraints,
-    active_constraints_count: recallResult.active_constraints_count,
-    ...(recallResult.active_constraints_completeness === undefined ? {} : {
-      active_constraints_completeness: recallResult.active_constraints_completeness
-    }),
-    degradation_reason: resolveMcpDegradationReason(
-      {
-        degradation_reason: recallResult.degradation_reason,
-        diagnostics: honestyDiagnostics
-      },
-      explainabilityPartial
-    ),
-    index: recallResult.index,
-    ...(recallResult.member_index === undefined ? {} : { member_index: recallResult.member_index })
-  });
 }
 
 export function createReportContextUsageHandler(params: Readonly<{

@@ -1,4 +1,4 @@
-import { IsoDatetimeStringSchema, type ManifestationState, type RecallCandidate, type RecallOriginPlane } from "@do-soul/alaya-protocol";
+import { IsoDatetimeStringSchema, SnapshotIdSchema, type ManifestationState, type RecallCandidate, type RecallOriginPlane } from "@do-soul/alaya-protocol";
 
 export function buildRecallCandidateDedupeKey(candidate: Readonly<{
   readonly entry: Readonly<{ readonly object_id: string }>;
@@ -42,7 +42,7 @@ export function previewTokenEstimate(preview: string): number {
 }
 
 export function validSnapshot(value: string | undefined): string | undefined {
-  return value !== undefined && /^sha256:[0-9a-f]{64}$/u.test(value) ? value : undefined;
+  return value !== undefined && SnapshotIdSchema.safeParse(value).success ? value : undefined;
 }
 
 export function nullableTime(value: string | null | undefined): string | undefined {

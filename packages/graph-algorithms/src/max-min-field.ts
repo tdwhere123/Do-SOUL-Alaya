@@ -1,4 +1,3 @@
-import { requireGrade } from "./bottleneck-hypergraph.js";
 import { PersistentStringMap } from "./persistent-string-map.js";
 import { MaxMinWorkQueue } from "./max-min-work-queue.js";
 
@@ -41,8 +40,11 @@ class MaxMinOutgoingEdges {
   }
 }
 
-export function extendMaxMinGraph(prior: MaxMinPreparedGraph | undefined,
-  nodeIds: readonly string[], transitions: readonly MaxMinTransition[]): MaxMinPreparedGraph {
+export function extendMaxMinGraph(
+  prior: MaxMinPreparedGraph | undefined,
+  nodeIds: readonly string[],
+  transitions: readonly MaxMinTransition[]
+): MaxMinPreparedGraph {
   let nodes = prior?.nodeIds ?? new PersistentStringMap<true>();
   let edges = prior?.edges ?? new PersistentStringMap<MaxMinOutgoingEdges>();
   let maxStrength = prior?.maxStrength ?? 0;
@@ -54,6 +56,13 @@ export function extendMaxMinGraph(prior: MaxMinPreparedGraph | undefined,
     edges = edges.with(edge.from, (edges.get(edge.from) ?? new MaxMinOutgoingEdges()).append({ ...edge, strength }));
   }
   return { nodeIds: nodes, edges, maxStrength };
+}
+
+function requireGrade(value: number, top: number): number {
+  if (!Number.isFinite(value) || value < 0 || value > top) {
+    throw new RangeError(`max-min grade must be finite and within [0, ${top}]`);
+  }
+  return Math.trunc(value);
 }
 
 export interface MaxMinResult {
@@ -73,15 +82,16 @@ export function solveMaxMinField(input: MaxMinInput): MaxMinResult {
   if (input.bottom !== 0 || !Number.isSafeInteger(top) || top < 0) {
     throw new Error("max-min top must be a safe nonnegative integer with bottom 0");
   }
-  if (input.preparedGraph !== undefined) requireGrade(input.preparedGraph.maxStrength, top);
-  const nodeIds = input.preparedGraph === undefined ? uniqueNodeIds(input.nodeIds) : [];
-  const values = initialValues(input.preparedGraph?.nodeIds ?? new Set(nodeIds), input.seeds, top, input.priorValues, changedValues);
-  const retainedTransitions = input.preparedGraph === undefined
+  const prepared = input.preparedGraph;
+  if (prepared !== undefined) requireGrade(prepared.maxStrength, top);
+  const nodeIds = prepared === undefined ? uniqueNodeIds(input.nodeIds) : [];
+  const values = initialValues(prepared?.nodeIds ?? new Set(nodeIds), input.seeds, top, input.priorValues, changedValues);
+  const retainedTransitions = prepared === undefined
     ? legalTransitions(nodeIds, input.transitions, top) : input.transitions;
   const workQueue = initialQueue(values, changedValues, top, input.workQueue, input.worklist);
   const relaxed = relaxMaxMin(
     values,
-    input.preparedGraph?.edges ?? adjacency(retainedTransitions),
+    prepared?.edges ?? adjacency(retainedTransitions),
     input.workLimit,
     workQueue,
     changedValues
@@ -185,7 +195,7 @@ function relaxMaxMin(
   workLimit: number | undefined,
   heap: MaxMinWorkQueue,
   changedValues: Map<string, number>
-): { values: PersistentStringMap<number>; workQueue: MaxMinWorkQueue; steps: number; complete: boolean } {
+) {
   let values = priorValues;
   let steps = 0;
   while (heap.size > 0) {
@@ -201,7 +211,7 @@ function relaxMaxMin(
     const transition = outgoing?.at(offset);
     steps += 1;
     if (transition !== undefined) {
-      if (offset + 1 < outgoing!.length) heap = heap.push({ ...current, edgeOffset: offset + 1 });
+      if (offset + 1 < outgoing!.length) heap = heap.push({ nodeId: current.nodeId, strength: current.strength, edgeOffset: offset + 1 });
       const next = Math.min(current.strength, transition.strength);
       const prior = values.get(transition.to);
       if (prior !== undefined && next <= prior) continue;

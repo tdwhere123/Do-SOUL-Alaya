@@ -1,6 +1,6 @@
 import {
   AssociativeFactFrameSchema,
-  groundAssociativeFactFrameSlots,
+  groundCompleteAssociativeFactFrameSlots,
   type AssociativeFactFrame
 } from "../associative-fact-frame.js";
 import {
@@ -23,7 +23,7 @@ export function evidenceFactFrameGraphIsComplete(input: Readonly<{
   return obligation !== null && graphMatchesObligation(graph, obligation);
 }
 
-type EvidenceGraphSlot = NonNullable<ReturnType<typeof groundAssociativeFactFrameSlots>>[number] &
+type EvidenceGraphSlot = NonNullable<ReturnType<typeof groundCompleteAssociativeFactFrameSlots>>[number] &
   Readonly<{ position: number | null }>;
 type EvidenceGraphObligation = Readonly<{
   predicate: EvidenceGraphSlot;
@@ -34,7 +34,7 @@ export function groundEvidenceFactFrameObligation(
   source: string,
   frame: AssociativeFactFrame
 ): EvidenceGraphObligation | null {
-  const grounded = groundAssociativeFactFrameSlots(frame, source);
+  const grounded = groundCompleteAssociativeFactFrameSlots(frame, source);
   if (grounded === null) return null;
   const relations = grounded.filter(({ role }) => role === "relation");
   const subjects = grounded.filter(({ role }) => role === "subject");

@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { EVIDENCE_CONDITION_LIMITS, SourceSemanticQueryPreparationSchema, SourceIndexProfileSchema } from "@do-soul/alaya-protocol";
+import {
+  BridgePreflightCostSchema,
+  EVIDENCE_CONDITION_LIMITS,
+  SourceSemanticQueryPreparationSchema,
+  SourceIndexProfileSchema
+} from "@do-soul/alaya-protocol";
 
 /** Parent-owned preparation crosses IPC; public requests cannot supply this material. */
 const PreparedRouteSchema = z.object({
@@ -12,4 +17,6 @@ const PreparedRouteSchema = z.object({
   ])
 }).strict();
 export const PreparedQuerySchema = PreparedRouteSchema.extend({ supplemental: PreparedRouteSchema.optional(),
-  evidence: z.array(PreparedRouteSchema).max(EVIDENCE_CONDITION_LIMITS.max_conditions).readonly().optional() }).strict();
+  evidence: z.array(PreparedRouteSchema).max(EVIDENCE_CONDITION_LIMITS.max_conditions).readonly().optional(),
+  bridge_routes: z.record(z.string(), PreparedRouteSchema).optional(),
+  bridge_preflight_cost: BridgePreflightCostSchema.optional() }).strict();

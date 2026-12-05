@@ -1,12 +1,14 @@
-import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates } from "@do-soul/alaya-core";
+import { assertRecallConsumerCompatibility, bindCallerQueryCoordinates, bindCallerTaskEvidence } from "@do-soul/alaya-core";
 import {
+  AlayaError,
   ContinuationSchema,
-  PayloadContinuationRequestSchema,
   QueryInterpretationProposalSchema,
   type RecallPolicy,
+  type RecallTaskEvidenceContext,
   type SoulMemorySearchRequest,
   type TaskObjectSurface
 } from "@do-soul/alaya-protocol";
+import { normalizeRecallPayloadContinuation } from "./recall-usage-recall-support.js";
 import type {
   RecallUsageHandlerDependencies,
   RecallUsageToolCallContext
@@ -19,17 +21,29 @@ export async function runProductionBoundRecall(input: Readonly<{
   readonly taskSurface: Readonly<TaskObjectSurface>;
   readonly policyOverride: RecallPolicy;
   readonly now?: () => string;
+  readonly resolvedTaskEvidence?: RecallTaskEvidenceContext;
+  readonly proposalAdmissionCost?: Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
 }>): Promise<Awaited<ReturnType<RecallUsageHandlerDependencies["recallService"]["recall"]>>> {
   assertRecallConsumerCompatibility(input.request);
+  if (typeof input.request.continuation === "string") {
+    throw new AlayaError(
+      "VALIDATION",
+      "String continuation handle must be resolved via RecallDeliveryLabelStore before recall execution"
+    );
+  }
+  const continuationObject = input.request.continuation === undefined || input.request.continuation === null
+    ? null
+    : ContinuationSchema.parse(input.request.continuation);
   const timeFilter = buildRecallTimeFilter(input.request);
   const resolvedClock = input.request.source_observed_at
-    ?? input.request.continuation?.interpretation_clock
+    ?? continuationObject?.interpretation_clock
     ?? (input.now ?? (() => new Date().toISOString()))();
   const boundProposal = input.request.interpretation_proposal === undefined
     ? bindCallerQueryCoordinates({
         queryText: input.request.query,
         interpretationClock: resolvedClock,
-        coordinates: input.request.query_coordinates
+        coordinates: input.request.query_coordinates,
+        recognizeLiteralDay: input.request.response_view === "passage" && input.request.task_evidence === undefined
       })
     : undefined;
   const proposal = input.request.interpretation_proposal !== undefined
@@ -37,8 +51,13 @@ export async function runProductionBoundRecall(input: Readonly<{
     : boundProposal;
   const interpretationClock = input.request.source_observed_at
     ?? (boundProposal !== undefined ? resolvedClock : undefined);
+  const normalizedPayloadContinuation = normalizeRecallPayloadContinuation(
+    input.request.payload_continuation,
+    input.context.workspaceId
+  );
   return await input.deps.recallService.recall({
     defer_delivery: true,
+    ...(input.proposalAdmissionCost === undefined ? {} : { proposal_admission_cost: input.proposalAdmissionCost }),
     ...(input.context.abortSignal === undefined ? {} : { abortSignal: input.context.abortSignal }),
     taskSurface: input.taskSurface,
     workspaceId: input.context.workspaceId,
@@ -47,9 +66,7 @@ export async function runProductionBoundRecall(input: Readonly<{
     policyOverride: input.policyOverride,
     queryText: input.request.query,
     pageBudget: input.request.max_results,
-    continuation: input.request.continuation === undefined || input.request.continuation === null
-      ? null
-      : ContinuationSchema.parse(input.request.continuation),
+    continuation: continuationObject,
     ...(interpretationClock === undefined ? {} : { interpretationClock }),
     ...(input.request.since === undefined || input.request.since === null
       ? {}
@@ -63,9 +80,9 @@ export async function runProductionBoundRecall(input: Readonly<{
     enumeration_policy: input.request.enumeration_policy,
     result_kind_view: input.request.result_kind_view,
     ...(proposal === undefined ? {} : { interpretation_proposal: proposal }),
-    ...(input.request.payload_continuation === undefined
+    ...(normalizedPayloadContinuation === undefined
       ? {}
-      : { payload_continuation: PayloadContinuationRequestSchema.parse(input.request.payload_continuation) }),
+      : { payload_continuation: normalizedPayloadContinuation }),
     ...(input.request.cap_contracts === undefined ? {} : { cap_contracts: input.request.cap_contracts }),
     ...(input.request.claim_demands === undefined ? {} : { claim_demands: input.request.claim_demands }),
     ...(input.request.protocol_version === undefined ? {} : { protocol_version: input.request.protocol_version }),
@@ -77,7 +94,25 @@ export async function runProductionBoundRecall(input: Readonly<{
       : { supports_source_evidence: input.request.supports_source_evidence }),
     ...(input.request.supports_product_updates === undefined
       ? {}
-      : { supports_product_updates: input.request.supports_product_updates })
+      : { supports_product_updates: input.request.supports_product_updates }),
+    ...(input.request.response_view === undefined
+      ? {}
+      : { response_view: input.request.response_view }),
+    ...(input.resolvedTaskEvidence !== undefined
+      ? { task_evidence: input.resolvedTaskEvidence }
+      : input.request.task_evidence !== undefined
+        ? {
+            task_evidence: bindCallerTaskEvidence(input.request.task_evidence, {
+              queryText: input.request.query,
+              ...(input.request.query_coordinates?.question_time !== undefined
+                ? { questionTime: input.request.query_coordinates.question_time }
+                : proposal?.question_time !== undefined
+                  ? { questionTime: proposal.question_time }
+                  : {}),
+              interpretationClock: resolvedClock
+            })
+          }
+        : {})
   });
 }
 

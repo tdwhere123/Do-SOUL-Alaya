@@ -18,6 +18,13 @@ export function recordedQuestionTime(preference: QuestionTimePreference): Questi
     : { interpretation_clock: preference.interpretation_clock, intervals: [{ start: starts[0]!, end: clock }] };
 }
 
+/** The literal day offers a separate recorded-source lookup under the same clock. */
+export function exactRecordedDay(preference: QuestionTimePreference | undefined): QuestionTimePreference | undefined {
+  const day = preference?.literal_day;
+  if (preference === undefined || day === undefined || day > preference.interpretation_clock.slice(0, 10)) return undefined;
+  return { interpretation_clock: preference.interpretation_clock, intervals: [], literal_day: day };
+}
+
 /** Contiguous original-head keys that both unrestricted lanes still prefix inside H_0. Empty when a lane is absent. */
 export function agreedQuestionTimeHeadPrefix(
   originalEntries: readonly (readonly [string, unknown])[],
@@ -64,6 +71,8 @@ export function preferQuestionTime<N extends { source: SourceIndexTarget }>(inpu
   repository: SourceIndexQueryRepository; workspace: string; navigation: string;
   preference: QuestionTimePreference; nominations: Map<string, N>; counts: MutableAccounting;
   maxRoots: number; maxAttempts: number; meter: SourceSemanticResourceLedger;
+  conditionRootKeys?: readonly string[];
+  prioritizeConditionRoots?: boolean;
   absorb: (resources: SourceIndexQueryResources) => void;
   nominate: (candidates: readonly SourceIndexLexicalCandidate[], protectedHeadKeys: readonly string[],
     originalByKey: ReadonlyMap<string, N>) => void;
@@ -95,8 +104,16 @@ export function preferQuestionTime<N extends { source: SourceIndexTarget }>(inpu
     if (lexical.resource_refusal !== null) input.refusals.push(lexical.resource_refusal);
   }
   const originalByKey = new Map(original);
+  const matchingOriginal = original.filter(([, row]) => matching.has(row.source.root_key));
+  const matchingKeys = new Set(matchingOriginal.map(([key]) => key));
+  const unseenConditions = remaining === 0 ? 0 : (input.conditionRootKeys ?? []).filter(key => !matchingKeys.has(key)).length;
+  const prioritize = input.prioritizeConditionRoots === true && unseenConditions > 0;
+  const keepMatching = prioritize ? 0 : Math.max(16, input.maxRoots - Math.min(6, unseenConditions));
   nominations.clear();
-  for (const [key, row] of original) if (matching.has(row.source.root_key)) nominations.set(key, row);
+  for (const [key, row] of matchingOriginal) {
+    if (nominations.size >= keepMatching && (prioritize || !protectedHeadKeys.includes(key))) continue;
+    nominations.set(key, row);
+  }
   let completed = false;
   try {
     input.nominate(lexical?.candidates ?? [], protectedHeadKeys, originalByKey);
@@ -104,11 +121,12 @@ export function preferQuestionTime<N extends { source: SourceIndexTarget }>(inpu
   } finally {
     // Keys added only here were neither date-matched nor admitted by question-time lexical.
     const fallbackRestoredKeys = new Set<string>();
-    for (const [key, row] of original) {
+    const fallback = prioritize ? [...matchingOriginal, ...original.filter(([key]) => !matchingKeys.has(key))] : original;
+    for (const [key, row] of fallback) {
       if (nominations.size >= input.maxRoots) break;
       if (!nominations.has(key)) {
         nominations.set(key, row);
-        fallbackRestoredKeys.add(key);
+        if (!matchingKeys.has(key)) fallbackRestoredKeys.add(key);
       }
     }
     // Counts describe final retained outcomes; paid attempts are never refunded.
@@ -184,7 +202,7 @@ export function rankOverflowVectorCandidates(
       || compareVectorKey(left.source.root_key, right.source.root_key)
       || compareVectorKey(left.vector.window.window_id, right.vector.window.window_id);
   });
-  return ranked;
+  return ranked.map((candidate, index) => ({ ...candidate, vector: { ...candidate.vector, rank: index + 1 } }));
 }
 
 /** Use the saved native order and the final ranked set. Tail reads share the pinned snapshot

@@ -8,7 +8,6 @@ import {
   SoulExploreGraphResponseSchema,
   SoulListPendingEdgeProposalsResponseSchema,
   SoulListPendingProposalsResponseSchema,
-  SoulOpenPointerResponseSchema,
   SoulProposeEdgeResponseSchema,
   SoulProposeMemoryUpdateResponseSchema,
   SoulReviewMemoryProposalResponseSchema,
@@ -33,8 +32,8 @@ import {
   type SoulListPendingProposalsRequest,
   type SoulListPendingProposalsResponse,
   type SoulOpenPointerRequest,
+  type SoulOpenPointerPassageResponse,
   type SoulOpenPointerResponse,
-  type EvidenceTextDisclosures,
   type SoulProposeEdgeRequest,
   type SoulProposeEdgeResponse,
   type SoulProposeMemoryUpdateRequest,
@@ -43,9 +42,8 @@ import {
   type SoulReviewMemoryProposalRequest,
   type SoulReviewMemoryProposalResponse
 } from "@do-soul/alaya-protocol";
-import { openWorkspaceSourceTarget, projectEvidenceRead } from "@do-soul/alaya-core";
+import { openPointer } from "./tool-handler-open-pointer.js";
 import {
-  ToolNotFoundError,
   ToolUnavailableError,
   ToolValidationError,
   assertEdgeReviewCallerIsAllowed,
@@ -57,6 +55,7 @@ import type {
   McpMemoryToolHandlerDependencies
 } from "./tool-handler-types.js";
 import { throwIfAborted } from "@do-soul/alaya-engine-gateway";
+import type { RecallDeliveryLabelStore } from "../recall/recall-delivery-label-store.js";
 import { createVerifiedDeliverySourceObservation } from "../../runtime/recall-materialization/recall-materialization-source-receipt.js";
 
 export type GardenTaskOperations = Readonly<{
@@ -66,14 +65,19 @@ export type GardenTaskOperations = Readonly<{
 }>;
 
 type McpMemoryOperationFactoryInput = Readonly<{
+  readonly interpretationClock: string | undefined;
   readonly deps: McpMemoryToolHandlerDependencies;
   readonly now: () => string;
   readonly generateId: () => string;
   readonly warn: (message: string, meta: Record<string, unknown>) => void;
+  readonly deliveryLabelStore?: RecallDeliveryLabelStore;
 }>;
 
 export type McpMemoryToolOperations = Readonly<{
-  openPointer(request: SoulOpenPointerRequest, context: McpMemoryToolCallContext): Promise<SoulOpenPointerResponse>;
+  openPointer(
+    request: SoulOpenPointerRequest,
+    context: McpMemoryToolCallContext
+  ): Promise<SoulOpenPointerResponse | SoulOpenPointerPassageResponse>;
   emitCandidateSignal(request: SoulEmitCandidateSignalRequest, context: McpMemoryToolCallContext): Promise<SoulEmitCandidateSignalResponse>;
   proposeMemoryUpdate(request: SoulProposeMemoryUpdateRequest, context: McpMemoryToolCallContext): Promise<SoulProposeMemoryUpdateResponse>;
   reviewMemoryProposal(request: SoulReviewMemoryProposalRequest, context: McpMemoryToolCallContext): Promise<SoulReviewMemoryProposalResponse>;
@@ -116,7 +120,16 @@ export function createAgentSurfaceRegistrar(
 
 export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryInput): McpMemoryToolOperations {
   return {
-    openPointer: (request, context) => openPointer(input.deps, request, context, input.now),
+    openPointer: (request, context) =>
+      openPointer(
+        input.deps,
+        request,
+        context,
+        input.now,
+        input.generateId,
+        input.interpretationClock,
+        input.deliveryLabelStore
+      ),
     emitCandidateSignal: (request, context) => emitCandidateSignal(input, request, context),
     proposeMemoryUpdate: (request, context) => proposeMemoryUpdate(input.deps, request, context),
     reviewMemoryProposal: (request, context) => reviewMemoryProposal(input.deps, request, context),
@@ -128,74 +141,6 @@ export function createMcpMemoryToolOperations(input: McpMemoryOperationFactoryIn
     resolveStagedWarning: (rawArguments, context) => resolveStagedWarning(input.deps, rawArguments, context),
     exploreGraph: (request, context) => exploreGraph(input.deps, request, context)
   };
-}
-
-async function openPointer(
-  deps: McpMemoryToolHandlerDependencies,
-  request: SoulOpenPointerRequest,
-  context: McpMemoryToolCallContext,
-  now: () => string
-): Promise<SoulOpenPointerResponse> {
-  if (request.source_target !== undefined) {
-    if (deps.fieldSource === undefined) {
-      throw new ToolUnavailableError("Source target reader is not available.");
-    }
-    return await openWorkspaceSourceTarget({
-      reader: deps.fieldSource,
-      workspaceId: context.workspaceId,
-      sourceTarget: request.source_target,
-      ...(request.start_offset === undefined ? {} : { startOffset: request.start_offset }),
-      ...(request.byte_budget === undefined ? {} : { byteBudget: request.byte_budget }),
-      evaluatedAsOf: now()
-    });
-  }
-  const objectId = request.object_id!;
-  const memory = await deps.memoryService.findByIdScoped(objectId, context.workspaceId);
-  if (memory !== null) return memoryPointerResponse(memory);
-  const evidence = await deps.evidenceService?.findByIdScoped?.(objectId, context.workspaceId);
-  if (evidence !== undefined && evidence !== null) return evidencePointerResponse(projectEvidenceRead(evidence, now()));
-  throw new ToolNotFoundError(`Pointer object not found: ${objectId}`);
-}
-
-function memoryPointerResponse(memory: Awaited<ReturnType<McpMemoryToolHandlerDependencies["memoryService"]["findByIdScoped"]>>) {
-  if (memory === null) throw new ToolNotFoundError("Pointer object not found.");
-  return SoulOpenPointerResponseSchema.parse({
-    object_id: memory.object_id,
-    object_kind: memory.object_kind,
-    content: {
-      object_id: memory.object_id,
-      object_kind: memory.object_kind,
-      schema_version: memory.schema_version,
-      content: memory.content ?? null,
-      domain_tags: memory.domain_tags ?? [],
-      evidence_refs: memory.evidence_refs ?? []
-    }
-  });
-}
-
-function evidencePointerResponse(evidence: {
-  readonly object_id: string;
-  readonly object_kind: string;
-  readonly schema_version: number;
-  readonly gist: string | null;
-  readonly excerpt: string | null;
-  readonly text_disclosures: EvidenceTextDisclosures;
-}) {
-  return SoulOpenPointerResponseSchema.parse({
-    object_id: evidence.object_id,
-    object_kind: evidence.object_kind,
-    content: {
-      object_id: evidence.object_id,
-      object_kind: evidence.object_kind,
-      schema_version: evidence.schema_version,
-      content: evidence.excerpt ?? evidence.gist ?? null,
-      domain_tags: [],
-      evidence_refs: [],
-      gist: evidence.gist,
-      excerpt: evidence.excerpt,
-      text_disclosures: evidence.text_disclosures
-    }
-  });
 }
 
 async function emitCandidateSignal(

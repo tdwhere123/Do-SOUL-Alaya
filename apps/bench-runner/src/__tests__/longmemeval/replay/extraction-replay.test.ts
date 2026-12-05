@@ -9,8 +9,6 @@ import {
   formatVerifiedUserAssertionV2SourceHash,
   type CandidateMemorySignal
 } from "@do-soul/alaya-protocol";
-import { RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID } from
-  "@do-soul/alaya-core";
 import {
   GARDEN_FACT_FRAME_PRODUCER_OPERATOR_ID,
   parseOfficialApiSemanticFactorGraphProjectionAudit
@@ -372,7 +370,7 @@ describe("extraction cache replay formation closure", () => {
       {
         status: "unavailable",
         producerOperatorId:
-          RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID,
+          null,
         factKeyProjectionCount: 0,
         factKeyProjectionSha256: expect.stringMatching(/^[a-f0-9]{64}$/u)
       },

@@ -121,14 +121,15 @@ it("populates intra-session and grounded garden relations and verifies bridge an
     expect(captured.admitted_round_count).toBe(3);
 
     const roundEdges = database.connection.prepare(
-      "SELECT relation_kind FROM relation_assertions WHERE workspace_id = ? ORDER BY relation_kind"
-    ).all(WS) as Array<{ readonly relation_kind: string }>;
+      "SELECT relation_kind, admitted_at FROM relation_assertions WHERE workspace_id = ? ORDER BY relation_kind"
+    ).all(WS) as Array<{ readonly relation_kind: string; readonly admitted_at: string }>;
     expect(roundEdges.map(row => row.relation_kind)).toEqual([
       "next_round_in_session",
       "next_round_in_session",
       "prev_round_in_session",
       "prev_round_in_session"
     ]);
+    expect(roundEdges.every(row => row.admitted_at === CLOCK)).toBe(true);
 
     const s1 = captured.message_sources!.find(row => row.message_id === "m2")!.source;
     const s2 = captured.message_sources!.find(row => row.message_id === "m4")!.source;

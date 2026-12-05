@@ -355,7 +355,20 @@ describe("createRecallPathReadPorts", () => {
       ], { asOf: historicalAsOf })).resolves.toMatchObject([
         { path_id: "assertion-selected-direct" }
       ]);
+      // Repeated reads at the same verified asOf reuse the verified projection without re-running verifyAndRebuild.
+      await expect(ports.pathExpansionPort.findByAnchors(workspaceId, [
+        { kind: "object", object_id: "memory-a" }
+      ], { asOf: historicalAsOf })).resolves.toMatchObject([
+        { path_id: "assertion-selected-direct" }
+      ]);
       await expect(ports.findActiveByWorkspace(workspaceId)).resolves.toEqual([]);
+      // Projection invalidation (e.g. source erase or deferred admission) immediately forces a fresh asOf rebuild.
+      relationAssertionRepo.markProjectionRefreshRequiredInCurrentTransaction();
+      await expect(ports.pathExpansionPort.findByAnchors(workspaceId, [
+        { kind: "object", object_id: "memory-a" }
+      ], { asOf: historicalAsOf })).resolves.toMatchObject([
+        { path_id: "assertion-selected-direct" }
+      ]);
       await relationAssertionService.admit({
         assertionId: "assertion-selected-bounded",
         workspaceId,
@@ -383,6 +396,7 @@ describe("createRecallPathReadPorts", () => {
       await expect(ports.findActiveByWorkspace(workspaceId)).resolves.toEqual([]);
       expect(verifyAndRebuild.mock.calls).toEqual([
         [],
+        [historicalAsOf],
         [historicalAsOf],
         [],
         []

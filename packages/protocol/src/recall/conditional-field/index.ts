@@ -19,13 +19,15 @@ export {
   SchemaVersionSchema as ConditionalFieldSchemaVersionSchema,
   Sha256DigestSchema as ConditionalFieldSha256DigestSchema,
   Sha256HexSchema,
+  SnapshotIdSchema,
   formatConditionalFieldDigest,
   type ConditionalFieldId,
   type FacetMode,
   type Milligrade,
   type SchemaVersion as ConditionalFieldSchemaVersion,
   type Sha256Digest as ConditionalFieldSha256Digest,
-  type Sha256Hex
+  type Sha256Hex,
+  type SnapshotId
 } from "./common.js";
 export {
   FacetObligationPredicateSchema,

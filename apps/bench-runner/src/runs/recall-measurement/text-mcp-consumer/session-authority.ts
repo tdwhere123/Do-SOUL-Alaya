@@ -13,7 +13,7 @@ import type { ExtractionCacheWriteLease } from "../../extraction/fill/manifest/f
 import { readSharedInitialTurn } from "./session-turn-artifact.js";
 import {
   TextMcpCallerCapabilityProfileSchema, TextMcpCeilingsSchema, TextMcpConsumerQuerySchema,
-  TextMcpRecallDispatchDefaultsSchema
+  TextMcpJsonActionProtocolSchema, TextMcpRecallDispatchDefaultsSchema, TextMcpToolCatalogViewSchema
 } from "./contract.js";
 
 export const TEXT_MCP_PROVIDER_SESSION_CONTRACT = "text-mcp-provider-session-v1" as const;
@@ -53,7 +53,9 @@ const Grant = z.object({
   snapshot_sha256: Digest,
   host_issued_initial_recall: z.boolean(),
   caller_capability_profile: TextMcpCallerCapabilityProfileSchema.optional(),
+  tool_catalog_view: TextMcpToolCatalogViewSchema.optional(),
   question_date: z.string().min(1).optional(),
+  action_protocol: TextMcpJsonActionProtocolSchema.optional(),
   recall_dispatch_defaults: TextMcpRecallDispatchDefaultsSchema.optional(),
   shared_initial_turn1: SharedInitialTurnSchema,
   limits: Limits,
@@ -124,7 +126,9 @@ export function assertTextMcpProviderSessionConsumer(grant: TextMcpProviderSessi
   host_issued_initial_recall: boolean;
   ceilings: { max_model_turns: number; max_tool_calls: number; max_input_bytes: number; max_output_bytes: number; wall_ms: number };
   caller_capability_profile?: z.infer<typeof TextMcpCallerCapabilityProfileSchema>;
+  tool_catalog_view?: z.infer<typeof TextMcpToolCatalogViewSchema>;
   question_date?: string;
+  action_protocol?: z.infer<typeof TextMcpJsonActionProtocolSchema>;
   recall_dispatch_defaults?: z.infer<typeof TextMcpRecallDispatchDefaultsSchema>;
   shared_initial_turn1?: z.infer<typeof SharedInitialTurnSchema>;
 }>) {
@@ -137,7 +141,9 @@ export function assertTextMcpProviderSessionConsumer(grant: TextMcpProviderSessi
     consumer.ceilings.max_output_bytes === grant.limits.max_output_bytes &&
     consumer.ceilings.wall_ms === grant.limits.wall_ms, "session consumer ceilings differ from grant");
   check(consumer.caller_capability_profile === grant.caller_capability_profile, "session caller capability profile mismatch");
+  check(consumer.tool_catalog_view === grant.tool_catalog_view, "session tool catalog view mismatch");
   check(consumer.question_date === grant.question_date, "session question date mismatch");
+  check(consumer.action_protocol === grant.action_protocol, "session action protocol mismatch");
   check(canonicalJson(consumer.recall_dispatch_defaults ?? null) ===
     canonicalJson(grant.recall_dispatch_defaults ?? null), "session recall dispatch defaults mismatch");
   check(canonicalJson(consumer.shared_initial_turn1 ?? null) ===

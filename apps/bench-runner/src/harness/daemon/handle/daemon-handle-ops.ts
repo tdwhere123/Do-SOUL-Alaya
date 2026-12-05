@@ -3,6 +3,8 @@ import { exposureSlots, FirstExposureSession } from "../../../runs/measurement/f
 import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { AlayaDaemonRuntime } from "@do-soul/alaya";
+import { prepareRecallAcknowledgmentPreviews } from "@do-soul/alaya/recall/index-response";
+import { isRecallFramingResourceInterruption, recordRecallFinalizationCost, resumeRecallFinalization } from "@do-soul/alaya-core";
 import {
   AlayaError,
   type MemorySearchResult,
@@ -51,7 +53,7 @@ import {
   resolveBenchEmbeddingSchemaVersion,
   shouldRunBenchEdgePlane
 } from "./daemon-handle-ops-support.js";
-import { buildBenchRecallResponse, encodeBenchRecallResults } from "./bench-recall-response.js";
+import { benchFinalizationRefusal, buildBenchRecallResponse, encodeBenchRecallResults } from "./bench-recall-response.js";
 import {
   prepareBenchRecallRequest,
   type BenchRecallInvokeRequest
@@ -163,11 +165,23 @@ export function createBenchRecallOperation(
     opts: BenchRecallOptions = {}
   ): ReturnType<BenchDaemonHandle["recall"]> => {
     const invoke = prepareBenchRecallRequest(input, query, opts);
+    const recallService = input.activeRuntime.services.recallService;
     const recallResult = await invokeBoundRecall({
       ...invoke,
-      recallService: input.activeRuntime.services.recallService
+      recallService: {
+        recall: (params) => recallService.recall({ ...params, defer_delivery: true })
+      }
+    }).catch((error: unknown) => {
+      if (isRecallFramingResourceInterruption(error)) {
+        throw new AlayaError("RESOURCE_EXHAUSTED", "Bench recall exhausted its allowance before issuing the page", { cause: error });
+      }
+      throw error;
     });
-    return await deliverBenchRecallResponse(input, invoke, recallResult, exposureSession, opts);
+    try { return await deliverBenchRecallResponse(input, invoke, recallResult, exposureSession, opts); }
+    catch (error) {
+      try { await recallResult.discard_delivery?.(); } catch { /* Preserve the delivery failure. */ }
+      throw error;
+    }
   };
 }
 
@@ -178,20 +192,46 @@ async function deliverBenchRecallResponse(
   exposureSession: FirstExposureSession,
   opts: BenchRecallOptions
 ): ReturnType<BenchDaemonHandle["recall"]> {
-  const results = encodeBenchRecallResults(
-    recallResult,
-    invoke.policyOverride,
-    invoke.budget,
-    {
+  const deliveryId = benchRecallDeliveryId(recallResult);
+  const finalization = resumeRecallFinalization(recallResult.execution_receipt, undefined, { takeTaskPrior: opts.task_evidence !== undefined });
+  let results: readonly MemorySearchResult[];
+  let ackPreviews: ReadonlyMap<string, string> | undefined;
+  try {
+    results = encodeBenchRecallResults(recallResult, invoke.policyOverride, invoke.budget, {
       queryText: invoke.queryText,
       workspaceId: input.activeContext.workspaceId,
       referenceTime: invoke.interpretationClock,
       requestBudget: invoke.budget,
       requestFilters: benchRequestFilters(opts, invoke.policyOverride),
       expectedIndexSnapshotId: opts.continuation?.snapshot_id
+    }, finalization.meter);
+    if (recallResult.acknowledge_delivery !== undefined && recallResult.index !== undefined) {
+      // Framing can trim a source span. Entry identity covers its root and the issued order is preserved.
+      ackPreviews = prepareRecallAcknowledgmentPreviews(recallResult.index, results, finalization.meter, recallResult.prepared_preview_keys);
     }
-  );
-  const deliveryId = await recordBenchRecallDelivery(input, results, recallResult);
+  } catch (error) {
+    if (finalization.meter.spentWork === 0 && recallResult.execution_receipt === undefined) throw error;
+    recordRecallFinalizationCost(recallResult.execution_receipt, finalization.priorWork,
+      finalization.meter.spentWork, finalization.meter.spentBytes);
+    throw benchFinalizationRefusal(error, recallResult.execution_receipt);
+  }
+  const buildResponse = () => buildBenchRecallResponse(deliveryId, results, recallResult, invoke.budget, opts.task_evidence, finalization);
+  let verifiedResponse = opts.task_evidence !== undefined || recallResult.acknowledge_delivery !== undefined
+    ? buildResponse() : undefined;
+  if (verifiedResponse?.index !== undefined && ackPreviews !== undefined) {
+    const { task_delivery_receipt, verified_session } = verifiedResponse.execution_receipt;
+    await recallResult.acknowledge_delivery!(verifiedResponse.index, ackPreviews, undefined, undefined,
+      task_delivery_receipt === undefined ? undefined : { task_delivery_receipt, verified_session });
+    const settled = recallResult.execution_receipt;
+    if (settled !== undefined) {
+      // The prepared page has already passed strict parsing. ACK owns the final pin and Worker cost.
+      verifiedResponse = { ...verifiedResponse, execution_receipt: {
+        ...verifiedResponse.execution_receipt, actual: settled.actual, reserved_delivery_work: settled.reserved_delivery_work,
+        ...("worker" in settled ? { worker: settled.worker } : {})
+      } };
+    }
+  }
+  await recordBenchRecallDelivery(input, results, recallResult, deliveryId);
   await emitBenchContextLensAssembledEvent(input.dataDir, {
     taskSurfaceRef: invoke.taskSurface.runtime_id,
     lensEntryCount: results.length,
@@ -202,12 +242,7 @@ async function deliverBenchRecallResponse(
     runId: input.activeContext.runId,
     workspaceId: input.activeContext.workspaceId
   });
-  const response = buildBenchRecallResponse(
-    deliveryId,
-    results,
-    recallResult,
-    invoke.budget
-  );
+  const response = verifiedResponse ?? buildResponse();
   return {
     ...response,
     first_exposure_page: exposureSession.record(
@@ -388,12 +423,20 @@ function createBenchSeedOperations(
   };
 }
 
+function benchRecallDeliveryId(recallResult: BenchRecallServiceResult): string {
+  const receiptId = recallResult.execution_receipt?.task_delivery_receipt?.delivery_id;
+  const rawIssuedId = receiptId ?? recallResult.issued_delivery_id;
+  return rawIssuedId !== undefined
+    ? (rawIssuedId.startsWith("delivery_") ? rawIssuedId : `delivery_${rawIssuedId}`)
+    : `delivery_${randomUUID()}`;
+}
+
 async function recordBenchRecallDelivery(
   input: BenchRecallOperationInput,
   results: readonly MemorySearchResult[],
-  recallResult: BenchRecallServiceResult
-): Promise<string> {
-  const deliveryId = `delivery_${randomUUID()}`;
+  recallResult: BenchRecallServiceResult,
+  deliveryId: string
+): Promise<void> {
   const deliveredObjects = dedupeDeliveredObjects([
     ...results.flatMap((result) => result.object_id === undefined
       ? []
@@ -417,5 +460,4 @@ async function recordBenchRecallDelivery(
     delivered_objects: deliveredObjects,
     delivered_at: new Date().toISOString()
   });
-  return deliveryId;
 }

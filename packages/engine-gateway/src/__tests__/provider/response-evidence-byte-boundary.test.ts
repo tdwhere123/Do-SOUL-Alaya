@@ -7,6 +7,13 @@ import {
 } from "../../provider/chat-completion/index.js";
 import { readProviderResponseWithEvidence } from "../../provider/chat-completion/response-evidence.js";
 
+vi.mock("node:dns/promises", () => ({
+  lookup: vi.fn(async (_host: string, options?: { all?: boolean }) => {
+    const answer = { address: "93.184.216.34", family: 4 };
+    return options?.all === true ? [answer] : answer;
+  })
+}));
+
 function buildExactJsonPayload(targetByteLength: number): Buffer {
   const prefix = Buffer.from('{"choices":[{"message":{"content":"{\\"probe\\":true}"},"finish_reason":"stop"}],"pad":"', "utf8");
   const suffix = Buffer.from('"}', "utf8");

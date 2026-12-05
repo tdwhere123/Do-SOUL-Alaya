@@ -1,3 +1,4 @@
+import { explicitRelationProposal, RELATION_QUERY } from "../../../../../../packages/core/src/__tests__/recall/conditional-field/reference/explicit-relation.fixture.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -155,6 +156,27 @@ describe("native worker actual cost", () => {
     });
   });
 
+  it.each([undefined, -1])("keeps missing or invalid host inventory rows unknown (%s)", rowsRead => {
+    let failure: unknown;
+    try {
+      withWorkerActualCost({
+        sourceHostInventory: () => {
+          const page = { status: "unavailable" as const, nativeBytes: 7, work: 10, memory: 0, rowsRead: rowsRead ?? 0 };
+          if (rowsRead === undefined) Reflect.deleteProperty(page, "rowsRead");
+          return page;
+        }
+      }, readers => {
+        readers.sourceHostInventory!({ workspaceId: WS, rootId: "missing", sourceVersion: "1", contentDigest: "digest",
+          authorizedScopes: ["project"], workLimit: 100, nativeByteLimit: 100, memoryLimit: 100 });
+        return { execution_receipt: compileReceipt(defaultBudget()) };
+      });
+    } catch (error) { failure = error; }
+    expect(failure).toMatchObject({ code: "OBLIGATION_VIOLATION" });
+    expect(serializeWorkerError(failure)).toMatchObject({ core: { details: {
+      worker: { native_visits: 10, bytes_read: 7, row_visits: null }
+    } } });
+  });
+
   it("keeps a measured zero source receipt distinct from unknown work", () => {
     const executed = withWorkerActualCost({
       source: () => ({ row: null, rowsRead: 0, bytesRead: 0, unavailable: false })
@@ -285,7 +307,7 @@ describe("native worker actual cost", () => {
     directories.push(directory);
     const filename = join(directory, "field.sqlite");
     const slice = await openSourceSlice((database) => databases.add(database), filename);
-    const relationQuery = "find observed_log from x to y";
+    const relationQuery = RELATION_QUERY;
     const hub = MEM.r;
     const chain = [MEM.c, MEM.h, MEM.u];
     const spokes = [MEM.l, MEM.s, MEM.p, MEM.sb];
@@ -508,6 +530,7 @@ function payload(budget: RequestBudget, query: string) {
   return {
     workspace_id: WS,
     query_text: query,
+    ...(query === RELATION_QUERY ? { interpretation_proposal: explicitRelationProposal(query) } : {}),
     budget,
     requested_budget: budget,
     snapshot_id: `sha256:${"a".repeat(64)}`,

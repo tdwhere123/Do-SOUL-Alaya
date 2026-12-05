@@ -8,7 +8,7 @@ import {
   relationRowEligible
 } from "./observation-admission.js";
 import { hydrateUtf8Chunk } from "../../../memory/evidence-create/source-utf8-hydrate.js";
-import { observeSourceAwareSeed } from "./source-root-observe.js";
+import { observeSourceAwareSeed, usesSourceAwareSeed } from "./source-root-observe.js";
 import { observeStoredMeasurement } from "./measure-stored.js";
 import {
   type ObserveConditionalFieldInput,
@@ -196,7 +196,7 @@ function invalidSnapshotPage(input: ObserveConditionalFieldInput): ObserverActio
 
 function observeSeed(input: ObserveConditionalFieldInput): ObserverActionResult {
   const view = input.query.view.result_kind_view ?? "mixed";
-  if (view !== "memory_only" && input.readers.sourceRoots !== undefined) {
+  if (usesSourceAwareSeed(view, input.readers)) {
     return observeSourceAwareSeed(input, view !== "source_only");
   }
   if (view === "source_only") {

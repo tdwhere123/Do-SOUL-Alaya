@@ -1,4 +1,4 @@
-import type { Continuation } from "@do-soul/alaya-protocol";
+import type { Continuation, SourceIndexQueryVector, SourceSemanticQueryPreparation } from "@do-soul/alaya-protocol";
 import { SourceIndexAcquisition } from "../../source-index/source-index-acquisition.js";
 import type { ObserverReaders } from "../conditional-field/observers/observe.js";
 import type { ConditionalFieldRecallRequest } from "./recall-service-runner-types.js";
@@ -6,7 +6,7 @@ import type { ConditionalFieldRecallRequest } from "./recall-service-runner-type
 /** Ports and caller-supplied codecs stay live environment. They are functions or
  * foreign instances that the field calls; copying or freezing them would either
  * clone service behavior or mutate the caller. */
-const ENVIRONMENT_FIELDS = ["readers", "encode_page", "observe_page_fit", "observe_page_attempt", "observe_navigation", "observe_source_association"] as const satisfies
+const ENVIRONMENT_FIELDS = ["readers", "encode_page", "observe_page_fit", "observe_page_attempt", "observe_navigation", "observe_source_association", "task_work_counters"] as const satisfies
   readonly (keyof ConditionalFieldRecallRequest)[];
 
 type RecallRequestEnvironment = Readonly<{
@@ -14,6 +14,7 @@ type RecallRequestEnvironment = Readonly<{
   readonly observe_page_fit?: ConditionalFieldRecallRequest["observe_page_fit"];
   readonly observe_page_attempt?: ConditionalFieldRecallRequest["observe_page_attempt"];
   readonly observe_navigation?: ConditionalFieldRecallRequest["observe_navigation"];
+  readonly task_work_counters?: ConditionalFieldRecallRequest["task_work_counters"];
   readonly observe_source_association?: ConditionalFieldRecallRequest["observe_source_association"];
   readonly encode_page?: ConditionalFieldRecallRequest["encode_page"];
 }>;
@@ -39,7 +40,7 @@ export function captureRecallRequest(sent: ConditionalFieldRecallRequest): Captu
     if (value === undefined || isEnvironmentField(key)) continue;
     retained[key] = copyOwnedData(value);
   }
-  if (prepared !== undefined) retained.prepared_query = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared !== undefined) retained.prepared_query = capturePreparedQueryWithBridgeRoutes(prepared);
   const continuation = ownedContinuation(sent.continuation);
   if (continuation !== undefined) retained.continuation = continuation;
   return Object.freeze({
@@ -49,6 +50,7 @@ export function captureRecallRequest(sent: ConditionalFieldRecallRequest): Captu
       ...(sent.observe_page_fit === undefined ? {} : { observe_page_fit: sent.observe_page_fit }),
       ...(sent.observe_page_attempt === undefined ? {} : { observe_page_attempt: sent.observe_page_attempt }),
       ...(sent.observe_navigation === undefined ? {} : { observe_navigation: sent.observe_navigation }),
+      ...(sent.task_work_counters === undefined ? {} : { task_work_counters: sent.task_work_counters }),
       ...(sent.observe_source_association === undefined ? {} : { observe_source_association: sent.observe_source_association }),
       ...(sent.encode_page === undefined ? {} : { encode_page: sent.encode_page })
     })
@@ -69,9 +71,33 @@ export function withRecallEnvironment(
     if (value === undefined) delete merged[key];
     else merged[key] = isEnvironmentField(key) ? value : copyOwnedData(value);
   }
-  if (prepared !== undefined) merged.prepared_query = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared !== undefined) merged.prepared_query = capturePreparedQueryWithBridgeRoutes(prepared);
   else if (Object.hasOwn(patch, "prepared_query")) delete merged.prepared_query;
   return Object.freeze(merged) as ConditionalFieldRecallRequest;
+}
+
+function capturePreparedQueryWithBridgeRoutes(
+  prepared: NonNullable<ConditionalFieldRecallRequest["prepared_query"]>
+): NonNullable<ConditionalFieldRecallRequest["prepared_query"]> {
+  const base = SourceIndexAcquisition.capturePreparedQuery(prepared);
+  if (prepared.bridge_routes === undefined && prepared.bridge_preflight_cost === undefined) return base;
+  let routes: Readonly<Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>>> | undefined;
+  if (prepared.bridge_routes !== undefined) {
+    const out: Record<string, Readonly<{ vector: SourceIndexQueryVector; receipt: SourceSemanticQueryPreparation }>> = {};
+    for (const [query, route] of Object.entries(prepared.bridge_routes)) {
+      const captured = SourceIndexAcquisition.capturePreparedQuery({ vector: route.vector, receipt: route.receipt });
+      out[query] = Object.freeze({ vector: captured.vector, receipt: captured.receipt });
+    }
+    routes = Object.freeze(out);
+  }
+  const preflightCost = prepared.bridge_preflight_cost === undefined
+    ? undefined
+    : (copyOwnedData(prepared.bridge_preflight_cost) as NonNullable<ConditionalFieldRecallRequest["prepared_query"]>["bridge_preflight_cost"]);
+  return Object.freeze({
+    ...base,
+    ...(routes === undefined ? {} : { bridge_routes: routes }),
+    ...(preflightCost === undefined ? {} : { bridge_preflight_cost: preflightCost })
+  });
 }
 
 /** A nomination frame is handed to acquisition code that owns its own filtering.

@@ -1,8 +1,6 @@
 import { createHash } from "node:crypto";
 import {
   PRODUCT_FORMATION_DEFAULTS,
-  RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER,
-  RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID,
   materializeEvidenceFactFrameFormation
 } from "@do-soul/alaya-core";
 import type { EvidenceFactFrameFormationStatus } from "@do-soul/alaya-protocol";
@@ -22,16 +20,16 @@ import type { ExtractionOccurrence } from "./occurrence-index.js";
 
 export type ExtractionReplayDisposition = "admitted" | "deferred" | "rejected" | "invalid";
 export const EXTRACTION_REPLAY_FORMATION_SEMANTICS_VERSION =
-  "extraction-replay-fact-frame-formation-v2";
+  "extraction-replay-fact-frame-formation-v3";
 export interface ExtractionReplayFormationPolicy {
   readonly semanticsVersion: string;
   readonly fullTurnEvidence: boolean;
-  readonly normalizerOperatorId: string;
+  readonly normalizerOperatorId: string | null;
 }
 export const EXTRACTION_REPLAY_FORMATION_POLICY: Readonly<ExtractionReplayFormationPolicy> = Object.freeze({
   semanticsVersion: EXTRACTION_REPLAY_FORMATION_SEMANTICS_VERSION,
   fullTurnEvidence: PRODUCT_FORMATION_DEFAULTS.fullTurnEvidence,
-  normalizerOperatorId: RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID
+  normalizerOperatorId: null
 });
 
 export interface ExtractionReplayFactFrameFormation {
@@ -248,7 +246,6 @@ function formFactFrameCommitment(
   const formation = materializeEvidenceFactFrameFormation({
     sourceAssertion: evidence.excerpt,
     sourceHash: evidence.source_hash,
-    normalizer: RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER,
     ...(proposal === undefined ? {} : { proposal })
   });
   return Object.freeze({

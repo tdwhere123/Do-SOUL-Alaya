@@ -1,18 +1,23 @@
 import { CoreError } from "../../shared/errors.js";
 
 export const RECALL_RETENTION_TTL_MS = 5 * 60_000;
+const MAX_UNATTACHED_CAPABILITIES = 16_384;
 type Retained = Readonly<{ execution: string; workspace: string; bytes: number;
-  handles: readonly string[]; value: unknown; deadline?: number }>;
+  handles: readonly string[]; capabilities?: Readonly<Record<string, string>>;
+  value: unknown; deadline?: number }>;
 export type RecallRetentionRemoval = Readonly<{ handles: readonly string[];
   reason: "expired" | "discarded" | "invalidated" | "evicted" }>;
 
 /** Process-local execution leases. A record that does not fit evicts whole
  * least-recently-used other executions of its workspace; it is refused only when
  * evicting all of them would still not make room. Shared immutable nodes are
- * conservatively charged per retained root. */
+ * conservatively charged per retained root. Continuation capabilities are owned
+ * directly by retained records so their lifetime matches retention exactly. */
 export class RecallExecutionRetention {
   private readonly records = new Map<string, Retained>();
   private readonly keysByExecution = new Map<string, Set<string>>();
+  private readonly capabilitiesById = new Map<string, Map<string, string>>();
+  private readonly unattachedCapabilities = new Map<string, string>();
   private readonly deadlines = new Map<string, number>();
   private readonly touched = new Map<string, number>();
   private clock = 0;
@@ -49,10 +54,36 @@ export class RecallExecutionRetention {
     const key = this.keysByExecution.get(execution)?.values().next().value;
     return key === undefined ? "" : this.records.get(key)!.workspace;
   }
+  /** Stage a newly sealed capability before its owning record is retained.
+   * Once retained via `set`, ownership moves exclusively to the retained record. */
+  stageCapability(continuationId: string, capability: string): void {
+    this.sweep();
+    if (!this.unattachedCapabilities.has(continuationId)
+      && this.unattachedCapabilities.size >= MAX_UNATTACHED_CAPABILITIES) {
+      const oldest = this.unattachedCapabilities.keys().next().value;
+      if (oldest !== undefined) this.unattachedCapabilities.delete(oldest);
+    }
+    this.unattachedCapabilities.set(continuationId, capability);
+  }
+  discardStagedCapability(continuationId: string): void {
+    this.unattachedCapabilities.delete(continuationId);
+  }
+  capabilityFor(continuationId: string): string | undefined {
+    this.sweep();
+    const retained = this.capabilitiesById.get(continuationId);
+    if (retained !== undefined && retained.size > 0) {
+      return retained.values().next().value;
+    }
+    return this.unattachedCapabilities.get(continuationId);
+  }
   transaction<T>(work: () => T): T {
     this.sweep();
     if (this.transactionEvents !== undefined) return work();
     const records = new Map(this.records);
+    const capabilitiesById = new Map(
+      [...this.capabilitiesById].map(([id, byKey]) => [id, new Map(byKey)] as const)
+    );
+    const unattached = new Map(this.unattachedCapabilities);
     const deadlines = new Map(this.deadlines);
     const touched = new Map(this.touched);
     const bytes = this.bytes;
@@ -69,6 +100,10 @@ export class RecallExecutionRetention {
         this.records.set(key, row);
         this.indexKey(row.execution, key);
       }
+      this.capabilitiesById.clear();
+      for (const [id, byKey] of capabilitiesById) this.capabilitiesById.set(id, byKey);
+      this.unattachedCapabilities.clear();
+      for (const [id, cap] of unattached) this.unattachedCapabilities.set(id, cap);
       this.deadlines.clear();
       for (const [key, deadline] of deadlines) this.deadlines.set(key, deadline);
       this.touched.clear();
@@ -82,7 +117,7 @@ export class RecallExecutionRetention {
   }
   set(key: string, row: Retained): void {
     this.sweep();
-    const bytes = charge(key, row.bytes, row.handles);
+    const bytes = charge(key, row.bytes, row.handles, row.capabilities);
     const victims = Number.isFinite(row.bytes) && row.bytes >= 0 ? this.victimsFor(key, row, bytes) : undefined;
     if (victims === undefined) {
       throw new CoreError("CONFLICT", "Recall execution retention capacity exhausted", {
@@ -93,8 +128,10 @@ export class RecallExecutionRetention {
     for (const execution of victims) this.invalidate(execution, "evicted");
     const previous = this.records.get(key);
     if (previous !== undefined && previous.execution !== row.execution) this.dropKey(previous.execution, key);
+    if (previous !== undefined) this.dropCapabilities(key, previous.capabilities);
     this.records.set(key, { ...row, bytes });
     this.indexKey(row.execution, key);
+    this.indexCapabilities(key, row.capabilities);
     this.touch(row.execution);
     this.bytes += bytes - (previous?.bytes ?? 0);
     this.deadlines.set(row.execution, Math.min(this.deadlines.get(row.execution) ?? Date.now() + this.ttl,
@@ -107,6 +144,7 @@ export class RecallExecutionRetention {
     this.records.delete(key);
     this.bytes -= row.bytes;
     this.dropKey(row.execution, key);
+    this.dropCapabilities(key, row.capabilities);
     const remaining = [...this.records.values()];
     const handles = row.handles.filter(handle => !remaining.some(value => value.handles.includes(handle)));
     if (handles.length > 0) {
@@ -120,7 +158,7 @@ export class RecallExecutionRetention {
   reduce(key: string, bytes: number): void {
     const row = this.records.get(key);
     if (row === undefined || !Number.isFinite(bytes) || bytes < 0) return;
-    const charged = charge(key, bytes, row.handles);
+    const charged = charge(key, bytes, row.handles, row.capabilities);
     if (charged >= row.bytes) return;
     this.records.set(key, { ...row, bytes: charged });
     this.bytes -= row.bytes - charged;
@@ -149,6 +187,27 @@ export class RecallExecutionRetention {
     this.keysByExecution.delete(execution);
     this.deadlines.delete(execution);
     this.touched.delete(execution);
+  }
+  private indexCapabilities(key: string, capabilities: Readonly<Record<string, string>> | undefined): void {
+    if (capabilities === undefined) return;
+    for (const [id, capability] of Object.entries(capabilities)) {
+      this.unattachedCapabilities.delete(id);
+      let byKey = this.capabilitiesById.get(id);
+      if (byKey === undefined) {
+        byKey = new Map();
+        this.capabilitiesById.set(id, byKey);
+      }
+      byKey.set(key, capability);
+    }
+  }
+  private dropCapabilities(key: string, capabilities: Readonly<Record<string, string>> | undefined): void {
+    if (capabilities === undefined) return;
+    for (const id of Object.keys(capabilities)) {
+      const byKey = this.capabilitiesById.get(id);
+      if (byKey === undefined) continue;
+      byKey.delete(key);
+      if (byKey.size === 0) this.capabilitiesById.delete(id);
+    }
   }
   /** Least-recently-used other executions of the same workspace whose removal makes `bytes` fit, or undefined
    * if none can. Another workspace's leases are never evicted to make room. */
@@ -194,8 +253,17 @@ export class RecallExecutionRetention {
   }
 }
 
-function charge(key: string, bytes: number, handles: readonly string[]): number {
-  return Math.ceil(bytes) + 256 + key.length * 2 + handles.reduce((sum, id) => sum + 64 + id.length * 2, 0);
+function charge(
+  key: string,
+  bytes: number,
+  handles: readonly string[],
+  capabilities?: Readonly<Record<string, string>>
+): number {
+  const capBytes = capabilities === undefined
+    ? 0
+    : Object.entries(capabilities).reduce((sum, [id, cap]) => sum + 64 + id.length * 2 + cap.length * 2, 0);
+  return Math.ceil(bytes) + 256 + key.length * 2 + capBytes
+    + handles.reduce((sum, id) => sum + 64 + id.length * 2, 0);
 }
 
 /** Conservative JS retention quote, including Maps/Sets and UTF-16 strings.

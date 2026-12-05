@@ -1,10 +1,9 @@
 import type { GlobalMemoryEntry } from "@do-soul/alaya-protocol";
 import { isCjkSegmentationCandidate, segmentCjkRun } from "@do-soul/alaya-cjk-segmentation";
 import {
-  compileRecallQueryProbes,
-  isAdmittedLexicalTerm,
-  splitLexicalTokens
-} from "../../query/recall-query-probes.js";
+  compileSourceLexicalQuery,
+  sourceLexicalTerms
+} from "../../../source-index/source-lexical-navigation.js";
 import { selectBoundedTopK } from "./bounded-top-k.js";
 import type { GlobalMemoryRecallSourcePort } from "../global-memory-recall-service.js";
 
@@ -61,7 +60,7 @@ export function normalizeGlobalMemoryQuery(queryText: string | null): readonly s
   if (trimmed.length === 0) {
     return null;
   }
-  return dropCoveredCjkSurfaces(compileRecallQueryProbes(trimmed).lexical_terms);
+  return dropCoveredCjkSurfaces(compileSourceLexicalQuery(trimmed).lexical_terms);
 }
 
 function dropCoveredCjkSurfaces(terms: readonly string[]): readonly string[] {
@@ -96,7 +95,7 @@ function matchesGlobalMemoryQuery(
     return false;
   }
   const documentTokens = new Set(
-    splitLexicalTokens(joinGlobalMemoryLexicalSurface(entry)).filter(isAdmittedLexicalTerm)
+    sourceLexicalTerms(joinGlobalMemoryLexicalSurface(entry))
   );
   return queryTokens.every((token) => documentTokens.has(token));
 }

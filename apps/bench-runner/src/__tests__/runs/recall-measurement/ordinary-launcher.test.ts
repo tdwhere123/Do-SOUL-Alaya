@@ -18,8 +18,9 @@ import {
   buildOrdinaryRecallRequest, mapOrdinaryRecallScope
 } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import {
-  executeOrdinaryRecallEntry, ordinaryEntryStatusReason
+  executeOrdinaryRecallEntry
 } from "../../../runs/recall-measurement/ordinary/ordinary-entry-execution.js";
+import { ordinaryEntryStatusReason } from "../../../runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { admitOrdinaryEntryCursor, type OrdinaryEntryCursorSeen }
   from "../../../runs/recall-measurement/ordinary/ordinary-entry-policy.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
@@ -49,6 +50,31 @@ it("maps a single named project scope onto public scope_class and keeps library 
   expect(request.max_results).toBe(5);
   expect(request.result_kind_view).toBe("source_only");
   expect(JSON.stringify(request)).not.toMatch(/work_units|memory_bytes|authorized_scopes|output_byte_limit|page_budget/u);
+  const widened = buildOrdinaryRecallRequest({
+    query: QUESTION, scope_class: "project", source_observed_at: "2026-09-13T00:00:00.000Z", max_results: 16
+  });
+  expect(widened.max_results).toBe(16);
+  const passageDefault = buildOrdinaryRecallRequest({
+    query: QUESTION, scope_class: "project", source_observed_at: "2026-09-13T00:00:00.000Z", response_view: "passage"
+  });
+  expect(passageDefault.max_results).toBe(10);
+  const passageWide = buildOrdinaryRecallRequest({
+    query: QUESTION, scope_class: "project", source_observed_at: "2026-09-13T00:00:00.000Z",
+    response_view: "passage", max_results: 24
+  });
+  expect(passageWide.max_results).toBe(24);
+  expect(OrdinaryRecallEntryInputSchema.safeParse({
+    config: {}, root: "/tmp/ordinary-entry", queries: [{ query_key: "a".repeat(64), original_query: QUESTION }],
+    max_results: 16
+  }).success).toBe(true);
+  expect(OrdinaryRecallEntryInputSchema.safeParse({
+    config: {}, root: "/tmp/ordinary-entry", queries: [{ query_key: "a".repeat(64), original_query: QUESTION }],
+    max_results: 0
+  }).success).toBe(false);
+  expect(OrdinaryRecallEntryInputSchema.safeParse({
+    config: {}, root: "/tmp/ordinary-entry", queries: [{ query_key: "a".repeat(64), original_query: QUESTION }],
+    max_results: 1001
+  }).success).toBe(false);
 });
 
 it("refuses denied and multi-scope authorization instead of silently broadening", () => {

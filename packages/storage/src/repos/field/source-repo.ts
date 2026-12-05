@@ -1,4 +1,9 @@
 import { readHostInventory, type HostInventoryReadInput, type HostInventoryReadResult } from "./host-inventory-read.js";
+import {
+  readContainerInventoryManifest,
+  type ContainerManifestReadInput,
+  type ContainerManifestReadResult
+} from "./container-inventory-read.js";
 import { StorageError } from "../../shared/errors.js";
 import { readSourceDeliveryBoundaries } from "./source-delivery-boundaries.js";
 import type { FieldContractSha256 } from "@do-soul/alaya-protocol";
@@ -6,10 +11,17 @@ import { HOST_OCCURRENCE_LIMITS, bindHostOccurrenceInventory, describeHostStruct
 import type { StorageDatabase } from "../../sqlite/db.js";
 import { cachedReadStatement } from "../../sqlite/dynamic-prepared-statement-cache.js";
 import { RefreshableStatementHolder } from "../../sqlite/refreshable-statement-holder.js";
-import { readRetainedSourceChunk, writeRetainedSourceChunks } from "./retained-source-chunks.js";
+import {
+  readRetainedSourceChunk,
+  RETAINED_SOURCE_CHUNK_RESERVATION,
+  RETAINED_SOURCE_NON_METADATA_RESERVATION,
+  RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION,
+  RETAINED_SOURCE_READ_RESERVATION,
+  writeRetainedSourceChunks
+} from "./retained-source-chunks.js";
 import { readSourceProjectionDependencies, SOURCE_RECORD_METADATA_BYTE_MAX as SOURCE_METADATA_BYTE_MAX,
   SOURCE_RECORD_METADATA_COLUMNS as SOURCE_METADATA_COLUMNS, CURRENT_SOURCE_RECORD_ORDER as CURRENT_RECORD_ORDER,
-  type SourceRecordReadAllowance } from "./source-representation-read.js";
+  sourceRecordEraseAndQuarantineColumnsSql, type SourceRecordReadAllowance } from "./source-representation-read.js";
 import {
   parseOptionalRow,
   parseRows,
@@ -40,6 +52,37 @@ import type {
 
 const SOURCE_RECORD_PAGE_MAX = 512;
 const SOURCE_BODY_BYTE_MAX = 65_536;
+const BOUNDED_METADATA_QUOTE_BYTES = 24;
+const UTF8_STRICT = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+const IS_CURRENT_RECORD_SQL = `(
+  SELECT current.record_id FROM source_records current INDEXED BY idx_source_records_current
+  WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
+  ORDER BY ${CURRENT_RECORD_ORDER.replaceAll("source_records.", "current.")} LIMIT 1
+) = source_records.record_id`;
+
+function boundedTextBlobExpr(expr: string): string {
+  return expr === "NULL"
+    ? "NULL"
+    : `CASE typeof(${expr}) WHEN 'text' THEN CAST(${expr} AS BLOB) WHEN 'null' THEN NULL ELSE 1 END`;
+}
+
+function decodeBoundedField(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Uint8Array) return UTF8_STRICT.decode(value);
+  if (typeof value === "string") return value;
+  throw new TypeError("unexpected non-text source record metadata value");
+}
+
+function valueByteLen(value: unknown): number {
+  if (value instanceof Uint8Array) return value.byteLength;
+  return typeof value === "string" ? Buffer.byteLength(value, "utf8") : 0;
+}
+
+function boundedBodyBytes(row: Record<string, unknown>): number {
+  return row.source_body_bytes == null
+    ? (row.body_retained === 1 ? 1 : 0)
+    : readIntegerField(row, "source_body_bytes");
+}
 
 // The canonical body is never selected by a Recall read. Even BLOB substr
 // materializes a complete TEXT value inside SQLite before returning its prefix.
@@ -47,18 +90,49 @@ function sourceRecordReadSql(representationColumn: boolean, hostStructureColumn:
   const value = (column: string) => (column === "source_representation_json" && !representationColumn ||
     column === "host_structure_json" && !hostStructureColumn) ? "NULL" : column;
   const metadataBytes = SOURCE_METADATA_COLUMNS.map(column => `COALESCE(octet_length(${value(column)}), 0)`).join(" + ");
+  const metadataTypeValid = [
+    ...SOURCE_METADATA_COLUMNS.map((column) => {
+      const expr = value(column);
+      return expr === "NULL" ? "1" : `(${expr} IS NULL OR typeof(${expr}) = 'text')`;
+    }),
+    `COALESCE((SELECT evidence_object_id IS NULL OR typeof(evidence_object_id) = 'text'
+      FROM source_record_active_evidence_refs ref
+      WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
+      ORDER BY evidence_object_id LIMIT 1), 1)`
+  ].join(" AND ");
+  const evidenceExpr = `(SELECT CASE
+    WHEN evidence_object_id IS NULL THEN NULL
+    WHEN typeof(evidence_object_id) != 'text' THEN 1
+    WHEN octet_length(evidence_object_id) <= 256 THEN CAST(evidence_object_id AS BLOB)
+    ELSE NULL
+  END FROM source_record_active_evidence_refs ref
+    WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
+    ORDER BY evidence_object_id LIMIT 1)`;
+  const boundedProjection = (bytes: string, maxExpr: string, typeValidExpr: string) => `SELECT ${SOURCE_METADATA_COLUMNS.map((column) =>
+    `CASE WHEN (${typeValidExpr}) AND (${bytes}) <= ${maxExpr} THEN ${boundedTextBlobExpr(value(column))} ELSE NULL END AS ${column}`).join(", ")},
+         (${typeValidExpr}) AS metadata_type_valid,
+         (${bytes}) > ${maxExpr} AS metadata_limited,
+         (${bytes}) AS metadata_bytes,
+         CASE WHEN (${typeValidExpr}) AND (${bytes}) <= ${maxExpr} THEN ${evidenceExpr} ELSE NULL END AS effective_evidence_object_id,
+         CASE WHEN retained_content_bytes = octet_length(source_body) THEN retained_content_bytes ELSE NULL END AS source_body_bytes,
+         octet_length(source_body) IS NOT NULL AS body_retained`;
+  const bounded = boundedProjection(metadataBytes, String(SOURCE_METADATA_BYTE_MAX), metadataTypeValid);
   return {
     full: `SELECT ${SOURCE_METADATA_COLUMNS.map(column => `${value(column)} AS ${column}`).join(", ")}, source_body FROM source_records`,
-    bounded: `SELECT ${SOURCE_METADATA_COLUMNS.map((column) =>
-    `CASE WHEN (${metadataBytes}) <= ${SOURCE_METADATA_BYTE_MAX} THEN ${value(column)} ELSE NULL END AS ${column}`).join(", ")},
-         (${metadataBytes}) > ${SOURCE_METADATA_BYTE_MAX} AS metadata_limited,
-         (SELECT CASE WHEN octet_length(evidence_object_id) <= 256 THEN evidence_object_id ELSE NULL END FROM source_record_active_evidence_refs ref
-           WHERE ref.workspace_id = source_records.workspace_id AND ref.record_id = source_records.record_id
-           ORDER BY evidence_object_id LIMIT 1) AS effective_evidence_object_id,
-         CASE WHEN retained_content_bytes = octet_length(source_body) THEN retained_content_bytes ELSE NULL END AS source_body_bytes,
-         octet_length(source_body) IS NOT NULL AS body_retained FROM source_records`
+    bounded: `${bounded} FROM source_records`,
+    boundedCurrentPage: `${bounded}, ${IS_CURRENT_RECORD_SQL} AS is_current FROM source_records`,
+    // Materialize just the row locator, size, and type validity so all column guards reuse one measurement.
+    boundedById: `WITH measured AS MATERIALIZED (
+      SELECT rowid AS source_rowid, ? AS max_bytes, ${metadataBytes} AS metadata_bytes, (${metadataTypeValid}) AS metadata_type_valid FROM source_records
+      WHERE workspace_id = ? AND record_id = ? LIMIT 1
+    )
+    ${boundedProjection("measured.metadata_bytes", "measured.max_bytes", "measured.metadata_type_valid = 1")}
+    FROM measured JOIN source_records ON source_records.rowid = measured.source_rowid`
   };
 }
+
+export const BOUNDED_SOURCE_RECORD_READ_WORK = 5;
+export const BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK = BOUNDED_SOURCE_RECORD_READ_WORK + 1;
 
 export type BoundedSourceRecordRead = Readonly<{
   readonly record: FieldSourceRecordRow | null;
@@ -70,7 +144,9 @@ export type BoundedSourceRecordRead = Readonly<{
   readonly nativeBytes: number;
   readonly metadataBytes: number;
   readonly dependencyWork: number;
+  readonly rowsRead?: number;
   readonly resourceLimited?: boolean;
+  readonly unavailable?: boolean;
 }>;
 
 export type BoundedSourceRecordPage = Readonly<{
@@ -93,13 +169,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   private readonly nextCurrentBoundedStatement;
   private readonly currentBoundedStatement;
   private readonly insertStatement;
-  private readonly selectStatement;
-  private readonly listStatement;
-  private readonly pageStatement;
-  private readonly boundedPageStatement;
-  private readonly boundedSelectStatement;
   private readonly insertEvidenceBindingStatement;
-  private readonly listEvidenceBindingsStatement;
 
   public readDeliveryBoundaries(workspaceId: string, recordId: string, window: Readonly<{ start: number; end: number }>,
     workLimit: number, byteLimit: number, firstUnit = false) {
@@ -110,10 +180,9 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     private readonly database: StorageDatabase,
     private readonly sha256: FieldContractSha256
   ) {
-    this.representationColumn = database.connection.prepare("PRAGMA table_info(source_records)").all()
-      .some(column => (column as { name: string }).name === "source_representation_json");
-    this.hostStructureColumn = database.connection.prepare("PRAGMA table_info(source_records)").all()
-      .some(column => (column as { name: string }).name === "host_structure_json");
+    const columns = cachedReadStatement(database, "PRAGMA table_info(source_records)").all() as { name: string }[];
+    this.representationColumn = columns.some(column => column.name === "source_representation_json");
+    this.hostStructureColumn = columns.some(column => column.name === "host_structure_json");
     this.recordReadSql = sourceRecordReadSql(this.representationColumn, this.hostStructureColumn);
     this.nextCurrentBoundedStatement = new RefreshableStatementHolder(database, (activeDatabase) =>
       activeDatabase.connection.prepare(`${this.recordReadSql.bounded}
@@ -125,49 +194,21 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
         INDEXED BY idx_source_records_current
         WHERE source_records.workspace_id = ? AND source_records.source_id = ?
         ORDER BY ${CURRENT_RECORD_ORDER} LIMIT 1`));
-    this.insertStatement = database.connection.prepare(`
+    // Guarded reads frequently construct this repository and never execute its write statements.
+    this.insertStatement = new RefreshableStatementHolder(database, activeDatabase => activeDatabase.connection.prepare(`
       INSERT INTO source_records (
         record_id, workspace_id, source_id, source_version, content_digest,
         evidence_object_id, recorded_at, event_time, valid_from, valid_to,
         operator_id, speaker, scope_class, attribution_context_json, ${this.representationColumn ? "source_representation_json," : ""} ${this.hostStructureColumn ? "host_structure_json," : ""} source_body, retained_content_bytes
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${this.representationColumn ? "?," : ""} ${this.hostStructureColumn ? "?," : ""} ?, ?)
       ON CONFLICT(workspace_id, record_id) DO NOTHING
-    `);
-    this.selectStatement = database.connection.prepare(
-      `${this.recordReadSql.full} WHERE workspace_id = ? AND record_id = ? LIMIT 1`
-    );
-    this.listStatement = database.connection.prepare(
-      `${this.recordReadSql.full} WHERE workspace_id = ? ORDER BY record_id`
-    );
-    this.pageStatement = database.connection.prepare(`
-      ${this.recordReadSql.full}
-      WHERE workspace_id = ?
-        AND (recorded_at, record_id) > (?, ?)
-      ORDER BY recorded_at ASC, record_id ASC
-      LIMIT ?
-    `);
-    this.boundedPageStatement = database.connection.prepare(`
-      ${this.recordReadSql.bounded}
-      WHERE workspace_id = ?
-        AND (recorded_at, record_id) > (?, ?)
-      ORDER BY recorded_at ASC, record_id ASC
-      LIMIT ?
-    `);
-    this.boundedSelectStatement = database.connection.prepare(
-      `${this.recordReadSql.bounded} WHERE workspace_id = ? AND record_id = ? LIMIT 1`
-    );
-    this.insertEvidenceBindingStatement = database.connection.prepare(`
+    `));
+    this.insertEvidenceBindingStatement = new RefreshableStatementHolder(database, activeDatabase => activeDatabase.connection.prepare(`
       INSERT INTO source_record_evidence_refs (
         workspace_id, record_id, evidence_object_id
       ) VALUES (?, ?, ?)
       ON CONFLICT(workspace_id, record_id, evidence_object_id) DO NOTHING
-    `);
-    this.listEvidenceBindingsStatement = database.connection.prepare(`
-      SELECT workspace_id, record_id, evidence_object_id
-      FROM source_record_evidence_refs
-      WHERE workspace_id = ?
-      ORDER BY record_id, evidence_object_id
-    `);
+    `));
   }
 
   public insert(row: FieldSourceRecordRow): FieldSourceRecordRow {
@@ -190,7 +231,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
         throw new Error("source evidence binding requires an active capsule in the same workspace");
       }
       const persisted = insertIdempotent(
-        () => this.insertStatement.run(
+        () => this.insertStatement.active().run(
           row.record_id, row.workspace_id, row.source_id, row.source_version,
           row.content_digest, row.evidence_object_id, row.recorded_at, row.event_time,
           row.valid_from, row.valid_to, row.operator_id, row.speaker, row.scope_class,
@@ -204,7 +245,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
         "source record"
       );
       if (row.evidence_object_id !== null) {
-        this.insertEvidenceBindingStatement.run(
+        this.insertEvidenceBindingStatement.active().run(
           row.workspace_id, row.record_id, row.evidence_object_id
         );
       }
@@ -222,6 +263,13 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   public readHostInventory(input: HostInventoryReadInput): HostInventoryReadResult {
     return readHostInventory(this.database, input, this.sha256,
       { hostStructure: this.hostStructureColumn, representation: this.representationColumn });
+  }
+
+  public readContainerManifest(input: ContainerManifestReadInput): ContainerManifestReadResult {
+    return readContainerInventoryManifest(this.database, this, input, {
+      hostStructure: this.hostStructureColumn,
+      representation: this.representationColumn
+    });
   }
 
   public getHostInventory(workspaceId: string, recordId: string): string | null {
@@ -272,14 +320,17 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
 
   public findById(workspaceId: string, recordId: string): FieldSourceRecordRow | null {
     return this.availableRecord(parseOptionalRow(
-      this.selectStatement.get(workspaceId, recordId),
+      cachedReadStatement(this.database, `${this.recordReadSql.full} WHERE workspace_id = ? AND record_id = ? LIMIT 1`)
+        .get(workspaceId, recordId),
       fieldSourceRecordParser,
       "source record"
     ));
   }
 
   public listByWorkspace(workspaceId: string): readonly FieldSourceRecordRow[] {
-    return parseRows(this.listStatement.all(workspaceId), fieldSourceRecordParser, "source record").map(row => this.availableRecord(row)!);
+    const raw = cachedReadStatement(this.database, `${this.recordReadSql.full} WHERE workspace_id = ? ORDER BY record_id`)
+      .all(workspaceId);
+    return parseRows(raw, fieldSourceRecordParser, "source record").map(row => this.availableRecord(row)!);
   }
 
   public findCurrent(workspaceId: string, sourceId: string): FieldSourceRecordRow | null {
@@ -319,7 +370,12 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     }
     const afterRecordedAt = options.afterRecordedAt ?? "";
     const afterRecordId = options.afterRecordId ?? "";
-    const rows = parseRows(this.pageStatement.all(workspaceId, afterRecordedAt, afterRecordId, limit),
+    const raw = cachedReadStatement(this.database, `
+      ${this.recordReadSql.full}
+      WHERE workspace_id = ? AND (recorded_at, record_id) > (?, ?)
+      ORDER BY recorded_at ASC, record_id ASC LIMIT ?
+    `).all(workspaceId, afterRecordedAt, afterRecordId, limit);
+    const rows = parseRows(raw,
       fieldSourceRecordParser,
       "source record"
     ).map(row => this.availableRecord(row)!);
@@ -335,7 +391,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
 
   public listPageBounded(
     workspaceId: string,
-    options: FieldSourceRecordPageOptions,
+    options: FieldSourceRecordPageOptions & Readonly<{ currentOnly?: true }>,
     byteLimit: number,
     allowance?: SourceRecordReadAllowance
   ): BoundedSourceRecordPage {
@@ -349,18 +405,21 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     }
     const afterRecordedAt = options.afterRecordedAt ?? "";
     const afterRecordId = options.afterRecordId ?? "";
-    const raw = this.boundedPageStatement.all(
-      workspaceId,
-      afterRecordedAt,
-      afterRecordId,
-      limit
-    );
+    const raw = cachedReadStatement(this.database, `
+      ${options.currentOnly ? this.recordReadSql.boundedCurrentPage : this.recordReadSql.bounded}
+      WHERE workspace_id = ? AND (recorded_at, record_id) > (?, ?)
+      ORDER BY recorded_at ASC, record_id ASC LIMIT ?
+    `).all(workspaceId, afterRecordedAt, afterRecordId, limit);
     const rows: BoundedSourceRecordRead[] = [];
+    const recordWork = options.currentOnly ? BOUNDED_CURRENT_SOURCE_PAGE_RECORD_WORK : BOUNDED_SOURCE_RECORD_READ_WORK;
+    const currentLookupWork = recordWork - BOUNDED_SOURCE_RECORD_READ_WORK;
     let work = 0, bytes = 0;
     for (const row of raw) {
-      const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work,
+      const read = this.readBoundedBody(row, byteLimit, 0, { workLimit: (allowance?.workLimit ?? Infinity) - work - currentLookupWork,
         nativeByteLimit: (allowance?.nativeByteLimit ?? Infinity) - bytes });
-      rows.push(read); work += 5 + read.dependencyWork; bytes += read.nativeBytes + read.metadataBytes;
+      rows.push(read);
+      work += (read.rowsRead === 0 ? 0 : recordWork) + read.dependencyWork;
+      bytes += read.nativeBytes + read.metadataBytes;
       if (read.resourceLimited) break;
     }
     const last = rows.at(-1)?.record;
@@ -370,7 +429,7 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
       committedThrough: last == null
         ? encodeRecordCursor(options)
         : encodeRecordCursor({ afterRecordedAt: last.recorded_at, afterRecordId: last.record_id })
-      , unavailable: rows.some((row) => row.record === null || row.record.source_body === null && row.bodyBytes > 0)
+      , unavailable: rows.some((row) => row.record === null || row.unavailable === true || row.record.source_body === null && row.bodyBytes > 0)
     };
   }
 
@@ -385,9 +444,33 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     if (!Number.isSafeInteger(offset) || offset < 0) {
       throw new Error("invalid source-root byte offset");
     }
-    const raw = this.boundedSelectStatement.get(workspaceId, recordId);
+    const tightPayloadAllowance = allowance?.nativeByteLimit !== undefined
+      && (allowance.nativeByteLimit < RETAINED_SOURCE_READ_RESERVATION
+        || allowance.baseByteReservation === RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION);
+    if (tightPayloadAllowance && allowance.nativeByteLimit < RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION) {
+      return {
+        record: null,
+        bodyBytes: 0,
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: 0,
+        dependencyWork: 0,
+        rowsRead: 0,
+        resourceLimited: true
+      };
+    }
+    const admissibleMetadataMax = tightPayloadAllowance
+      ? Math.min(SOURCE_METADATA_BYTE_MAX, allowance.nativeByteLimit - RETAINED_SOURCE_NON_METADATA_RESERVATION)
+      : SOURCE_METADATA_BYTE_MAX;
+    const raw = cachedReadStatement(this.database, this.recordReadSql.boundedById)
+      .get(admissibleMetadataMax, workspaceId, recordId);
     if (raw === undefined || raw === null) return null;
-    return this.readBoundedBody(raw, byteLimit, offset, allowance);
+    const bodyAllowance = tightPayloadAllowance
+      ? { ...allowance, baseByteReservation: RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION }
+      : allowance;
+    return this.readBoundedBody(raw, byteLimit, offset, bodyAllowance, admissibleMetadataMax);
   }
 
   private availableRecord(row: FieldSourceRecordRow | null): FieldSourceRecordRow | null {
@@ -395,35 +478,124 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
     return readSourceProjectionDependencies(this.database, row, CURRENT_RECORD_ORDER).available ? row : { ...row, source_body: null };
   }
 
-  private readBoundedBody(value: unknown, byteLimit: number, offset: number, allowance?: SourceRecordReadAllowance): BoundedSourceRecordRead {
+  private readBoundedBody(
+    value: unknown,
+    byteLimit: number,
+    offset: number,
+    allowance?: SourceRecordReadAllowance,
+    admissibleMetadataMax = SOURCE_METADATA_BYTE_MAX
+  ): BoundedSourceRecordRead {
     const row = readRecord(value, "bounded source record");
-    const nativeMetadataBytes = [...SOURCE_METADATA_COLUMNS, "effective_evidence_object_id"].reduce((sum, column) =>
-      sum + (typeof row[column] === "string" ? Buffer.byteLength(row[column] as string, "utf8") : 0), 0);
-    const verified = row.effective_evidence_object_id != null && this.database.connection.prepare(`
+    const measuredMetadataBytes = typeof row.metadata_bytes === "number" ? row.metadata_bytes : undefined;
+    if (
+      row.metadata_type_valid !== 1 ||
+      measuredMetadataBytes === undefined ||
+      measuredMetadataBytes > SOURCE_METADATA_BYTE_MAX
+    ) {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: BOUNDED_METADATA_QUOTE_BYTES,
+        dependencyWork: 0,
+        unavailable: true
+      };
+    }
+    if (measuredMetadataBytes > admissibleMetadataMax || row.metadata_limited === 1) {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: BOUNDED_METADATA_QUOTE_BYTES,
+        dependencyWork: 0,
+        resourceLimited: true
+      };
+    }
+    const nativeMetadataBytes = [...SOURCE_METADATA_COLUMNS, "effective_evidence_object_id"]
+      .reduce((sum, column) => sum + valueByteLen(row[column]), 0);
+    const decoded: Record<string, string | null> = {};
+    let effectiveEvidenceObjectId: string | null;
+    let source: FieldSourceRecordRow;
+    try {
+      for (const column of SOURCE_METADATA_COLUMNS) decoded[column] = decodeBoundedField(row[column]);
+      effectiveEvidenceObjectId = decodeBoundedField(row.effective_evidence_object_id);
+      source = fieldSourceRecordParser.parse({ ...decoded, source_body: null });
+    } catch {
+      return {
+        record: null,
+        bodyBytes: boundedBodyBytes(row),
+        prefixBytes: 0,
+        invalidOffset: false,
+        evidenceVerified: false,
+        nativeBytes: 0,
+        metadataBytes: nativeMetadataBytes,
+        dependencyWork: 0,
+        unavailable: true
+      };
+    }
+    // Keep the chronological cursor and visit for superseded rows without opening their bodies.
+    if (row.is_current === 0) return { record: source, bodyBytes: 0, prefixBytes: 0, invalidOffset: false,
+      evidenceVerified: false, nativeBytes: 0, metadataBytes: nativeMetadataBytes, dependencyWork: 0 };
+    const verified = effectiveEvidenceObjectId !== null && cachedReadStatement(this.database, `
       SELECT 1 FROM source_record_evidence_refs ref JOIN evidence_capsules e
         ON e.object_id = ref.evidence_object_id AND e.workspace_id = ref.workspace_id
       WHERE ref.workspace_id = ? AND ref.record_id = ? AND ref.evidence_object_id = ?
-        AND e.lifecycle_state = 'active' LIMIT 1`).get(row.workspace_id, row.record_id,
-      row.effective_evidence_object_id) !== undefined;
-    const source = row.metadata_limited === 1 ? null : fieldSourceRecordParser.parse({ ...row, source_body: null });
-    const dependencies = source === null ? { available: false, work: 0, metadataBytes: 0, resourceLimited: false, unavailable: true }
-      : readSourceProjectionDependencies(this.database, source, CURRENT_RECORD_ORDER, allowance);
+        AND e.lifecycle_state = 'active' LIMIT 1`).get(source.workspace_id, source.record_id,
+      effectiveEvidenceObjectId) !== undefined;
+    const dependencyAllowance = allowance?.nativeByteLimit !== undefined &&
+      allowance.baseByteReservation === RETAINED_SOURCE_PAYLOAD_MIN_RESERVATION
+      ? {
+        ...allowance,
+        nativeByteLimit: Math.max(0, allowance.nativeByteLimit - nativeMetadataBytes),
+        baseByteReservation: RETAINED_SOURCE_CHUNK_RESERVATION
+      }
+      : allowance;
+    const dependencies = readSourceProjectionDependencies(this.database, source, CURRENT_RECORD_ORDER, dependencyAllowance);
     const body = !dependencies.available || typeof row.source_body_bytes !== "number"
       ? { prefix: null, nativeBytes: 0, metadataBytes: 0, chunkEnd: undefined }
-      : readRetainedSourceChunk(this.database, { workspaceId: row.workspace_id as string, kind: "source_record",
-        rootId: row.record_id as string, revision: row.source_version as string, digest: row.content_digest as string },
+      : readRetainedSourceChunk(this.database, { workspaceId: source.workspace_id, kind: "source_record",
+        rootId: source.record_id, revision: source.source_version, digest: source.content_digest },
       offset, byteLimit, row.source_body_bytes);
-    return parseBoundedSourceRecord({ ...row, evidence_object_id: verified ? row.effective_evidence_object_id : null,
-      evidence_verified: verified ? 1 : 0,
-      source_body_bytes: !dependencies.available && !dependencies.resourceLimited && !dependencies.unavailable ? 0
-        : row.source_body_bytes ?? (row.body_retained === 1 ? 1 : 0), source_body_prefix: body.prefix,
-      chunk_end: body.chunkEnd, dependency_work: dependencies.work, resource_limited: dependencies.resourceLimited,
-      native_bytes: body.nativeBytes, metadata_bytes: nativeMetadataBytes + body.metadataBytes + dependencies.metadataBytes }, byteLimit, offset);
+    const bodyBytes = !dependencies.available && !dependencies.resourceLimited && !dependencies.unavailable
+      ? 0
+      : boundedBodyBytes(row);
+    const receipt = {
+      bodyBytes,
+      ...(body.chunkEnd === undefined ? {} : { chunkEnd: body.chunkEnd }),
+      evidenceVerified: verified,
+      nativeBytes: body.nativeBytes,
+      metadataBytes: nativeMetadataBytes + body.metadataBytes + dependencies.metadataBytes,
+      dependencyWork: dependencies.work,
+      ...(dependencies.resourceLimited ? { resourceLimited: true } : {}),
+      ...(dependencies.unavailable ? { unavailable: true } : {})
+    };
+    const evidenceId = verified ? effectiveEvidenceObjectId : null;
+    const prefix = body.prefix;
+    const invalidOffset = prefix === null ? offset !== 0
+      : offset > bodyBytes || (offset < bodyBytes && prefix.length > 0 && (prefix[0]! & 0xc0) === 0x80);
+    const trimmed = prefix === null || invalidOffset ? null : trimUtf8Prefix(prefix, byteLimit);
+    return {
+      ...receipt,
+      record: Object.freeze({ ...source, evidence_object_id: evidenceId, source_body: trimmed?.toString("utf8") ?? null }),
+      prefixBytes: trimmed?.length ?? 0,
+      invalidOffset
+    };
   }
 
   public listEvidenceBindings(workspaceId: string): readonly FieldSourceEvidenceBindingRow[] {
     return parseRows(
-      this.listEvidenceBindingsStatement.all(workspaceId),
+      cachedReadStatement(this.database, `
+        SELECT workspace_id, record_id, evidence_object_id
+        FROM source_record_evidence_refs
+        WHERE workspace_id = ?
+        ORDER BY record_id, evidence_object_id
+      `).all(workspaceId),
       fieldSourceEvidenceBindingParser,
       "source evidence binding"
     );
@@ -432,30 +604,19 @@ export class SqliteFieldSourceRecordRepo implements FieldSourceRecordRepo {
   /** Enforces existence, erase-barrier/quarantine, body retention, and currentness in one workspace-scoped query. */
   public readTargetAvailability(
     workspaceId: string,
-    recordId: string
+    recordId: string,
+    onRead?: (rowsRead: number, bytesRead: number) => void
   ): "ok" | "not_found" | "erased_or_quarantined" | "not_current" {
     const raw = cachedReadStatement(this.database, `
       SELECT
         source_body IS NOT NULL AS has_body,
-        EXISTS(
-          SELECT 1 FROM projection_erase_barriers b
-          WHERE b.workspace_id = source_records.workspace_id
-            AND b.subject_kind = 'source_record' AND b.subject_id = source_records.record_id
-        ) AS erased,
-        EXISTS(
-          SELECT 1 FROM privacy_current_quarantine q
-          WHERE q.workspace_id = source_records.workspace_id
-            AND q.object_kind = 'source_record' AND q.object_id = source_records.record_id
-        ) AS quarantined,
-        (
-          SELECT current.record_id FROM source_records current INDEXED BY idx_source_records_current
-          WHERE current.workspace_id = source_records.workspace_id AND current.source_id = source_records.source_id
-          ORDER BY ${CURRENT_RECORD_ORDER} LIMIT 1
-        ) = source_records.record_id AS is_current
+        ${sourceRecordEraseAndQuarantineColumnsSql("source_records")},
+        ${IS_CURRENT_RECORD_SQL} AS is_current
       FROM source_records
       WHERE workspace_id = ? AND record_id = ?
       LIMIT 1
     `).get(workspaceId, recordId);
+    onRead?.(raw === undefined ? 0 : 1, raw === undefined ? 0 : Buffer.byteLength(JSON.stringify(raw)));
     if (raw === undefined) return "not_found";
     const row = readRecord(raw, "source target availability");
     if (readIntegerField(row, "erased") === 1
@@ -579,63 +740,6 @@ function assertSourceBodyByteLimit(byteLimit: number): void {
   }
 }
 
-function parseBoundedSourceRecord(
-  value: unknown,
-  byteLimit: number,
-  offset: number
-): BoundedSourceRecordRead {
-  const row = readRecord(value, "bounded source record");
-  const bodyBytes = readIntegerField(row, "source_body_bytes");
-  const prefix = prefixBuffer(row.source_body_prefix);
-  const metadataBytes = readIntegerField(row, "metadata_bytes");
-  const receipt = { ...(typeof row.chunk_end === "number" ? { chunkEnd: row.chunk_end } : {}),
-    evidenceVerified: row.evidence_verified === 1, nativeBytes: readIntegerField(row, "native_bytes"), metadataBytes,
-    dependencyWork: readIntegerField(row, "dependency_work"), ...(row.resource_limited === true ? { resourceLimited: true } : {}) };
-  if (row.metadata_limited === 1) return { record: null, bodyBytes, prefixBytes: 0, invalidOffset: false, ...receipt };
-  if (prefix === null) {
-    return {
-      record: fieldSourceRecordParser.parse({ ...row, source_body: null }),
-      bodyBytes,
-      prefixBytes: 0,
-      invalidOffset: offset !== 0
-      , ...receipt
-    };
-  }
-  if (offset > bodyBytes || (offset < bodyBytes && prefix.length > 0 && (prefix[0]! & 0xc0) === 0x80)) {
-    return {
-      record: fieldSourceRecordParser.parse({ ...row, source_body: null }),
-      bodyBytes,
-      prefixBytes: 0,
-      invalidOffset: true
-      , ...receipt
-    };
-  }
-  if (offset === bodyBytes) {
-    return {
-      record: fieldSourceRecordParser.parse({ ...row, source_body: "" }),
-      bodyBytes,
-      prefixBytes: 0,
-      invalidOffset: false
-      , ...receipt
-    };
-  }
-  const trimmed = trimUtf8Prefix(prefix, byteLimit);
-  return {
-    record: fieldSourceRecordParser.parse({ ...row, source_body: trimmed.toString("utf8") }),
-    bodyBytes,
-    prefixBytes: trimmed.length,
-    invalidOffset: false
-    , ...receipt
-  };
-}
-
-function prefixBuffer(value: unknown): Buffer | null {
-  if (value === null || value === undefined) return null;
-  if (Buffer.isBuffer(value)) return value;
-  if (value instanceof Uint8Array) return Buffer.from(value);
-  if (typeof value === "string") return Buffer.from(value, "utf8");
-  throw new Error("invalid source body prefix");
-}
 
 export function trimUtf8Prefix(bytes: Buffer, byteLimit: number): Buffer {
   if (bytes.length === 0) return bytes;

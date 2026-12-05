@@ -3,6 +3,7 @@ import {
   copyFileSync,
   constants,
   existsSync,
+  fchmodSync,
   fsyncSync,
   mkdirSync,
   openSync,
@@ -122,11 +123,12 @@ function copyOpenedSourceAtomically(
     target = openSync(tmpPath,
       constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | NO_FOLLOW_OPEN_FLAG,
       0o600);
-    withSource((openedPath) => cloneOrCopyFile(
-      openedPath,
-      openedFileDescriptorPath(target!, tmpPath),
-      copyFile
-    ));
+    withSource(openedPath => cloneOrCopyFile(openedPath, openedFileDescriptorPath(target!, tmpPath),
+      (from, to, flags) => {
+        // copyFile applies the source mode, including when a forced reflink fails before fallback.
+        try { copyFile(from, to, flags); }
+        finally { fchmodSync(target!, 0o600); }
+      }));
     fsyncSync(target);
     const targetIdentity = openedRegularFileIdentity(target);
     assertOpenedFileIdentity({ filePath: tmpPath, descriptor: target,

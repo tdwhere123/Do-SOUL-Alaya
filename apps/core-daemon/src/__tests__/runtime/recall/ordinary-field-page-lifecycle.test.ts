@@ -153,10 +153,11 @@ it("refuses an unfit membership page instead of returning empty success and reta
     expect(unfitted.fits).toBe(false);
     expect(unfitted.bytes).toBeGreaterThan(64);
     // A refused fit is not free: the codec work it performed is charged, including
-    // the serialization of the envelope it measured. The envelope is transient
-    // output, so it does not also consume the delivery retention allowance.
+    // the serialization of the envelope it measured. Its materialization
+    // requires peak memory, and the refusal releases the whole scratch scope.
     expect(meter.spentWork).toBeGreaterThan(0);
-    expect(meter.spentBytes).toBe(0);
+    expect(meter.spentBytes).toBeGreaterThan(0);
+    expect(meter.bytes).toBe(1_000_000);
   });
 });
 

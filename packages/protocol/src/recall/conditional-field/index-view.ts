@@ -13,8 +13,7 @@ import {
   ConditionalFieldIdSchema,
   MilligradeSchema,
   SchemaVersionSchema,
-  Sha256DigestSchema,
-  Sha256HexSchema
+  SnapshotIdSchema
 } from "./common.js";
 import {
   AssociationCapContractSchema,
@@ -166,7 +165,7 @@ export const ContinuationSchema = z
     schema_version: SchemaVersionSchema,
     continuation_id: ConditionalFieldIdSchema,
     query_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     result_version: ConditionalFieldIdSchema,
     expires_at: IsoDatetimeStringSchema,
     cursor: ConditionalFieldIdSchema,
@@ -187,7 +186,7 @@ export const ContinuationSchema = z
     claim_demands: z.array(ClaimDemandSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
     protocol_version: NonNegativeIntSchema.min(1).optional(),
     supported_result_kinds: z.array(RecallTargetKindSchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly().optional(),
-    capability: Sha256HexSchema.optional()
+    capability: ConditionalFieldIdSchema.optional()
   })
   .strict()
   .readonly();
@@ -214,33 +213,59 @@ export const ProductUpdateSchema = z
   .strict()
   .readonly();
 
+export const payloadContinuationSharedFields = {
+  schema_version: SchemaVersionSchema,
+  purpose: z.literal("payload_expansion"),
+  start_offset: z.number().int().nonnegative().optional(),
+  end_offset: z.number().int().nonnegative().optional(),
+  byte_budget: NonNegativeIntSchema.optional(),
+  /** Contextual prerequisite reached from this already-delivered, version-bound source member. */
+  dependency: z.object({ reference: HostSourceDependencySchema, start_offset: NonNegativeIntSchema,
+    source_occurrence_id: HostSourceDependencySchema.unwrap().shape.occurrence_id })
+    .strict().readonly().optional()
+} as const;
+
+export function refinePayloadContinuationRequest(
+  value: Readonly<{
+    readonly isSourceTarget: boolean;
+    readonly start_offset?: number;
+    readonly end_offset?: number;
+    readonly dependency?: unknown;
+  }>,
+  context: z.RefinementCtx
+): void {
+  if (value.dependency !== undefined && (!value.isSourceTarget
+    || value.start_offset !== undefined || value.end_offset !== undefined)) {
+    context.addIssue({ code: "custom", message: "dependency continuation uses its own offset and a source member target" });
+  }
+  if (value.end_offset !== undefined && value.start_offset !== undefined
+    && value.end_offset <= value.start_offset) {
+    context.addIssue({
+      code: "custom",
+      path: ["end_offset"],
+      message: "payload continuation span must be half-open and non-empty"
+    });
+  }
+}
+
 export const PayloadContinuationRequestSchema = z
   .object({
-    schema_version: SchemaVersionSchema,
-    purpose: z.literal("payload_expansion"),
+    schema_version: payloadContinuationSharedFields.schema_version,
+    purpose: payloadContinuationSharedFields.purpose,
     target: RecallTargetRefSchema,
-    start_offset: z.number().int().nonnegative().optional(),
-    end_offset: z.number().int().nonnegative().optional(),
-    byte_budget: NonNegativeIntSchema.optional(),
-    /** Contextual prerequisite reached from this already-delivered, version-bound source member. */
-    dependency: z.object({ reference: HostSourceDependencySchema, start_offset: NonNegativeIntSchema,
-      source_occurrence_id: HostSourceDependencySchema.unwrap().shape.occurrence_id })
-      .strict().readonly().optional()
+    start_offset: payloadContinuationSharedFields.start_offset,
+    end_offset: payloadContinuationSharedFields.end_offset,
+    byte_budget: payloadContinuationSharedFields.byte_budget,
+    dependency: payloadContinuationSharedFields.dependency
   })
   .strict()
   .superRefine((value, context) => {
-    if (value.dependency !== undefined && (value.target.kind !== "source_evidence"
-      || value.start_offset !== undefined || value.end_offset !== undefined)) {
-      context.addIssue({ code: "custom", message: "dependency continuation uses its own offset and a source member target" });
-    }
-    if (value.end_offset !== undefined && value.start_offset !== undefined
-      && value.end_offset <= value.start_offset) {
-      context.addIssue({
-        code: "custom",
-        path: ["end_offset"],
-        message: "payload continuation span must be half-open and non-empty"
-      });
-    }
+    refinePayloadContinuationRequest({
+      isSourceTarget: value.target.kind === "source_evidence",
+      ...(value.start_offset === undefined ? {} : { start_offset: value.start_offset }),
+      ...(value.end_offset === undefined ? {} : { end_offset: value.end_offset }),
+      ...(value.dependency === undefined ? {} : { dependency: value.dependency })
+    }, context);
   })
   .readonly();
 
@@ -248,7 +273,7 @@ export const InformationIndexSchema = z
   .object({
     schema_version: SchemaVersionSchema,
     query_id: ConditionalFieldIdSchema,
-    snapshot_id: Sha256DigestSchema,
+    snapshot_id: SnapshotIdSchema,
     result_version: ConditionalFieldIdSchema,
     entries: z.array(IndexEntrySchema).max(BOUNDED_DEFAULT_ARRAY_MAX).readonly(),
     interpretation_id: ConditionalFieldIdSchema.optional(),
@@ -288,11 +313,13 @@ function indexEntryTimeState(entry: IndexEntry): string {
   return entry.time_state ?? "as_of";
 }
 
-export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
+export function indexEntryCacheKey(entry: IndexEntry): string;
+export function indexEntryCacheKey(entry: IndexEntry, admit: (fields: Readonly<Record<string, unknown>>) => void): string;
+export function indexEntryCacheKey(entry: IndexEntry, admit?: (fields: Readonly<Record<string, unknown>>) => void): string {
   const target = entry.target.kind === "source_evidence"
     ? sourceEvidenceRootTarget(entry.target)
     : entry.target;
-  return stableCanonicalStringify({
+  const fields = {
     identity_version: "product-identity.v1",
     target,
     ...(entry.interpretation_node === undefined ? {} : { interpretation_node: entry.interpretation_node }),
@@ -300,7 +327,14 @@ export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
     output_binding: entry.output_binding,
     program_state: indexEntryProgramState(entry),
     time_state: indexEntryTimeState(entry)
-  });
+  };
+  // Array.map also supplies a numeric index to single-argument callers.
+  if (typeof admit === "function") admit(fields);
+  return stableCanonicalStringify(fields);
+}
+
+export function canonicalIndexEntryIdentity(entry: IndexEntry): string {
+  return indexEntryCacheKey(entry);
 }
 
 export function productStateKeyFromIndexEntry(entry: IndexEntry): ProductStateKey {
@@ -427,10 +461,6 @@ export function sourceIndexEntry(input: Readonly<{
     ...(input.program_state === undefined ? {} : { program_state: input.program_state }),
     ...(input.time_state === undefined ? {} : { time_state: input.time_state })
   });
-}
-
-export function indexEntryCacheKey(entry: IndexEntry): string {
-  return canonicalIndexEntryIdentity(entry);
 }
 
 export function canonicalProductIdentityOfEntry(entry: IndexEntry): string {

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import {
-  ScopeClassSchema, QueryInterpretationProposalSchema, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema, SOURCE_SEMANTIC_LIBRARY_PAGE_BUDGET,
+  ScopeClassSchema, QueryInterpretationProposalSchema, SoulMemorySearchRequestSchema, SoulMemorySearchResponseSchema,
+  SoulRecallPassageResponseSchema, SOURCE_SEMANTIC_LIBRARY_PAGE_BUDGET,
   SourceDeliveredSpanSchema, RecallTargetRefSchema, type AuthorizedScopesAdmission, type ScopeClass
 } from "@do-soul/alaya-protocol";
 import { FirstExposurePageSchema } from "../../measurement/first-exposure-session.js";
@@ -44,8 +45,13 @@ export const ORDINARY_END_CONTINUATION_CALL_LIMIT = 12 as const;
 export const OrdinaryRecallEntryInputSchema = z.object({
   config: z.unknown(), root: z.string().min(1),
   queries: z.array(OrdinaryRecallEntryQuerySchema).min(1),
-  reader: z.enum(ORDINARY_RECALL_READERS).optional()
-}).strict();
+  reader: z.enum(ORDINARY_RECALL_READERS).optional(),
+  measure_first_page_latency: z.literal(true).optional(),
+  max_results: z.number().int().min(1).max(1000).optional(),
+  response_view: z.enum(["full", "passage"]).optional()
+}).strict().refine(input => input.response_view !== "passage" || input.reader !== "end_continuation", {
+  path: ["reader"], message: "end_continuation requires full response source intervals"
+});
 
 export const OrdinaryRecallSourceIntervalSchema = z.object({
   slot_index: z.number().int().nonnegative(),
@@ -78,10 +84,12 @@ export const OrdinaryRecallEntryPageSchema = z.object({
   }).strict().nullable(),
   envelope: OrdinaryRecallEnvelopeSchema.nullable(),
   output: SoulMemorySearchResponseSchema.nullable(),
+  passage_output: SoulRecallPassageResponseSchema.nullable().optional(),
   first_exposure: FirstExposurePageSchema.nullable(),
   /** Invalid captured envelopes/outputs are failures, not valid responses with unobserved metadata. */
   response_state: z.enum(["success", "public_error", "transport_error", "invalid_response", "unknown"]),
   observation: z.enum(["observed", "unobserved"]),
+  client_elapsed_ms: z.number().finite().nonnegative().optional(),
   /** Admitted delivery slots on this page, including non-body results. Not source_intervals.length. */
   occupied_slots: z.number().int().nonnegative(),
   source_intervals: z.array(OrdinaryRecallSourceIntervalSchema),
@@ -125,7 +133,7 @@ export const OrdinaryRecallQueryRowSchema = z.object({
 export const OrdinaryRecallMappingSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("mapped"), scope_class: ScopeClassSchema.nullable(),
-    max_results: z.literal(ORDINARY_RECALL_PUBLIC_PAGE_SLOTS),
+    max_results: z.number().int().min(1).max(1000),
     observed_slot_target: z.literal(ORDINARY_RECALL_OBSERVED_SLOT_TARGET),
     unmapped_dimensions: z.array(z.string()).readonly()
   }).strict(),
@@ -180,13 +188,17 @@ export function mapOrdinaryRecallScope(admission: AuthorizedScopesAdmission): Or
 export type OrdinaryRecallPublicRequest = z.output<typeof SoulMemorySearchRequestSchema>;
 export function buildOrdinaryRecallRequest(input: Readonly<{
   query: string; scope_class: ScopeClass | null; source_observed_at: string;
+  max_results?: number;
+  response_view?: "full" | "passage";
   interpretation_proposal?: OrdinaryRecallPublicRequest["interpretation_proposal"];
 }>): OrdinaryRecallPublicRequest {
   return SoulMemorySearchRequestSchema.parse({
     query: input.query, scope_class: input.scope_class, dimension: null, domain_tags: null,
-    max_results: ORDINARY_RECALL_PUBLIC_PAGE_SLOTS, source_observed_at: input.source_observed_at,
+    max_results: input.max_results ?? (input.response_view === "passage" ? undefined : ORDINARY_RECALL_PUBLIC_PAGE_SLOTS),
+    source_observed_at: input.source_observed_at,
     enumeration_policy: "native_query", result_kind_view: "source_only", protocol_version: 1,
     supports_source_evidence: true,
+    ...(input.response_view === "passage" ? { response_view: "passage" as const } : {}),
     ...(input.interpretation_proposal === undefined ? {} : { interpretation_proposal: input.interpretation_proposal })
   });
 }

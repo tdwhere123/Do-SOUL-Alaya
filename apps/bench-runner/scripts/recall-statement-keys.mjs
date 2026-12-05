@@ -22,9 +22,9 @@ const production = () => owners ??= Promise.all([
 ].map(load)).then(modules => Object.assign({}, ...modules));
 
 const norm = text => text.replace(/\s+/gu, " ").trim();
-let cached;
+let cached, cachedPath;
 function statementMap() {
-  if (cached !== undefined) return cached;
+  if (cached !== undefined && cachedPath === process.env.STATEMENT_MAP) return cached;
   // Published only once complete: a partial map would publish later questions as silently unmapped.
   const map = new Map();
   for (const line of readFileSync(process.env.STATEMENT_MAP, "utf8").split("\n").filter(Boolean)) {
@@ -38,6 +38,7 @@ function statementMap() {
     }
     map.set(`${row.question_id}-s${row.session_index}`, byText);
   }
+  cachedPath = process.env.STATEMENT_MAP;
   cached = map;
   return cached;
 }
@@ -55,17 +56,17 @@ export function statementMapDigest() {
 
 function environment(dbPath, { initDatabase, SqliteEventLogRepo, SqliteMemoryEntryRepo, SqliteEvidenceCapsuleRepo,
   SqliteKarmaEventRepo, createDaemonFieldComposition, EvidenceService, MemoryService, DynamicsService,
-  createSourceObservationPublication, fieldContractSha256 }) {
+  createSourceObservationPublication, fieldContractSha256 }, clock) {
   const database = initDatabase({ filename: dbPath });
   const eventLogRepo = new SqliteEventLogRepo(database);
   const field = createDaemonFieldComposition({ database, eventLogRepo });
   const notifier = { notifyEntry: async () => undefined, notify: async () => undefined };
-  const now = () => new Date().toISOString();
+  const now = () => clock;
   const evidenceService = new EvidenceService({ evidenceCapsuleRepo: new SqliteEvidenceCapsuleRepo(database), eventLogRepo,
     runtimeNotifier: notifier, fieldStores: field.stores, now });
   const memoryRepo = new SqliteMemoryEntryRepo(database);
   const memoryService = new MemoryService({ memoryEntryRepo: memoryRepo, eventLogRepo, evidenceService, runtimeNotifier: notifier, now,
-    dynamicsService: new DynamicsService({ memoryRepo, karmaEventRepo: new SqliteKarmaEventRepo(database), eventLogRepo, runtimeNotifier: notifier }) });
+    dynamicsService: new DynamicsService({ memoryRepo, karmaEventRepo: new SqliteKarmaEventRepo(database), eventLogRepo, runtimeNotifier: notifier, now }) });
   const publication = createSourceObservationPublication({ stores: field.stores, evidenceService, memoryService,
     sha256: fieldContractSha256, deriveTemporalProjection: () => ({}) });
   return { database, field, publication };
@@ -93,13 +94,14 @@ function questionSessions(sources, workspace, questionId, publication,
 }
 
 /** Publishes statements for every recorded session of the question; returns counts. */
-export async function publishStatementKeys({ snapshot, workspace, question: { question_id }, publication }) {
+export async function publishStatementKeys({ snapshot, workspace, question: { question_id }, publication, recordedAt }) {
   const report = { sessions: 0, rounds: 0, messages: 0, matched_messages: 0, keyed_messages: 0, statements: 0,
     unmapped_sessions: 0, raw_gaps: [], rejections: [] };
+  const clock = recordedAt ?? new Date().toISOString();
   const map = statementMap(), owners = await production();
   const { SOURCE_STATEMENTS_CONTRACT, hostSessionStatementSessionId, GardenStatementSessionSources, rootStatementMessages,
     planSourceStatementSession, receiveSourceStatements, emitSourceStatementSessionSignals } = owners;
-  const env = environment(snapshot, owners);
+  const env = environment(snapshot, owners, clock);
   const sql = env.database.connection ?? env.database.db ?? env.database;
   const sources = new GardenStatementSessionSources(sql);
   try {
@@ -136,7 +138,7 @@ export async function publishStatementKeys({ snapshot, workspace, question: { qu
       const receipt = { contract: SOURCE_STATEMENTS_CONTRACT, session_id: sessionId, status: "partial",
         messages: results, rejections: planRejections, chunks: [] };
       const signals = emitSourceStatementSessionSignals({ receipt, requests, located, workspaceId: workspace, runId: workspace,
-        surfaceId: null, createdAt: new Date().toISOString(), sourceObservation: null, generateSignalId: randomUUID })
+        surfaceId: null, createdAt: clock, sourceObservation: null, generateSignalId: randomUUID })
         .map(signal => ({ ...signal, source_observation: { authority: "trusted_host_event", source_event_id: "c29-statement-keys",
           observed_at: observed.get(signal.raw_payload.source_statement.source_root_id) } }));
       report.keyed_messages += new Set(signals.map(s => s.raw_payload.source_statement.message.message_id)).size;

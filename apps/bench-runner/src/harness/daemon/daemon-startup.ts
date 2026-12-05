@@ -103,7 +103,8 @@ async function createBenchRuntimeResources(input: BenchDaemonStartupInput): Prom
   const sessionId = `bench-session-${Date.now()}`;
   const server = createAlayaMcpServer({
     memoryToolHandler: runtime.services.mcpMemoryToolHandler,
-    contextProvider: () => createBenchToolContext(activeContext, sessionId)
+    contextProvider: () => createBenchToolContext(activeContext, sessionId),
+    observePointerResources: input.sourceSemanticObservations === true
   });
   const mcpClient = new Client(
     { name: "alaya-bench-runner", version: resolveBenchRunnerVersion() },

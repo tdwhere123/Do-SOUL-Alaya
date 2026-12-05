@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import {
   CONDITIONAL_FIELD_SCHEMA_VERSION,
   UsageReportSchema,
   sharedProductIdentity,
+  structuralStampHex,
   type Derivation,
   type FieldValue,
   type IndexEntry,
@@ -195,13 +195,11 @@ function witnessForDerivation(
 }
 
 function boundedOutputId(entry: IndexEntry): string {
-  const raw = [
-    entry.object_id,
+  return `out:v1:${structuralStampHex("out-v1", JSON.stringify([
+    entry.object_id ?? null,
     entry.hypothesis_id,
     entry.output_binding,
-    entry.program_state ?? "",
-    entry.time_state ?? ""
-  ].join(":");
-  if (raw.length >= 1 && raw.length <= 256) return raw;
-  return createHash("sha256").update(raw).digest("hex");
+    entry.program_state ?? null,
+    entry.time_state ?? null
+  ]))}`;
 }

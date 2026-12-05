@@ -105,7 +105,6 @@ export * from "./memory/object-keys/mint/mint.js";
 export * from "./memory/object-keys/write-service.js";
 export * from "./memory/object-keys/retrofit/retrofit.js";
 export * from "./semantic/open-semantic-factor-formation.js";
-export { RULE_BASED_EVIDENCE_FACT_FRAME_NORMALIZER_OPERATOR_ID, RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER } from "@do-soul/alaya-protocol/node/source-frame";
 export * from "./tooling/extension-registry-service.js";
 export * from "./shared/file-path.js";
 export * from "./recall/runtime/global-memory-recall-port.js";
@@ -150,8 +149,10 @@ export * from "./governance/reconciliation/reconciliation-service.js";
 export * from "./recall/recall-service.js";
 export {
   encodeAuthorizedScopesAdmission,
-  authorizedScopesFromAdmission
+  authorizedScopesFromAdmission,
+  sourceObservationRowEligible
 } from "./recall/conditional-field/observers/observation-admission.js";
+export { sourceFactsSatisfyFilters, type OrdinarySourceFilters } from "./recall/conditional-field/query/ordinary-language.js";
 export { reserveSnapshotPinWork } from "./recall/runtime/snapshot-pin-budget.js";
 export * from "./recall/field/field-identity.js";
 export * from "./shared/query-fact-frame-extraction-port.js";
@@ -180,7 +181,18 @@ export * from "./shared/clamp.js";
 export * from "./shared/event-utils.js";
 export * from "./tooling/extension-descriptor-parsers.js";
 export * from "./manifestation/load-or-default-with-workspace-guard.js";
-export * from "./shared/recall-policy.js";
+export {
+  RECALL_TOTAL_CANDIDATE_CAP,
+  applyRecallPolicyEmbeddingState,
+  buildMemorySearchRecallPolicy,
+  buildRecallPolicy,
+  parseRecallPolicy,
+  resolveRecallPolicyFiltersFromSearchRequest,
+  type MemorySearchRecallPolicyInput,
+  type RecallPolicyBuilderInput,
+  type RecallPolicyEmbeddingStateInput,
+  type RecallPolicyFilterSpec
+} from "./shared/recall-policy.js";
 export * from "./manifestation/product-formation/defaults.js";
 export * from "./shared/stable-stringify.js";
 export * from "./shared/surface-uri.js";
@@ -231,8 +243,10 @@ export type { SourceSemanticLibraryPackage } from "./recall/runtime/source-seman
 export { projectSourceSemanticQuerySupport } from "@do-soul/alaya-protocol";
 export { sourceSemanticSupportExtent } from "./memory/evidence-create/source-semantic-support-window.js";
 export { encodeIndexResults, encodeRecallPageResponse, frameEncodedIndex, type RecallPageSourceMetadata } from "./recall/runtime/recall-page-encoding.js";
+export { passageEnrichmentRowCharge } from "./recall/runtime/passage-match-budget.js";
 export { RecallEnvelopeFraming } from "./recall/runtime/recall-envelope-framing.js";
-export { framingInterruption as recallFramingInterruption, pageResourceRefusal as recallPageResourceRefusal } from "./recall/runtime/recall-page-fit.js";
+export { framingInterruption as recallFramingInterruption, isRecallFramingResourceInterruption,
+  pageResourceRefusal as recallPageResourceRefusal } from "./recall/runtime/recall-page-fit.js";
 export {
   SOURCE_SEMANTIC_LIBRARY_ORDER, assembleSourceSemanticLibraryIndex, encodeSourceSemanticLibraryResults,
   proofEntriesFromBranch, proofForLibraryEntry, slotQualifiersFor, sourceGoldRootIdentity, sourceSemanticLibrarySourceEntry,
@@ -246,3 +260,114 @@ export {
   type UtilizationBucketDelivery,
   type UtilizationBucketReport
 } from "./recall/recall-utilization-buckets.js";
+export {
+  admitGroundedObservation,
+  admitGroundedObservations,
+  isBareCountNumeral,
+  type ObservationAdmissionOptions
+} from "./recall/observation/grounded-observation-admission.js";
+export { hasTaskGroundingEof } from "./recall/observation/task-grounding-eof.js";
+export {
+  exactNumericMatch,
+  extractCompleteNumericTokens,
+  findUnsplitQuoteText,
+  type NumericSpanToken
+} from "./recall/observation/numeric-quote-grounding.js";
+export { findMatchingNumericQuoteText } from "./recall/observation/state-value-grounding.js";
+export {
+  computeExposureSlicePin,
+  issueHostSpanCatalog,
+  issuePublicSpansForSlice,
+  parsePinnedPublicSpanPin,
+  prepareVerifiedEdgeCatalogIndex,
+  requireHostSpan,
+  resolveDeliveredFragmentAttribution,
+  resolveIssuedPublicSliceSource,
+  verifyCatalogBoundToExposure,
+  type EdgeAdmissionOptions,
+  type SpanCatalogOptions,
+  type VerifiedEdgeCatalogIndex
+} from "./recall/observation/span-catalog.js";
+export {
+  admitGroundedDifferenceEdge,
+  admitGroundedEqualityEdge,
+  admitSamePinSlice,
+  computeExtractionCoverageDigest,
+  computeInventoryManifestDigest,
+  replacePinSlice,
+  replaceRootSnapshot,
+  retractRootObservations,
+  validateScopeCertificate,
+  type GroundedDifferenceEdgeInput,
+  type GroundedEdgeInputBase,
+  type GroundedEqualityEdgeInput,
+  type ObservationEvidenceSet,
+  type ScopeValidation
+} from "./recall/observation/dred-evidence-revision.js";
+export {
+  reduceTaskEvidence,
+  type ReduceTaskEvidenceInput
+} from "./recall/observation/task-evidence-reducer.js";
+export {
+  advanceTaskObservationSession,
+  buildExhaustedScopeCertificate,
+  checkObservationReservation,
+  computeActionKey,
+  createTaskObservationSession,
+  findUnopenedMatchingDirectoryClues,
+  planTaskObservations,
+  thresholdCountingStateCount,
+  type BridgeRecallHint,
+  type DirectoryClueEntry,
+  type PlanTaskObservationsInput,
+  type TaskObservationPlan,
+  type TaskObservationSessionInput,
+  type TaskObservationSessionStep,
+  type UnreadSpanHint
+} from "./recall/observation/task-gap-operator.js";
+export { resolveEffectiveObservationInstant } from "./recall/observation/mention-component-contraction.js";
+export {
+  extractDiscourseTurnSignals,
+  rankFieldSessionNeighbors,
+  type DiscourseAnchorSeed,
+  type DiscourseRoundEdge,
+  type DiscourseTurnSignals,
+  type FieldSessionNavigationInput,
+  type FieldSessionNeighbor
+} from "./recall/conditional-field/engine/field-session-navigation.js";
+export { computeUtcCalendarDayDiff } from "./recall/observation/verifiable-relational-algebra.js";
+export {
+  computeVersionedIntervalUnionBytes,
+  selectJointIntervalUnionPack,
+  type PackTaskContext,
+  type SelectIntervalUnionPackInput
+} from "./recall/observation/interval-union-pack-selector.js";
+export {
+  deliveryExposureDigest,
+  verifyDecodedDeliveryEvidence,
+  type VerifyDecodedDeliveryEvidenceInput
+} from "./recall/observation/delivery-receipt-verifier.js";
+export { bindCallerTaskEvidence, bindCallerTaskEvidenceEdges } from "./recall/observation/task-observation-loop.js";
+export { sameStateRevisionDomain, resolveStateHolderKey } from "./recall/observation/task-state-reduction.js";
+export { normalizeBindingValue } from "./recall/observation/premise-bindings.js";
+export {
+  isSpanPhysicallyCovered,
+  mergeVersionedPhysicalIntervals,
+  observationOperandSpans,
+  versionedPinKey,
+  type MergedVersionedIntervalMap
+} from "./recall/observation/physical-interval-coverage.js";
+export {
+  planBridgePreflightQueries,
+  planBridgePreflightWithBudget,
+  type BridgePreflightPlanResult
+} from "./recall/observation/bridge-preflight-queries.js";
+export { verifyFinalRecallDeliveryReceipt } from "./recall/runtime/task-evidence-observation-loop.js";
+export { createRecallVerificationMeter, resumeRecallFinalization, verifyFinalRecallDelivery,
+  type FinalRecallDeliveryVerification } from "./recall/runtime/task-evidence-loop-verify.js";
+export { spentRecallRequestWork } from "./recall/runtime/request-cost-ledger.js";
+export { materializeRecallWire, measurePassageEnrichmentWithinAllowance, measureRecallResidentBytes, measureRecallSurfaceEnvelope, projectCompactRecallWithinAllowance,
+  projectRecallPassageWithinAllowance } from "./recall/runtime/recall-final-projection.js";
+export { attachIncurredExecutionReceipt, recordRecallFinalizationCost } from "./recall/runtime/conditional-field-execution-receipt.js";
+export { recallWireWithoutDirectory } from "./recall/runtime/recall-projection-proof.js";
+export { DEFAULT_RECALL_REQUEST_ALLOWANCE } from "./recall/runtime/recall-service-runner.js";

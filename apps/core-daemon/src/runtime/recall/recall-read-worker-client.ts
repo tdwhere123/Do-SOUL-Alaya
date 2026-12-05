@@ -1,8 +1,13 @@
 import type { Worker } from "node:worker_threads";
-import { SOURCE_SEMANTIC_FIELD_LIBRARY_PROTOCOL_VERSION, indexEntryCacheKey,
+import {
+  SOURCE_SEMANTIC_FIELD_LIBRARY_PROTOCOL_VERSION,
+  SourceSemanticResourceLedger,
+  indexEntryCacheKey,
   unavailableSourceQueryPreparation, admitSourceSemanticWorkerResultFamily,
+  type BridgePreflightCost,
   type InformationIndex,
-  type SourceSemanticWorkerResult } from "@do-soul/alaya-protocol";
+  type SourceSemanticWorkerResult
+} from "@do-soul/alaya-protocol";
 import type {
   ConditionalFieldRecallPort,
   ConditionalFieldExecutionReceipt,
@@ -39,7 +44,10 @@ import {
   normalizeWorkerCount,
   resolveDefaultWorkerUrl
 } from "../recall-read-worker/client-config.js";
-import { encodeAuthorizedScopesAdmission } from "@do-soul/alaya-core";
+import {
+  encodeAuthorizedScopesAdmission,
+  planBridgePreflightWithBudget
+} from "@do-soul/alaya-core";
 import { createDeliverySettlement } from "../recall-read-worker/delivery-settlement.js";
 import { RecallReadWorkerLifecycle, type SuccessConsumption } from "./recall-read-worker-lifecycle.js";
 import { RecallDeliveryRoutes } from "./recall-delivery-routes.js";
@@ -121,20 +129,41 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
         const deadline = this.lifecycle.preparationDeadline();
         // Proposal admission happens later; the worker uses these vectors only for the admitted exact texts.
         const statements = captured.interpretation_proposal?.evidence_conditions?.map(condition => condition.statement);
-        prepared = await this.lifecycle.beforeSnapshotPreparation(() => this.prepareSourceQuery!({
-          workspace_id: captured.workspace_id, navigation: captured.query_text,
-          ...(statements === undefined ? {} : { evidence_statements: statements }),
-          signal: deadline.signal, remainingMs: () => deadline.remainingMs() }));
+        prepared = await this.lifecycle.beforeSnapshotPreparation(async () => {
+          const base = await this.prepareSourceQuery!({
+            workspace_id: captured.workspace_id, navigation: captured.query_text,
+            ...(statements === undefined ? {} : { evidence_statements: statements }),
+            signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
+          const preflight = planInitialBridgePreflight(captured);
+          const bridgeQueries = preflight.queries;
+          const bridgeRoutes: Record<string, { vector: PreparedQuery["vector"]; receipt: PreparedQuery["receipt"] }> = {};
+          for (const bridgeQuery of bridgeQueries) {
+            if (deadline.signal.aborted || deadline.remainingMs() <= 0) break;
+            if (bridgeQuery === captured.query_text) continue;
+            const preparedBridge = await this.prepareSourceQuery!({
+              workspace_id: captured.workspace_id, navigation: bridgeQuery,
+              signal: deadline.signal, remainingMs: () => deadline.remainingMs() });
+            bridgeRoutes[bridgeQuery] = { vector: preparedBridge.vector, receipt: preparedBridge.receipt };
+          }
+          return {
+            ...base,
+            ...(Object.keys(bridgeRoutes).length === 0 ? {} : { bridge_routes: bridgeRoutes }),
+            ...(preflight.cost === undefined ? {} : { bridge_preflight_cost: preflight.cost })
+          };
+        });
         deadline.check();
       }
       return execute({ ...captured, prepared_query: prepared });
     }, signal),
-    acknowledge: async (preparationId, index, previews, signal) => {
+    acknowledge: async (preparationId, index, previews, signal, passageEnrichment, passageProjection, verifiedDelivery) => {
       return await this.lifecycle.withinDeadline("conditionalField.acknowledge", async () =>
         await this.lifecycle.request("conditionalField.acknowledge", {
           preparation_id: preparationId,
           issued_entry_ids: index.entries.map(indexEntryCacheKey),
-          previews: Object.fromEntries(previews)
+          previews: Object.fromEntries(previews),
+          ...(passageEnrichment === undefined ? {} : { passage_enrichment: passageEnrichment }),
+          ...(passageProjection === undefined ? {} : { passage_projection: passageProjection }),
+          ...(verifiedDelivery === undefined ? {} : { verified_delivery: verifiedDelivery })
         }, undefined, this.deliveryOwner(preparationId)), signal);
     },
     discard: async preparationId => {
@@ -332,4 +361,44 @@ class WorkerBackedRecallReadClient implements RecallReadWorkerClient {
   }
 }
 
+const MAX_PREPREPARED_BRIDGE_QUERIES = 8;
+
+type PreflightPlanOutput = Readonly<{
+  queries: readonly string[];
+  cost?: BridgePreflightCost;
+}>;
+
+/** Plans metered preflight bridge_recall queries under remaining request allowance before snapshot start. */
+export function planInitialBridgePreflight(
+  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
+): PreflightPlanOutput {
+  const te = captured.task_evidence;
+  if (te === undefined) return { queries: [] };
+  const availableWork = Math.max(0, captured.budget.work_units - captured.budget.finalization_reserve - 65_536);
+  const availableMem = Math.max(0, captured.budget.memory_bytes - 393_216);
+  if (availableWork < 16 || availableMem < 1024) return { queries: [] };
+  try {
+    const meter = new SourceSemanticResourceLedger({ work_units: availableWork, memory_bytes: availableMem });
+    const plan = planBridgePreflightWithBudget(te, { maxQueries: MAX_PREPREPARED_BRIDGE_QUERIES, meter });
+    const hasCost = plan.work_units_spent > 0 || plan.memory_bytes_spent > 0 || plan.exhausted;
+    return {
+      queries: plan.queries,
+      ...(hasCost ? {
+        cost: {
+          work_units_spent: plan.work_units_spent,
+          memory_bytes_spent: plan.memory_bytes_spent,
+          exhausted: plan.exhausted,
+          remaining_subset_count: plan.remaining_subset_count
+        }
+      } : {})
+    };
+  } catch { return { queries: [] }; }
+}
+
+/** Extracts up to 8 initial bridge_recall queries deterministically from caller task_evidence before snapshot start. */
+export function extractInitialBridgeQueries(
+  captured: Pick<Parameters<NonNullable<ConditionalFieldRecallPort["withPreparedExecution"]>>[0], "task_evidence" | "budget">
+): string[] {
+  return [...planInitialBridgePreflight(captured).queries];
+}
 

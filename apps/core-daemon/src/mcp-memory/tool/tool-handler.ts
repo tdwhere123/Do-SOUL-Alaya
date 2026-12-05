@@ -7,6 +7,7 @@ import {
   createAgentSurfaceRegistrar,
   createMcpMemoryToolOperations
 } from "./tool-handler-operations.js";
+import { createRecallDeliveryLabelStore } from "../recall/recall-delivery-label-store.js";
 import { createRecallHandler, createReportContextUsageHandler } from "../recall/recall-usage-handlers.js";
 import { createSourceSemanticInterpretationHandler } from "./interpretation-handler.js";
 import { createHostSessionCaptureHandler } from "./host-session-handler.js";
@@ -39,17 +40,18 @@ export function createMcpMemoryToolHandler(deps: McpMemoryToolHandlerDependencie
       detail: JSON.stringify(meta)
     });
   });
+  const deliveryLabelStore = createRecallDeliveryLabelStore();
   const gardenTasks = createGardenTaskHandlers({ deps, now, warn, generateId });
-  const recall = createRecallHandler({ deps, now, warn, generateId });
+  const recall = createRecallHandler({ deps, now, warn, generateId, deliveryLabelStore });
   const reportContextUsage = createReportContextUsageHandler({
     deps,
     now,
     warn
   });
-  const operations = createMcpMemoryToolOperations({ deps, now, generateId, warn });
   const surfaceRegistrar = createAgentSurfaceRegistrar({ deps, warn });
   const interpretationClock = deps.sourceSemanticInterpretationClock === undefined ? undefined
     : new Date(deps.sourceSemanticInterpretationClock).toISOString();
+  const operations = createMcpMemoryToolOperations({ deps, now, generateId, warn, interpretationClock, deliveryLabelStore });
   const interpretation = createSourceSemanticInterpretationHandler({
     now,
     ...(interpretationClock === undefined ? {} : { interpretationClock }),

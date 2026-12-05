@@ -215,4 +215,333 @@ describe("bounded source resource consumer contract", () => {
       if (page.row === null) expect(page.unavailable).toBe(true);
     }
   );
+
+  it("stops seed observation immediately when a native source read is resource-limited without advancing the cursor", () => {
+    const { records, reader } = fixture();
+    const targets = [0, 1, 2].map((index) => {
+      const record = records.insert(hashedRecord("workspace-1", `NEEDLE ${"x".repeat(3_500)}`, `limited-${index}`));
+      return sourceRecallTarget({
+        workspace_id: "workspace-1",
+        root_kind: "source_record",
+        root_id: record.record_id,
+        source_version: record.source_version,
+        content_digest: record.content_digest,
+        evidence_object_id: null
+      });
+    });
+    let hydrateCalls = 0;
+    const interpretation: QueryInterpretation = {
+      ...query(),
+      view: { ...query().view, enumeration_policy: "native_query" }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      // Leave enough memory for 1 source read (~4 KiB chunk + metadata) plus a positive
+      // remainder below RETAINED_SOURCE_READ_RESERVATION (12 KiB) so the second root is resource-limited.
+      budget: { ...defaultBudget(), memory_bytes: 28_000, min_envelope: 4_096 },
+      readers: {
+        sourceRootMetadataByteLimit: 8192,
+        sourceRootChunkByteLimit: 4096,
+        nominateSources: () => ({
+          result: {
+            policy: "source-index-interleaved-prefix.v1",
+            navigation_digest: SNAPSHOT_ID,
+            completion: "complete",
+            nominations: [],
+            accounting: {
+              attempted: targets.length, admitted: targets.length, duplicate: 0, rejected: 0,
+              scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0
+            },
+            lexical: { completion: "complete", index_coverage: "partial", reason: null, limitations: [], tokenization: null },
+            vector: {
+              completion: "not_run", state: null, reason: null, inspected_windows: 0, invalid_windows: 0,
+              validation: "not_run", ranking: "exact_over_inspected_subset",
+              input: { status: "unavailable", reason: "test" }
+            },
+            resources: { work: 1, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" },
+            resource_refusals: [],
+            limitations: []
+          },
+          witness: [],
+          admitted_roots: targets,
+          retained_bytes: 0,
+          charged_by_caller: true
+        }),
+        sourceRoot: ({ rootId, revision, digest, byteLimit = 65536, offset = 0, nativeByteLimit, workLimit }) => {
+          hydrateCalls += 1;
+          const target = targets.find((item) => item.root_id === rootId)!;
+          const page = reader.hydrate("workspace-1", { ...target, source_version: revision!, content_digest: digest! },
+            byteLimit, offset, nativeByteLimit, workLimit);
+          return { ...page, row: page.row === null ? null : toSourceRootObserverRow(page.row) };
+        }
+      }
+    });
+    expect(state.last_observer_status).toBe("interrupted");
+    expect(hydrateCalls).toBeLessThanOrEqual(targets.length);
+  });
+
+  it("gives a runnable memory lane its turn in mixed seed when the source lane stalls", () => {
+    let sourceCalls = 0;
+    let lexicalCalls = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "mixed-seed-lane-turn",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: input.workLimit ?? 32, nativeWork: input.workLimit ?? 32,
+            nativeBytes: 0, bytesRead: 0, truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        },
+        lexical: (input) => {
+          lexicalCalls += 1;
+          if (input.afterObjectId !== null) {
+            return { ids: [], nativeVisits: 0, nativeBytes: 0, rowsRead: 0, bytesRead: 0, truncated: false, committedThrough: input.afterObjectId };
+          }
+          return { ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16, truncated: false, committedThrough: "mem-1" };
+        },
+        source: ({ objectId }) => ({
+          row: { object_id: objectId, sourceRevision: "rev-1", lifecycle_state: "active", scope_class: "project" },
+          rowsRead: 1, bytesRead: 32, unavailable: false
+        })
+      }
+    });
+    expect(lexicalCalls).toBeGreaterThanOrEqual(1);
+    expect(sourceCalls).toBeLessThanOrEqual(4);
+    expect(state.observations.some((row) => row.object_id === "mem-1")).toBe(true);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("lets independent stored measurement finish when seed observation stalls immediately", () => {
+    let embeddingEnumerations = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "stalled-seed-measurement",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "source_only", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: [],
+      interpretation_proposal: {
+        schema_version: 1,
+        original_query_digest: SNAPSHOT_ID,
+        producer_id: "alaya.query.proposal.core.v1",
+        stored_cosine_admission: {
+          registry_version: "stored.cosine.admission.v1",
+          join: "any",
+          obligations: [{
+            obligation_id: "ob-1",
+            producer_id: "stored.cosine.pair.v1",
+            provider_kind: "local",
+            model_id: "model-1",
+            schema_version: 1,
+            dimensions: 2,
+            domain: "cosine.unit.v1",
+            normalization: "l2.dot.v1",
+            raw_threshold: 0,
+            transfer_id: "policy.cosine.linear.milligrade.v1",
+            transfer_version: "1",
+            policy_defined: true
+          }]
+        }
+      }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 10_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => ({
+          rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+          truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+        }),
+        embeddingIds: () => {
+          embeddingEnumerations += 1;
+          return { objectIds: [], rowVisits: 0, metadataUtf8Bytes: 0, truncated: false, committedThrough: null };
+        },
+        measureStoredPair: () => ({
+          object: null, query: null, objectStatus: "missing", queryStatus: "missing", rowVisits: 0, bytesRead: 0
+        })
+      }
+    });
+    expect(embeddingEnumerations).toBe(1);
+    expect(state.residuals.find((region) => region.kind === "binding")?.status).toBe("unknown");
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("preserves interrupted status on an immediate round-zero seed stall after frontier refresh", () => {
+    let sourceCalls = 0;
+    const interpretation: QueryInterpretation = {
+      ...query(),
+      view: { ...query().view, enumeration_policy: "native_query" }
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        }
+      }
+    });
+    expect(sourceCalls).toBe(1);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("keeps the memory lane cursor clean when lexical hydration is refused in mixed seed", () => {
+    const seenAfterObjectIds: (string | null)[] = [];
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "mixed-refused-lexical-cursor",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => ({
+          rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+          truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+        }),
+        lexical: (input) => {
+          seenAfterObjectIds.push(input.afterObjectId);
+          return {
+            ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16,
+            truncated: true, committedThrough: "mem-1"
+          };
+        },
+        source: () => ({
+          row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true
+        })
+      }
+    });
+    expect(seenAfterObjectIds.length).toBeLessThanOrEqual(3);
+    expect(seenAfterObjectIds.every((id) => id === null)).toBe(true);
+    expect(JSON.parse(state.resume_cursors.seed!.slice(2)).memory).toBeNull();
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("preserves interrupted status when a mixed seed stalls on the final observation round", () => {
+    let sourceRounds = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "final-round-mixed-stall",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "mixed", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceRounds += 1;
+          if (sourceRounds <= 4_095) {
+            return {
+              rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+              truncated: true, resourceLimited: false, committedThrough: `r:${sourceRounds}`
+            };
+          }
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: true, resourceLimited: true, committedThrough: input.afterCursor
+          };
+        },
+        lexical: (input) => ({
+          ids: [], nativeVisits: 0, nativeBytes: 0, rowsRead: 0, bytesRead: 0,
+          truncated: false, committedThrough: input.afterObjectId
+        })
+      }
+    });
+    expect(JSON.parse(state.resume_cursors.seed!.slice(2)).source).toBe("r:4095");
+    expect(state.last_observer_status).toBe("interrupted");
+  });
+
+  it("does not retry refused memory hydration in memory_only view when sourceRoots is installed", () => {
+    let lexicalCalls = 0;
+    let hydrateCalls = 0;
+    let sourceRootCalls = 0;
+    const interpretation: QueryInterpretation = {
+      schema_version: 1,
+      query_id: "memory-only-refused-hydration",
+      snapshot_id: SNAPSHOT_ID,
+      status: "resolved",
+      program: { schema_version: 1, kind: "epsilon" },
+      view: { ...defaultView(), result_kind_view: "memory_only", enumeration_policy: "native_query" },
+      holes: [],
+      hypotheses: []
+    };
+    const state = observeField(interpretation, {
+      workspace_id: "workspace-1",
+      query_text: "NEEDLE",
+      as_of: "2026-09-10T00:00:00.000Z",
+      authorized_scopes: null,
+      budget: { ...defaultBudget(), work_units: 1_000, finalization_reserve: 10 },
+      readers: {
+        sourceRoots: (input) => {
+          sourceRootCalls += 1;
+          return {
+            rows: [], rowsRead: 0, nativeVisits: 1, nativeBytes: 0, bytesRead: 0,
+            truncated: false, committedThrough: input.afterCursor
+          };
+        },
+        lexical: () => {
+          lexicalCalls += 1;
+          return {
+            ids: ["mem-1"], nativeVisits: 1, nativeBytes: 16, rowsRead: 1, bytesRead: 16,
+            truncated: true, committedThrough: "mem-1"
+          };
+        },
+        source: () => {
+          hydrateCalls += 1;
+          return { row: null, rowsRead: 0, bytesRead: 0, unavailable: false, resourceLimited: true };
+        }
+      }
+    });
+    expect(sourceRootCalls).toBe(0);
+    expect(lexicalCalls).toBe(1);
+    expect(hydrateCalls).toBe(1);
+    expect(state.last_observer_status).toBe("interrupted");
+  });
 });

@@ -187,12 +187,25 @@ export function hasProviderRawContinuationAttempts(root: string, key: string): b
   });
 }
 
-export function providerRawAttemptInputPaths(root: string, key: string, noFollowDirectories = false): readonly string[] {
-  const directory = join(root, "provider-raw", key.slice(0, 2));
+export function providerRawAttemptInputPaths(
+  root: string,
+  key: string,
+  noFollowDirectories = false,
+  validatePath?: (path: string) => void
+): readonly string[] {
+  const rawRoot = join(root, "provider-raw");
+  const directory = join(rawRoot, key.slice(0, 2));
+  validatePath?.(root);
+  validatePath?.(rawRoot);
+  validatePath?.(directory);
   // Qualified read admission refuses escapes; the retained-protection inventory must still record aliases.
   const names = !noFollowDirectories ? matchingRawAttemptNames(directory, key) : !boundedArtifactEntryExists(directory) ? []
     : withRootBoundDirectory({ root: directory, label: "provider raw input inventory" }, bound => matchingRawAttemptNames(bound, key));
-  return [directory, ...names.map(name => join(directory, name))];
+  const fullPaths = [directory, ...names.map(name => join(directory, name))];
+  if (validatePath !== undefined) {
+    for (const p of fullPaths) validatePath(p);
+  }
+  return fullPaths;
 }
 
 function matchingRawAttemptNames(directory: string, key: string): readonly string[] {

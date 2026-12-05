@@ -5,14 +5,25 @@ const isolation = await vi.hoisted(async () => {
 });
 afterAll(() => { expect(isolation.violations).toEqual([]); isolation.restore(); });
 
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { ALAYA_MCP_SERVER_INSTRUCTIONS } from "@do-soul/alaya/mcp-server";
+import { ALAYA_MCP_SERVER_INSTRUCTIONS, createAlayaMcpToolsResult } from "@do-soul/alaya/mcp-server";
 import { SOUL_RECALL_CALLER_GUIDANCE, soulToolDefs } from "@do-soul/alaya-engine-gateway";
-import { canonicalJson } from "@do-soul/alaya-protocol";
-import { projectLiveSurfaceForCaller } from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
+import { SoulMemorySearchCompactResponseSchema, canonicalJson, soulToolJsonSchemas } from "@do-soul/alaya-protocol";
+import { buildOrdinaryRecallRequest, mapOrdinaryRecallScope } from "../../../runs/recall-measurement/ordinary/ordinary-entry-contract.js";
 import {
-  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
-  TEXT_MCP_CONSUMER_REMOTE_BLOCKED_MESSAGE, TextMcpConsumerInputSchema
+  applyRecallDispatchDefaults,
+  projectLiveSurfaceForCaller,
+  resolveTextMcpRecallDispatch
+} from "../../../runs/recall-measurement/text-mcp-consumer/caller-capability-profile.js";
+import {
+  TEXT_MCP_ACTION_PROTOCOL, TEXT_MCP_ALLOWED_READ_TOOLS, TEXT_MCP_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL, TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE,
+  TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION, TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
+  TEXT_MCP_CONSUMER_REMOTE_BLOCKED_MESSAGE, TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION,
+  TextMcpConsumerInputSchema
 } from "../../../runs/recall-measurement/text-mcp-consumer/contract.js";
 import {
   bindTextMcpGatewayBody, decodeTextMcpAction, encodeTextMcpRequest,
@@ -20,8 +31,10 @@ import {
 } from "../../../runs/recall-measurement/text-mcp-consumer/codec.js";
 import { projectSingleCopyToolResult } from "../../../runs/recall-measurement/text-mcp-consumer/single-copy-projection.js";
 import { executeTextMcpConsumer } from "../../../runs/recall-measurement/text-mcp-consumer/execute.js";
+import { runOpenAiLiveMcpCohort, type OpenAiLiveMcpItem } from "../../../runs/openai-batch/live-mcp/runner.js";
 import { prepareSemanticProviderRequest } from "../../../runs/compile-seed/http/semantic-provider-http.js";
 import { sessionProviderConfig } from "../../support/text-mcp-provider-session-fixture.js";
+import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "./ordinary-indexed-snapshot.test-support.js";
 
 const surface = {
   instructions_status: "present" as const,
@@ -690,3 +703,403 @@ it("handles 24-level diamond DAG metadata in O(V+E) without exponential expansio
   expect(Object.is(matchedOut._meta.a, matchedOut._meta.b)).toBe(true);
   expect(matchedMs).toBeLessThan(50);
 });
+
+it("sends byte-identical outgoing provider requests across hidden metadata at the live-mcp runner boundary", async () => {
+  const preparation = simulateIndexedQueryPreparation();
+  const base = await ordinaryIndexedSnapshot([
+    "Caroline: I went to a LGBTQ support group on May 7, 2023.",
+    "Melanie: That sounds meaningful!"
+  ]);
+  const workRoot = mkdtempSync(join(tmpdir(), "alaya-track2-invariance-"));
+  try {
+    const mapped = mapOrdinaryRecallScope(base.config.authorized_scopes);
+    if (mapped.status !== "mapped") throw new Error(mapped.reason);
+    const recallArgs = buildOrdinaryRecallRequest({
+      query: base.queries[0]!.original_query,
+      scope_class: mapped.scope_class,
+      source_observed_at: base.config.interpretation_clock
+    }) as Record<string, unknown>;
+
+    // Vary ALL 4 hidden evaluation fields while keeping every public input identical.
+    const hiddenVariants = [
+      { question_type: "temporal-reasoning", category: 2, is_abstention: false, gold_answer: "7 May 2023" },
+      { question_type: "single-session-user", category: 5, is_abstention: true, gold_answer: "Not mentioned" },
+      { question_type: "knowledge-update", category: 1, is_abstention: false, gold_answer: "Yesterday" },
+      { question_type: "single-session-preference", category: 4, is_abstention: false, gold_answer: "Rubric" }
+    ] as const;
+
+    const items: OpenAiLiveMcpItem[] = hiddenVariants.map((hidden, idx) => ({
+      question_id: `track2_invariance_${idx}`,
+      question_type: hidden.question_type,
+      category: hidden.category,
+      is_abstention: hidden.is_abstention,
+      gold_answer: hidden.gold_answer,
+      question: base.queries[0]!.original_query,
+      question_date: "2023-10-22T09:55:00.000Z",
+      config: base.config,
+      caller_capability_profile: "plain_query",
+      host_issued_initial_recall: false,
+      ceilings: {
+        max_model_turns: 4,
+        max_tool_calls: 2,
+        max_input_bytes: 1_500_000,
+        max_output_bytes: 64_000,
+        wall_ms: 60_000
+      }
+    }));
+
+    const capturedRequestBodies: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const bodyText = typeof init?.body === "string" ? init.body : "";
+      capturedRequestBodies.push(bodyText);
+      const parsed = JSON.parse(bodyText) as { messages: Array<{ role: string; content: string }> };
+      const userPrompt = parsed.messages.find((m) => m.role === "user")?.content ?? "";
+      const hasMcpCall = userPrompt.includes("mcp_response_state: received");
+      const action = hasMcpCall
+        ? { action: "answer", text: "Caroline went on May 7, 2023." }
+        : { action: "read", tool: "soul.recall", arguments: recallArgs };
+      return new Response(
+        JSON.stringify({
+          id: `cmpl_${capturedRequestBodies.length}`,
+          object: "chat.completion",
+          choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    const result = await runOpenAiLiveMcpCohort({
+      items,
+      workRoot,
+      apiKey: "sk-local-invariance-test",
+      fetch: mockFetch,
+      spendCap: {
+        model: "gpt-4o-mini",
+        endpoint: "http://127.0.0.1:9/v1",
+        maxUsd: 1.0,
+        inputUsdPerMillion: 0.15,
+        outputUsdPerMillion: 0.6,
+        maxOutputTokens: 256,
+        requestTimeoutMs: 5_000,
+        maxRetries: 0,
+        retryBaseMs: 1
+      }
+    });
+
+    expect(result.rows).toHaveLength(4);
+    expect(capturedRequestBodies).toHaveLength(8);
+    // Separate daemon sessions mint fresh per-delivery/continuation tokens and TTLs on soul.recall.
+    const normalizeEphemeralRecallHandles = (body: string): string => {
+      expect(body).toMatch(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/u);
+      expect(body).toMatch(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/u);
+      expect(body).toMatch(/\\"capability\\":\\"(?:cap_)?[0-9a-f]+\\"/u);
+      expect(body).toMatch(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/u);
+      return body
+        .replace(/\\"delivery_id\\":\\"delivery_[0-9a-f]+\\"/gu, '\\"delivery_id\\":\\"<DELIVERY>\\"')
+        .replace(/\\"continuation_id\\":\\"[0-9a-f-]+\\"/gu, '\\"continuation_id\\":\\"<CONTINUATION>\\"')
+        .replace(/\\"capability\\":\\"(?:cap_)?[0-9a-f]+\\"/gu, '\\"capability\\":\\"<CAPABILITY>\\"')
+        .replace(/\\"expires_at\\":\\"\d{4}-\d{2}-\d{2}T[^"\\]+Z\\"/gu, '\\"expires_at\\":\\"<TTL>\\"');
+    };
+    const baselineTurn1Body = capturedRequestBodies[0]!;
+    const baselineTurn2Body = normalizeEphemeralRecallHandles(capturedRequestBodies[1]!);
+    const baselineTurn2Parsed = JSON.parse(capturedRequestBodies[1]!) as {
+      messages: Array<{ role: string; content: string }>;
+    };
+    const baselineTurn2System = baselineTurn2Parsed.messages.find((m) => m.role === "system")!.content;
+
+    for (let i = 0; i < hiddenVariants.length; i += 1) {
+      const turn1Body = capturedRequestBodies[i * 2]!;
+      const turn2RawBody = capturedRequestBodies[i * 2 + 1]!;
+      const turn2NormalizedBody = normalizeEphemeralRecallHandles(turn2RawBody);
+      expect(turn1Body).toBe(baselineTurn1Body);
+      expect(turn2NormalizedBody).toBe(baselineTurn2Body);
+
+      const parsedTurn2 = JSON.parse(turn2RawBody) as { messages: Array<{ role: string; content: string }> };
+      const systemPrompt = parsedTurn2.messages.find((m) => m.role === "system")?.content ?? "";
+      const userPrompt = parsedTurn2.messages.find((m) => m.role === "user")?.content ?? "";
+      expect(systemPrompt).toBe(baselineTurn2System);
+      expect(systemPrompt).toContain("ANSWER_DISCIPLINE:");
+      expect(systemPrompt).toContain("source_time.at");
+      expect(systemPrompt).toContain("adjacent_turns");
+      expect(systemPrompt).toContain("member_index");
+      expect(userPrompt).toContain("mcp_response_state: received");
+      expect(turn1Body).not.toMatch(/gold|question_type|EVALUATOR_ONLY|temporal-reasoning|knowledge-update|single-session-preference|7 May 2023|Not mentioned|Rubric/u);
+      expect(turn2RawBody).not.toMatch(/gold|question_type|EVALUATOR_ONLY|temporal-reasoning|knowledge-update|single-session-preference|7 May 2023|Not mentioned|Rubric/u);
+    }
+  } finally {
+    preparation.mockRestore();
+    rmSync(workRoot, { recursive: true, force: true });
+    rmSync(base.root, { recursive: true, force: true });
+  }
+}, 120_000);
+
+// Fixed-surface parity: omitted and "full" views keep legacy wrapper/discipline/protocol bytes
+// unchanged for a fixed surface (live daemon 47.0.0 surface upgrades intentionally flow into
+// live prompt bytes and request cache identity without being rewritten by the encoder).
+it("preserves byte-identical fixed-surface legacy prompts for tool_catalog_view undefined and full while using callable_read_only discipline only for callable_read_only", () => {
+  const fixedSurface = {
+    instructions_status: "present" as const,
+    instructions: "Fixed server instructions.",
+    version: { name: "do-soul-alaya", version: "pinned" },
+    capabilities: { tools: {} },
+    tools: [{
+      name: "soul.recall",
+      description: "Fixed recall description.",
+      inputSchema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }
+    }]
+  };
+
+  const legacyDisciplineBytes = [
+    "Answer the user's question grounded strictly in the recalled sources.",
+    "1. Verify exact speaker, entity, and person attribution; if the recalled evidence does not support the asked fact or person, clearly say you don't know or that it is not mentioned rather than guessing or substituting another person.",
+    "2. Resolve relative time expressions inside a source ('yesterday', 'last week', 'this month', 'last year', etc.) against THAT source's `source_time.at` (its recorded event time), NOT `Current date`; compute concrete calendar dates or durations when supported by the dated sources.",
+    "3. For counts, lists, or updates across multiple sources, enumerate distinct events or items carefully and trust the most recently dated source when an attribute changed over time.",
+    "4. Before giving up or answering from a truncated preview or incomplete clue, inspect listed `member_index` entries, open relevant lines or `adjacent_turns` via `soul.open_pointer`, or run a focused follow-up `soul.recall` for a missing bridge clue."
+  ].join("\n");
+  const legacyProtocolBytes = [
+    "Return only a JSON object, one of:",
+    '{"action":"read","tool":"soul.recall"|"soul.open_pointer","arguments":{...}}',
+    '{"action":"answer","text":"..."}',
+    "Pass tool arguments unchanged. Do not summarize, relabel, or clip MCP envelopes."
+  ].join(" ");
+
+  expect(TEXT_MCP_ANSWER_DISCIPLINE).toBe(legacyDisciplineBytes);
+  expect(TEXT_MCP_ACTION_PROTOCOL).toBe(legacyProtocolBytes);
+
+  const omitted = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query"
+  });
+  const full = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "full"
+  });
+  expect(full).toEqual(omitted);
+  expect(bindTextMcpGatewayBody(full)).toEqual(bindTextMcpGatewayBody(omitted));
+  expect(omitted.systemPrompt).toContain(`ANSWER_DISCIPLINE:\n${legacyDisciplineBytes}`);
+  expect(omitted.systemPrompt).toContain(`TEXT_ACTION_PROTOCOL:\n${legacyProtocolBytes}`);
+  expect(omitted.systemPrompt).not.toContain(TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE);
+  expect(omitted.systemPrompt).not.toContain(TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL);
+
+  const callableReadOnly = encodeTextMcpRequest({
+    surface: fixedSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "callable_read_only"
+  });
+  expect(callableReadOnly.systemPrompt).toContain(`ANSWER_DISCIPLINE:\n${TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE}`);
+  expect(callableReadOnly.systemPrompt).toContain(`TEXT_ACTION_PROTOCOL:\n${TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL}`);
+  expect(callableReadOnly.systemPrompt).not.toMatch(/questionType|category|isAbstention|gold/u);
+});
+
+it("projects LIVE_TOOLS to only soul.recall and soul.open_pointer under callable_read_only with verbatim strict subschemas and slashes system prompt >= 25 KB", () => {
+  const hiddenFromConsumers = new Set(["soul.review_memory_proposal", "soul.batch_review_edge_proposals", "soul.interpretation"]);
+  const fullDaemonTools = createAlayaMcpToolsResult().tools.filter((tool) => !hiddenFromConsumers.has(tool.name));
+  expect(fullDaemonTools).toHaveLength(15);
+  const fullSurface = {
+    instructions_status: "present" as const,
+    instructions: ALAYA_MCP_SERVER_INSTRUCTIONS,
+    version: { name: "do-soul-alaya", version: "test" },
+    capabilities: { tools: {} },
+    tools: fullDaemonTools
+  };
+
+  const legacyEncoded = encodeTextMcpRequest({
+    surface: fullSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "caller_coordinates"
+  });
+  const readOnlyEncoded = encodeTextMcpRequest({
+    surface: fullSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "caller_coordinates",
+    tool_catalog_view: "callable_read_only"
+  });
+  const plainReadOnlyEncoded = encodeTextMcpRequest({
+    surface: fullSurface,
+    query: "Where did Caroline go?",
+    events: [],
+    caller_capability_profile: "plain_query",
+    tool_catalog_view: "callable_read_only"
+  });
+
+  const projected = projectLiveSurfaceForCaller(fullSurface, "caller_coordinates", "callable_read_only");
+  expect(projected.tools.map((t) => (t as { name: string }).name)).toEqual(["soul.recall", "soul.open_pointer"]);
+  const projectedRecall = projected.tools[0] as { description: string; inputSchema: { properties: Record<string, unknown> } };
+  const projectedOpenPointer = projected.tools[1] as { description: string; inputSchema: { properties: Record<string, unknown> } };
+  expect(Object.keys(projectedRecall.inputSchema.properties).sort()).toEqual([
+    "continuation",
+    "max_results",
+    "query",
+    "query_coordinates",
+    "response_view",
+    "since",
+    "task_evidence",
+    "until"
+  ]);
+  expect(projectedRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
+  expect(projectedRecall.inputSchema.properties.query_coordinates).toEqual(
+    (soulToolJsonSchemas["soul.recall"].properties as Record<string, unknown>).query_coordinates
+  );
+  expect(projectedRecall.inputSchema.properties.continuation).toEqual(
+    (soulToolJsonSchemas["soul.recall"].properties as Record<string, unknown>).continuation
+  );
+  expect(Object.keys(projectedOpenPointer.inputSchema.properties).sort()).toEqual([
+    "adjacent_turns",
+    "byte_budget",
+    "delivery_id",
+    "label",
+    "object_id",
+    "response_view",
+    "source_target",
+    "start_offset"
+  ]);
+  const realSourceTargetSchema = (soulToolJsonSchemas["soul.open_pointer"].properties as Record<string, unknown>).source_target;
+  expect(projectedOpenPointer.inputSchema.properties.source_target).toEqual(realSourceTargetSchema);
+  const validateSourceTarget = new Ajv2020({ strict: false }).compile(
+    projectedOpenPointer.inputSchema.properties.source_target as object
+  );
+  expect(validateSourceTarget({})).toBe(false);
+  expect(validateSourceTarget({
+    root_kind: "source_record",
+    root_id: "r1",
+    source_version: "v1",
+    content_digest: `sha256:${"a".repeat(64)}`,
+    extra_field: true
+  })).toBe(false);
+
+  const plainProjected = projectLiveSurfaceForCaller(fullSurface, "plain_query", "callable_read_only");
+  const plainRecall = plainProjected.tools[0] as { inputSchema: { properties: Record<string, unknown> } };
+  expect(Object.keys(plainRecall.inputSchema.properties).sort()).toEqual([
+    "continuation",
+    "max_results",
+    "query",
+    "response_view",
+    "since",
+    "until"
+  ]);
+  expect(plainRecall.inputSchema.properties).not.toHaveProperty("interpretation_proposal");
+  expect(plainRecall.inputSchema.properties).not.toHaveProperty("query_coordinates");
+
+  expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_RESTRICTION);
+  expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_ANSWER_DISCIPLINE);
+  expect(readOnlyEncoded.systemPrompt).toContain(TEXT_MCP_CALLABLE_READ_ONLY_ACTION_PROTOCOL);
+  expect(plainReadOnlyEncoded.systemPrompt).toContain(TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION);
+  expect(plainReadOnlyEncoded.systemPrompt).not.toContain("query_coordinates");
+
+  for (const prompt of [readOnlyEncoded.systemPrompt, plainReadOnlyEncoded.systemPrompt]) {
+    expect(Buffer.byteLength(prompt, "utf8")).toBeLessThan(15_000);
+    for (const forbidden of [
+      "interpretation_proposal",
+      "payload_continuation",
+      "soul.capture_host_session",
+      "soul.emit_candidate_signal",
+      "soul.propose_memory_update",
+      "GARDEN HOST-WORKER LOOP",
+      "garden.list_pending_tasks",
+      "soul.report_context_usage"
+    ]) {
+      expect(prompt).not.toContain(forbidden);
+    }
+  }
+
+  // Legacy full/omitted tool_catalog_view remains unchanged and retains full tool schemas.
+  expect(legacyEncoded.systemPrompt).toContain("soul.capture_host_session");
+  expect(legacyEncoded.systemPrompt).toContain("interpretation_proposal");
+  expect(legacyEncoded.systemPrompt).toContain(TEXT_MCP_ANSWER_DISCIPLINE);
+  expect(legacyEncoded.systemPrompt).toContain(TEXT_MCP_ACTION_PROTOCOL);
+
+  const savingsBytes =
+    Buffer.byteLength(legacyEncoded.systemPrompt, "utf8") -
+    Buffer.byteLength(readOnlyEncoded.systemPrompt, "utf8");
+  expect(savingsBytes).toBeGreaterThanOrEqual(25_000);
+
+  for (const profile of ["plain_query", "caller_coordinates"] as const) {
+    const passageSurface = projectLiveSurfaceForCaller(fullSurface, profile, "callable_read_only", true);
+    const recallTool = passageSurface.tools[0] as { description: string };
+    expect(recallTool.description).toContain("default 10");
+    expect(recallTool.description).toContain("6,000 B");
+    expect(recallTool.description).toContain("up to 24");
+  }
+});
+
+it("applies response_view: compact via applyRecallDispatchDefaults and dispatches it through a real daemon", async () => {
+  expect(
+    applyRecallDispatchDefaults("soul.recall", { query: "Q" }, { result_kind_view: "source_only", response_view: "compact" })
+  ).toEqual({ query: "Q", result_kind_view: "source_only", response_view: "compact" });
+  expect(
+    applyRecallDispatchDefaults("soul.recall", { query: "Q", response_view: "full" }, { response_view: "compact" })
+  ).toEqual({ query: "Q", response_view: "full" });
+  expect(
+    resolveTextMcpRecallDispatch({
+      profile: "plain_query",
+      tool: "soul.recall",
+      rawArguments: { query: "Q" },
+      defaults: { response_view: "compact" }
+    })
+  ).toMatchObject({ kind: "dispatch", arguments: { query: "Q", response_view: "compact" } });
+
+  const preparation = simulateIndexedQueryPreparation();
+  const base = await ordinaryIndexedSnapshot([
+    "Caroline: I went to a pottery workshop on May 7, 2023.",
+    "Melanie: That sounds fun!"
+  ]);
+  const workRoot = mkdtempSync(join(tmpdir(), "alaya-compact-consumer-"));
+  try {
+    const mapped = mapOrdinaryRecallScope(base.config.authorized_scopes);
+    if (mapped.status !== "mapped") throw new Error(mapped.reason);
+    const recallArgs = buildOrdinaryRecallRequest({
+      query: base.queries[0]!.original_query,
+      scope_class: mapped.scope_class,
+      source_observed_at: base.config.interpretation_clock
+    }) as Record<string, unknown>;
+
+    let turns = 0;
+    let observedSystemPrompt = "";
+    const execution = await executeTextMcpConsumer(
+      {
+        config: base.config,
+        root: join(workRoot, "consumer"),
+        query: { query_key: base.queries[0]!.query_key, original_query: base.queries[0]!.original_query },
+        host_issued_initial_recall: false,
+        model_kind: "scripted",
+        ceilings: { max_model_turns: 4, max_tool_calls: 2, max_input_bytes: 1_500_000, max_output_bytes: 64_000, wall_ms: 60_000 },
+        caller_capability_profile: "plain_query",
+        tool_catalog_view: "callable_read_only",
+        recall_dispatch_defaults: { result_kind_view: "source_only", response_view: "compact" }
+      },
+      {
+        complete: (req) => {
+          turns += 1;
+          observedSystemPrompt = req.systemPrompt;
+          if (turns === 1) {
+            return { text: JSON.stringify({ action: "read", tool: "soul.recall", arguments: recallArgs }), finishReason: "stop" };
+          }
+          return { text: JSON.stringify({ action: "answer", text: "May 7, 2023" }), finishReason: "stop" };
+        }
+      }
+    );
+
+    expect(execution.terminal).toEqual({ outcome: "answered", text: "May 7, 2023" });
+    expect(observedSystemPrompt).toContain(TEXT_MCP_PLAIN_QUERY_CALLABLE_READ_ONLY_RESTRICTION);
+    const mcpCall = execution.events.find((e) => e.kind === "mcp_call")!;
+    expect((mcpCall.arguments as Record<string, unknown>).response_view).toBe("compact");
+    const output = (mcpCall.envelope as { structuredContent: { output: unknown } }).structuredContent.output;
+    const parsedCompact = SoulMemorySearchCompactResponseSchema.parse(output);
+    expect(parsedCompact.response_view).toBe("compact");
+    expect(parsedCompact.results.length).toBeGreaterThan(0);
+  } finally {
+    preparation.mockRestore();
+    rmSync(workRoot, { recursive: true, force: true });
+    rmSync(base.root, { recursive: true, force: true });
+  }
+}, 120_000);

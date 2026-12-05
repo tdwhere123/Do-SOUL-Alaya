@@ -1,8 +1,12 @@
-import { sourceSemanticAcquisitionNotRun, SourceSemanticResourceExhausted,
+import { sourceSemanticAcquisitionNotRun, SourceSemanticResourceExhausted, SourceSemanticResourceLedger,
+  sourceGoldRootIdentity, sourceIndexNativeRootKey,
   capturePackSourceSemanticAcquisitionForRequest, type SourceSemanticCompactAcquisition, type SourceSemanticAcquisitionPhase,
   packSourceSemanticAcquisition, SourceIndexQueryResourcesSchema, type SourceSemanticAccessProfile,
   type SourceIndexQueryVector, type SourceIndexTarget, type SourceSemanticResourceBudget } from "@do-soul/alaya-protocol";
-import { CoreError, acquireProfiledSourceIndex, SourceIndexAcquisition, authorizeSemanticScope, fieldContractSha256 } from "@do-soul/alaya-core";
+import {
+  CoreError, acquireProfiledSourceIndex, SourceIndexAcquisition, authorizeSemanticScope, fieldContractSha256,
+  restrictStatementAssociation, type NativeSourceNomination
+} from "@do-soul/alaya-core";
 import { SqliteSourceIndexRepository } from "@do-soul/alaya-storage";
 import { quoteSemanticSourceObservation } from "./source-recall-source-text.js";
 import { SourceSemanticReadBudget } from "../field/source-semantic-read-stores.js";
@@ -158,4 +162,126 @@ function acquireRoute(acquisition: SourceIndexAcquisition, workspace: string, au
     if (!(error instanceof SourceSemanticResourceExhausted)) throw error;
     return phase;
   }
+}
+
+export type NominationCapture = Omit<ReturnType<SourceIndexAcquisition["nominateWithWitness"]>, "witness"> & {
+  witness: NativeSourceNomination["witness"];
+  task_observations?: NativeSourceNomination["task_observations"];
+};
+
+/** The same actual capture is paid either at the late preference choice or after ordinary acquisition. */
+export function retainBaseNomination(captured: NativeSourceNomination, meter: SourceSemanticResourceLedger): number {
+  const { association: _association, result, witness, ...baseCapture } = captured;
+  const phase = "source retained nomination";
+  const before = meter.bytes;
+  const nominations = result!.nominations;
+  const scratch = 64 + (nominations.length + witness.length) * 32;
+  meter.charge(1, scratch, phase);
+  try {
+    // The native capture shares validated target objects across lane hits and
+    // the nomination result. Settle each actual target once, then its references.
+    const paid = new Set<SourceIndexTarget>();
+    const retainSource = (source: SourceIndexTarget) => {
+      meter.charge(1, 64, phase); // Source field and array slot.
+      if (paid.has(source)) return;
+      meter.retain(source, phase);
+      paid.add(source);
+    };
+    meter.retain({ ...baseCapture, result: { ...result!, nominations: [] }, witness: [],
+      association: null, retained_bytes: 0, association_retained_bytes: 0,
+      acquisition_resources: result!.resources }, phase);
+    for (const { source, ...row } of nominations) {
+      meter.retain(row, phase);
+      retainSource(source);
+    }
+    for (const { source, ...hit } of witness) {
+      meter.retain(hit, phase);
+      retainSource(source);
+    }
+  } finally { meter.bytes += scratch; }
+  return before - meter.bytes;
+}
+
+/** Frozen captures are already paid; reuse reports their real membership and totals. */
+export function nominationFromCaptures(captures: readonly NominationCapture[], sourceId: string | undefined,
+  options?: Readonly<{ catalog_positions?: Readonly<Record<string, number>>; charged_by_caller?: true }>): NativeSourceNomination {
+  const results = captures.flatMap(row => row.result === null ? [] : [row.result]);
+  const witness = captures.flatMap(row => row.witness);
+  if (results.length === 0) return { result: null, witness };
+  const base = results[0]!;
+  const seen = new Set<string>(), nominations = [];
+  for (const result of results) for (const row of result.nominations) {
+    const key = sourceGoldRootIdentity(row.source.target);
+    if (seen.has(key)) continue;
+    seen.add(key); nominations.push(row);
+  }
+  const membership = sourceId === undefined ? { nominations, witness } : {
+    nominations: nominations.filter(row => row.source.source_id === sourceId),
+    witness: witness.filter(row => row.source.source_id === sourceId)
+  };
+  const resources = results.reduce((sum, row) => ({
+    work: sum.work + row.resources.work, memory_bytes: sum.memory_bytes + row.resources.memory_bytes,
+    native_bytes: sum.native_bytes + row.resources.native_bytes, sql_internal_work: "unknown" as const
+  }), { work: 0, memory_bytes: 0, native_bytes: 0, sql_internal_work: "unknown" as const });
+  const accounting = results.reduce((sum, row) => ({
+    attempted: sum.attempted + row.accounting.attempted, admitted: sum.admitted + row.accounting.admitted,
+    duplicate: sum.duplicate + row.accounting.duplicate, rejected: sum.rejected + row.accounting.rejected,
+    scope_denied: sum.scope_denied + row.accounting.scope_denied,
+    native_unknown: sum.native_unknown + row.accounting.native_unknown,
+    resource_refused: sum.resource_refused + row.accounting.resource_refused,
+    stale: sum.stale + row.accounting.stale, nomination_limit: sum.nomination_limit + row.accounting.nomination_limit
+  }), { attempted: 0, admitted: 0, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0,
+    resource_refused: 0, stale: 0, nomination_limit: 0 });
+  const completion = results.every(row => row.completion === "complete") ? "complete" as const
+    : results.some(row => row.completion === "unavailable") ? "unavailable" as const : "partial" as const;
+  const digests = {
+    original: results[0]!.navigation_digest ?? results.at(-1)!.navigation_digest,
+    ...(results.length < 2 || results[1]!.navigation_digest === null ? {}
+      : { hint: results[1]!.navigation_digest })
+  };
+  return {
+    result: { ...base, completion, nominations: membership.nominations, accounting, resources,
+      resource_refusals: results.flatMap(row => row.resource_refusals),
+      limitations: [...new Set(results.flatMap(row => row.limitations))] },
+    witness: membership.witness,
+    ...(captures[0]?.question_time_order === undefined ? {} : { question_time_order:
+      captures[0].question_time_order.filter(key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
+    ...(captures[0]?.question_time_agreed_prefix === undefined ? {} : { question_time_agreed_prefix:
+      captures[0].question_time_agreed_prefix.filter(key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
+    ...(captures[0]?.task_observations === undefined ? {} : { task_observations: captures[0].task_observations.filter(
+      observation => membership.nominations.some(row => sourceGoldRootIdentity(row.source.target)
+        === sourceGoldRootIdentity(observation.observation.source))) }),
+    ...(captures[0]?.association === undefined ? {} : { association: restrictStatementAssociation(captures[0].association,
+      key => membership.nominations.some(row => sourceIndexNativeRootKey(row.source) === key)) }),
+    ...(digests.original === null ? {} : { navigation_digests: { original: digests.original,
+      ...(digests.hint === undefined ? {} : { hint: digests.hint }) } }),
+    ...(options?.catalog_positions === undefined ? {} : { catalog_positions: options.catalog_positions }),
+    ...(options?.charged_by_caller === true ? { charged_by_caller: true as const } : {})
+  };
+}
+
+export function computeBridgeMaxVectorWindows(
+  budget: Readonly<{ work_units: number; memory_bytes: number }>,
+  effectiveVector: SourceIndexQueryVector,
+  evidence: Parameters<typeof import("@do-soul/alaya-core").bindEvidenceDemands>[1],
+  hasReadyConditions: boolean
+): number {
+  let dims = 384;
+  if (effectiveVector.status === "available") {
+    dims = effectiveVector.profile.dimensions;
+  } else {
+    const firstAvail = evidence?.find((entry) => entry.vector.status === "available")?.vector;
+    if (firstAvail?.status === "available") dims = firstAvail.profile.dimensions;
+  }
+  const reserveMemory = Math.min(288_000, Math.floor(budget.memory_bytes * 0.5));
+  const reserveWork = Math.min(40_000, Math.floor(budget.work_units * 0.4));
+  let usableMemory = Math.max(0, budget.memory_bytes - reserveMemory);
+  let usableWork = Math.max(0, budget.work_units - reserveWork);
+  if (hasReadyConditions) {
+    usableMemory = Math.floor(usableMemory / 3);
+    usableWork = Math.floor(usableWork / 3);
+  }
+  const perWindowMemory = Math.max(4_096, 3_072 + dims * 12);
+  const perWindowWork = Math.max(1_024, 1_280 + dims * 4);
+  return Math.max(1, Math.min(1024, Math.floor(usableMemory / perWindowMemory), Math.floor(usableWork / perWindowWork)));
 }

@@ -25,6 +25,8 @@ overrides:
   adm-zip: 0.6.1
   body-parser: 2.4.0
   browserslist: 4.28.9
+  # Advisory-clean line for GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f.
+  cross-spawn: 7.1.1
   fast-uri: 3.1.9
   form-data: 4.0.6
   # Advisory-clean line for GHSA-4m76-xfj5-7975 and siblings (patched 4.13.16).
@@ -40,7 +42,8 @@ overrides:
   smol-toml: 1.9.1
   source-map-js: 1.2.2
   proxy-addr: 2.0.8
-  ws: 8.21.3
+  # Advisory-clean line for GHSA-37g9-w4hg-h9qr.
+  ws: 8.23.0
   zod: 4.6.7
 
 allowBuilds:

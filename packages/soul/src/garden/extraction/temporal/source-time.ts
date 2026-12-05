@@ -1,4 +1,5 @@
-import { resolveTemporalProjection, timeConcernPattern, type TemporalProjection } from "../time-concern-projection.js";
+import { calendarLiteralPattern } from "@do-soul/alaya-graph-algorithms";
+import { resolveTemporalProjection, type TemporalProjection } from "../time-concern-projection.js";
 
 const ROLE_CLAUSE_SEPARATOR =
   /(?:[;,.!?\n；，。！？]+|\b(?:and|but|while|whereas|then)\b|(?:并且|而|但|然后|同时))/giu;
@@ -26,11 +27,8 @@ type TemporalSpan = Pick<SourceTemporalCandidate, "start" | "end">;
 type TemporalArgument = TemporalSpan & Readonly<{ rangeStart: boolean }>;
 
 /** Source inventory, range binding and role interpretation share one owner. */
-export function resolveSourceTemporalCandidates(
-  source: string,
-  anchor: string | undefined
-): readonly SourceTemporalCandidate[] {
-  const { arguments_, matches, unresolved } = sourceTemporalInventory(source, anchor);
+export function resolveSourceTemporalCandidates(source: string): readonly SourceTemporalCandidate[] {
+  const { arguments_, matches, unresolved } = sourceTemporalInventory(source);
   const calendarEvidence = [...matches, ...unresolved];
   const range = sourceRangeMatch(source, matches);
   const candidates = (range === undefined ? matches : [range]).map((candidate) => {
@@ -73,7 +71,7 @@ function temporalDependencyExtent(candidate: TemporalSpan, arguments_: readonly 
   return { start: starting?.start ?? candidate.start, end: ending?.end ?? candidate.end };
 }
 
-function sourceTemporalInventory(source: string, anchor: string | undefined): {
+function sourceTemporalInventory(source: string): {
   readonly arguments_: readonly TemporalArgument[];
   readonly matches: readonly TemporalMatch[];
   readonly unresolved: readonly TemporalSpan[];
@@ -83,16 +81,12 @@ function sourceTemporalInventory(source: string, anchor: string | undefined): {
   const arguments_ = sourceTemporalArguments(source);
   const matches: TemporalMatch[] = [];
   const unresolved: TemporalSpan[] = [];
-  const discovered = [...source.matchAll(timeConcernPattern())].map((match) => {
+  const discovered = [...source.matchAll(calendarLiteralPattern())].map((match) => {
     const span = temporalLexicalExtent(source, match.index, match.index + match[0].length);
-    const projection = resolveTemporalProjection(match[0], anchor ?? null);
-    // Year discovery includes its preposition; role/range binding needs the
-    // actual date span, just as month/day discovery does.
-    const yearOffset = projection?.time_precision === "year" && projection.time_source === "explicit"
-      ? match[0].search(/[1-9]\d{3}/u) : 0;
+    const projection = resolveTemporalProjection(match[0]);
     return { span, lexeme: { start: match.index, end: match.index + match[0].length },
       candidate: projection === null ? undefined : {
-        start: match.index + Math.max(0, yearOffset), end: match.index + match[0].length, projection } };
+        start: match.index, end: match.index + match[0].length, projection } };
   });
   // Compact closed ranges are whole calendar units. Let the existing range
   // owner establish their two endpoints before treating the dash as attachment.

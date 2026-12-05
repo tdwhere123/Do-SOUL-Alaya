@@ -1,11 +1,10 @@
 import { type SourceSemanticAccessPolicy, type SourceSemanticAccessSignal,
   type SourceSemanticResourceLedger } from "@do-soul/alaya-protocol";
-import { scoreQueryEvidenceContent } from "../../embedding-recall/evidence/query-evidence-scoring.js";
-import { compileRecallQueryProbes, type RecallQueryProbes } from "../query/recall-query-probes.js";
+import { compileSourceLexicalQuery, scoreSourceLexicalContent, type SourceLexicalQuery } from "../../source-index/source-lexical-navigation.js";
 import { CoreError } from "../../shared/errors.js";
 
 const UNKNOWN_SIGNAL: SourceSemanticAccessSignal = { source_text_score: null, interpretation_reading_score: 0 };
-type Reading = Readonly<{ alternative: number; frame: string; probes: Readonly<RecallQueryProbes> }>;
+type Reading = Readonly<{ alternative: number; frame: string; probes: Readonly<SourceLexicalQuery> }>;
 /** Borrowed reading fields only; neither a source interpretation nor its proof is retained here. */
 type FrameReading = Readonly<{ id: string; predicate_support: Readonly<{ reading: string }> }>;
 
@@ -15,27 +14,27 @@ function sourceRecallAccessOrderCost(count: number): Readonly<{ work_units: numb
 
 /** Internal native policy. Semantic gateways supply verified reading facts, never a comparator. */
 export function createSourceRecallAccessPolicy(original: string,
-  compileReadings: (compile: (text: string) => Readonly<RecallQueryProbes>) => readonly Reading[],
+  compileReadings: (compile: (text: string) => Readonly<SourceLexicalQuery>) => readonly Reading[],
   policy: SourceSemanticAccessPolicy, meter: SourceSemanticResourceLedger, accessHint?: string) {
   if (accessHint !== undefined && policy === "canonical-v1") {
     throw new CoreError("VALIDATION", "canonical access cannot use an access hint");
   }
   const chargeQueryFeatures = (text: string, ledger: SourceSemanticResourceLedger): void =>
     ledger.charge(64 * (text.length + 1), 128 * (text.length + 1), "access query features");
-  const compile = (text: string): Readonly<RecallQueryProbes> => {
+  const compile = (text: string): Readonly<SourceLexicalQuery> => {
     chargeQueryFeatures(text, meter);
-    return compileRecallQueryProbes(text);
+    return compileSourceLexicalQuery(text);
   };
   const originalProbes = compile(original);
   const readings = compileReadings(compile);
-  const cost = (length: number, probes: Readonly<RecallQueryProbes>) => ({
+  const cost = (length: number, probes: Readonly<SourceLexicalQuery>) => ({
     work_units: (length + 1) * (4 + Math.min(32, probes.lexical_terms.length) + Math.min(12, probes.phrases.length)),
     memory_bytes: 16 * (length + 1)
   });
-  const score = (text: string, probes: Readonly<RecallQueryProbes>, ledger: SourceSemanticResourceLedger): number => {
+  const score = (text: string, probes: Readonly<SourceLexicalQuery>, ledger: SourceSemanticResourceLedger): number => {
     const needed = cost(text.length, probes);
     ledger.charge(needed.work_units, needed.memory_bytes, "access text normalization and scoring");
-    return scoreQueryEvidenceContent(text, probes);
+    return scoreSourceLexicalContent(text, probes);
   };
   type Scored = { readonly identity: string; readonly signal: SourceSemanticAccessSignal };
   const compare = (aIdentity: string, aSignal: SourceSemanticAccessSignal,

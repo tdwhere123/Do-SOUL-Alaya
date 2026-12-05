@@ -72,6 +72,13 @@ export async function loadLocomo(
   variant: LocomoVariant,
   options: { dataDir?: string; pinnedMetaRoot?: string } = {}
 ): Promise<readonly LocomoSample[]> {
+  return (await loadVerifiedLocomo(variant, options)).conversations;
+}
+
+export async function loadVerifiedLocomo(
+  variant: LocomoVariant,
+  options: { dataDir?: string; pinnedMetaRoot?: string } = {}
+) {
   const dataDir = options.dataDir ?? DATA_DIR_ROOT;
   const localPath = path.join(dataDir, `${variant}.json`);
   const pinnedPath = pinnedMetaPath(variant, options.pinnedMetaRoot);
@@ -84,26 +91,29 @@ export async function loadLocomo(
       `locomo dataset not pinned: ${variant}; commit a checksum to docs/bench-history/datasets/${variant}.meta.json first`
     );
   }
-  const pinned = JSON.parse(pinnedRaw) as { sha256?: unknown };
+  const pinned = JSON.parse(pinnedRaw) as {
+    sha256?: unknown; conversation_count?: unknown; dialogue_total?: unknown; qa_total?: unknown
+  };
   if (typeof pinned.sha256 !== "string" || pinned.sha256.length === 0) {
     throw new Error(`locomo pinned meta missing sha256: ${pinnedPath}`);
   }
 
-  let raw: string;
+  let raw: Buffer;
   try {
-    raw = await readFile(localPath, "utf8");
+    raw = await readFile(localPath);
   } catch {
     throw new Error(
       `locomo dataset not fetched: ${variant}; run 'alaya-bench-runner fetch-locomo --variant ${variant}'`
     );
   }
-  const actualSha = createHash("sha256").update(raw, "utf8").digest("hex");
+  const actualSha = createHash("sha256").update(raw).digest("hex");
   if (actualSha !== pinned.sha256) {
     throw new Error(
       `locomo dataset checksum mismatch: ${variant}; pinned=${pinned.sha256}; actual=${actualSha}; re-fetch with 'alaya-bench-runner fetch-locomo --variant ${variant}'`
     );
   }
-  return validateDataset(JSON.parse(raw) as unknown);
+  return { conversations: validateDataset(JSON.parse(raw.toString("utf8")) as unknown),
+    sha256: actualSha, metadata: pinned };
 }
 
 function validateDataset(raw: unknown): readonly LocomoSample[] {

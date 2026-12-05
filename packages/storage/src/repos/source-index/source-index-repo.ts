@@ -27,7 +27,7 @@ import { readQuestionTimeDomain } from "./question-time-domain.js";
 import { readMemberListing, readStatementWitnesses, readTemplateStatements } from "./template-statements.js";
 import { readTaskObservation } from "./task-observation.js";
 import { readHostDependency } from "./host-dependency.js";
-import { nextStatementRelationOverlayTarget, readStatementRelationText, readStatementRelationVectors,
+import { nextStatementRelationOverlayTarget, readStatementRelationText, readStatementRelationVectors, readStatementVectorCandidates,
   writeStatementRelationVector } from "./statement-relation-vectors.js";
 
 /** Mechanical CAS/materialization for Core's SourceIndexLifecycle. No inference or truth promotion. */
@@ -70,8 +70,8 @@ export class SqliteSourceIndexRepository implements SourceIndexRepository, Sourc
   }
 
   public readMemberListing(source: SourceIndexTarget, vectors: Readonly<{ generation_id: string; dimensions: number }> | null,
-    budget: SourceSemanticResourceBudget) {
-    return this.atomic(() => readMemberListing(this.database, this.records, source, vectors, budget, this.sha256), "read");
+    budget: SourceSemanticResourceBudget, options?: Readonly<{ includeAttribution?: boolean }>) {
+    return this.atomic(() => readMemberListing(this.database, this.records, source, vectors, budget, this.sha256, options), "read");
   }
   public readStatementWitnesses(source: SourceIndexTarget, keys: readonly SourceIndexTarget[], anchors: readonly string[], budget: SourceSemanticResourceBudget) {
     return this.atomic(() => readStatementWitnesses(this.database, this.records, source, keys, anchors, budget, this.sha256), "read");
@@ -80,6 +80,18 @@ export class SqliteSourceIndexRepository implements SourceIndexRepository, Sourc
   public readStatementRelationVectors(workspaceId: string, keys: readonly string[], budget: SourceSemanticResourceBudget) {
     BoundedIdSchema.parse(workspaceId);
     return this.atomic(() => readStatementRelationVectors(this.database, workspaceId, keys, budget), "read");
+  }
+
+  public readStatementRelationVectorCandidates(workspaceId: string, cursor: Parameters<typeof readStatementVectorCandidates>[3],
+    limit: number, budget: SourceSemanticResourceBudget, questionTime?: QuestionTimePreference) {
+    BoundedIdSchema.parse(workspaceId);
+    return this.atomic(() => readStatementVectorCandidates(this.database, this.records, workspaceId, cursor, limit, budget, questionTime, "relation", this.targetCapture), "read");
+  }
+
+  public readStatementKeyVectorCandidates(workspaceId: string, cursor: Parameters<typeof readStatementVectorCandidates>[3],
+    limit: number, budget: SourceSemanticResourceBudget, questionTime?: QuestionTimePreference) {
+    BoundedIdSchema.parse(workspaceId);
+    return this.atomic(() => readStatementVectorCandidates(this.database, this.records, workspaceId, cursor, limit, budget, questionTime, "key", this.targetCapture), "read");
   }
 
   public readStatementRelationText(workspaceId: string, generationId: string, rootKey: string, budget: SourceIndexBudget) {

@@ -93,3 +93,46 @@ it("publishes a cached statement beyond the first round page and rejects incompl
     await env.close();
   }
 });
+
+it("stamps published statement capsules and memories at recordedAt when provided", { timeout: 30_000 }, async () => {
+  const env = await createStatementSessionEnvironment();
+  try {
+    const questionId = "recorded-clock-q", container = longMemEvalSessionContainer(questionId, 0);
+    const recordedAt = "2023-09-13T09:00:00.000Z";
+    const messages = [
+      { message_id: "m-0", position: 0, role: "user" as const, content: "I adopted a greyhound named Comet.",
+        completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: [] },
+      { message_id: "m-1", position: 1, role: "assistant" as const, content: "Congratulations on Comet.",
+        completeness: "complete" as const, fidelity: "original_bytes" as const, semantic_dependencies: [] }
+    ];
+    await new SqliteRunRepo(env.database).create({ run_id: WORKSPACE, workspace_id: WORKSPACE, title: "publication", goal: null,
+      run_mode: "chat", engine_binding_id: null, engine_class: null, run_state: "idle", current_surface_id: null });
+    await captureLongMemEvalWindow(() => env.capture({ container, messages, closes_tail: true }));
+    const rounds = env.database.connection.prepare(`SELECT round_index, root_id FROM host_session_rounds
+      WHERE workspace_id = ? AND state = 'done' ORDER BY round_index`).all(WORKSPACE) as { round_index: number; root_id: string }[];
+    const publication = { sources: rounds.map(row => ({ session_index: 0, round_index: row.round_index, record_id: row.root_id })) };
+    const cache = join(env.directory, "clock.json"), map = join(env.directory, "session-map.jsonl");
+    writeFileSync(cache, JSON.stringify({
+      raw_json: JSON.stringify({ messages: [{ message_id: "cached-m0",
+        statements: [{ text: "The user adopted a greyhound named Comet.", relation: "life" }] }] }),
+      source_statement: { request: { messages: [{ message_id: "cached-m0", role: "user", text: "I adopted a greyhound named Comet." }] } }
+    }));
+    writeFileSync(map, JSON.stringify({ question_id: questionId, session_index: 0, cache_file: cache }) + "\n");
+    process.env.STATEMENT_MAP = map;
+    env.database.close();
+    const script = fileURLToPath(new URL("../../../scripts/recall-statement-keys.mjs", import.meta.url));
+    const { publishStatementKeys } = await import(pathToFileURL(script).href);
+    expect(await publishStatementKeys({ snapshot: env.filename, workspace: WORKSPACE, question: { question_id: questionId },
+      publication, recordedAt })).toMatchObject({ status: "published", statements: 1, rejections: [] });
+    const reopened = initDatabase({ filename: env.filename });
+    try {
+      expect(reopened.connection.prepare("SELECT created_at, updated_at FROM evidence_capsules").all())
+        .toEqual([{ created_at: recordedAt, updated_at: recordedAt }]);
+      expect(reopened.connection.prepare("SELECT created_at, updated_at FROM memory_entries").all())
+        .toEqual([{ created_at: recordedAt, updated_at: recordedAt }]);
+      expect(reopened.connection.prepare("SELECT COUNT(*) AS n FROM source_statement_artifacts").get()).toEqual({ n: 1 });
+    } finally { reopened.close(); }
+  } finally {
+    await env.close();
+  }
+});

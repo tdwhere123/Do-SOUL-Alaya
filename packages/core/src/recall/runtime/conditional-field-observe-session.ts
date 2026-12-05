@@ -13,7 +13,7 @@ import {
   type RelationObserverRow,
   type SourceObserverPage
 } from "../conditional-field/observers/observe.js";
-import { sourceFamilySettled, sourceSeedCursorAdvanced } from "../conditional-field/observers/source-root-observe.js";
+import { sourceFamilySettled, sourceSeedCursorAdvanced, sourceSeedLaneCount, usesSourceAwareSeed } from "../conditional-field/observers/source-root-observe.js";
 import { sourceIdentityObservationWork } from "../conditional-field/observers/observe-ports.js";
 import { hasMeasurementProducer, measurementCursorAdvanced, measurementWorkRequirement, requiresStoredMeasurement } from "../conditional-field/observers/measure-stored.js";
 import { measurementEffectsFor, measurementIsMissing } from "./measurement-effects.js";
@@ -105,6 +105,10 @@ export type ObservationSession = {
 export function runObservationRounds(session: ObservationSession): FieldEngineState {
   const { input, interpretation, memoryBox } = session;
   const observationWork = sourceIdentityObservationWork(input.readers);
+  const sourceAwareSeed = usesSourceAwareSeed(interpretation.view.result_kind_view, input.readers);
+  let consecutiveStalledSeeds = 0;
+  let seedStalled = false;
+  let pendingSeedInterruption = false;
   for (let round = 0; round < MAX_OBSERVE_ROUNDS; round += 1) {
     memoryBox.remaining = Math.max(0, session.state.remaining_memory_bytes - memoryBox.cachedBytes);
     // A finalization reserve can leave no observation bytes at all. Report that
@@ -112,7 +116,7 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
     if (memoryBox.remaining === 0 && session.state.residuals.some(row => row.status === "open" || row.status === "interrupted")) {
       return { ...interruptObservedField(session.state), memory_exhausted: true };
     }
-    const seedFirst = session.state.pending_path_effects === undefined && session.state.pair_demands.size === 0
+    const seedFirst = !seedStalled && session.state.pending_path_effects === undefined && session.state.pair_demands.size === 0
       && session.state.residuals.some((region) => region.kind === "seed"
         && (region.status === "open" || region.status === "interrupted"));
     if (!seedFirst && refreshPathFrontier(session)) return session.state;
@@ -122,7 +126,9 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
     }
     if (terminalObserver(session.state.last_observer_status)) break;
     const proposal = proposeFieldWork(session.state);
-    if (proposal.actions.length === 0) {
+    const actions = seedStalled ? proposal.actions.filter((item) => item.action !== "seed") : proposal.actions;
+    if (actions.length === 0) {
+      if (seedStalled) return finalizeObservedSession(session, !terminalObserver(session.state.last_observer_status));
       const pin = input.readers.snapshotPin === undefined ? 0 : SNAPSHOT_PIN_NATIVE_WORK;
       if (session.state.residuals.some(region => region.kind === "seed"
         && (region.status === "open" || region.status === "interrupted"))) {
@@ -137,7 +143,8 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
       }
       break;
     }
-    for (const proposed of proposal.actions) {
+    let progressed = false;
+    for (const proposed of actions) {
       const pinWork = input.readers.snapshotPin === undefined ? 0 : SNAPSHOT_PIN_NATIVE_WORK;
       const rowWork = proposed.action === "adjacency" ? adjacencyRowWork(input.readers) : session.seedUnitCost;
       const capacity = Math.floor((session.state.remaining_exploration - pinWork - 1) / rowWork);
@@ -156,8 +163,24 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
           : interruptObservedField(session.state);
       }
       if (action.action === "seed") {
-        if (phaseTime(session, "seed", () => consumeSeedPage(session, action))) return session.state;
+        const outcome = phaseTime(session, "seed", () => consumeSeedPage(session, action));
+        if (outcome === "stop") return session.state;
+        if (outcome === "stalled") {
+          pendingSeedInterruption = true;
+          consecutiveStalledSeeds += 1;
+          const maxLanes = !sourceAwareSeed ? 1 : sourceSeedLaneCount(
+            session.cursors.get(action.region_id)?.committed_through ?? session.state.resume_cursors[action.region_id],
+            (interpretation.view.result_kind_view ?? "mixed") !== "source_only" && input.query_text !== undefined,
+            input.readers.lexical !== undefined
+          );
+          if (consecutiveStalledSeeds >= maxLanes) seedStalled = true;
+          continue;
+        }
+        pendingSeedInterruption = outcome === "interrupted_progress";
+        consecutiveStalledSeeds = 0;
+        progressed = true;
       } else if (action.action === "measurement") {
+        progressed = true;
         if (phaseTime(session, "measurement", () => consumeMeasurementPage(session, action))) return session.state;
       } else if (action.action === "relation") {
         // Later seed and adjacency pages can still introduce unresolved guards.
@@ -165,19 +188,26 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
         if (session.state.pending_path_effects !== undefined || session.state.residuals.some((region) =>
           (region.kind === "seed" || region.kind === "adjacency" || region.kind === "binding") &&
           (region.status === "open" || region.status === "interrupted"))) continue;
+        progressed = true;
         session.state = closeRegion(session.state, interpretation, action, session.cursors,
           session.unresolvedGuard || session.missingMeasurement || (session.state.unresolved_seed_count ?? 0) > 0
             ? "unknown" : "exhausted");
       } else {
         if (incompleteObserver(session.state.last_observer_status)) break;
+        progressed = true;
         if (phaseTime(session, "adjacency", () => consumeAdjacencyPage(session, action))) return session.state;
       }
     }
+    if (seedStalled && !progressed) return finalizeObservedSession(session, !terminalObserver(session.state.last_observer_status));
   }
+  return finalizeObservedSession(session, pendingSeedInterruption && !terminalObserver(session.state.last_observer_status));
+}
+
+function finalizeObservedSession(session: ObservationSession, interrupted: boolean): FieldEngineState {
+  const base = interrupted ? interruptObservedField(session.state) : session.state;
   const settled = settleSourceDomainResidual(
-    settleDiscoveryResidual(session.state, interpretation, session.cursors,
-      session.pairProgress),
-    interpretation, session.cursors, sourceDomainSettleCoverage(session));
+    settleDiscoveryResidual(base, session.interpretation, session.cursors, session.pairProgress),
+    session.interpretation, session.cursors, sourceDomainSettleCoverage(session));
   return Object.freeze({ ...settled,
     pair_progress: session.pairProgress.snapshot, pair_completed_count: session.pairProgress.completed,
     pair_revision: session.pairProgress.revision, pair_progress_bytes: session.pairProgress.bytes,
@@ -185,8 +215,9 @@ export function runObservationRounds(session: ObservationSession): FieldEngineSt
     pair_demands: session.pairProgress.demanded, resume_subjects: session.subjects.snapshot });
 }
 
-function consumeSeedPage(session: ObservationSession, action: ObservationAction): boolean {
+function consumeSeedPage(session: ObservationSession, action: ObservationAction): "continue" | "interrupted_progress" | "stalled" | "stop" {
   const { input, interpretation, lease, cursors, pairProgress, subjects, observedAt, sourceFacts } = session;
+  const sourceAwareSeed = usesSourceAwareSeed(interpretation.view.result_kind_view, input.readers);
   const before = session.state;
   const observed = observeSeed(input, interpretation, lease, action, cursors, observedAt);
   recordObserverWork(session, "seed", observed);
@@ -196,7 +227,7 @@ function consumeSeedPage(session: ObservationSession, action: ObservationAction)
   addSubjects(subjects, seedIds);
   recordObservedAt({ ...input, sourceCache: session.sourceCache }, seedIds, observedAt, sourceFacts);
   recordSourceRootFacts(observed.source_roots ?? [], observed.page.observations, sourceFacts);
-  if (input.readers.sourceRoots !== undefined
+  if (sourceAwareSeed
     && observed.page.outcome.status === "unavailable"
     && !sourceFamilySettled(observed.page.cursor.committed_through)) {
     session.sourceFamilyUnavailable = true;
@@ -205,25 +236,26 @@ function consumeSeedPage(session: ObservationSession, action: ObservationAction)
   let effects: readonly FieldObservationEffect[];
   try { effects = seedEffects(observed.page.observations, interpretation, input.as_of, bindingContexts,
     session.state.compiled_automaton); }
-  catch (error) { return rejectBindingResource(session, error); }
+  catch (error) { rejectBindingResource(session, error); return "stop"; }
   session.state = applyObserverPage({ ...retainBindingContexts(session.state, bindingContexts), resume_subjects: subjects.snapshot }, { page: observed.page,
     effects, work: observed.work,
     resume_cursors: resumeCursors(cursors, pairProgress) });
-  if (session.state.retention_rejected !== undefined || session.state.memory_exhausted) return true;
+  if (session.state.retention_rejected !== undefined || session.state.memory_exhausted) return "stop";
   subjects.snapshot = session.state.resume_subjects;
   session.state = retainObservedContext(before, session.state, sourceFacts, session.relationRows, subjects, pairProgress);
-  if (session.state.memory_exhausted) return true;
+  if (session.state.memory_exhausted) return "stop";
   const priorCursor = before.resume_cursors[action.region_id] ?? null;
-  if (input.readers.sourceRoots === undefined ? observed.page.cursor.committed_through !== priorCursor
-    : sourceSeedCursorAdvanced(priorCursor, observed.page.cursor.committed_through)) input.on_retained_progress?.();
+  const cursorAdvanced = sourceAwareSeed
+    ? sourceSeedCursorAdvanced(priorCursor, observed.page.cursor.committed_through)
+    : observed.page.cursor.committed_through !== priorCursor;
+  if (cursorAdvanced) input.on_retained_progress?.();
   if (pairProgress.hasOpenDemand()) {
     session.state = reopenAdjacency(session.state);
   }
-  if (refreshPathFrontier(session)) return true;
-  if (observed.page.outcome.status !== "interrupted") return false;
-  if (observed.page.cursor.committed_through === (before.resume_cursors[action.region_id] ?? null)) return true;
+  if (refreshPathFrontier(session)) return "stop";
+  if (observed.page.outcome.status !== "interrupted") return "continue";
   session.state = { ...session.state, last_observer_status: "open" };
-  return false;
+  return cursorAdvanced ? "interrupted_progress" : "stalled";
 }
 
 function refreshPathFrontier(session: ObservationSession): boolean {

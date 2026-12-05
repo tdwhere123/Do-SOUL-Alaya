@@ -1,11 +1,14 @@
 import {
-  AlayaError, HOST_SESSION_LIMITS, HostSessionCaptureRequestSchema, type HostScopedReference, type HostSessionCaptureRequest,
+  HOST_SESSION_LIMITS, HostSessionCaptureRequestSchema, type HostScopedReference, type HostSessionCaptureRequest,
   type HostSessionCaptureResponse
 } from "@do-soul/alaya-protocol";
 import type { HostSessionIssuer } from "../../../../../core-daemon/src/garden/host-session/host-session-capture.js";
 import { assertVerifiedLongMemEvalDatasetMembership, type LoadedLongMemEvalDataset } from "./fetch.js";
 import { conversationRole, type LongMemEvalQuestion } from "./dataset.js";
 import { requireLongMemEvalTimestamp } from "./source-time.js";
+import { captureHostSessionWindow } from "../../../runs/snapshot/source-records/host-session-publication.js";
+
+export { captureHostSessionWindow as captureLongMemEvalWindow };
 
 export const LONGMEMEVAL_HOST_SESSION_PRODUCER = "longmemeval-structured-source";
 const UNVERIFIED_LONGMEMEVAL_HOST_SESSION_PRODUCER = "longmemeval-unverified-source";
@@ -32,7 +35,14 @@ export function createUnverifiedLongMemEvalHostSessionIssuer(datasetSha256: stri
     workspace_id: request.workspace_id, producer: UNVERIFIED_LONGMEMEVAL_HOST_SESSION_PRODUCER, basis: "host_session" as const }) });
 }
 
-/** Each session's complete messages in request-sized windows; the last window closes the session. */
+/**
+ * Each session's complete messages in request-sized windows; the last window closes the session.
+ *
+ * Complete messages emit `semantic_dependencies: []`. Upgrading legacy pre-dependency captures
+ * (whose ledger rows recorded `semantic_dependencies_digest = NULL`) to `semantic_dependencies: []`
+ * requires fresh isolated publication rather than in-place replay onto an existing ledger, which
+ * rejects dependency metadata changes for the same `message_id` with `CONFLICT`.
+ */
 export function longMemEvalHostSessionRequests(question: LongMemEvalQuestion):
   readonly Readonly<{ sessionIndex: number; requests: readonly HostSessionCaptureRequest[] }>[] {
   return question.haystack_sessions.map((session, sessionIndex) => {
@@ -40,8 +50,9 @@ export function longMemEvalHostSessionRequests(question: LongMemEvalQuestion):
     const container = longMemEvalSessionContainer(question.question_id, sessionIndex);
     const messages = session.map((message, position) => {
       const content = boundedContent(message.content);
+      const completeness = content === message.content ? "complete" as const : "excerpt" as const;
       return { message_id: `${question.question_id}:s${sessionIndex}:m${position}`, position, role: conversationRole(message.role),
-        content, completeness: content === message.content ? "complete" as const : "excerpt" as const,
+        content, completeness, ...(completeness === "complete" ? { semantic_dependencies: [] } : {}),
         fidelity: "original_bytes" as const, host_reported_at: hostReportedAt };
     });
     const requests: HostSessionCaptureRequest[] = [];
@@ -61,27 +72,9 @@ export async function importLongMemEvalQuestion(
 ): Promise<readonly HostSessionCaptureResponse[]> {
   const responses: HostSessionCaptureResponse[] = [];
   for (const session of longMemEvalHostSessionRequests(question)) {
-    for (const request of session.requests) responses.push(await captureLongMemEvalWindow(() => capture(request, issuer)));
+    for (const request of session.requests) responses.push(await captureHostSessionWindow(() => capture(request, issuer)));
   }
   return responses;
-}
-
-/** Publication consumers finish each accepted window before checkpointing its sources. */
-export async function captureLongMemEvalWindow(capture: () => Promise<HostSessionCaptureResponse>,
-  checkCancellation: () => void = () => undefined): Promise<HostSessionCaptureResponse> {
-  checkCancellation();
-  const first = await capture();
-  let result = first, admitted = first.admitted_round_count;
-  while ((result.pending_round_count ?? 0) > 0) {
-    checkCancellation();
-    const previous = result.pending_round_count!;
-    result = await capture();
-    if ((result.pending_round_count ?? 0) >= previous) {
-      throw new AlayaError("UNAVAILABLE", "host session publication made no recovery progress");
-    }
-    admitted += result.admitted_round_count;
-  }
-  return { ...first, admitted_round_count: admitted, pending_round_count: result.pending_round_count };
 }
 
 /** A message over the capture limit is retained as an honest leading excerpt, never silently dropped. */

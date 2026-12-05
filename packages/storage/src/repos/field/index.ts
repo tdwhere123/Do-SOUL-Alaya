@@ -27,6 +27,11 @@ export {
   SqliteFieldSourceSpanRepo
 } from "./source-repo.js";
 export {
+  ADJACENT_PROBE_MIN_BYTES,
+  resolveAnchorScopeClass,
+  verifyEligibleAdjacentTarget
+} from "./adjacent-source-root-reader.js";
+export {
   SqliteSourceRootRecallReader,
   type ContentCursor,
   type SourceRootHydratePage,

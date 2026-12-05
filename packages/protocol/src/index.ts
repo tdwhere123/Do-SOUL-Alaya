@@ -41,7 +41,7 @@ export * from "./recall/source-index-lexical.js";
 export type * from "./recall/source-index-query.js";
 export { SourceIndexQueryResourcesSchema } from "./recall/source-index-query.js";
 export { SOURCE_DISCLOSURE_CODEC_VERSION, SOURCE_DISCLOSURE_DELTA_CODEC_VERSION, SourceDisclosureSchema,
-  encodeSourceDisclosure, encodePageSourceDisclosure, sourceDisclosureFieldByteSavings,
+  encodeSourceDisclosure, encodePageSourceDisclosure, decodePageSourceDisclosure, sourceDisclosureFieldByteSavings,
   qualifySourceDisclosure, sourceDisclosureProofUse, sourceDisclosure, decodeHistoricalSourceDisclosure, EvidenceTextDisclosuresSchema,
   type SourceDisclosure, type SourceDisclosureSemantic,
   type EvidenceTextDisclosures } from "./recall/source-disclosure.js";
@@ -237,6 +237,7 @@ export * from "./workers/auditor-ports.js";
 export * from "./shared/read-error-message.js";
 export { AlayaError, CommittedObjectError, type AlayaErrorOptions } from "./shared/alaya-error.js";
 export { deepFreeze } from "./shared/deep-freeze.js";
+export { structuralStamp, structuralStampHex } from "./shared/structural-stamp.js";
 export { isUniqueConstraintError } from "./shared/sqlite-unique-constraint.js";
 export { hashMemoryContent } from "./shared/memory-content-hash.js";
 export {
@@ -273,7 +274,7 @@ export * from "./garden/identity-observation.js";
 export * from "./garden/source-interpretation.js";
 export * from "./garden/source-interpretation-packet.js";
 export * from "./recall/conditional-field/interpretation-coordinate.js";
-export { retargetInterpretationProduct, productEndpointId, sourceGoldRootIdentity } from "./recall/conditional-field/product-identity.js";
+export { retargetInterpretationProduct, productEndpointId, sourceGoldRootIdentity, stableCanonicalStringify } from "./recall/conditional-field/product-identity.js";
 export * from "./garden/locate-source-interpretation.js";
 export * from "./evidence/source-selection.js";
 export * from "./evidence/source-reference.js";
@@ -358,3 +359,33 @@ export * from "./garden/normalize-source-semantics.js";
 export { assertSourceSemanticAccounting, sourceSemanticEvidenceClosure } from "./garden/source-semantic-accounting.js";
 
 export { SOURCE_INTERPRETATION_DEPENDENCY_CONTRACTS, sourceInterpretationDependsOnRecord } from "./garden/source-interpretation-dependency.js";
+export * from "./recall/grounded-mention-observation.js";
+export {
+  BridgeRecallHintSchema, ObservationMeasureSchema, ProposalVariableBindingsSchema, PremiseGoalSchema, RecallLabelSchema, SourceOpenTargetSchema, VariableBindingsSchema,
+  type BridgeRecallHint, type ObservationMeasure, type ProposalVariableBindings, type PremiseGoal, type SourceOpenTarget, type VariableBindings
+} from "./recall/task-observation-planning.js";
+export {
+  TextUtf8SpanLocatorSchema,
+  ImageCropLocatorSchema,
+  VideoSegmentLocatorSchema,
+  ProjectionFidelitySchema,
+  MultimodalSourcePinSchema,
+  MultimodalBundleItemSchema,
+  MultimodalEvidenceBundleSchema,
+  ExplorationBackupNodeCheckSchema,
+  ExplorationBackupLeafCheckSchema,
+  ExplorationOutcomeStepSchema,
+  OutOfTreeExplorationSafetyInputSchema,
+  type TextUtf8SpanLocator,
+  type ImageCropLocator,
+  type VideoSegmentLocator,
+  type ProjectionFidelity,
+  type MultimodalSourcePin,
+  type MultimodalBundleItem,
+  type MultimodalEvidenceBundle,
+  type ExplorationBackupNodeCheck,
+  type ExplorationBackupLeafCheck,
+  type ExplorationOutcomeStep,
+  type OutOfTreeExplorationSafetyInput
+} from "./recall/multimodal-evidence-locator.js";
+export * from "./recall/task-delivery-receipt.js";

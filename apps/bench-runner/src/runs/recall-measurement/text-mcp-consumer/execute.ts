@@ -12,10 +12,11 @@ import {
   type TextMcpConsumerInput, type TextMcpConsumerTerminal, type TextMcpLiveSurface, type TextMcpModelRequest,
   type TextMcpModelResult, type TextMcpModelWorkStatus, type TextMcpScriptedPort
 } from "./contract.js";
-import { bindTextMcpGatewayBody, decodeTextMcpAction, encodeTextMcpRequest, textMcpUtf8Bytes } from "./codec.js";
+import { bindTextMcpGatewayBody, decodeTextMcpAction, encodeTextMcpRequest, modelFacingToolText, textMcpUtf8Bytes } from "./codec.js";
+import { decodeNativeTextMcpTurn, nativeTextMcpModelRequest, type NativeRead } from "./native-tools.js";
 import { assertTextMcpOutputRoot, dispatchTextMcpRead, snapshotLiveMcpSurface } from "./live-mcp.js";
 import {
-  recallDispatchEventFields, resolveTextMcpRecallDispatch, textMcpPromptOptions
+  recallDispatchEventFields, resolveTextMcpRecallDispatch, textMcpPromptOptions, type TextMcpPromptOptions
 } from "./caller-capability-profile.js";
 
 type TextMcpComplete = TextMcpScriptedPort["complete"];
@@ -55,8 +56,7 @@ async function runTextMcpConsumer(
   assertTextMcpOutputRoot(input.root, config);
   const mapping = mapOrdinaryRecallScope(config.authorized_scopes);
   if (input.host_issued_initial_recall && mapping.status === "not_run") {
-    return freezeExecution(emptyExecution(config, { outcome: "not_run", reason: mapping.reason }, false, "idle",
-      input.caller_capability_profile));
+    return freezeExecution(emptyExecution(config, { outcome: "not_run", reason: mapping.reason }, false, "idle", input));
   }
   const started = performance.now();
   return withSemanticChainDaemon(config, input.root, async daemon => {
@@ -72,7 +72,7 @@ async function runTextMcpConsumer(
           ? { outcome: "time_ceiling" as const, model_work: "idle" as const } : blocked;
         return freezeExecution(completeExecution(config, surface, false, {
           events, modelCalls: 0, mcpDispatches, terminal, modelWork: "idle"
-        }, input.caller_capability_profile));
+        }, input));
       }
       const args = structuredClone(buildOrdinaryRecallRequest({
         query: input.query.original_query, scope_class: mapping.scope_class,
@@ -88,7 +88,7 @@ async function runTextMcpConsumer(
         return freezeExecution(completeExecution(config, surface, false, {
           events, modelCalls: 0, mcpDispatches, modelWork: "idle",
           terminal: { outcome: "host_policy_refusal", tool: resolved.tool, reason: resolved.reason }
-        }, input.caller_capability_profile));
+        }, input));
       }
       const dispatched = await dispatchTextMcpRead(daemon.mcpClient, "soul.recall", resolved.arguments);
       mcpDispatches += 1;
@@ -96,19 +96,19 @@ async function runTextMcpConsumer(
       events.push({
         kind: "host_setup", generated_by: "host_controlled_setup", tool: dispatched.tool,
         arguments: dispatched.arguments, response_state: dispatched.response_state, envelope: dispatched.envelope,
-        ...recallDispatchEventFields(resolved)
+        ...recallDispatchEventFields(resolved), ...modelVisibleDelivery(input, dispatched)
       });
       if (isUnresolvedTextMcpDelivery(dispatched.response_state)) {
         return freezeExecution(completeExecution(config, surface, true, {
           events, modelCalls: 0, mcpDispatches, modelWork: "idle",
           terminal: { outcome: "unresolved_delivery", response_state: dispatched.response_state }
-        }));
+        }, input));
       }
     }
     const loop = await runTextMcpLoop({
       daemon, complete, input, surface, events, started, mcpDispatches
     });
-    return freezeExecution(completeExecution(config, surface, hostSetup, loop, input.caller_capability_profile));
+    return freezeExecution(completeExecution(config, surface, hostSetup, loop, input));
   });
 }
 
@@ -130,15 +130,9 @@ async function runTextMcpLoop(input: Readonly<{
     }
     if (modelCalls >= ceilings.max_model_turns) { terminal = { outcome: "model_turn_ceiling" }; break; }
     const remainingToolCalls = Math.max(0, ceilings.max_tool_calls - mcpDispatches);
-    const encoded = encodeTextMcpRequest({
-      surface, query, events, ...textMcpPromptOptions(input.input),
-      ...(remainingToolCalls === 0 ? { remaining_tool_calls: 0 } : {})
-    });
-    if (textMcpUtf8Bytes(encoded) > ceilings.max_input_bytes) { terminal = { outcome: "input_ceiling" }; break; }
-    const gatewayBody = bindTextMcpGatewayBody(encoded);
-    const request = {
-      systemPrompt: encoded.systemPrompt, userPrompt: encoded.userPrompt, gatewayBody: structuredClone(gatewayBody)
-    };
+    const request = buildTurnRequest(surface, query, events, input.input, remainingToolCalls);
+    const inputBytes = modelInputBytes(request, input.input.action_protocol);
+    if (inputBytes > ceilings.max_input_bytes) { terminal = { outcome: "input_ceiling" }; break; }
     if (performance.now() - input.started >= ceilings.wall_ms) {
       terminal = { outcome: "time_ceiling", model_work: modelWork }; break;
     }
@@ -158,32 +152,60 @@ async function runTextMcpLoop(input: Readonly<{
       terminal = { outcome: "time_ceiling", model_work: "settled_late" }; break;
     }
     modelWork = "settled";
-    if (Buffer.byteLength(model.text, "utf8") > ceilings.max_output_bytes) {
-      events.push(modelTurnEvent(request.gatewayBody, model, { kind: "invalid_action", reason: "output_ceiling" }));
+    const native = input.input.action_protocol === "native_tools";
+    const outputBytes = Buffer.byteLength(model.text, "utf8") +
+      (native && model.toolCalls !== undefined ? Buffer.byteLength(JSON.stringify(model.toolCalls), "utf8") : 0);
+    if (outputBytes > ceilings.max_output_bytes) {
+      events.push(modelTurnEvent(request, model, { kind: "invalid_action", reason: "output_ceiling" }, native, inputBytes));
       terminal = { outcome: "output_ceiling" }; break;
     }
-    const finish = textMcpFinishTerminal(model.finishReason);
-    const decoded = decodeTextMcpAction(model.text);
-    events.push(modelTurnEvent(request.gatewayBody, model, decoded));
+    const finish = textMcpFinishTerminal(model.finishReason, native);
+    const decoded = native ? decodeNativeTextMcpTurn(model)
+      : [decodeTextMcpAction(model.text, input.input.action_protocol, input.input.caller_capability_profile)];
+    events.push(modelTurnEvent(request, model, native ? decoded : decoded[0], native, inputBytes));
     if (finish !== null) { terminal = finish; break; }
-    refuseBenchWorkAfterCancel();
-    if (decoded.kind === "answer") { terminal = { outcome: "answered", text: decoded.text }; break; }
-    if (decoded.kind === "invalid_action") { terminal = { outcome: "invalid_action", reason: decoded.reason }; break; }
-    if (decoded.kind === "host_policy_refusal") {
-      terminal = { outcome: "host_policy_refusal", tool: decoded.tool, reason: decoded.reason }; break;
+    for (const action of decoded) {
+      refuseBenchWorkAfterCancel();
+      if (action.kind !== "read") {
+        terminal = action.kind === "answer" ? { outcome: "answered", text: action.text }
+          : action.kind === "host_policy_refusal" ? { outcome: action.kind, tool: action.tool, reason: action.reason }
+            : { outcome: action.kind, reason: action.reason };
+        break;
+      }
+      const follow = await followDecodedRead(input, action, events, mcpDispatches);
+      mcpDispatches = follow.mcpDispatches;
+      terminal = follow.terminal;
+      if (terminal !== null) break;
     }
-    const follow = await followDecodedRead(input, decoded, events, mcpDispatches);
-    mcpDispatches = follow.mcpDispatches;
-    if (follow.terminal !== null) { terminal = follow.terminal; break; }
   }
   return { events, modelCalls, mcpDispatches, modelWork, terminal: terminal ?? { outcome: "model_turn_ceiling" } };
+}
+
+function buildTurnRequest(surface: TextMcpLiveSurface, query: string, events: readonly Record<string, unknown>[],
+  input: TextMcpConsumerInput, remainingToolCalls: number): TextMcpModelRequest {
+  const options = textMcpPromptOptions(input);
+  const encoded = encodeTextMcpRequest({ surface, query, events, ...options, remaining_tool_calls: remainingToolCalls });
+  if (input.action_protocol === "native_tools") {
+    return nativeTextMcpModelRequest({ ...encoded, ...options, events, remainingToolCalls });
+  }
+  const gatewayBody = bindTextMcpGatewayBody(encoded, options);
+  return { ...encoded, gatewayBody, ...(input.action_protocol === "strict_json_schema"
+    ? { responseFormat: gatewayBody.response_format as Record<string, unknown> } : {}) };
+}
+
+function modelInputBytes(request: TextMcpModelRequest, protocol: TextMcpPromptOptions["action_protocol"]): number {
+  if (protocol === "native_tools" || protocol === "strict_json_schema") {
+    const { model: _model, ...input } = request.gatewayBody;
+    return Buffer.byteLength(JSON.stringify(input), "utf8");
+  }
+  return textMcpUtf8Bytes(request);
 }
 
 async function followDecodedRead(
   input: Readonly<{
     daemon: BenchDaemonHandle; input: TextMcpConsumerInput; started: number;
   }>,
-  decoded: Extract<ReturnType<typeof decodeTextMcpAction>, { kind: "read" }>,
+  decoded: Extract<ReturnType<typeof decodeTextMcpAction>, { kind: "read" }> | NativeRead,
   events: Record<string, unknown>[], mcpDispatches: number
 ): Promise<{ terminal: TextMcpConsumerTerminal | null; mcpDispatches: number }> {
   const blocked = textMcpDispatchBudget(input.started, input.input.ceilings, mcpDispatches);
@@ -207,7 +229,8 @@ async function followDecodedRead(
   events.push({
     kind: "mcp_call", origin: "model_selected", tool: dispatched.tool, arguments: dispatched.arguments,
     response_state: dispatched.response_state, envelope: dispatched.envelope,
-    ...recallDispatchEventFields(resolved)
+    ...recallDispatchEventFields(resolved), ...modelVisibleDelivery(input.input, dispatched),
+    ...("toolCallId" in decoded ? { tool_call_id: decoded.toolCallId } : {})
   });
   if (isUnresolvedTextMcpDelivery(dispatched.response_state)) {
     return {
@@ -218,9 +241,16 @@ async function followDecodedRead(
   return { mcpDispatches: mcpDispatches + 1, terminal: null };
 }
 
+function modelVisibleDelivery(input: TextMcpConsumerInput, dispatched: Awaited<ReturnType<typeof dispatchTextMcpRead>>) {
+  if ((input.action_protocol === undefined || input.action_protocol === "json_object") &&
+      dispatched.arguments.response_view !== "passage") return {};
+  return { model_visible_bytes: isUnresolvedTextMcpDelivery(dispatched.response_state) ? 0
+    : Buffer.byteLength(modelFacingToolText(dispatched.envelope), "utf8") };
+}
+
 /** Default gateway chat-completions body completes only on `stop`. length/null/unknown are not ready. */
-function textMcpFinishTerminal(finishReason: string | null): TextMcpConsumerTerminal | null {
-  if (finishReason === "stop") return null;
+function textMcpFinishTerminal(finishReason: string | null, native: boolean): TextMcpConsumerTerminal | null {
+  if (finishReason === "stop" || native && finishReason === "tool_calls") return null;
   if (finishReason === "length") return { outcome: "model_incomplete", finishReason };
   return { outcome: "model_unknown", finishReason };
 }
@@ -236,7 +266,7 @@ function textMcpDispatchBudget(
 async function awaitOwnedTextMcpModel(
   complete: TextMcpComplete, request: TextMcpModelRequest, started: number, wallMs: number
 ): Promise<
-  | { invoked: true; status: "ok"; text: string; finishReason: string | null }
+  | ({ invoked: true; status: "ok" } & TextMcpModelResult)
   | { invoked: true; status: "failed"; reason: string }
   | { invoked: false; status: "time_ceiling"; model_work: "idle" }
   | { invoked: true; status: "time_ceiling"; model_work: Exclude<TextMcpModelWorkStatus, "idle" | "settled"> }
@@ -245,11 +275,12 @@ async function awaitOwnedTextMcpModel(
   refuseBenchWorkAfterCancel();
   const scope = currentBenchScope();
   const turn = new AbortController();
+  const requestForModel = { ...structuredClone(request), abortSignal: turn.signal };
   if (performance.now() - started >= wallMs) return { invoked: false, status: "time_ceiling", model_work: "idle" };
   // Keep admission and invocation in one turn: deferring the callback lets cancellation
   // become observable before previously admitted model work actually starts.
   let work: Promise<TextMcpModelResult>;
-  try { work = Promise.resolve(complete({ ...request, abortSignal: turn.signal })); }
+  try { work = Promise.resolve(complete(requestForModel)); }
   catch (error) { work = Promise.reject(error); }
   const wait = startModelWait(started, wallMs, scope);
   work.then(() => undefined, () => undefined);
@@ -327,11 +358,14 @@ function observeModelAck(work: Promise<unknown>): Promise<boolean> {
 }
 
 function readReturnedModel(result: TextMcpModelResult):
-  { status: "ok"; text: string; finishReason: string | null } | { status: "failed"; reason: string } {
+  ({ status: "ok" } & TextMcpModelResult) | { status: "failed"; reason: string } {
   if (typeof result?.text !== "string") return { status: "failed", reason: "model result text is not a string" };
   return {
     status: "ok", text: result.text,
-    finishReason: typeof result.finishReason === "string" ? result.finishReason : null
+    finishReason: typeof result.finishReason === "string" ? result.finishReason : null,
+    ...(result.toolCalls === undefined ? {} : { toolCalls: structuredClone(result.toolCalls) }),
+    ...(result.messageContent === undefined ? {} : { messageContent: result.messageContent }),
+    ...(result.refusal === undefined ? {} : { refusal: result.refusal })
   };
 }
 
@@ -344,13 +378,14 @@ function cancelledTextMcpTurn(modelWork: Exclude<TextMcpModelWorkStatus, "idle">
 }
 
 function modelTurnEvent(
-  gatewayBody: Record<string, unknown>,
-  model: { text: string; finishReason: string | null },
-  decoded: unknown
+  request: TextMcpModelRequest, model: TextMcpModelResult, decoded: unknown, native: boolean, inputBytes: number
 ): Record<string, unknown> {
   return {
-    kind: "model_turn", gatewayBody: structuredClone(gatewayBody),
-    model_text: model.text, finishReason: model.finishReason, decoded: structuredClone(decoded)
+    kind: "model_turn", gatewayBody: structuredClone(request.gatewayBody),
+    model_text: native && model.messageContent !== undefined ? model.messageContent : model.text,
+    finishReason: model.finishReason, decoded: structuredClone(decoded),
+    ...(native && model.toolCalls !== undefined ? { tool_calls: model.toolCalls } : {}),
+    ...(native || request.responseFormat !== undefined ? { model_visible_bytes: inputBytes } : {})
   };
 }
 
@@ -360,10 +395,10 @@ function completeExecution(
     events: Record<string, unknown>[]; modelCalls: number; mcpDispatches: number;
     terminal: TextMcpConsumerTerminal; modelWork: TextMcpModelWorkStatus;
   },
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  options: TextMcpPromptOptions
 ): TextMcpConsumerExecution {
   return {
-    ...baseExecution(config, hostSetup, loop.modelWork, profile), live_surface: surface,
+    ...baseExecution(config, hostSetup, loop.modelWork, options), live_surface: surface,
     consumer_model_calls: loop.modelCalls, mcp_dispatches: loop.mcpDispatches,
     events: loop.events, terminal: loop.terminal
   };
@@ -372,29 +407,31 @@ function completeExecution(
 function emptyExecution(
   config: SemanticChainConfig, terminal: TextMcpConsumerTerminal, hostSetup: boolean,
   modelWork: TextMcpModelWorkStatus,
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  options: TextMcpPromptOptions
 ): TextMcpConsumerExecution {
   return {
-    ...baseExecution(config, hostSetup, modelWork, profile), live_surface: null, consumer_model_calls: 0,
+    ...baseExecution(config, hostSetup, modelWork, options), live_surface: null, consumer_model_calls: 0,
     mcp_dispatches: 0, events: [], terminal
   };
 }
 
 function baseExecution(
   config: SemanticChainConfig, hostSetup: boolean, modelWork: TextMcpModelWorkStatus,
-  profile?: TextMcpConsumerInput["caller_capability_profile"]
+  { caller_capability_profile: profile, tool_catalog_view: toolCatalogView, action_protocol: protocol }: TextMcpPromptOptions
 ) {
   return {
     contract: TEXT_MCP_CONSUMER_CONTRACT, consumer_kind: "text_mediated_mcp" as const, model_kind: "scripted" as const,
     claims: {
-      native_provider_tool_calling: false as const, cli_host_equivalence: false as const,
+      native_provider_tool_calling: protocol === "native_tools", cli_host_equivalence: false as const,
       answer_quality: "not_verified" as const
     },
     paid_readiness: { ...TEXT_MCP_CONSUMER_PAID_READINESS },
     diagnostic_restriction: TEXT_MCP_CONSUMER_DIAGNOSTIC_RESTRICTION,
     host_setup: hostSetup, original_snapshot_sha256: config.snapshot_sha256,
     model_work: { status: modelWork, wall_ms_meaning: TEXT_MCP_WALL_MS_MEANING },
-    ...(profile === undefined ? {} : { caller_capability_profile: profile })
+    ...(profile === undefined ? {} : { caller_capability_profile: profile }),
+    ...(toolCatalogView === undefined ? {} : { tool_catalog_view: toolCatalogView }),
+    ...(protocol === undefined ? {} : { action_protocol: protocol })
   };
 }
 

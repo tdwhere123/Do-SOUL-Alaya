@@ -215,6 +215,7 @@ export {
   type SoftAssociationPathReadOptions
 } from "./repos/path/index.js";
 export {
+  ADJACENT_PROBE_MIN_BYTES,
   SqliteFieldCausalUsageRepo,
   SqliteFieldDerivationJobRepo,
   SqliteFieldEraseBarrierRepo,
@@ -227,8 +228,10 @@ export {
   generationFromRow,
   generationToRow,
   jobFromRow,
+  resolveAnchorScopeClass,
   sourceRecordFromRow,
   sourceSpanFromRow,
+  verifyEligibleAdjacentTarget,
   type FieldCausalUsageRepo,
   type FieldCausalUsageRow,
   type FieldDerivationJobRepo,
@@ -435,7 +438,7 @@ export {
   prepareIndexedRecallProjection
 } from "./repos/garden/indexed-recall-projection.js";
 
-export { SqliteRelationRecallReader, type RecallAssertionObservation, RELATION_RECALL_INDEX_SQL } from "./repos/path/reads/relation-assertion/bounded-reader.js";
+export { SqliteRelationRecallReader, type RecallAssertionObservation, type RelationReadResult, RELATION_RECALL_INDEX_SQL } from "./repos/path/reads/relation-assertion/bounded-reader.js";
 
 export { SqliteMemoryRecallReader } from "./repos/memory-entry/reads/bounded-recall-reader.js";
 export { readBoundedActiveConstraints, type BoundedGovernancePathReader } from "./repos/governance/reads/bounded-active-constraints.js";

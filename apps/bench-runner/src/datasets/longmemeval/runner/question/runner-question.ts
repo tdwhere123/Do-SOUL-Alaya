@@ -15,9 +15,7 @@ import {
   isBenchProfileEnabled
 } from "./runner-question-delivery.js";
 export {
-  WIDE_QA_DELIVERY_QUESTION_TYPES,
   buildQaDeliveredCandidates,
-  dedupeQaDeliveredCandidates,
   resolveQaDeliveryBudget,
   shouldDedupQaDelivery
 } from "./runner-question-delivery.js";

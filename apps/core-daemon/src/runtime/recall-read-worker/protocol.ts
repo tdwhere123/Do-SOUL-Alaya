@@ -8,15 +8,20 @@ import {
   ContinuationSchema,
   EnumerationPolicySchema,
   InformationIndexSchema,
+  PassageContinuitySchema,
+  PassageDirectoryAttributionSchema,
+  PassageFragmentSchema,
   PathRelationSchema,
   PayloadContinuationRequestSchema,
   QueryInterpretationProposalSchema,
   QueryViewSchema,
   RecallMemberIndexLineSchema,
   RecallTargetKindSchema,
+  RecallTaskEvidenceContextSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
-  SoulActiveConstraintSchema
+  SoulActiveConstraintSchema,
+  SoulMemorySearchDegradationReasonSchema
 } from "@do-soul/alaya-protocol";
 
 import { SourceSemanticObservationRequestSchema, type SourceSemanticObservation } from "./source-semantic-observation.js";
@@ -79,6 +84,31 @@ export const BoundedActiveConstraintsResultSchema = z
   .strict()
   .readonly();
 
+const PassageEnrichmentFragmentSchema = PassageFragmentSchema.unwrap().extend({
+  content_complete: z.boolean().optional()
+})
+  .strict()
+  .readonly();
+
+export const PassageEnrichmentItemSchema = z
+  .object({
+    open_at: z.number().int().nonnegative().optional(),
+    extra_fragments: z.array(PassageEnrichmentFragmentSchema).readonly().optional()
+  })
+  .strict()
+  .readonly();
+
+export const PassageProjectionChoiceSchema = z
+  .object({
+    include_directory: z.boolean(),
+    include_continuity: z.boolean(),
+    include_attribution: z.boolean(),
+    delivery_id: z.string().min(1).optional(),
+    degradation_reason: SoulMemorySearchDegradationReasonSchema.nullable().optional()
+  })
+  .strict()
+  .readonly();
+
 export const ConditionalFieldRecallPortResultSchema = z
   .object({
     index: InformationIndexSchema,
@@ -87,7 +117,10 @@ export const ConditionalFieldRecallPortResultSchema = z
     issued_delivery_id: z.string().optional(),
     preparation_id: z.string().optional(),
     execution_receipt: z.unknown().optional(),
-    member_index: z.array(RecallMemberIndexLineSchema).max(128).optional()
+    member_index: z.array(RecallMemberIndexLineSchema).max(128).optional(),
+    passage_enrichment: z.record(z.string(), PassageEnrichmentItemSchema).optional(),
+    continuity_by_label: z.record(z.string(), PassageContinuitySchema).optional(),
+    directory_attribution_by_label: z.record(z.string(), PassageDirectoryAttributionSchema).optional()
   })
   .strict()
   .readonly();
@@ -128,7 +161,9 @@ export const ConditionalFieldRecallWorkerPayloadSchema = z
     protocol_version: RecallReadWorkerProtocolVersionSchema.optional(),
     supported_result_kinds: z.array(RecallTargetKindSchema).readonly().optional(),
     supports_source_evidence: z.boolean().optional(),
-    supports_product_updates: z.boolean().optional()
+    supports_product_updates: z.boolean().optional(),
+    response_view: z.enum(["full", "compact", "passage"]).optional(),
+    task_evidence: RecallTaskEvidenceContextSchema.optional()
   })
   .strict()
   .readonly();

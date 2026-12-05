@@ -110,9 +110,12 @@ export type SourceRootHydrateObserverPage = Readonly<{
   readonly rowsRead: number;
   readonly bytesRead: number;
   readonly metadataBytes?: number;
+  readonly nativeBytes?: number;
   readonly nativeWork?: number;
   readonly unavailable: boolean;
   readonly resourceLimited?: boolean;
+  /** True when the requested source window was clipped by bounded storage, independently of native resource exhaustion. */
+  readonly contentWindowClipped?: boolean;
 }>;
 
 export type RelationObserverRow = Readonly<{
@@ -168,6 +171,8 @@ export type NativeSourceNomination = Readonly<{
   /** An explicitly bound source pool can include scoped or proved catalog roots. */
   admitted_roots?: readonly import("@do-soul/alaya-protocol").SourceEvidenceTarget[];
   catalog_positions?: Readonly<Record<string, number>>;
+  short_turn_bracket?: Readonly<{ target: import("@do-soul/alaya-protocol").SourceEvidenceTarget;
+    body_bytes: number; anchors: readonly [string, string] }>;
   navigation_digests?: Readonly<{ original: string; hint?: string }>;
   /** Acquisition was paid outside field exploration; an explicit retained_bytes still belongs to field memory. */
   charged_by_caller?: true;
@@ -178,10 +183,42 @@ export type NativeSourceNomination = Readonly<{
   association_retained_bytes?: number;
 }>;
 
+type AdjacentSourceRootsObserverPage = Readonly<{
+  readonly rows: readonly Readonly<{
+    readonly relation: "prev_round_in_session" | "next_round_in_session";
+    readonly step: number;
+    readonly row: SourceRootObserverRow;
+  }>[];
+  readonly rowsRead: number;
+  readonly bytesRead: number;
+  readonly metadataBytes?: number;
+  readonly nativeBytes?: number;
+  readonly nativeWork?: number;
+  readonly unavailable?: boolean;
+  readonly resourceLimited?: boolean;
+}>;
+
+export type ContainerInventoryManifest = Readonly<{
+  readonly status: "verified_complete" | "unavailable" | "open";
+  readonly domainId: string;
+  readonly pins: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+  readonly pendingRoundCount: number;
+  readonly rowsRead: number;
+  readonly bytesRead: number;
+  readonly reason?: string;
+}>;
+
+export type ObserverMemberIndexSurface = Readonly<{
+  readonly member_index: readonly import("@do-soul/alaya-protocol").RecallMemberIndexLine[];
+  readonly continuity_by_label?: Readonly<Record<string, import("@do-soul/alaya-protocol").PassageContinuity>>;
+  readonly directory_attribution_by_label?: Readonly<Record<string, import("@do-soul/alaya-protocol").PassageDirectoryAttribution>>;
+}>;
+
 export type ObserverReaders = Readonly<{
   readonly nominateSources?: (input: Readonly<{
     workspaceId: string; query: string; authorizedScopes: readonly string[] | null;
     budget: { work_units: number; memory_bytes: number };
+    funding?: "allowance" | "request";
     /** Query-lease source restriction, carried into acquisition identity and cost. */
     sourceId?: string;
     /** Prepared access hint; a discovery proposal, never proof of relevance. */
@@ -247,6 +284,23 @@ export type ObserverReaders = Readonly<{
     continuation?: Readonly<{ reference: import("@do-soul/alaya-protocol").HostSourceDependency;
       start_offset: number; source_occurrence_id: string; source_span: readonly [number, number] }>;
   }>) => import("../../runtime/source-dependency-delivery.js").SourceDependencyDeliveryRead;
+  readonly sourceHostInventory?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly rootId: string;
+    readonly sourceVersion: string;
+    readonly contentDigest: string;
+    readonly authorizedScopes: readonly import("@do-soul/alaya-protocol").SourceScopeClass[] | null | undefined;
+    readonly workLimit: number;
+    readonly nativeByteLimit: number;
+    readonly memoryLimit: number;
+  }>) => Readonly<{
+    readonly status: "unknown" | "captured" | "unavailable" | "resource_limited" | "invalid";
+    readonly inventory?: import("@do-soul/alaya-protocol").HostOccurrenceInventory;
+    readonly rowsRead: number;
+    readonly nativeBytes: number;
+    readonly work: number;
+    readonly memory: number;
+  }>;
   readonly relation?: (input: Readonly<{
     readonly workspaceId: string;
     readonly subject: string | null;
@@ -284,6 +338,34 @@ export type ObserverReaders = Readonly<{
     readonly workLimit?: number;
   }>) => StoredPairMeasurement;
   readonly measureStoredPairs?: (input: MeasureStoredPairsInput) => StoredPairsMeasurement;
+  readonly adjacentSourceRoots?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly rootId: string;
+    readonly steps: 1 | 2;
+    readonly asOf: string;
+    readonly byteLimit: number;
+    readonly adjacentWindow?: "byte_budget";
+    readonly byteBudget?: number;
+    readonly maxWindowSteps?: number;
+    readonly isCovered?: (target: import("@do-soul/alaya-protocol").SourceEvidenceTarget, bodyBytes: number) => boolean;
+    readonly nativeByteLimit?: number;
+    readonly workLimit?: number;
+    readonly authorizedScopes: readonly string[] | null | undefined;
+  }>) => AdjacentSourceRootsObserverPage;
+  readonly containerInventory?: (input: Readonly<{
+    readonly workspaceId: string;
+    readonly domainId: string;
+    readonly authorizedScopes: readonly string[] | null | undefined;
+    readonly proposedPins?: readonly import("@do-soul/alaya-protocol").ScopeInventoryPin[];
+    readonly workLimit?: number;
+    readonly nativeByteLimit?: number;
+  }>) => ContainerInventoryManifest;
+  readonly renderMemberIndex?: (input: Readonly<{
+    readonly deliveredRootIds: readonly string[];
+    readonly deliveredSourceEntries?: readonly Readonly<{ readonly label: string; readonly rootId: string }>[];
+    readonly shownCount: number;
+    readonly isPassage: boolean;
+  }>) => ObserverMemberIndexSurface | undefined;
 }>;
 
 export type ObserverWorkReceipt = Readonly<{

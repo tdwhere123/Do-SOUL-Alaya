@@ -1,4 +1,4 @@
-import { RECALL_FIELD_SELECTOR_EXCHANGE_BOUND_OPERATOR_ID } from "@do-soul/alaya-protocol";
+import { RECALL_FIELD_SELECTOR_EXCHANGE_BOUND_OPERATOR_ID, SnapshotIdSchema } from "@do-soul/alaya-protocol";
 import { z } from "zod";
 
 // Archived diagnostic packets remain readable without loading their retired producers.
@@ -12,6 +12,10 @@ const RECALL_RETRIEVAL_FIELD_CHANNEL_CATALOG_V1 = [
 ] as const;
 
 const RecallFieldDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/u);
+const RecallCaptureDigestSchema = z.union([
+  RecallFieldDigestSchema,
+  z.string().regex(/^rcap:v1:[0-9a-f]{32}$/u)
+]);
 
 const RecallFiniteFieldObservationSchema = z.object({
   observation_id: z.string().min(1),
@@ -30,9 +34,9 @@ const RecallFiniteFieldChannelSchema = z.object({
 export const RecallFiniteFieldChannelCaptureSchema = z.object({
   schema_version: z.literal(1),
   operator_id: z.literal("recall_finite_field_channel_capture_v1"),
-  source_snapshot_digest: RecallFieldDigestSchema,
+  source_snapshot_digest: SnapshotIdSchema,
   channel: RecallFiniteFieldChannelSchema,
-  capture_digest: RecallFieldDigestSchema
+  capture_digest: RecallCaptureDigestSchema
 }).strict().readonly();
 
 const RecallFieldScoreRecalibrationSchema = z.object({

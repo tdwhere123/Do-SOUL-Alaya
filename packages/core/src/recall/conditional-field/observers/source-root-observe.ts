@@ -17,6 +17,13 @@ import {
   workReceipt
 } from "./observe-collect.js";
 
+export function usesSourceAwareSeed(
+  resultKindView: ObserveConditionalFieldInput["query"]["view"]["result_kind_view"],
+  readers: Pick<ObserverReaders, "sourceRoots">
+): boolean {
+  return (resultKindView ?? "mixed") !== "memory_only" && readers.sourceRoots !== undefined;
+}
+
 export function sourceFamilySettled(committed: string | null | undefined): boolean {
   return parseSeedCursor(committed ?? null).sourcesDone;
 }
@@ -24,6 +31,15 @@ export function sourceFamilySettled(committed: string | null | undefined): boole
 export function sourceSeedCursorAdvanced(before: string | null, after: string | null): boolean {
   const prior = parseSeedCursor(before), next = parseSeedCursor(after);
   return prior.source !== next.source || prior.memory !== next.memory || prior.sourcesDone !== next.sourcesDone;
+}
+
+export function sourceSeedLaneCount(
+  committed: string | null | undefined,
+  wantMemory: boolean,
+  hasLexical: boolean
+): number {
+  const cursor = parseSeedCursor(committed ?? null);
+  return Math.max(1, (!cursor.sourcesDone ? 1 : 0) + (wantMemory && hasLexical ? 1 : 0));
 }
 
 export function observeSourceAwareSeed(
@@ -288,6 +304,9 @@ function takeLexicalPage(
     });
     const collected = collectObserved({
       ...input,
+      // Keep the memory lane's own cursor so a zero-progress hydration refusal
+      // cannot copy the bundled seed cursor JSON back into memoryCommitted.
+      cursor: { ...input.cursor, position: memoryCommitted, committed_through: memoryCommitted },
       action: { ...input.action, work_limit: share.memoryWork }
     }, {
       identities: page.ids,

@@ -2,6 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { EdgeProposalKpiEventRow } from "@do-soul/alaya-eval";
 import type { ConditionalFieldRecallParams, ConditionalFieldExecutionReceipt } from "@do-soul/alaya-core";
 import type {
+  CallerTaskEvidenceRequest,
   SoulMemorySearchResponse,
   OpenSemanticFactorFormationCapture,
   QueryOsfSemanticCompletenessReceipt
@@ -98,8 +99,9 @@ export const DEFAULT_BENCH_EMBEDDING_PROVIDER_KIND = "local_onnx" as const;
 
 export interface BenchRecallOptions extends Pick<ConditionalFieldRecallParams,
   "budget" | "continuation" | "cancelled" | "interpretationClock" | "since" | "until" | "timeFilter"
-  | "enumeration_policy" | "result_kind_view" | "cap_contracts"
+  | "enumeration_policy" | "result_kind_view" | "cap_contracts" | "response_view"
 > {
+  readonly task_evidence?: CallerTaskEvidenceRequest;
   readonly maxResults?: number;
   readonly conflictAwareness?: boolean;
   readonly referenceTime?: string;

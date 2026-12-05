@@ -8,7 +8,7 @@ afterAll(() => isolation.restore());
 
 import { createHash } from "node:crypto";
 import {
-  QUESTION_TIME_PROPOSAL_PRODUCER_ID, SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, formatConditionalFieldDigest
+  QUESTION_TIME_PROPOSAL_PRODUCER_ID, SoulMemorySearchResponseSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, formatConditionalFieldDigest
 } from "@do-soul/alaya-protocol";
 import {
   EventPublisher, RecallService, RelationAssertionService, capableRecallConsumerDeclaration,
@@ -60,15 +60,14 @@ function createAssertionService(database: StorageDatabase) {
   };
 }
 
-function insertSessionRounds(
-  database: StorageDatabase, r0: string, r1: string, t0: string, t1: string
-) {
+function insertSessionRounds(database: StorageDatabase, rounds: readonly { root: string; time: string }[]) {
   const insertMsg = database.connection.prepare(
     `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
      VALUES (?, 'conv-key', ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
   );
-  insertMsg.run(WS, "msg-0", 0, t0, sha256Hex("r0"), CLOCK, 0, r0);
-  insertMsg.run(WS, "msg-1", 1, t1, sha256Hex("r1"), CLOCK, 1, r1);
+  for (const [index, { root, time }] of rounds.entries()) {
+    insertMsg.run(WS, `msg-${index}`, index, time, sha256Hex(`r${index}`), CLOCK, index, root);
+  }
 }
 
 function pageRoots(index: { entries: readonly { target: { kind: string; root_id?: string; object_id?: string } }[] }) {
@@ -84,7 +83,7 @@ it("hides future-admitted relation kinds from asOf and compiles EPSILON until th
     const { database } = fixture;
     const r0 = fixture.targets.find(row => row.source_id === sources[0]!.id)!.target.root_id;
     const r1 = fixture.targets.find(row => row.source_id === sources[1]!.id)!.target.root_id;
-    insertSessionRounds(database, r0, r1, sources[0]!.eventTime, sources[1]!.eventTime);
+    insertSessionRounds(database, [{ root: r0, time: sources[0]!.eventTime }, { root: r1, time: sources[1]!.eventTime }]);
     const { assertionService } = createAssertionService(database);
     await materializeWorkspaceSessionStructuralRelations({
       database, assertionService, workspaceId: WS, useSourceRecordedTime: true
@@ -125,7 +124,7 @@ it("does not starve mixed or source_only page-1 hydration under dense memory_ent
     const { database } = fixture;
     const r0 = fixture.targets.find(row => row.source_id === sources[0]!.id)!.target.root_id;
     const r1 = fixture.targets.find(row => row.source_id === sources[1]!.id)!.target.root_id;
-    insertSessionRounds(database, r0, r1, sources[0]!.eventTime, sources[1]!.eventTime);
+    insertSessionRounds(database, [{ root: r0, time: sources[0]!.eventTime }, { root: r1, time: sources[1]!.eventTime }]);
     const { assertionService, eventLogRepo } = createAssertionService(database);
     await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
     const insertMemory = database.connection.prepare(
@@ -251,5 +250,125 @@ it("exposes a Soft-grade non-pool graph neighbor in member_index with an openabl
     const parsed = SoulOpenPointerResponseSchema.parse(opened.output);
     expect(parsed.object_kind).toBe("source_evidence");
     expect(parsed.content.content).toContain("third vault");
+  });
+});
+
+it("reads a fourth session neighbor from SQLite and respects the traversal limit", async () => {
+  const sources = Array.from({ length: 6 }, (_, index) => ({
+    id: `host-session:chain:r${index}`, text: `User: Entry ${index} is ready.`,
+    eventTime: `2026-09-10T10:0${index}:00.000Z`, vector: [1, 0, 0] as const
+  }));
+  await withIndexedSources(sources, async ({ database, targets }) => {
+    const rounds = sources.map((source) => ({
+      root: targets.find((row) => row.source_id === source.id)!.target.root_id, time: source.eventTime
+    }));
+    insertSessionRounds(database, rounds);
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const anchor = rounds[0]!.root;
+    const neighbors = collectSoftStructuralNeighbors(database, {
+      workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"], anchors: [anchor], exclude: new Set([anchor])
+    });
+    const roots = neighbors.map((neighbor) => neighbor.target.root_id);
+    expect(roots).toContain(rounds[4]!.root);
+    expect(roots).not.toContain(rounds[5]!.root);
+  });
+});
+
+it("orders equal-grade structural neighbors by earliest anchor rank instead of SHA hex order", async () => {
+  const sources = [
+    ...Array.from({ length: 16 }, (_, index) => ({
+      id: `host-session:rank-conv-${index}:r0`,
+      text: `User: Anchor ${index} visited Lantern Archive.`,
+      eventTime: `2026-09-10T10:${String(index).padStart(2, "0")}:00.000Z`,
+      vector: [1, 0, 0] as const
+    })),
+    ...Array.from({ length: 8 }, (_, index) => ({
+      id: `host-session:cand-${index}:r1`,
+      text: `Assistant: Candidate neighbor ${index} follow-up details.`,
+      eventTime: `2026-09-10T11:${String(index).padStart(2, "0")}:00.000Z`,
+      vector: [0, 1, 0] as const
+    }))
+  ];
+  await withIndexedSources(sources, async (fixture) => {
+    const { database } = fixture;
+    const anchorIds = Array.from({ length: 16 }, (_, index) =>
+      fixture.targets.find(row => row.source_id === `host-session:rank-conv-${index}:r0`)!.target.root_id
+    );
+    const candidateIds = Array.from({ length: 8 }, (_, index) =>
+      fixture.targets.find(row => row.source_id === `host-session:cand-${index}:r1`)!.target.root_id
+    ).sort();
+    // Pick the lexicographically largest candidate for Rank 1 and the 6 smallest for Rank 15.
+    const rank1Neighbor = candidateIds[7]!;
+    const rank15Neighbors = candidateIds.slice(0, 6);
+    const insertMsg = database.connection.prepare(
+      `INSERT INTO host_session_messages (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity, host_reported_at, content_digest, run_id, producer, admitted_at, pending_body, round_index, round_root_id)
+       VALUES (?, ?, ?, ?, 'session', 'conv', 'user', 'complete', 'original_bytes', ?, ?, 'run-cf', 'test', ?, NULL, ?, ?)`
+    );
+    insertMsg.run(WS, "conv-r1", "m-r1-0", 0, "2026-09-10T10:01:00.000Z", sha256Hex(anchorIds[1]!), CLOCK, 0, anchorIds[1]!);
+    insertMsg.run(WS, "conv-r1", "m-r1-1", 1, "2026-09-10T11:07:00.000Z", sha256Hex(rank1Neighbor), CLOCK, 1, rank1Neighbor);
+    for (const [idx, lowSha] of rank15Neighbors.entries()) {
+      insertMsg.run(WS, `conv-r15-${idx}`, `m-r15-${idx}-0`, 0, "2026-09-10T10:15:00.000Z", sha256Hex(anchorIds[15]!), CLOCK, 0, anchorIds[15]!);
+      insertMsg.run(WS, `conv-r15-${idx}`, `m-r15-${idx}-1`, 1, "2026-09-10T11:00:00.000Z", sha256Hex(lowSha), CLOCK, 1, lowSha);
+    }
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const neighbors = collectSoftStructuralNeighbors(database, {
+      workspaceId: WS, asOf: CLOCK, authorizedScopes: ["project"], anchors: anchorIds, exclude: new Set(anchorIds)
+    });
+    expect(neighbors).toHaveLength(6);
+    expect(neighbors[0]?.target.root_id).toBe(rank1Neighbor);
+    expect(neighbors.slice(1).map(n => n.target.root_id)).toEqual(rank15Neighbors.slice(0, 5));
+  });
+});
+
+it("appends a bracketed nearby turn between native passage anchors without running Garden", async () => {
+  const sources = Array.from({ length: 6 }, (_, index) => ({
+    id: `host-session:conv:r${index}`,
+    text: index === 0 || index === 2 ? `Lantern Archive hall ${index}` : `A neighboring turn ${index} records a detail.`,
+    eventTime: `2026-09-10T10:0${index}:00.000Z`,
+    ...(index === 0 || index === 2 ? { vector: [1, 0, 0] as const } : { indexed: false as const })
+  }));
+  await withIndexedSources(sources, async (fixture) => {
+    const { database } = fixture;
+    const records = new SqliteFieldSourceRecordRepo(database, fieldContractSha256).listByWorkspace(WS);
+    const rounds = sources.map(source => ({
+      root: records.find(record => record.source_id === source.id)!.record_id, time: source.eventTime
+    }));
+    const client = await fixture.openClient();
+    const handler = createMcpMemoryToolHandler({
+      ...createDeps(), now: () => CLOCK,
+      recallService: new RecallService({
+        ...createDependencies().dependencies, now: () => CLOCK,
+        readSnapshot: client.readSnapshot, conditionalFieldPort: client.conditionalFieldPort,
+        activeConstraintsPort: client.activeConstraintsPort
+      })
+    });
+    const recall = async (sessionId: string) => {
+      const output = await handler.call({
+        toolName: "soul.recall",
+        arguments: { ...capableRecallConsumerDeclaration(), query: "Lantern Archive", scope_class: "project",
+          response_view: "passage", max_results: 8, result_kind_view: "source_only" },
+        context: { workspaceId: WS, runId: null, sessionId, agentTarget: "codex" }
+      });
+      if (!output.ok) throw new Error(JSON.stringify(output.error));
+      return SoulRecallPassageResponseSchema.parse(output.output).items
+        .map(item => {
+          if (item.kind !== "source_passage") throw new Error(`Expected source_passage, got ${item.kind}`);
+          return item.fragments.map(fragment => fragment.text).join("");
+        });
+    };
+    const countGardenTasks = () => database.connection.prepare("SELECT count(*) AS count FROM garden_tasks").pluck().get();
+    const before = await recall("before-continuity");
+    expect(before).toHaveLength(2);
+    insertSessionRounds(database, rounds);
+    const { assertionService } = createAssertionService(database);
+    await materializeWorkspaceSessionStructuralRelations({ database, assertionService, workspaceId: WS, admittedAt: CLOCK });
+    const gardenBefore = countGardenTasks();
+    const after = await recall("after-continuity");
+    expect(countGardenTasks()).toEqual(gardenBefore);
+    expect(after.slice(0, 2)).toEqual(before);
+    expect(after.slice(2)).toEqual([sources[1]!.text]);
+    expect(after).not.toContain(sources[3]!.text);
   });
 });

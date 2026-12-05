@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { groundAssociativeFactFrame } from "../../../evidence/associative-fact-frame.js";
+import { groundAssociativeFactFrame, type AssociativeFactFrame } from "../../../evidence/associative-fact-frame.js";
 import {
   evidenceFactFrameGraphIsComplete,
   groundEvidenceFactFrameObligation
@@ -9,13 +9,10 @@ import {
   isInsideSourceQuotation
 } from "../../../evidence/source-dependent-scope.js";
 import {
-  classifyFactFrameCertifierSupportDomain,
   compileSourceFrameSemanticGraph,
-  skipLeadingAdjunctSpan,
   sliceFactFrameTokens,
   tokenizeFactFrameSource,
   tokenizeFactFrameWordPieces,
-  RULE_BASED_EVIDENCE_FACT_FRAME_PROPOSAL_NORMALIZER as normalizer
 } from "../../../node/source-frame.js";
 
 describe("source-frame support surfaces", () => {
@@ -27,20 +24,6 @@ describe("source-frame support surfaces", () => {
     expect(sliceFactFrameTokens(source, tokens, 0, tokens.length)).toBe("I visited 自然历史博物馆");
   });
 
-  it("skips a leading prepositional adjunct only when the next token is the subject", () => {
-    const tokens = tokenizeFactFrameSource("By the way, I cooked pasta.");
-    expect(skipLeadingAdjunctSpan(tokens, (index) => tokens[index]?.normalized === "i")).toBeGreaterThan(0);
-    expect(skipLeadingAdjunctSpan(tokens, () => false)).toBe(0);
-  });
-
-  it("classifies independently anchored declaratives as supported and dependent scope as unsupported", () => {
-    expect(classifyFactFrameCertifierSupportDomain("")).toBe("uninterpreted");
-    expect(classifyFactFrameCertifierSupportDomain("I bought a bookshelf from Target.")).toBe("supported");
-    expect(classifyFactFrameCertifierSupportDomain("I enter the lab if the door is open.")).toBe("unsupported");
-    expect(classifyFactFrameCertifierSupportDomain("Something I bought at Target.")).toBe("unsupported");
-    expect(classifyFactFrameCertifierSupportDomain("I listened.")).toBe("uninterpreted");
-  });
-
   it("treats unquoted condition cues as dependent scope and quoted cues as opaque text", () => {
     expect(hasUnquotedSourceDependentScope("I enter if the door is open.")).toBe(true);
     expect(hasUnquotedSourceDependentScope('I remember "if only".')).toBe(false);
@@ -50,7 +33,10 @@ describe("source-frame support surfaces", () => {
 
   it("compiles a source-bound graph only when the frame preserves source obligations", () => {
     const source = "I use Atlas for research.";
-    const frame = normalizer.propose(source)!.fact_frame;
+    const frame: AssociativeFactFrame = { schema_version: 1, slots: [
+      { role: "subject", text: "I" }, { role: "relation", text: "use" },
+      { role: "value", text: "Atlas" }, { role: "qualifier", text: "for research" }
+    ] };
     expect(groundAssociativeFactFrame(frame, source)).toEqual(frame);
     const graph = compileSourceFrameSemanticGraph(source, frame);
     expect(graph).not.toBeNull();

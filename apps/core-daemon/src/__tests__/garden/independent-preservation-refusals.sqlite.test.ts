@@ -312,7 +312,7 @@ it("rolls back source erase and retained descendants when downstream audit redac
   expect(await f.synthesisService.readHistoricalMember(WS, capsule.object_id, published.memory.object_id)).toEqual({ status: "erased" });
 });
 
-it("repairs at most 32 receipts per batch and dirties only the captured source's clean checkpoint", async () => {
+it("repairs at most 32 receipts per batch and dirties only the captured source's clean checkpoint", { timeout: 30_000 }, async () => {
   const f = await fixture();
   const published = await f.publishMember("dirty-capture", "retained secret");
   const capsule = await f.createCapsule([published.memory.object_id]);

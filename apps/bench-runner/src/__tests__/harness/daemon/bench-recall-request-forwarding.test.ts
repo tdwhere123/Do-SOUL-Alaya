@@ -6,6 +6,7 @@ const isolation = await vi.hoisted(async () => {
 });
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CallerTaskEvidenceRequestSchema,
   ControlPlaneObjectKind,
   RetentionPolicy,
   type Continuation
@@ -38,7 +39,9 @@ const OPTIONAL_INVOKE_KEYS = [
   "timeFilter",
   "enumeration_policy",
   "cap_contracts",
-  "result_kind_view"
+  "result_kind_view",
+  "task_evidence",
+  "response_view"
 ] as const;
 
 const budget: NonNullable<BenchRecallOptions["budget"]> = {
@@ -109,6 +112,26 @@ describe("prepareBenchRecallRequest forwarding", () => {
     expect(invoke.timeFilter).toBe(timeFilter);
     expect(invoke.enumeration_policy).toBe("native_query");
     expect(invoke.result_kind_view).toBe("mixed");
+  });
+
+  it("forwards task_evidence and response_view only when supplied", () => {
+    const omitted = prepareBenchRecallRequest(requestInput(), "needle");
+    expect(Object.hasOwn(omitted, "task_evidence")).toBe(false);
+    expect(Object.hasOwn(omitted, "response_view")).toBe(false);
+    const task_evidence = CallerTaskEvidenceRequestSchema.parse({
+      mode: "select",
+      contract: { objective: { kind: "open_qa" } }
+    });
+    const invoke = prepareBenchRecallRequest(requestInput(), "needle", {
+      response_view: "passage",
+      task_evidence
+    });
+    expect(invoke.response_view).toBe("passage");
+    expect(invoke.task_evidence).toMatchObject({
+      mode: "select",
+      contract: { contract_version: 1, objective: { kind: "open_qa" } }
+    });
+    expect(invoke.task_evidence).not.toBe(task_evidence);
   });
 
   it("forwards continuation: null as an own property rather than omitting it", () => {

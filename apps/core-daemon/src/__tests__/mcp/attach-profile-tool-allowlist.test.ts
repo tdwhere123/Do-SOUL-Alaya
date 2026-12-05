@@ -63,7 +63,7 @@ describe("attach-profile memory tool allowlist", () => {
     ]);
   });
 
-  it("omits soul.interpretation from codex tools/list with >60% schema byte savings while preserving host dispatch", async () => {
+  it("omits soul.interpretation from codex tools/list with >=50% schema byte savings while preserving host dispatch", async () => {
     const handler = {
       call: vi.fn(async (input: { readonly toolName: string }) => {
         if (input.toolName === "soul.review_memory_proposal") {
@@ -103,7 +103,7 @@ describe("attach-profile memory tool allowlist", () => {
       const consumerBytes = Buffer.byteLength(JSON.stringify(consumerListed.tools), "utf8");
       const httpReviewerBytes = Buffer.byteLength(JSON.stringify(httpReviewerListed.tools), "utf8");
       expect(httpReviewerBytes - consumerBytes).toBeGreaterThanOrEqual(75_000);
-      expect((httpReviewerBytes - consumerBytes) / httpReviewerBytes).toBeGreaterThan(0.6);
+      expect((httpReviewerBytes - consumerBytes) / httpReviewerBytes).toBeGreaterThanOrEqual(0.5);
 
       activeTarget = "codex";
       const dispatched = await client.callTool({

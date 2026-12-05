@@ -150,15 +150,23 @@ it("shares payload and total call allowances across all indexed sources", () => 
 
 it("rejects a payload response for another indexed source instead of the requested source", () => {
   const calls = capturedCalls(large), first = calls[0]!;
+  const requestedRootId = (call: (typeof calls)[number]) => {
+    const payload = call.request.arguments.payload_continuation;
+    if (payload === undefined) return undefined;
+    if ("target" in payload) {
+      return payload.target.kind === "source_evidence" ? payload.target.root_id : undefined;
+    }
+    return "source_target" in payload ? payload.source_target.root_id : undefined;
+  };
   const requested = calls.find(call => call.request.phase === "payload")!;
-  const target = requested.request.arguments.payload_continuation!.target;
+  const rootId = requestedRootId(requested);
   const other = calls.find(call => call.request.phase === "payload" &&
-    call.request.arguments.payload_continuation!.target.kind === "source_evidence" && target.kind === "source_evidence" &&
-    call.request.arguments.payload_continuation!.target.root_id !== target.root_id)!;
+    rootId !== undefined && requestedRootId(call) !== undefined && requestedRootId(call) !== rootId)!;
   expect(other).toBeDefined();
   const output = { ...requested.output!, index: { ...requested.output!.index!, entries: other.output!.index!.entries }, results: other.output!.results };
+  const requestedCont = typeof requested.request.arguments.continuation === "string" ? undefined : requested.request.arguments.continuation;
   const exposures = new FirstExposureSession(), initial = { ...first, firstExposure: exposures.record(first.output!) };
-  const substituted = { ...requested, output, firstExposure: exposures.record(output, requested.request.arguments.continuation) };
+  const substituted = { ...requested, output, firstExposure: exposures.record(output, requestedCont) };
   expect(() => verifyOrdinaryMultiSourceDelivery(OrdinaryRecallMultiSourceConfigSchema.parse(large.config),
     [initial, substituted], undefined)).toThrow("requested source member");
 });
@@ -168,8 +176,9 @@ it.each(["invalidated", "resource_rejected", "interrupted"] as const)("retains p
   const output = SoulMemorySearchResponseSchema.parse({ ...requested.output, results: [], index: {
     ...requested.output!.index, entries: [], continuation: null, page_purpose: undefined, completeness: { ...requested.output!.index!.completeness,
       logical_index: state, payload: state } } });
+  const requestedCont = typeof requested.request.arguments.continuation === "string" ? undefined : requested.request.arguments.continuation;
   const exposures = new FirstExposureSession(), initial = { ...first, firstExposure: exposures.record(first.output!) };
-  const terminalCall = { ...requested, output, firstExposure: exposures.record(output, requested.request.arguments.continuation) };
+  const terminalCall = { ...requested, output, firstExposure: exposures.record(output, requestedCont) };
   const delivered = verifyOrdinaryMultiSourceDelivery(OrdinaryRecallMultiSourceConfigSchema.parse(large.config), [initial, terminalCall], undefined);
   expect(delivered.complete).toBe(false);
   expect(delivered.successfulExposures).toBe(1);

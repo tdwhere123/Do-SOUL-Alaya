@@ -11,7 +11,7 @@ export function normalizeTemporalIsoString(value: string): string | null {
   return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
 }
 
-export function parseStrictCalendarDateToUtcDay(value: string): Date | null {
+function parseStrictCalendarDateToUtcDay(value: string): Date | null {
   const iso = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/u.exec(value);
   if (iso !== null) {
     return buildUtcDate(readCapture(iso, 1), readCapture(iso, 2), iso[3] ?? "1");

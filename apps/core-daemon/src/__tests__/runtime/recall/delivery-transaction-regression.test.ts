@@ -16,7 +16,7 @@ import { fieldSha256, hashedRecord } from "../../../../../../packages/storage/sr
 import { createConditionalFieldObserverReaders } from "../../../runtime/recall-read-worker/observer-operations.js";
 import { commitIssuedDelivery, replayIssuedSurfaces } from "../../../../../../packages/core/src/recall/runtime/recall-index-commit.js";
 import { recallExecutionRetention } from "../../../../../../packages/core/src/recall/runtime/recall-execution-retention.js";
-import { evictIssuedDeliveries, replayIssuedDelivery } from "../../../../../../packages/core/src/recall/runtime/index-continuation.js";
+import { evictIssuedDeliveries, recallDeliveryIdentity, replayIssuedDelivery, restoreField } from "../../../../../../packages/core/src/recall/runtime/index-continuation.js";
 
 const databases = new Set<StorageDatabase>();
 afterEach(() => { for (const db of databases) db.close(); databases.clear(); });
@@ -251,26 +251,68 @@ it("rejects unissued targets, forged source epochs, and changed scope or snapsho
   ]) expect(runConditionalFieldRecallWithReceipt(candidate).index.completeness.logical_index).toBe("invalidated");
 });
 
-function spentBudgetWork(page: ReturnType<typeof runConditionalFieldRecallWithReceipt>): number {
-  const phases = page.execution_receipt.actual?.phases ?? {};
-  return (Object.values(phases) as readonly { budget_work?: number }[])
-    .reduce((sum, phase) => sum + (phase.budget_work ?? 0), 0);
-}
-
-it("keeps payload_continuation inside a 20-unit work cap", async () => {
+it("refuses payload_continuation at the 20-unit work cap and issues the same range once funded", async () => {
   const { slice, input: base } = await fixture(true);
   const record = hashedRecord(WS, "needle body for tight work", "tight-work");
   new SqliteFieldSourceRecordRepo(slice.database, fieldSha256).insert(record);
   const input = nominated(base, [record]);
   const first = runConditionalFieldRecallWithReceipt(input).index;
   const target = first.entries[0]!.target;
-  const tight = { ...input, continuation: first.continuation,
-    budget: defaultBudget({ work_units: 20, finalization_reserve: 5, min_envelope: 1, page_budget: 1 }),
-    requested_budget: defaultBudget({ work_units: 20, finalization_reserve: 5, min_envelope: 1, page_budget: 1 }),
+  const sourceRoot = vi.fn(input.readers.sourceRoot!);
+  const fits = vi.fn<NonNullable<ConditionalFieldRecallRequest["observe_page_fit"]>>();
+  const expansion = { ...input, continuation: first.continuation, readers: { ...input.readers, sourceRoot }, observe_page_fit: fits,
     payload_continuation: { schema_version: 1 as const, purpose: "payload_expansion" as const,
       target, start_offset: 0, byte_budget: 8 } };
-  const expanded = runConditionalFieldRecallWithReceipt(tight);
-  expect(spentBudgetWork(expanded)).toBeLessThanOrEqual(20);
+  const run = (work_units: number, finalization_reserve: number) => {
+    const budget = defaultBudget({ work_units, finalization_reserve, min_envelope: 1, page_budget: 1 });
+    return runConditionalFieldRecallWithReceipt({ ...expansion, budget, requested_budget: budget });
+  };
+  const requestDigest = recallDeliveryIdentity(expansion).request_digest;
+  const frontier = restoreField(first.continuation);
+  expect(frontier).toBeDefined();
+  // Six units are held for generation checks. At 20 the range dispatch uses
+  // three units without reading a row. Its remaining eleven cannot frame even
+  // the unhydrated member. Only the first generation check actually executes.
+  expect(() => run(20, 5)).toThrow(expect.objectContaining({ details: expect.objectContaining({
+    outcome: "resource_exhausted", resource: "framing_work",
+    page_fit: expect.objectContaining({ measurement: "interrupted", spent_work: 11, codec_invocations: 1 }),
+    execution_receipt: expect.objectContaining({ requested_budget: expect.objectContaining({ work_units: 20, finalization_reserve: 5 }),
+      actual: expect.objectContaining({ request_work_units_spent: SNAPSHOT_PIN_NATIVE_WORK + 3 + 11,
+        native_visits: SNAPSHOT_PIN_NATIVE_WORK + 1, native_rows: 0 }) })
+  }) }));
+  expect(sourceRoot).toHaveBeenNthCalledWith(1, expect.objectContaining({ workLimit: 3 }));
+  expect(sourceRoot).toHaveNthReturnedWith(1, expect.objectContaining({ rowsRead: 0, resourceLimited: true }));
+  expect(fits).toHaveBeenCalledTimes(1);
+  expect(restoreField(first.continuation)).toBe(frontier);
+  expect(replayIssuedDelivery(requestDigest)).toBeUndefined();
+
+  // More framing work can verify the payload-free page, but it must leave the
+  // range retryable while the native read is still unfunded.
+  const omitted = run(36, 5);
+  expect(omitted.index.entries[0]?.target).not.toHaveProperty("span");
+  expect(captureIndexPreviews(omitted.index, input.readers, WS).size).toBe(0);
+  expect(restoreField(first.continuation)).toBe(frontier);
+  expect(replayIssuedDelivery(requestDigest)).toBeUndefined();
+
+  // The actual range needs five SQLite units plus two hydration units. A
+  // validated one-member envelope needs twenty-three more, so 35 is one short.
+  expect(() => run(35, 7)).toThrow(expect.objectContaining({ details: expect.objectContaining({
+    outcome: "resource_exhausted", resource: "framing_work"
+  }) }));
+  expect(restoreField(first.continuation)).toBe(frontier);
+  expect(replayIssuedDelivery(requestDigest)).toBeUndefined();
+  fits.mockClear();
+  const expanded = run(36, 7);
+  expect(sourceRoot).toHaveBeenCalledTimes(4);
+  expect(sourceRoot).toHaveNthReturnedWith(4, expect.objectContaining({ nativeWork: 5, rowsRead: 1 }));
+  expect(expanded.execution_receipt.actual).toMatchObject({ request_work_units_spent: 36,
+    phases: { payload: { native_visits: 5, native_rows: 1 }, index: { budget_work: 23 } } });
+  expect(fits).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ fits: true, result_count: 1,
+    observation: expect.objectContaining({ measurement: "complete", spent_work: 23, codec_invocations: 1 }) }));
+  expect(expanded.index).toMatchObject({ page_purpose: "payload", continuation: first.continuation,
+    entries: [{ target: { kind: "source_evidence", span: { content_start: 0, content_end: 8 } } }] });
+  expect([...captureIndexPreviews(expanded.index, input.readers, WS).values()]).toEqual(["needle b"]);
+  expect(replayIssuedDelivery(requestDigest)?.index.entries).toEqual(expanded.index.entries);
 });
 
 it("advances payload_continuation across 35 calls after four membership pages", async () => {

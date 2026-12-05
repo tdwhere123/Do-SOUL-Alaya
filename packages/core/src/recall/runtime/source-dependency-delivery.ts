@@ -5,10 +5,13 @@ import {
   type SourceIndexQueryRepository, type SourceIndexScopeAdmission, type SourceSemanticResourceBudget
 } from "@do-soul/alaya-protocol";
 import { authorizeSourceIndexScope } from "./source-semantic-access.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 
 export type SourceDependencyDeliveryRead = Readonly<{
   exposure: HostDependencyExposure;
   resources: import("@do-soul/alaya-protocol").SourceIndexQueryResources;
+  incomplete_occurrences?: true;
+  resource_limited?: true;
 }>;
 
 type DependencyDeliveryInput = Readonly<{
@@ -42,6 +45,8 @@ class DependencyDeliveryRead {
   private readonly prerequisites: HostDependencyExposure["prerequisites"][number][] = [];
   private readonly pending: DependencyVisit[] = [];
   private status: HostDependencyExposure["status"] = "complete";
+  private incompleteOccurrences = false;
+  private resourceLimited = false;
   private readonly admit: SourceIndexScopeAdmission = (scope, source) => {
     try { authorizeSourceIndexScope(scope, source, this.input.authorizedScopes); return "admitted"; }
     catch { return "denied"; }
@@ -63,12 +68,14 @@ class DependencyDeliveryRead {
       const own = this.readNative({ root_id: this.input.target.root_id,
         source_version: this.input.target.source_version, content_digest: this.input.target.content_digest }, null);
       if (own.status !== "ready") {
+        if (own.status === "resource_limited") this.resourceLimited = true;
         this.status = own.status === "unknown" ? "unknown" : "partial";
         return this.result();
       }
       if (this.captureRoots(own)) this.traversePrerequisites();
     } catch (error) {
       this.status = "partial";
+      if (error instanceof SourceSemanticResourceExhausted) this.resourceLimited = true;
       if (this.prerequisites.length < HOST_DEPENDENCY_EXPOSURE_LIMIT) this.prerequisites.push({
         status: error instanceof SourceSemanticResourceExhausted ? "resource_limited" : "invalid" });
     }
@@ -76,10 +83,15 @@ class DependencyDeliveryRead {
   }
 
   private result(): SourceDependencyDeliveryRead {
-    return { exposure: { status: this.status, roots: this.roots, prerequisites: this.prerequisites }, resources: {
-      work: this.meter.spentWork, native_bytes: this.nativeBytes,
-      memory_bytes: this.meter.spentBytes, sql_internal_work: "unknown"
-    } };
+    return {
+      exposure: { status: this.status, roots: this.roots, prerequisites: this.prerequisites },
+      resources: {
+        work: this.meter.spentWork, native_bytes: this.nativeBytes,
+        memory_bytes: this.meter.spentBytes, sql_internal_work: "unknown"
+      },
+      ...(this.incompleteOccurrences ? { incomplete_occurrences: true as const } : {}),
+      ...(this.resourceLimited ? { resource_limited: true as const } : {})
+    };
   }
 
   private readNative(reference: Parameters<NativeDependencyReader>[1], id: string | null,
@@ -94,7 +106,22 @@ class DependencyDeliveryRead {
   /** False preserves the partial roots already observed when a continuation
    * occurrence lies outside its previously delivered source interval. */
   private captureRoots(own: ReadyDependencyRead): boolean {
-    for (const occurrence of own.inventory.occurrences) {
+    const [spanStart, spanEnd] = this.input.span;
+    const occurrences = own.inventory.occurrences;
+    // Include zero-width occurrences inside [spanStart, spanEnd) (e.g. at spanStart)
+    // and any preceding zero-width occurrence at spanEnd before the interval's last match.
+    const overlapsSpan = (start: number, end: number) => start < end
+      ? end > spanStart && start < spanEnd
+      : start >= spanStart && start < spanEnd;
+    let lastSpanIndex = -1;
+    if (this.input.continuation === undefined) {
+      for (let i = 0; i < occurrences.length; i++) {
+        const [start, end] = occurrences[i]!.utf8_span;
+        if (overlapsSpan(start, end)) lastSpanIndex = i;
+      }
+    }
+    for (let i = 0; i < occurrences.length; i++) {
+      const occurrence = occurrences[i]!;
       this.meter.charge(1, 0, "host dependency source extent");
       const [start, end] = occurrence.utf8_span;
       if (this.input.continuation !== undefined) {
@@ -103,15 +130,19 @@ class DependencyDeliveryRead {
           this.status = "partial";
           return false;
         }
-      } else if (end <= this.input.span[0] || start >= this.input.span[1]) continue;
+      } else if (!overlapsSpan(start, end) && !(start === end && start === spanEnd && i < lastSpanIndex)) continue;
       const dependencies = occurrence.semantic_dependencies;
       this.meter.retain(occurrence, "host dependency source declaration");
       this.roots.push({ occurrence_id: occurrence.occurrence_id, utf8_span: occurrence.utf8_span,
         ...(this.input.continuation === undefined ? {} : { previously_delivered: true as const }),
         ...(dependencies === undefined ? {} : { dependencies }) });
-      if (!hostOccurrenceIsMessage(occurrence) || start < this.input.span[0] || end > this.input.span[1]) this.status = "partial";
+      if (!hostOccurrenceIsMessage(occurrence) || start < this.input.span[0] || end > this.input.span[1]) {
+        this.status = "partial";
+        this.incompleteOccurrences = true;
+      }
       if (dependencies === undefined) {
-        this.status = this.roots.length === 1 && this.prerequisites.length === 0 ? "unknown" : "partial";
+        this.status = !this.incompleteOccurrences && this.roots.length === 1 && this.prerequisites.length === 0
+          ? "unknown" : "partial";
         continue;
       }
       const self = canonicalJson({ source_id: own.source.source_id, root_id: this.input.target.root_id,
@@ -151,6 +182,7 @@ class DependencyDeliveryRead {
         ...(requested !== undefined && key === requested ? { start_offset: this.input.continuation!.start_offset } : {}),
         metadata_only: !selected });
       if (value.status !== "ready" || value.occurrence === undefined) {
+        if (value.status === "resource_limited") this.resourceLimited = true;
         this.prerequisites.push({ ...(value.status === "denied" ? {} : { reference }),
           status: value.status === "ready" || value.status === "unknown" ? "unavailable" : value.status });
         this.status = "partial";
@@ -175,7 +207,8 @@ class DependencyDeliveryRead {
       }
     }
     if (this.roots.length === 0) this.status = "unknown";
-    else if (this.prerequisites.length === 0 && this.roots.every(row => row.dependencies === undefined)) this.status = "unknown";
+    else if (!this.incompleteOccurrences && this.prerequisites.length === 0
+      && this.roots.every(row => row.dependencies === undefined)) this.status = "unknown";
     if (!reached) {
       this.status = "partial";
       if (this.prerequisites.length < HOST_DEPENDENCY_EXPOSURE_LIMIT) this.prerequisites.push({ status: "invalid" });
@@ -187,16 +220,66 @@ class DependencyDeliveryRead {
  * Dependency payload is optional: exhausting its allowance cannot shrink ordinary source.
  */
 export function fitSourceDependencyExposure(exposure: HostDependencyExposure, span: readonly [number, number] | undefined,
-  byteLimit: number): HostDependencyExposure | undefined {
+  byteLimit: number, meter?: SourceSemanticResourceLedger): HostDependencyExposure | undefined {
+  const framing = meter === undefined ? undefined : new RecallEnvelopeFraming(meter);
+  const fits = (value: HostDependencyExposure): boolean => {
+    if (framing === undefined) return Buffer.byteLength(JSON.stringify(value)) <= byteLimit;
+    const before = framing.measuredBytes;
+    return framing.measure(value) - before <= byteLimit;
+  };
+  meter?.charge(1 + RecallEnvelopeFraming.workForBytes(exposure.roots.length * 32),
+    96 + exposure.roots.length * 8, "recall dependency filtering");
   let fitted: HostDependencyExposure = { ...exposure, roots: exposure.roots.filter(row =>
     row.previously_delivered || span !== undefined && row.utf8_span[0] >= span[0] && row.utf8_span[1] <= span[1]) };
   if (fitted.roots.length !== exposure.roots.length) fitted = { status: "partial", roots: fitted.roots, prerequisites: [] };
-  if (Buffer.byteLength(JSON.stringify(fitted)) <= byteLimit) return fitted;
+  if (fits(fitted)) return fitted;
+  meter?.charge(1 + RecallEnvelopeFraming.workForBytes((fitted.roots.length + fitted.prerequisites.length) * 80),
+    96 + fitted.roots.length * 64 + fitted.prerequisites.length * 72, "recall dependency address rows");
   fitted = { status: "partial", roots: fitted.roots.map(({ occurrence_id, utf8_span, previously_delivered }) => ({ occurrence_id, utf8_span,
     ...(previously_delivered === undefined ? {} : { previously_delivered }) })),
     prerequisites: fitted.prerequisites.map(({ reference, utf8_span, content_span }) => ({ reference, utf8_span,
       ...(utf8_span === undefined ? {} : { next_offset: content_span?.[0] ?? utf8_span[0] }), status: "omitted" as const })) };
-  if (Buffer.byteLength(JSON.stringify(fitted)) <= byteLimit) return fitted;
+  if (fits(fitted)) return fitted;
+  meter?.charge(0, 80, "recall dependency summary");
   const summary: HostDependencyExposure = { status: "partial", roots: [], prerequisites: [] };
-  return Buffer.byteLength(JSON.stringify(summary)) <= byteLimit ? summary : undefined;
+  return fits(summary) ? summary : undefined;
+}
+
+/** Verifies extended host dependency exposure fits within the delivered span without cyclic or out-of-range refs. */
+export function classifyNextExtensionDependencies(
+  depRead: SourceDependencyDeliveryRead,
+  target: SourceEvidenceTarget,
+  contentStart: number,
+  intervalStart: number,
+  nextEnd: number
+): "safe" | "unsafe" | "budget_deferred" {
+  if (depRead.incomplete_occurrences === true) return "unsafe";
+  const { exposure } = depRead;
+  const sameRoot = (ref: { root_id: string; source_version: string; content_digest: string }) =>
+    ref.root_id === target.root_id && ref.source_version === target.source_version && ref.content_digest === target.content_digest;
+  const badRoot = exposure.roots.some(r => r.dependencies === undefined || r.utf8_span[1] <= r.utf8_span[0]
+    || r.utf8_span[0] < intervalStart || r.utf8_span[1] > nextEnd || r.dependencies.some(ref => !sameRoot(ref)));
+  const badPrereq = exposure.prerequisites.some(p => p.status !== "resource_limited" && (
+    (p.status !== "delivered" && p.status !== "partial") || p.dependencies === undefined || p.reference === undefined
+    || !sameRoot(p.reference) || p.utf8_span === undefined || p.utf8_span[0] < contentStart || p.utf8_span[1] > nextEnd
+    || p.dependencies.some(ref => !sameRoot(ref))
+  ));
+  if (badRoot || badPrereq) return "unsafe";
+  if (depRead.resource_limited === true || exposure.prerequisites.some(p => p.status === "resource_limited")) {
+    return "budget_deferred";
+  }
+  if (exposure.status === "unknown" || exposure.roots.length === 0
+    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT
+    || !exposure.roots.some(r => r.utf8_span[1] === nextEnd)) {
+    return "unsafe";
+  }
+  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean =>
+    refs.every(ref => {
+      const refKey = canonicalJson(ref);
+      const prereq = exposure.prerequisites.find(p => p.reference !== undefined && canonicalJson(p.reference) === refKey);
+      const depSpan = prereq?.utf8_span ?? exposure.roots.find(r => r.occurrence_id === ref.occurrence_id)?.utf8_span;
+      return depSpan !== undefined && depSpan[0] >= contentStart && depSpan[1] <= nextEnd;
+    });
+  return exposure.roots.every(r => verifyRefs(r.dependencies!))
+    && exposure.prerequisites.every(p => verifyRefs(p.dependencies!)) ? "safe" : "unsafe";
 }

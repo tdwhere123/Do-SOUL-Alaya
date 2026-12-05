@@ -24,6 +24,23 @@ function setup(empty = false) {
 const ids = (result: ReturnType<typeof query>) => result.nominations.map(row => row.source.source_id);
 
 describe("question time bounded preference through SQLite acquisition", () => {
+  it("offers exact recorded-day roots while retaining unrestricted later recordings", () => {
+    const { env, input } = setup();
+    const baseline = query(env, input, admitScope);
+    const day = { ...preference, intervals: [], literal_day: "2020-01-02" };
+    const capture = env.database.connection.transaction(() => new SourceIndexAcquisition(env.index, fieldSha256)
+      .nominateWithWitness({ ...input, question_time: day }, admitScope, "original", undefined, undefined,
+        undefined, undefined, 0, "allowance", true))();
+    expect(ids(capture.result).slice(0, 5)).toEqual(ids(baseline).slice(0, 5));
+    expect(ids(capture.result)).toContain("time-only");
+    expect(ids(capture.result)).toContain("native-1");
+    expect(capture.witness.find(row => row.source.source_id === "time-only")).toMatchObject({
+      domain: "calendar_day", residual: true, route: { kind: "lexical", native_rank: 2 }
+    });
+    expect(capture.result.nominations.find(row => row.source.source_id === "time-only")?.lexical)
+      .toEqual([expect.objectContaining({ domain: "calendar_day", rank: 2 })]);
+    expectBounded(capture.result, input);
+  });
   it("orders original in-window roots, time lexical roots, then native fallback under one allowance", () => {
     const { env, input } = setup();
     const baseline = query(env, input, admitScope);

@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import { parseDefaultOnFlag } from "@do-soul/alaya-protocol";
+import { isPublicErrorCode, parseDefaultOnFlag } from "@do-soul/alaya-protocol";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { type AlayaDaemonRuntime } from "@do-soul/alaya";
 import { createAlayaCliBridge } from "@do-soul/alaya/cli/bridge";
@@ -33,11 +33,13 @@ export async function callMcpTool<TOutput>(
   client: Client,
   name: string,
   args: Record<string, unknown>,
-  capture?: (frame: BenchMcpToolCapture) => void
+  capture?: (frame: BenchMcpToolCapture) => void,
+  observeMeta?: (meta: Record<string, unknown> | undefined) => void
 ): Promise<TOutput> {
   const request = capture === undefined ? { name, arguments: args } : structuredClone({ name, arguments: args });
   const capturedRequest = capture === undefined ? undefined : structuredClone(request);
   const result = await client.callTool(request);
+  observeMeta?.(result._meta);
   // Retain failed native responses too. A required archive write failure aborts the
   // benchmark; independent copies keep capture code from changing admitted output.
   if (capture !== undefined) capture({ request: capturedRequest!, response: structuredClone(result) });
@@ -61,7 +63,9 @@ export function readBenchMcpToolOutput<TOutput>(name: string, value: unknown): T
           : ""
       )
       .join("\n");
-    throw new Error(`MCP tool ${name} failed: ${errorText}`);
+    const structured = result.structuredContent as { ok?: boolean; error?: { code?: unknown } } | undefined;
+    const code = structured?.ok === false ? structured.error?.code : undefined;
+    throw Object.assign(new Error(`MCP tool ${name} failed: ${errorText}`), typeof code === "string" && isPublicErrorCode(code) ? { code } : {});
   }
   const structured = result?.structuredContent as
     | Readonly<{ ok: true; output: TOutput }>

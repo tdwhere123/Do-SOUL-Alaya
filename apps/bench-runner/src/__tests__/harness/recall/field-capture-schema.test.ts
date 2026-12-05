@@ -27,6 +27,17 @@ describe("recall field capture persistence", () => {
     const parsed = LongMemEvalQuestionDiagnosticSchema.parse(diagnostic);
     expect(parsed.retrieval_field_captures).toEqual(retrieval);
     expect(parsed.query_entity_extraction?.status).toBe("ineligible");
+    const ratchetRetrieval = [{
+      schema_version: 1,
+      operator_id: "recall_finite_field_channel_capture_v1",
+      source_snapshot_digest: "snap:v1:4:tg-v1:0123456789abcdef0123456789abcdef",
+      capture_digest: "rcap:v1:0123456789abcdef0123456789abcdef",
+      channel: { channel_id: "lexical_relaxed_exact", status: "unavailable", depth: 0, observations: [], unseen_upper_bound: null }
+    }];
+    expect(LongMemEvalQuestionDiagnosticSchema.parse({
+      ...diagnostic,
+      retrieval_field_captures: ratchetRetrieval
+    }).retrieval_field_captures).toEqual(ratchetRetrieval);
     expect(() => LongMemEvalQuestionDiagnosticSchema.parse({
       ...diagnostic,
       retrieval_field_captures: [{ ...retrieval[0], channel: { ...retrieval[0]!.channel, channel_id: "invented" } }]

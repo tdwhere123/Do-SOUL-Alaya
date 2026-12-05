@@ -52,6 +52,9 @@ type RequestPhaseCost = Readonly<{
 }>;
 
 export type RequestActualCost = Readonly<{
+  /** Work debited to this request, including measured work outside the field balance.
+   * Historical snapshots lack the funding split and fall back to gross phase work. */
+  readonly request_work_units_spent?: number;
   readonly native_visits: number;
   readonly native_rows: number;
   readonly native_bytes: number;
@@ -69,6 +72,13 @@ export type RequestActualCost = Readonly<{
     readonly peak_bytes: number;
   }>;
 }>;
+
+/** A verified checkpoint may include later work than the underlying cost snapshot. */
+export function spentRecallRequestWork(actual: RequestActualCost | undefined, checkpointWork = 0): number {
+  const measured = actual?.request_work_units_spent
+    ?? Object.values(actual?.phases ?? {}).reduce((sum, phase) => sum + (phase?.budget_work ?? 0), 0);
+  return Math.max(measured, checkpointWork);
+}
 
 // Inclusive timing nests children; visits/bytes stay exclusive to the emitting phase.
 const NESTED_PHASES: Readonly<Partial<Record<RequestCostPhase, readonly RequestCostPhase[]>>> = {
@@ -116,6 +126,7 @@ export class RequestCostLedger {
   private retainedBytesCurrent = 0;
   private fieldBudgetWork: number | undefined;
   private reservedBudgetWork = 0;
+  private ordinaryAcquisitionWork = 0;
   private readonly phases = Object.fromEntries(
     REQUEST_COST_PHASES.map((phase) => [phase, emptyPhase()])
   ) as Record<RequestCostPhase, MutablePhase>;
@@ -153,13 +164,30 @@ export class RequestCostLedger {
     if (!Number.isSafeInteger(work) || work < 0) throw new CoreError("OBLIGATION_VIOLATION", "Invalid field budget balance");
     this.fieldBudgetWork = (this.fieldBudgetWork ?? 0) + work;
   }
+  public recordOrdinaryAcquisitionWork(work: number, nativeBytes: number): void {
+    this.add("acquire", { budget_work: work, native_bytes: nativeBytes });
+    this.ordinaryAcquisitionWork += work;
+  }
+
+  public requestWorkSpent(): number {
+    // The field balance includes work without phase attribution. Phase work can
+    // also survive an interrupted operation with no field balance to transfer.
+    const phaseWork = REQUEST_COST_PHASES.reduce((sum, phase) => sum + this.phases[phase].budget_work, 0);
+    return Math.max(phaseWork - this.ordinaryAcquisitionWork, this.totalBudgetWork() ?? 0);
+  }
+
   public recordReservedBudgetWork(work: number): void { this.reservedBudgetWork += work; }
+  public fieldWorkSpent(): number { return Math.max(0, this.requestWorkSpent() - this.reservedBudgetWork); }
   public invalidateBudgetWork(): void { this.fieldBudgetWork = undefined; }
   /** Internal transfer uses the owner's balance, not partial phase subtotals.
    * This is not an extension of the versioned wire receipt. */
   public captureBudgetWork(capture?: (work: number | undefined) => void): void {
-    try { capture?.(this.fieldBudgetWork === undefined ? undefined : this.fieldBudgetWork + this.reservedBudgetWork); }
+    try { capture?.(this.totalBudgetWork()); }
     catch { /* A failed measurement consumer cannot change field issuance. */ }
+  }
+
+  public totalBudgetWork(): number | undefined {
+    return this.fieldBudgetWork === undefined ? undefined : this.fieldBudgetWork + this.reservedBudgetWork;
   }
 
   public markAfterProjection(): void {
@@ -170,6 +198,12 @@ export class RequestCostLedger {
     this.retainedStatesCurrent = levels.retained_states_current;
     this.retainedBytesCurrent = levels.retained_bytes_current;
     this.sampleRss();
+  }
+
+  public adjustRetainedBytes(delta: number): void {
+    const bytes = this.retainedBytesCurrent + delta;
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new CoreError("OBLIGATION_VIOLATION", "Invalid recall retention balance");
+    this.retainedBytesCurrent = bytes;
   }
 
   public snapshot(): RequestActualCost {
@@ -206,6 +240,7 @@ export class RequestCostLedger {
     }
     const afterProjection = this.afterProjectionRss ?? this.sampleRss();
     return {
+      request_work_units_spent: this.requestWorkSpent(),
       native_visits,
       native_rows,
       native_bytes,

@@ -31,12 +31,12 @@ describe("MCP client-visible memory tool descriptions", () => {
   it("composes independent suffix text onto the SemVer-pinned gateway base", () => {
     expect(Object.keys(EXPECTED_LOOP_SUFFIX_BY_NAME)).toEqual([...ALAYA_MEMORY_TOOL_NAMES]);
     expect(soulToolDefs.map((spec) => spec.name)).toEqual([...ALAYA_MEMORY_TOOL_NAMES]);
-    expect(EXPECTED_LOOP_SUFFIX_BY_NAME["soul.recall"]).not.toContain("information index");
+    expect(EXPECTED_LOOP_SUFFIX_BY_NAME["soul.recall"]).not.toContain("Recall prior memory as an index");
     expect(soulToolDefs.find((spec) => spec.name === "soul.recall")?.description).not.toContain(
       "payload_continuation"
     );
     const expectedByName = expectedEffectiveDescriptionByName();
-    expect(expectedByName.get("soul.recall")).toContain("information index");
+    expect(expectedByName.get("soul.recall")).toContain("Recall prior memory as an index");
     expect(expectedByName.get("soul.recall")).toContain("payload_continuation");
     for (const name of ["soul.interpretation", "garden.list_pending_tasks", "garden.claim_task", "garden.complete_task"] as const) {
       expect(EXPECTED_LOOP_SUFFIX_BY_NAME[name]).toBe("");

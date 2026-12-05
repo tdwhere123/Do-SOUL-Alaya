@@ -145,5 +145,6 @@ function normalizeLocomoEvidenceRefs(evidence: readonly string[]): string[] {
       .split(";")
       .map((part) => part.trim())
       .filter((part) => part.length > 0)
+      .flatMap((part) => part.split(/\s+/u))
   );
 }

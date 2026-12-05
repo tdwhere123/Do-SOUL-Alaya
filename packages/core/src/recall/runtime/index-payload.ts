@@ -1,77 +1,65 @@
-import {
-  HOST_DEPENDENCY_EXPOSURE_LIMIT,
-  MemoryDimension,
-  ScopeClass,
-  canonicalJson,
-  indexEntryCacheKey,
-  indexMemoryObjectId,
-  sameSourceEvidenceRoot,
-  sourceEvidenceRootKey,
-  sourceRecallTarget,
-  type HostDependencyExposure,
-  type IndexEntry,
-  type InformationIndex,
-  type ManifestationState,
-  type PayloadContinuationRequest,
-  type SourceDeliveredSpan,
-  type SourceEvidenceTarget,
-  type SourceRepresentation
-} from "@do-soul/alaya-protocol";
-import { sourceFactKey, type BoundSourceFacts } from "../conditional-field/engine/binding-environment.js";
-import type { ObserverReaders } from "../conditional-field/observers/observe.js";
+import { indexEntryCacheKey, indexMemoryObjectId, sameSourceEvidenceRoot,
+  sourceEvidenceRootKey, type IndexEntry, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
+import { versionedPinKey } from "../observation/physical-interval-coverage.js";
 import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage } from "../conditional-field/observers/observe-ports.js";
 import { createContentPreview } from "./recall-service-helpers.js";
-import type { RecallSourceMetadata } from "./recall-service-results.js";
-import { projectSourceDisclosure } from "./source-disclosure.js";
-import { sourceDeliveryEnds } from "./source-delivery-prefix.js";
+import { readAssistantOpening, readUserHeadOpening, type OpeningVariant } from "./assistant-opening-reader.js";
+import { minHydratedSourceEntryBytes } from "./source-delivery-prefix.js";
+import type { SelectedTaskWitnessWindow } from "./task-witness-windows.js";
+import { SourceIndexPayload } from "./source-index-payload.js";
+import { sourceMetadataFrom, rememberPreview, forgetPreview, rememberMetadata } from "./source-payload-metadata.js";
+
+export { sourceMetadataFrom } from "./source-payload-metadata.js";
 
 export const MEMORY_PAYLOAD_READ_RESERVE = 2 + SOURCE_IDENTITY_HYDRATE_RESERVE;
+const ASSISTANT_OPENING_WORK_LIMIT = 16_384;
+type OpeningCandidate = Readonly<{ target: SourceEvidenceTarget; variant?: OpeningVariant }>;
+type OpeningState = Readonly<{ candidates: ReadonlyMap<string, OpeningCandidate>; incomplete: ReadonlyMap<string, boolean> }>;
 
-export class BoundedIndexPayload {
-  public readonly previews: Map<string, string>;
-  public sourceMetadata: Record<string, RecallSourceMetadata> = {};
-  public remainingMemoryBytes: number;
-  private nativeVisits = 0;
-  private nativeRows = 0;
-  private nativeBytes = 0;
-  private admittedBytes = 0;
-  private readonly deliveredSpans = new Map<string, SourceDeliveredSpan>();
-  private readonly deliveryUnits = new Map<string, Readonly<{ start_byte: number; end_byte: number }>>();
-  // Source previews are re-read on every page, so their bytes are page-local, not field retention.
-  private sourceBytes = 0;
-  private readonly sourcePreviewKeys = new Set<string>();
+export class BoundedIndexPayload extends SourceIndexPayload {
+  private assistantOpenings?: OpeningState;
 
-  public constructor(private readonly input: Readonly<{
-    readonly sourceFacts?: ReadonlyMap<string, BoundSourceFacts>;
-    readonly previewCache?: Readonly<Record<string, string>>;
-    readonly readers: ObserverReaders;
-    readonly workspaceId: string;
-    readonly authorizedScopes?: readonly string[] | null;
-    readonly asOf?: string;
-    readonly remainingMemoryBytes: number;
-    /** Surface delivery envelope in bytes; hydrated text is a bounded prefix of it. */
-    readonly contentByteBudget?: number;
-    /** Admitted-condition delivery opens ordinary roots at one physical unit even without association. */
-    readonly ordinaryDeliveryUnit?: boolean;
-    readonly manifestationFor: (objectId: string) => ManifestationState;
-    readonly payloadContinuation?: PayloadContinuationRequest;
-    readonly onSourceReadFailure?: (work: Readonly<{ native_visits?: number; native_bytes?: number }>) => void;
-  }>) {
-    this.previews = new Map(Object.entries(input.previewCache ?? {}));
-    this.remainingMemoryBytes = input.remainingMemoryBytes;
-  }
+  public get hasAssistantOpenings(): boolean { return this.assistantOpenings !== undefined; }
 
-  public finalize(entries: readonly IndexEntry[], allowance: number): Readonly<{
-    readonly remaining: number;
-    readonly complete: boolean;
-    readonly retryable: boolean;
-  }> {
+  public finalize(entries: readonly IndexEntry[], allowance: number, witnessWindows?: ReadonlyMap<string, SelectedTaskWitnessWindow>,
+    deferAssistantOpenings = false): Readonly<{ remaining: number; complete: boolean; retryable: boolean }> {
     let remaining = allowance;
-    let complete = true;
-    let retryable = false;
-    for (const entry of entries) {
+    const incomplete = new Map<string, boolean>();
+    const candidates = this.input.openingSpeaker === "assistant" ? new Map<string, OpeningCandidate>() : undefined;
+    this.assistantOpenings = undefined;
+    let hydratedMinBytes = 0;
+    let hydratedSourceCount = 0;
+    const tokenBudget = this.input.membershipTokenBudget;
+    // The fully assembled page needs row and schema copies in addition to its
+    // previews. Hold this inside the request allowance while reading sources.
+    const framingBytes = this.input.balanceMembershipHydration === true
+      ? Math.min(Math.floor(this.remainingMemoryBytes * 0.65), 24_576 + entries.length * 4096)
+      : 0;
+    const trackMinBytes = (entry: IndexEntry, cacheKey: string): void => {
+      if (tokenBudget === undefined || entry.target.kind !== "source_evidence") return;
+      hydratedSourceCount += 1;
+      hydratedMinBytes += minHydratedSourceEntryBytes(
+        this.previews.get(cacheKey),
+        this.sourceMetadata[cacheKey]?.delivery_boundaries,
+        this.deliveredSpans.get(sourceEvidenceRootKey(entry.target))?.content_start ?? 0
+      );
+    };
+    for (const [position, entry] of entries.entries()) {
       const cacheKey = indexEntryCacheKey(entry);
       const objectId = indexMemoryObjectId(entry);
+      const window = witnessWindows === undefined || entry.target.kind !== "source_evidence"
+        ? undefined : witnessWindows.get(versionedPinKey(entry.target));
+      if (window !== undefined) {
+        const bytes = Buffer.byteLength(window.preview, "utf8") + Buffer.byteLength(JSON.stringify(window.metadata ?? {}), "utf8");
+        if (remaining < 1 || bytes > this.remainingMemoryBytes) { incomplete.set(cacheKey, true); continue; }
+        remaining -= 1;
+        this.consumeSourceMemory(bytes, cacheKey);
+        this.lockDeliveredFragment(entry, window.preview, window.span);
+        this.sourceMetadata[cacheKey] = window.metadata ?? {};
+        trackMinBytes(entry, cacheKey);
+        continue;
+      }
       if (entry.target.kind === "memory_entry" && objectId !== undefined && !this.previews.has(cacheKey)) {
         this.previews.delete(objectId);
       }
@@ -80,7 +68,7 @@ export class BoundedIndexPayload {
         if (this.previews.get(cacheKey) === preview) continue;
         const bytes = Buffer.byteLength(preview, "utf8");
         if (remaining < 1 || bytes > this.remainingMemoryBytes) {
-          complete = false;
+          incomplete.set(cacheKey, false);
           forgetPreview(this.previews, cacheKey, objectId);
           continue;
         }
@@ -94,11 +82,14 @@ export class BoundedIndexPayload {
         const metadata = sourceMetadataFrom(facts, this.input.asOf, entry.target.kind === "source_evidence" ? entry.target.root_kind : undefined);
         const bytes = Buffer.byteLength(JSON.stringify([objectId, metadata]), "utf8");
         if (remaining < 1 || bytes > this.remainingMemoryBytes) {
-          complete = false;
+          incomplete.set(cacheKey, false);
           forgetPreview(this.previews, cacheKey, objectId);
           continue;
         }
-        remaining -= 1; this.consumeMemory(bytes);
+        remaining -= 1;
+        if (this.input.balanceMembershipHydration === true && entry.target.kind === "source_evidence") {
+          this.consumeSourceMemory(bytes, cacheKey);
+        } else this.consumeMemory(bytes);
         rememberMetadata(this.sourceMetadata, cacheKey, objectId, metadata);
       }
       const continued = this.payloadContinuationFor(entry.target);
@@ -112,8 +103,17 @@ export class BoundedIndexPayload {
         || (objectId !== undefined
           && entry.target.kind !== "memory_entry"
           && this.previews.has(objectId));
-      if (continued === undefined && cachedPreview && (entry.target.kind !== "source_evidence"
-        || this.sourceMetadata[cacheKey]?.source_disclosure !== undefined)) {
+      const useCached = continued === undefined && cachedPreview && (entry.target.kind !== "source_evidence"
+        || this.sourceMetadata[cacheKey]?.source_disclosure !== undefined);
+      const verified = entry.target.kind !== "source_evidence" || (useCached && candidates === undefined) ? undefined
+        : this.input.readers.sourceRootPayloadRange?.(entry.target)
+          ?? entry.navigation?.task_observation?.conditional_binding?.support_span;
+      if (candidates !== undefined && continued === undefined && entry.target.kind === "source_evidence"
+        && entry.target.root_kind === "source_record") {
+        if (verified === undefined) candidates.set(cacheKey, { target: entry.target, variant: entry.navigation?.evidence_variant });
+      }
+      if (useCached) {
+        trackMinBytes(entry, cacheKey);
         continue;
       }
       if (entry.target.kind === "source_evidence" && this.sourceMetadata[cacheKey]?.source_disclosure === undefined) {
@@ -126,22 +126,36 @@ export class BoundedIndexPayload {
       if (retainedContent !== undefined && entry.target.kind !== "source_evidence") {
         const preview = createContentPreview(retainedContent, "excerpt");
         const bytes = Buffer.byteLength(preview, "utf8");
-        if (remaining < 1 || bytes > this.remainingMemoryBytes) { complete = false; continue; }
+        if (remaining < 1 || bytes > this.remainingMemoryBytes) { incomplete.set(cacheKey, false); continue; }
         remaining -= 1; this.consumeMemory(bytes);
         rememberPreview(this.previews, cacheKey, objectId, preview);
         continue;
       }
       if (entry.target.kind === "source_evidence") {
-        // Navigation locates a root, not its evidence. Only an explicit proof support range or a
-        // witness variant's host message narrows delivery; ordinary roots start in document order.
-        const location = this.input.readers.sourceRootPayloadRange?.(entry.target)
-          ?? entry.navigation?.task_observation?.conditional_binding?.support_span
-          ?? entry.navigation?.evidence_variant?.support_span;
-        const hydrated = this.hydrateSourceTarget(entry.target, cacheKey, remaining, location);
+        const bracket = this.input.shortTurnBracket;
+        if (bracket !== undefined && sameSourceEvidenceRoot(entry.target, bracket.target)
+          && (tokenBudget === undefined || hydratedMinBytes + bracket.body_bytes > tokenBudget)) {
+          incomplete.set(cacheKey, false);
+          continue;
+        }
+        if (continued === undefined && hydratedSourceCount > 0 && tokenBudget !== undefined && hydratedMinBytes > tokenBudget) {
+          incomplete.set(cacheKey, false);
+          continue;
+        }
+        const target = entry.target;
+        const variant = entry.navigation?.evidence_variant;
+        let location = verified ?? variant?.support_span;
+        if (position === 0 && continued === undefined && location === undefined
+          && this.input.openingSpeaker === "user" && tokenBudget !== undefined) {
+          const head = readUserHeadOpening(this.openingReadContext(), target, tokenBudget,
+            Math.floor(remaining / 2), Math.floor(this.remainingMemoryBytes / 2));
+          remaining -= head.work;
+          location = head.range;
+        }
+        const hydrated = this.hydrateSourceTarget(target, cacheKey, remaining, location, framingBytes, position);
         remaining = hydrated.remaining;
-        if (hydrated.retryable) retryable = true;
-        if (hydrated.ok) continue;
-        complete = false;
+        if (hydrated.ok) { trackMinBytes(entry, cacheKey); continue; }
+        incomplete.set(cacheKey, hydrated.retryable);
         if (continued !== undefined || hydrated.retryable || this.previews.has(cacheKey) || retainedContent === undefined) continue;
         const preview = createContentPreview(retainedContent, "excerpt");
         const bytes = Buffer.byteLength(preview, "utf8");
@@ -151,7 +165,7 @@ export class BoundedIndexPayload {
         continue;
       }
       if (objectId === undefined || this.input.readers.source === undefined
-        || remaining < MEMORY_PAYLOAD_READ_RESERVE || this.remainingMemoryBytes < 1) { complete = false; continue; }
+        || remaining < MEMORY_PAYLOAD_READ_RESERVE || this.remainingMemoryBytes < 1) { incomplete.set(cacheKey, false); continue; }
       const page = validateSourceObserverPage(this.input.readers.source({ workspaceId: this.input.workspaceId, objectId,
         byteLimit: Math.max(1, Math.min(65536, this.remainingMemoryBytes)) }), this.input.onSourceReadFailure);
       remaining -= Math.max(1, page.rowsRead) + 2;
@@ -160,21 +174,95 @@ export class BoundedIndexPayload {
       this.nativeRows += native.native_rows;
       this.nativeBytes += native.native_bytes;
       this.consumeMemory(page.bytesRead);
-      if (page.row?.content === undefined || page.unavailable || page.resourceLimited === true) { complete = false; continue; }
+      if (page.row?.content === undefined || page.unavailable || page.resourceLimited === true) { incomplete.set(cacheKey, false); continue; }
       // Object-id source lookup is current state, not the pinned product.
       if (!observedMemoryRevisionMatches(entry, page.row.sourceRevision)) {
-        complete = false;
+        incomplete.set(cacheKey, false);
         forgetPreview(this.previews, cacheKey, objectId);
         continue;
       }
       const metadata = sourceMetadataFrom(page.row, this.input.asOf);
       const metadataBytes = Buffer.byteLength(JSON.stringify([objectId, metadata]), "utf8");
-      if (metadataBytes > this.remainingMemoryBytes) { complete = false; continue; }
+      if (metadataBytes > this.remainingMemoryBytes) { incomplete.set(cacheKey, false); continue; }
       this.consumeMemory(metadataBytes);
       rememberMetadata(this.sourceMetadata, cacheKey, objectId, metadata);
       rememberPreview(this.previews, cacheKey, objectId, createContentPreview(page.row.content, "excerpt"));
     }
-    return { remaining: Math.max(0, remaining), complete, retryable: !complete && retryable };
+    if (candidates?.size && tokenBudget !== undefined && this.input.openingQuery) {
+      this.assistantOpenings = { candidates, incomplete };
+      if (!deferAssistantOpenings) {
+        const opened = this.tryAssistantOpenings(entries, remaining, this.remainingMemoryBytes - framingBytes);
+        opened?.accept();
+        if (opened !== undefined) return opened.outcome;
+      }
+    }
+    return payloadOutcome(remaining, incomplete);
+  }
+
+  private openingReadContext() {
+    return { readers: this.input.readers, workspaceId: this.input.workspaceId, authorizedScopes: this.input.authorizedScopes,
+      report: (work: number, rows: number, bytes: number) => {
+        this.nativeVisits += work;
+        this.nativeRows += rows;
+        this.nativeBytes += bytes;
+      } };
+  }
+
+  public tryAssistantOpenings(entries: readonly IndexEntry[], remaining: number, memory: number) {
+    const staged = this.assistantOpenings;
+    const query = this.input.openingQuery, tokenBudget = this.input.membershipTokenBudget;
+    let openingWork = Math.min(ASSISTANT_OPENING_WORK_LIMIT, Math.floor(remaining / 16));
+    if (staged === undefined || !query || tokenBudget === undefined || openingWork < 1024 || memory < 32_768) return undefined;
+    this.assistantOpenings = undefined;
+    // Only widen with literal slack. Leave delta savings available to the page packer.
+    let slack = this.literalOpeningSlack(entries, tokenBudget);
+    const incomplete = new Map(staged.incomplete);
+    const changed = new Map<string, number>();
+    let restore: (() => void) | undefined;
+    let fragmentBytes = 0;
+    for (const entry of entries) {
+      const key = indexEntryCacheKey(entry), candidate = staged.candidates.get(key);
+      const preview = this.previews.get(key), span = this.deliveredSpanFor(entry);
+      if (candidate === undefined || !preview || span === undefined) continue;
+      const bytes = Buffer.byteLength(preview);
+      const opening = readAssistantOpening(this.openingReadContext(), { ...candidate, query,
+        tokenBudget: Math.min(tokenBudget, bytes + Math.max(0, slack), this.input.contentByteBudget ?? Infinity),
+        workLimit: Math.min(openingWork, Math.floor(remaining / 16)), memoryLimit: Math.floor((memory - fragmentBytes) / 4),
+        baseline: { content: preview, start: span.content_start, end: span.content_end, complete: span.content_complete } });
+      remaining -= opening.work;
+      openingWork -= opening.work;
+      if (opening.fragment === undefined) continue;
+      const { range, content, complete } = opening.fragment;
+      const size = range.end_byte - range.start_byte;
+      restore ??= this.snapshotDeliveredFragments(entries);
+      slack -= size - bytes;
+      fragmentBytes += size;
+      changed.set(key, size);
+      if (complete) incomplete.delete(key);
+      else incomplete.set(key, true);
+      this.lockDeliveredFragment(entry, content, { ...span, content_start: range.start_byte, content_end: range.end_byte,
+        content_complete: complete });
+      this.sourceMetadata[key] = { ...this.sourceMetadata[key], delivery_boundaries: {
+        status: "available", spans: [{ purpose: "message", end_offset: range.end_byte }]
+      } };
+      if (candidate.variant?.condition === undefined) this.deliveryUnits.set(sourceEvidenceRootKey(candidate.target), range);
+    }
+    return { outcome: payloadOutcome(remaining, incomplete), fragmentBytes, changed, restore,
+      accept: () => { for (const [key, bytes] of changed) this.consumeSourceMemory(bytes, key); } };
+  }
+
+  private literalOpeningSlack(entries: readonly IndexEntry[], tokenBudget: number): number {
+    let slack = tokenBudget;
+    for (const entry of entries) {
+      const key = indexEntryCacheKey(entry), preview = this.previews.get(key), meta = this.sourceMetadata[key];
+      if (!preview || (entry.target.kind === "source_evidence" && !meta?.source_disclosure)
+        || meta?.evidence_refs?.length || meta?.staged_warnings?.length) return -Infinity;
+      slack -= Buffer.byteLength(preview);
+      if (meta?.source_disclosure !== undefined) {
+        slack -= Buffer.byteLength(JSON.stringify({ source_disclosure: meta.source_disclosure }));
+      }
+    }
+    return slack;
   }
 
   /** Called only after ordinary explanation, commit preparation and envelope fitting.
@@ -197,15 +285,16 @@ export class BoundedIndexPayload {
       const origin = this.input.payloadContinuation?.target;
       const sourceSpan = origin?.kind === "source_evidence" ? origin.span : undefined;
       if (dependency !== undefined && sourceSpan === undefined) continue;
+      const memoryBudget = Math.max(0, this.remainingMemoryBytes - retentionBytes);
       const read = reader({ target: entry.target, span: [span.content_start, span.content_end],
         authorizedScopes: this.input.authorizedScopes,
         byteLimit: Math.min(optionalBytes, dependency === undefined ? optionalBytes : this.input.payloadContinuation?.byte_budget ?? optionalBytes),
         ...(dependency === undefined || sourceSpan === undefined ? {} : { continuation: { ...dependency,
           source_span: [sourceSpan.content_start, sourceSpan.content_end] as const } }),
-        budget: { work_units: Math.max(0, remaining - framing), memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes) } });
+        budget: { work_units: Math.max(0, remaining - framing), memory_bytes: memoryBudget } });
       remaining -= read.resources.work;
       this.nativeVisits += read.resources.work; this.nativeBytes += read.resources.native_bytes;
-      this.consumeSourceMemory(read.resources.memory_bytes, key);
+      if (read.resources.memory_bytes > memoryBudget) continue;
       // No host inventory means no captured dependency declaration to encode.
       // Omitted response metadata remains unknown; explicit occurrence-level
       // unknown, known-empty and partial/failure exposures still cross the boundary.
@@ -231,405 +320,11 @@ export class BoundedIndexPayload {
     return work;
   }
 
-  private consumeMemory(bytes: number): void {
-    this.remainingMemoryBytes = Math.max(0, this.remainingMemoryBytes - bytes);
-    this.admittedBytes += bytes;
-  }
-
-  private consumeSourceMemory(bytes: number, cacheKey: string): void {
-    const debited = Math.min(bytes, this.remainingMemoryBytes);
-    this.consumeMemory(bytes);
-    this.sourceBytes += debited;
-    this.sourcePreviewKeys.add(cacheKey);
-  }
-
-  /** Bytes commit will return; retention checks before commit may count them. */
-  public get releasableSourceBytes(): number { return this.sourceBytes; }
-
-  /** After the page is fitted: return source hydration bytes and drop those previews before the field is retained. */
-  public releaseSourceHydration(): number {
-    const released = this.sourceBytes;
-    this.remainingMemoryBytes += released;
-    this.sourceBytes = 0;
-    for (const key of this.sourcePreviewKeys) this.previews.delete(key);
-    this.sourcePreviewKeys.clear();
-    return released;
-  }
-
-  public applyDeliveredSpans(index: InformationIndex): InformationIndex {
-    if (this.deliveredSpans.size === 0) return index;
-    return { ...index, entries: index.entries.map((entry) => this.stampDeliveredSpan(entry)) };
-  }
-
-  public lockDeliveredFragment(
-    entry: IndexEntry,
-    contentPreview: string,
-    span?: SourceDeliveredSpan
-  ): void {
-    const cacheKey = indexEntryCacheKey(entry);
-    const objectId = indexMemoryObjectId(entry);
-    if (entry.target.kind === "source_evidence") {
-      const rawPreview = contentPreview === "[empty source]" && this.previews.get(cacheKey) === ""
-        ? ""
-        : contentPreview;
-      rememberPreview(this.previews, cacheKey, objectId, rawPreview);
-      this.sourcePreviewKeys.add(cacheKey);
-      if (span !== undefined) this.deliveredSpans.set(sourceEvidenceRootKey(entry.target), span);
-      return;
-    }
-    rememberPreview(this.previews, cacheKey, objectId, contentPreview);
-  }
-
-  public omitDeliveredFragment(entry: IndexEntry): void {
-    const cacheKey = indexEntryCacheKey(entry);
-    const objectId = indexMemoryObjectId(entry);
-    forgetPreview(this.previews, cacheKey, objectId);
-    if (entry.target.kind === "source_evidence") {
-      const rootKey = sourceEvidenceRootKey(entry.target);
-      const existing = this.deliveredSpans.get(rootKey) ?? entry.target.span;
-      if (existing !== undefined) {
-        this.deliveredSpans.set(rootKey, {
-          ...existing,
-          content_end: existing.content_start,
-          content_complete: false
-        });
-      }
-    }
-  }
-
-  public snapshotDeliveredFragments(entries: readonly IndexEntry[]): () => void {
-    const savedPreviews = new Map<string, string | undefined>();
-    const savedSpans = new Map<string, SourceDeliveredSpan | undefined>();
-    const savedUnits = new Map<string, Readonly<{ start_byte: number; end_byte: number }> | undefined>();
-    const savedMetadata = new Map<string, RecallSourceMetadata | undefined>();
-    const savedSourceKeys = new Set(this.sourcePreviewKeys);
-    for (const entry of entries) {
-      const cacheKey = indexEntryCacheKey(entry);
-      const objectId = indexMemoryObjectId(entry);
-      savedPreviews.set(cacheKey, this.previews.get(cacheKey));
-      savedMetadata.set(cacheKey, this.sourceMetadata[cacheKey]);
-      if (objectId !== undefined) {
-        savedPreviews.set(objectId, this.previews.get(objectId));
-        savedMetadata.set(objectId, this.sourceMetadata[objectId]);
-      }
-      if (entry.target.kind === "source_evidence") {
-        const rootKey = sourceEvidenceRootKey(entry.target);
-        savedSpans.set(rootKey, this.deliveredSpans.get(rootKey));
-        savedUnits.set(rootKey, this.deliveryUnits.get(rootKey));
-      }
-    }
-    return () => {
-      for (const [key, value] of savedPreviews) {
-        if (value === undefined) this.previews.delete(key);
-        else this.previews.set(key, value);
-      }
-      for (const [key, value] of savedMetadata) {
-        if (value === undefined) delete this.sourceMetadata[key];
-        else this.sourceMetadata[key] = value;
-      }
-      for (const [rootKey, span] of savedSpans) {
-        if (span === undefined) this.deliveredSpans.delete(rootKey);
-        else this.deliveredSpans.set(rootKey, span);
-      }
-      for (const [rootKey, unit] of savedUnits) {
-        if (unit === undefined) this.deliveryUnits.delete(rootKey);
-        else this.deliveryUnits.set(rootKey, unit);
-      }
-      this.sourcePreviewKeys.clear();
-      for (const key of savedSourceKeys) this.sourcePreviewKeys.add(key);
-    };
-  }
-
-  public extendNextMessageBoundary(input: Readonly<{
-    entry: IndexEntry;
-    residualBytes: number;
-    availableWork: number;
-    framingReserve: number;
-    retentionBytes: number;
-  }>): Readonly<{ extendedBytes: number; spentWork: number }> {
-    const { entry } = input;
-    if (entry.target.kind !== "source_evidence" || entry.target.root_kind !== "source_record") {
-      return { extendedBytes: 0, spentWork: 0 };
-    }
-    const rootKey = sourceEvidenceRootKey(entry.target);
-    const cacheKey = indexEntryCacheKey(entry);
-    const span = this.deliveredSpans.get(rootKey) ?? entry.target.span;
-    const existingPreview = this.previews.get(cacheKey);
-    const boundaries = this.sourceMetadata[cacheKey]?.delivery_boundaries;
-    const reader = this.input.readers.sourceRoot;
-    if (span === undefined || span.content_complete !== false || span.retained_extent !== "body"
-      || span.original_complete !== true || existingPreview === undefined || reader === undefined
-      || this.input.readers.sourceDependencies === undefined || this.input.authorizedScopes === undefined
-      || boundaries?.status !== "available"
-      || (!boundaries.spans.some(s => s.purpose === "message")
-        && !(boundaries.spans.length === 0 && boundaries.first_end_offset !== undefined))) {
-      return { extendedBytes: 0, spentWork: 0 };
-    }
-    const availMem = this.remainingMemoryBytes - input.retentionBytes;
-    const metadataReserve = this.input.readers.sourceRootMetadataByteLimit ?? 0;
-    if (input.residualBytes < 1 || availMem <= metadataReserve || input.availableWork - input.framingReserve < 7) {
-      return { extendedBytes: 0, spentWork: 0 };
-    }
-    const extPage = reader({
-      purpose: "payload",
-      firstDeliveryUnit: true,
-      workspaceId: this.input.workspaceId,
-      rootKind: "source_record",
-      rootId: entry.target.root_id,
-      revision: entry.target.source_version,
-      digest: entry.target.content_digest,
-      evidenceObjectId: entry.target.evidence_object_id,
-      offset: span.content_end,
-      byteLimit: Math.max(1, Math.min(65536, input.residualBytes)),
-      nativeByteLimit: Math.max(0, availMem),
-      workLimit: Math.max(0, input.availableWork - input.framingReserve - 2)
-    });
-    const nativeVisits = Math.max(1, extPage.nativeWork ?? extPage.rowsRead);
-    const readWork = nativeVisits + 2;
-    this.nativeVisits += nativeVisits;
-    this.nativeRows += extPage.rowsRead;
-    this.nativeBytes += extPage.bytesRead + (extPage.metadataBytes ?? 0);
-    this.consumeSourceMemory(extPage.bytesRead + (extPage.metadataBytes ?? 0), cacheKey);
-    if (extPage.unavailable || extPage.row?.content === undefined
-      || extPage.row.delivery_boundaries?.status !== "available") {
-      return { extendedBytes: 0, spentWork: readWork };
-    }
-    const nextEnd = extPage.row.delivery_boundaries.spans.find(
-      s => s.purpose === "message" && s.end_offset > span.content_end
-    )?.end_offset;
-    const extContentBytes = Buffer.byteLength(extPage.row.content, "utf8");
-    const extraBytes = nextEnd === undefined ? 0 : nextEnd - span.content_end;
-    if (nextEnd === undefined || extraBytes < 1 || extraBytes > input.residualBytes || extraBytes > extContentBytes) {
-      return { extendedBytes: 0, spentWork: readWork };
-    }
-    const depCheck = this.verifyNextExtensionDependencies(entry.target, cacheKey, span, nextEnd,
-      input.availableWork - readWork - input.framingReserve - 2, input.retentionBytes);
-    if (!depCheck.safe) return { extendedBytes: 0, spentWork: readWork + depCheck.work };
-    this.applyNextMessageExtension({ rootKey, cacheKey, span, existingPreview, nextEnd, extraBytes,
-      extContent: extPage.row.content, extComplete: extPage.row.content_complete === true && extraBytes === extContentBytes });
-    return { extendedBytes: extraBytes, spentWork: readWork + depCheck.work };
-  }
-
-  private verifyNextExtensionDependencies(
-    target: SourceEvidenceTarget,
-    cacheKey: string,
-    span: SourceDeliveredSpan,
-    nextEnd: number,
-    workLimit: number,
-    retentionBytes: number
-  ): Readonly<{ safe: boolean; work: number }> {
-    if (this.input.readers.sourceDependencies === undefined || this.input.authorizedScopes === undefined) {
-      return { safe: false, work: 0 };
-    }
-    const depRead = this.input.readers.sourceDependencies({
-      target,
-      span: [span.content_end, nextEnd],
-      authorizedScopes: this.input.authorizedScopes,
-      byteLimit: 0,
-      budget: {
-        work_units: Math.max(0, workLimit),
-        memory_bytes: Math.max(0, this.remainingMemoryBytes - retentionBytes)
-      }
-    });
-    this.nativeVisits += depRead.resources.work;
-    this.nativeBytes += depRead.resources.native_bytes;
-    this.consumeSourceMemory(depRead.resources.memory_bytes, cacheKey);
-    return { safe: nextExtensionDependenciesSafe(depRead.exposure, target, span.content_start, nextEnd),
-      work: depRead.resources.work };
-  }
-
-  private applyNextMessageExtension(input: Readonly<{
-    rootKey: string;
-    cacheKey: string;
-    span: SourceDeliveredSpan;
-    existingPreview: string;
-    nextEnd: number;
-    extraBytes: number;
-    extContent: string;
-    extComplete: boolean;
-  }>): void {
-    const extraText = Buffer.from(input.extContent, "utf8").subarray(0, input.extraBytes).toString("utf8");
-    rememberPreview(this.previews, input.cacheKey, undefined, input.existingPreview + extraText);
-    this.deliveredSpans.set(input.rootKey, {
-      ...input.span,
-      content_end: input.nextEnd,
-      content_complete: input.extComplete
-    });
-    if (this.deliveryUnits.has(input.rootKey)) {
-      this.deliveryUnits.set(input.rootKey, { start_byte: input.span.content_start, end_byte: input.nextEnd });
-    }
-    const existingMeta = this.sourceMetadata[input.cacheKey];
-    if (existingMeta?.delivery_boundaries?.status === "available") {
-      const spans = existingMeta.delivery_boundaries.spans;
-      if (!spans.some(s => s.purpose === "message" && s.end_offset === input.nextEnd)) {
-        this.sourceMetadata[input.cacheKey] = {
-          ...existingMeta,
-          delivery_boundaries: {
-            ...existingMeta.delivery_boundaries,
-            spans: [...spans, { purpose: "message", end_offset: input.nextEnd }]
-          }
-        };
-      }
-    }
-  }
-
-  private payloadContinuationFor(target: IndexEntry["target"]): PayloadContinuationRequest | undefined {
-    const continuation = this.input.payloadContinuation;
-    if (continuation === undefined || continuation.purpose !== "payload_expansion") return undefined;
-    if (target.kind !== "source_evidence" || continuation.target.kind !== "source_evidence") return undefined;
-    return sameSourceEvidenceRoot(target, continuation.target) ? continuation : undefined;
-  }
-
-  private hydrateSourceTarget(
-    target: SourceEvidenceTarget,
-    cacheKey: string,
-    remaining: number,
-    location?: Readonly<{ start_byte: number; end_byte: number }>
-  ): Readonly<{ readonly ok: boolean; readonly remaining: number; readonly retryable: boolean }> {
-    const reader = this.input.readers.sourceRoot;
-    if (reader === undefined || remaining < 5 || this.remainingMemoryBytes < 1) {
-      return { ok: false, remaining, retryable: false };
-    }
-    const continuation = this.payloadContinuationFor(target);
-    const ordinaryUnit = continuation === undefined && location === undefined && this.input.ordinaryDeliveryUnit === true;
-    const offset = continuation?.start_offset ?? location?.start_byte ?? 0;
-    const byteLimit = Math.min(hydrateByteLimit(continuation, this.remainingMemoryBytes,
-      this.input.readers.sourceRootMetadataByteLimit ?? 0, this.input.contentByteBudget),
-      continuation === undefined && location !== undefined ? location.end_byte - location.start_byte : Infinity);
-    if (byteLimit < 1) {
-      return { ok: false, remaining, retryable: continuation?.byte_budget !== 0 };
-    }
-    const page = reader({
-      purpose: "payload",
-      ...(ordinaryUnit ? { firstDeliveryUnit: true } : {}),
-      workspaceId: this.input.workspaceId,
-      rootKind: target.root_kind,
-      rootId: target.root_id,
-      revision: target.source_version,
-      digest: target.content_digest,
-      evidenceObjectId: target.evidence_object_id,
-      byteLimit,
-      nativeByteLimit: this.remainingMemoryBytes,
-      workLimit: Math.max(0, remaining - 2),
-      offset
-    });
-    const nextRemaining = remaining - Math.max(1, page.nativeWork ?? page.rowsRead) - 2;
-    this.nativeVisits += Math.max(1, page.nativeWork ?? page.rowsRead);
-    this.nativeRows += page.rowsRead;
-    this.nativeBytes += page.bytesRead + (page.metadataBytes ?? 0);
-    this.consumeSourceMemory(page.bytesRead + (page.metadataBytes ?? 0), cacheKey);
-    if (page.row?.content === undefined || page.unavailable) {
-      return { ok: false, remaining: nextRemaining, retryable: page.resourceLimited === true };
-    }
-    if (ordinaryUnit && page.row.delivery_boundaries?.status === "unavailable"
-      && page.row.delivery_boundaries.reason === "resource_limited") {
-      return { ok: false, remaining: nextRemaining, retryable: true };
-    }
-    // Choose the ordinary unit before envelope fitting, independently of semantic key retention.
-    // The chosen range survives an envelope clip; it is not the transmitted fragment.
-    const boundaries = page.row.delivery_boundaries;
-    const end = !ordinaryUnit ? undefined : boundaries?.status === "available"
-      ? (sourceDeliveryEnds(boundaries, offset)?.find(value => value > 0)
-        ?? boundaries.first_end_offset ?? page.row.delivery_fallback_end) : page.row.delivery_fallback_end;
-    if (ordinaryUnit && end === undefined) return { ok: false, remaining: nextRemaining, retryable: true };
-    if (end !== undefined) this.deliveryUnits.set(sourceEvidenceRootKey(target), { start_byte: offset, end_byte: end });
-    const content = end === undefined ? page.row.content : Buffer.from(page.row.content).subarray(0, end).toString("utf8");
-    const truncated = page.resourceLimited === true || page.row.content_complete === false || content !== page.row.content;
-    const metadata = sourceMetadataFrom(page.row, this.input.asOf, target.root_kind);
-    const requiredBytes = metadata.source_disclosure === undefined || this.sourceMetadata[cacheKey]?.source_disclosure !== undefined
-      ? 0 : Buffer.byteLength(JSON.stringify([cacheKey, metadata]), "utf8");
-    if (requiredBytes > this.remainingMemoryBytes) {
-      forgetPreview(this.previews, cacheKey, undefined);
-      return { ok: false, remaining: nextRemaining, retryable: true };
-    }
-    this.consumeSourceMemory(requiredBytes, cacheKey);
-    this.deliveredSpans.set(sourceEvidenceRootKey(target), deliveredSpanFromHydrate({ ...page.row, content }, offset, !truncated));
-    {
-      rememberPreview(
-        this.previews,
-        cacheKey,
-        undefined,
-        content
-      );
-      if (metadata.dimension !== undefined || metadata.scope_class !== undefined
-        || metadata.evidence_refs !== undefined || metadata.staged_warnings !== undefined
-        || metadata.source_disclosure !== undefined) {
-        rememberMetadata(this.sourceMetadata, cacheKey, undefined, { ...this.sourceMetadata[cacheKey], ...metadata });
-      }
-    }
-    return { ok: !truncated, remaining: nextRemaining, retryable: truncated };
-  }
-
-  private stampDeliveredSpan(entry: IndexEntry): IndexEntry {
-    if (entry.target.kind !== "source_evidence") return entry;
-    const span = this.deliveredSpans.get(sourceEvidenceRootKey(entry.target));
-    if (span === undefined) return entry;
-    const stamped = sourceRecallTarget({
-      workspace_id: entry.target.workspace_id,
-      root_kind: entry.target.root_kind,
-      root_id: entry.target.root_id,
-      source_version: entry.target.source_version,
-      content_digest: entry.target.content_digest,
-      evidence_object_id: entry.target.evidence_object_id,
-      span
-    });
-    const unit = this.deliveryUnits.get(sourceEvidenceRootKey(entry.target));
-    const next = { ...entry, target: stamped,
-      ...(unit === undefined || entry.navigation === undefined ? {} : {
-        navigation: { ...entry.navigation, evidence_variant: { support_span: unit } } }) };
-    const previousKey = indexEntryCacheKey(entry);
-    const nextKey = indexEntryCacheKey(next);
-    if (previousKey !== nextKey) {
-      const preview = this.previews.get(previousKey);
-      if (preview !== undefined) this.previews.set(nextKey, preview);
-      const metadata = this.sourceMetadata[previousKey];
-      if (metadata !== undefined) this.sourceMetadata[nextKey] = metadata;
-    }
-    return next;
-  }
 }
 
-function hydrateByteLimit(
-  continuation: PayloadContinuationRequest | undefined,
-  remainingMemoryBytes: number,
-  metadataReserve: number,
-  contentByteBudget?: number
-): number {
-  const memoryCap = Math.max(0, Math.min(65536, remainingMemoryBytes - metadataReserve,
-    contentByteBudget ?? Number.MAX_SAFE_INTEGER));
-  if (continuation === undefined) return memoryCap;
-  const spanCap = continuation.end_offset === undefined ? memoryCap
-    : continuation.end_offset - (continuation.start_offset ?? 0);
-  return Math.max(0, Math.min(continuation.byte_budget ?? memoryCap, spanCap, memoryCap));
-}
-
-function rememberPreview(
-  previews: Map<string, string>,
-  cacheKey: string,
-  objectId: string | undefined,
-  preview: string
-): void {
-  previews.set(cacheKey, preview);
-  if (objectId !== undefined && objectId !== cacheKey) previews.set(objectId, preview);
-}
-
-function forgetPreview(
-  previews: Map<string, string>,
-  cacheKey: string,
-  objectId: string | undefined
-): void {
-  previews.delete(cacheKey);
-  if (objectId !== undefined) previews.delete(objectId);
-}
-
-function rememberMetadata(
-  metadata: Record<string, RecallSourceMetadata>,
-  cacheKey: string,
-  objectId: string | undefined,
-  value: RecallSourceMetadata
-): void {
-  metadata[cacheKey] = value;
-  if (objectId !== undefined && objectId !== cacheKey) metadata[objectId] = value;
+function payloadOutcome(remaining: number, incomplete: ReadonlyMap<string, boolean>) {
+  return { remaining: Math.max(0, remaining), complete: incomplete.size === 0,
+    retryable: [...incomplete.values()].some(value => value) };
 }
 
 function observedMemoryRevisionMatches(
@@ -638,129 +333,4 @@ function observedMemoryRevisionMatches(
 ): boolean {
   if (entry.target.kind !== "memory_entry") return true;
   return observedRevision === entry.target.source_revision;
-}
-
-function sourceMetadataFrom(row: Readonly<{
-  readonly source_lookup_reasons?: RecallSourceMetadata["source_lookup_reasons"];
-  readonly evidence_refs?: readonly string[];
-  readonly staged_warnings?: RecallSourceMetadata["staged_warnings"];
-  readonly dimension?: string;
-  readonly scope_class?: string;
-  readonly retained_extent?: "body" | "excerpt" | "gist";
-  readonly source_representation?: SourceRepresentation;
-  readonly delivery_boundaries?: import("@do-soul/alaya-protocol").SourceDeliveryBoundaries;
-  readonly valid_from?: string | null;
-  readonly valid_to?: string | null;
-}>, asOf?: string, rootKind?: "source_record" | "evidence_capsule"): RecallSourceMetadata {
-  const dimension = knownEnum(row.dimension, MemoryDimension);
-  const scopeClass = knownEnum(row.scope_class, ScopeClass);
-  return {
-    ...(row.delivery_boundaries === undefined ? {} : { delivery_boundaries: row.delivery_boundaries }),
-    ...(row.source_lookup_reasons === undefined ? {} : { source_lookup_reasons: row.source_lookup_reasons }),
-    ...(row.evidence_refs === undefined ? {} : { evidence_refs: row.evidence_refs }),
-    ...(row.staged_warnings === undefined ? {} : { staged_warnings: row.staged_warnings }),
-    ...(dimension === undefined ? {} : { dimension }),
-    ...(scopeClass === undefined ? {} : { scope_class: scopeClass }),
-    ...(rootKind === undefined || asOf === undefined ? {} : { source_disclosure: projectSourceDisclosure({
-      material_kind: rootKind === "source_record" ? "original_body"
-        : row.retained_extent === "gist" ? "retained_gist" : "retained_excerpt",
-      evaluated_as_of: asOf,
-      ...(rootKind === "source_record" ? { source: row } : {})
-    }) })
-  };
-}
-
-function knownEnum<T extends string>(
-  value: string | undefined,
-  allowed: Readonly<Record<string, T>>
-): T | undefined {
-  return (Object.values(allowed) as readonly string[]).includes(value ?? "")
-    ? value as T
-    : undefined;
-}
-
-type HydrateSpanRow = Readonly<{
-  readonly content?: string;
-  readonly content_start?: number;
-  readonly content_end?: number;
-  readonly content_complete?: boolean;
-  readonly original_complete?: boolean;
-  readonly retained_extent?: string;
-}>;
-
-function deliveredSpanFromHydrate(
-  row: HydrateSpanRow,
-  offset: number,
-  contentComplete: boolean
-): SourceDeliveredSpan {
-  const start = nonNegativeInt(row.content_start) ?? offset;
-  const contentEnd = start + Buffer.byteLength(row.content ?? "", "utf8");
-  const end = contentEnd;
-  const originalComplete = row.original_complete ?? true;
-  return {
-    content_start: start,
-    content_end: end,
-    retained_extent: retainedExtentFromHydrate(row, originalComplete),
-    content_complete: contentComplete,
-    original_complete: originalComplete
-  };
-}
-
-function nonNegativeInt(value: number | undefined): number | undefined {
-  return Number.isSafeInteger(value) && value !== undefined && value >= 0 ? value : undefined;
-}
-
-function retainedExtentFromHydrate(
-  row: HydrateSpanRow,
-  originalComplete: boolean
-): SourceDeliveredSpan["retained_extent"] {
-  if (row.retained_extent === "body" || row.retained_extent === "excerpt" || row.retained_extent === "gist") {
-    return row.retained_extent;
-  }
-  // Observer hydrate currently drops retained_extent; incomplete originals are
-  // retained reductions, never the body.
-  return originalComplete ? "body" : "excerpt";
-}
-
-function nextExtensionDependenciesSafe(
-  exposure: HostDependencyExposure,
-  target: SourceEvidenceTarget,
-  contentStart: number,
-  nextEnd: number
-): boolean {
-  if (exposure.status === "unknown" || exposure.roots.length === 0
-    || exposure.prerequisites.length >= HOST_DEPENDENCY_EXPOSURE_LIMIT) {
-    return false;
-  }
-  if (exposure.roots.some(r => r.dependencies === undefined
-    || r.utf8_span[0] < contentStart || r.utf8_span[1] > nextEnd)) {
-    return false;
-  }
-  if (exposure.prerequisites.some(p => (p.status !== "delivered" && p.status !== "partial")
-    || p.dependencies === undefined
-    || p.reference === undefined
-    || p.reference.root_id !== target.root_id
-    || p.reference.source_version !== target.source_version
-    || p.reference.content_digest !== target.content_digest
-    || p.utf8_span === undefined
-    || p.utf8_span[0] < contentStart
-    || p.utf8_span[1] > nextEnd)) {
-    return false;
-  }
-  const verifyRefs = (refs: readonly NonNullable<typeof exposure.roots[number]["dependencies"]>[number][]): boolean => {
-    for (const ref of refs) {
-      if (ref.root_id !== target.root_id || ref.source_version !== target.source_version
-        || ref.content_digest !== target.content_digest) {
-        return false;
-      }
-      const refKey = canonicalJson(ref);
-      const prereq = exposure.prerequisites.find(p => p.reference !== undefined && canonicalJson(p.reference) === refKey);
-      const rootMatch = exposure.roots.find(r => r.occurrence_id === ref.occurrence_id);
-      const depSpan = prereq?.utf8_span ?? rootMatch?.utf8_span;
-      if (depSpan === undefined || depSpan[0] < contentStart || depSpan[1] > nextEnd) return false;
-    }
-    return true;
-  };
-  return exposure.roots.every(rootOcc => verifyRefs(rootOcc.dependencies!))
-    && exposure.prerequisites.every(prereq => verifyRefs(prereq.dependencies!));
 }

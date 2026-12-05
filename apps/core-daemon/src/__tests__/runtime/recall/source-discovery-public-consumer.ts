@@ -440,6 +440,14 @@ function continuationRef(
   continuation: SoulMemorySearchRequest["continuation"]
 ): PublicStepExchange["request"]["continuation"] {
   if (continuation === undefined || continuation === null) return null;
+  if (typeof continuation === "string") {
+    return {
+      continuation_id: continuation,
+      query_id: "unavailable",
+      snapshot_id: "unavailable",
+      cursor: "unavailable"
+    };
+  }
   return {
     continuation_id: continuation.continuation_id,
     query_id: continuation.query_id,
@@ -452,12 +460,32 @@ function payloadContinuationRef(
   payload: SoulMemorySearchRequest["payload_continuation"]
 ): PublicPayloadContinuationRef | null {
   if (payload === undefined) return null;
-  const target = payload.target;
+  if ("target" in payload) {
+    const target = payload.target;
+    return {
+      target_kind: target.kind,
+      root_id: target.kind === "source_evidence" ? target.root_id : "unavailable",
+      source_version: target.kind === "source_evidence" ? target.source_version : "unavailable",
+      content_digest: target.kind === "source_evidence" ? target.content_digest : "unavailable",
+      start_offset: payload.start_offset ?? "unavailable",
+      byte_budget: payload.byte_budget ?? "unavailable"
+    };
+  }
+  if ("source_target" in payload) {
+    return {
+      target_kind: "source_evidence",
+      root_id: payload.source_target.root_id,
+      source_version: payload.source_target.source_version,
+      content_digest: payload.source_target.content_digest,
+      start_offset: payload.start_offset ?? "unavailable",
+      byte_budget: payload.byte_budget ?? "unavailable"
+    };
+  }
   return {
-    target_kind: target.kind,
-    root_id: target.kind === "source_evidence" ? target.root_id : "unavailable",
-    source_version: target.kind === "source_evidence" ? target.source_version : "unavailable",
-    content_digest: target.kind === "source_evidence" ? target.content_digest : "unavailable",
+    target_kind: "source_evidence",
+    root_id: "unavailable",
+    source_version: "unavailable",
+    content_digest: "unavailable",
     start_offset: payload.start_offset ?? "unavailable",
     byte_budget: payload.byte_budget ?? "unavailable"
   };

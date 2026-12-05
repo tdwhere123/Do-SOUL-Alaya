@@ -1,5 +1,4 @@
 import { appendFileSync } from "node:fs";
-import { parseEnvBoolean } from "@do-soul/alaya-protocol";
 import type { BenchRecallTokenEconomy } from "../../harness/recall/recall-diagnostics-schema.js";
 import { monotonicElapsedMs, monotonicNowNs } from "../../shared/monotonic.js";
 import type { BenchEmbeddingMode, BenchWorkspaceHandle } from "../../harness/daemon.js";
@@ -12,8 +11,8 @@ import {
   type QaDeliveredCandidate,
   type QaQuestionVerdict
 } from "../../runs/qa/qa-harness.js";
-import { selectRelevantMemories } from "../../runs/qa/qa-llm-filter.js";
-import { buildQaSupportPack } from "../../runs/qa/qa-support-pack.js";
+import type { QaChatFn } from "../../runs/qa/qa-chat.js";
+import { collectPublicQaEvidence, deduplicateQaPassages } from "../../runs/qa/qa-public-recall.js";
 import { resolveQaDeliveryBudget } from "../longmemeval/runner/question/runner-question.js";
 import { extractRecallTokenEconomy } from "../../runs/qa/recall-token-economy.js";
 import type { LocomoQa, LocomoSample } from "./dataset.js";
@@ -23,7 +22,6 @@ import {
   buildLocomoQuestionId,
   hasLocomoRetrievalEvidence,
   isLocomoAbstentionQa,
-  readPositiveEnv,
   resolveLocomoGoldMemoryIds,
   resolveLocomoQaGoldAnswer,
   resolveLocomoQaQuestionType,
@@ -231,14 +229,8 @@ async function recordQaOutcome(
 ): Promise<void> {
   const qaConfig = input.opts.qa;
   if (qaConfig === undefined) return;
-  const widePool = buildWideQaPool(input.seeded, result);
+  const delivered = deduplicateQaPassages(collectPublicQaEvidence(result.recallResult).passages);
   const questionType = resolveLocomoQaQuestionType(context.qa);
-  const delivered = await selectDeliveredQaCandidates(
-    context.qa.question,
-    questionType,
-    widePool,
-    qaConfig
-  );
   const qaVerdict = await scoreQaQuestion(
     buildQaQuestionInput(input, context, questionType, delivered),
     qaConfig.chat,
@@ -250,65 +242,6 @@ async function recordQaOutcome(
     ? computeRetrievalHits(input.seeded, context.evidenceSet, result).hit5
     : null;
   writeQaDumpIfRequested(context, hitAt5, delivered, qaVerdict);
-}
-
-function buildWideQaPool(
-  seeded: LocomoSeededConversation,
-  result: QaResult
-): QaDeliveredCandidate[] {
-  return result.pointers.map((pointer, index) => {
-    if (pointer.object_id === undefined) {
-      return {
-        objectId: "",
-        content: "",
-        sessionId: null,
-        sourceRank: index + 1
-      };
-    }
-    const date = seeded.dateByMemoryId.get(pointer.object_id);
-    return {
-      objectId: pointer.object_id,
-      content: seeded.contentByMemoryId.get(pointer.object_id) ?? "",
-      sessionId: seeded.sessionByMemoryId.get(pointer.object_id) ?? null,
-      sourceRank: index + 1,
-      ...(date === undefined || date === null ? {} : { eventDate: date })
-    };
-  });
-}
-
-async function selectDeliveredQaCandidates(
-  question: string,
-  questionType: string,
-  widePool: readonly QaDeliveredCandidate[],
-  qaConfig: NonNullable<LocomoRunOptions["qa"]>
-): Promise<QaDeliveredCandidate[]> {
-  let delivered = await applyQaLlmFilter(question, widePool, qaConfig);
-  if (parseEnvBoolean(process.env.ALAYA_BENCH_QA_SUPPORT_PACK, "ALAYA_BENCH_QA_SUPPORT_PACK")) {
-    delivered = buildQaSupportPack({
-      questionType,
-      selected: delivered,
-      widePool,
-      maxDeliver: readPositiveEnv("ALAYA_BENCH_QA_SUPPORT_PACK_MAX", 16)
-    });
-  }
-  return delivered;
-}
-
-async function applyQaLlmFilter(
-  question: string,
-  widePool: readonly QaDeliveredCandidate[],
-  qaConfig: NonNullable<LocomoRunOptions["qa"]>
-): Promise<QaDeliveredCandidate[]> {
-  if (!parseEnvBoolean(process.env.ALAYA_BENCH_QA_LLM_FILTER, "ALAYA_BENCH_QA_LLM_FILTER")) return [...widePool];
-  const filterK = readPositiveEnv("ALAYA_BENCH_QA_LLM_FILTER_K", 30);
-  const filterM = readPositiveEnv("ALAYA_BENCH_QA_LLM_FILTER_M", 8);
-  const selected = await selectRelevantMemories(
-    question,
-    widePool.slice(0, filterK),
-    filterM,
-    qaConfig.chat
-  );
-  return selected.length > 0 ? selected : [...widePool];
 }
 
 function buildQaQuestionInput(
@@ -361,7 +294,7 @@ async function runQuestion(
   workspace: BenchWorkspaceHandle,
   qa: LocomoQa
 ): Promise<QaResult> {
-  const { deliverK } = resolveQaDeliveryBudget(resolveLocomoQaQuestionType(qa));
+  const { deliverK } = resolveQaDeliveryBudget();
   const recallStart = monotonicNowNs();
   const recallResult = await workspace.recall(qa.question, { maxResults: deliverK });
   const latencyMs = monotonicElapsedMs(recallStart);

@@ -11,6 +11,7 @@ import {
   vi
 } from "./locomo-runner.test-support.js";
 import { runLocomo } from "../../datasets/locomo/runner.js";
+import { ANSWER_SYSTEM_UNIVERSAL } from "../../runs/qa/qa-harness.js";
 import { beforeEach } from "vitest";
 
 beforeEach(() => { mockLocomoMaterializedSeeds(); });
@@ -65,7 +66,7 @@ describe("LoCoMo runner", () => {
     expect(factualJudgeUser).not.toContain("Explanation:");
   });
 
-  it("routes category-3 LoCoMo QA through the aggregation answer prompt", async () => {
+  it("keeps category-3 LoCoMo QA on the label-blind reader without type-based widening", async () => {
     vi.stubEnv("ALAYA_BENCH_QA_WIDE_AGG", "1");
     loadLocomoMock.mockResolvedValue([
       {
@@ -89,9 +90,11 @@ describe("LoCoMo runner", () => {
         ]
       }
     ]);
-    const qaChat = vi.fn(async (system: string) => {
+    const qaChat = vi.fn(async (system: string, _user: string, _options?: { maxOutputTokens: number }) => {
       if (system.includes("strict grader")) return "yes";
-      return "2";
+      return JSON.stringify({
+        reasoning: "Read the delivered context.", attested_holders: [], insufficient: false, final_answer: "2"
+      });
     });
     const recall = vi.fn(async () => buildRecallResult("memory-d1"));
     startBenchDaemonMock.mockResolvedValue(buildMockDaemon({ recall }));
@@ -107,7 +110,7 @@ describe("LoCoMo runner", () => {
     expect(result.payload.kpi.r_at_5).toBe(1);
     expect(
       (recall.mock.calls[0] as unknown as unknown[] | undefined)?.[1]
-    ).toMatchObject({ maxResults: 20 });
+    ).toMatchObject({ maxResults: 10 });
     expect(result.payload.kpi.qa_metrics).toMatchObject({
       answer_model: "answer-test",
       judge_model: "judge-test",
@@ -115,8 +118,9 @@ describe("LoCoMo runner", () => {
         wide_agg_enabled: true
       })
     });
-    const aggregationAnswerSystem =
-      ((qaChat.mock.calls[0] as unknown as string[] | undefined)?.[0] ?? "");
-    expect(aggregationAnswerSystem).toContain("aggregate across the whole history");
+    const [readerSystem, readerUser, options] = qaChat.mock.calls[0]!;
+    expect(readerSystem).toBe(ANSWER_SYSTEM_UNIVERSAL);
+    expect(options).toEqual({ maxOutputTokens: 450 });
+    expect(readerUser).not.toMatch(/locomo-aggregation|Correct Answer/u);
   });
 });

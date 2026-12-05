@@ -1,7 +1,7 @@
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { quoteIdent } from "./names.js";
 import type { ClassifiedCatalog } from "./classify-tables.js";
-import type { GlobalTablePolicy } from "./handled-global.js";
+import { GLOBAL_TABLE_POLICY, type GlobalTablePolicy } from "./handled-global.js";
 
 export interface CopyConnection {
   exec(sql: string): unknown;
@@ -48,6 +48,7 @@ export function applyGlobalTablePolicies(input: {
     applyOneGlobalPolicy(input.packed, input.destByWorkspace, table.name, table.policy);
     reportProgress(input.onProgress, "global_tables", index, input.catalog.global.length);
   }
+  applyDestOnlyResetPolicies(input.destByWorkspace, input.catalog);
 }
 
 function copyOneWorkspaceTable(
@@ -62,6 +63,26 @@ function copyOneWorkspaceTable(
     if (typeof workspaceId !== "string") return;
     inserts.get(workspaceId)?.run(...columns.map((column) => row[column]));
   });
+}
+
+function applyDestOnlyResetPolicies(
+  destByWorkspace: ReadonlyMap<string, CopyConnection>,
+  catalog: ClassifiedCatalog
+): void {
+  const packedGlobal = new Set(catalog.global.map((table) => table.name));
+  for (const [name, policy] of Object.entries(GLOBAL_TABLE_POLICY)) {
+    if (policy.action !== "reset" || packedGlobal.has(name)) continue;
+    for (const dest of destByWorkspace.values()) {
+      if (!destTableExists(dest, name)) continue;
+      dest.exec(policy.sql);
+    }
+  }
+}
+
+function destTableExists(dest: CopyConnection, name: string): boolean {
+  return dest.prepare(
+    "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1"
+  ).get(name) !== undefined;
 }
 
 function applyOneGlobalPolicy(

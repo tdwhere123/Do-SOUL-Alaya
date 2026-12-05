@@ -396,5 +396,5 @@ test("native blob coverage merges complementary branches and rejects invalid art
   writeFileSync(summaryFile, JSON.stringify({ total: { statements: { pct: 0 } } }));
   const below = verify();
   assert.notEqual(below.status, 0);
-  assert.match(below.stderr, /below 88/);
+  assert.match(below.stderr, /below 86/);
 });

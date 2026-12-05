@@ -22,7 +22,7 @@ vi.mock("../../../harness/daemon/daemon-support.js", async (importOriginal) => {
   return { ...actual, emitBenchContextLensAssembledEvent: stubs.emit };
 });
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
-import { SoulMemorySearchResponseSchema, type Continuation } from "@do-soul/alaya-protocol";
+import { AlayaError, CallerTaskEvidenceRequestSchema, SoulMemorySearchResponseSchema, type Continuation } from "@do-soul/alaya-protocol";
 import {
   createBenchRecallOperation,
   type BenchRecallOperationInput
@@ -133,7 +133,7 @@ function stubEffects(continuation: Continuation | null = token()) {
 }
 
 describe("bench recall delivery effects", () => {
-  it("forwards the prepared request through invokeBoundRecall without defer_delivery", async () => {
+  it("defers issuance before constructing the Bench page even without task evidence", async () => {
     const input = operationInput();
     stubEffects();
     stubs.encode.mockImplementation(() => {
@@ -155,7 +155,7 @@ describe("bench recall delivery effects", () => {
     const forwarded = input.recall.mock.calls[0]?.[0] as Record<string, unknown> | undefined;
     if (forwarded === undefined) throw new Error("expected invokeBoundRecall to forward a recall request");
     expect(Object.hasOwn(forwarded, "sideEffectMode")).toBe(false);
-    expect(Object.hasOwn(forwarded, "defer_delivery")).toBe(false);
+    expect(forwarded.defer_delivery).toBe(true);
     expect(Object.hasOwn(forwarded, "recallService")).toBe(false);
     expect(forwarded.queryText).toBe(prepared.queryText);
     expect(forwarded.workspaceId).toBe(prepared.workspaceId);
@@ -202,6 +202,58 @@ describe("bench recall delivery effects", () => {
     expect(input.recordDelivery).not.toHaveBeenCalled();
     expect(stubs.emit).not.toHaveBeenCalled();
     expect(stubs.build).not.toHaveBeenCalled();
+  });
+
+  it("defers task delivery and records no exposure when final framing exhausts the allowance", async () => {
+    const input = operationInput();
+    stubEffects();
+    stubs.build.mockImplementationOnce(() => { throw new AlayaError("RESOURCE_EXHAUSTED", "receipt stopped"); });
+    const task_evidence = CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "exact_count" } } });
+    await expect(createBenchRecallOperation(input)("needle", { task_evidence })).rejects.toMatchObject({ code: "RESOURCE_EXHAUSTED" });
+    expect(input.recall).toHaveBeenCalledWith(expect.objectContaining({ defer_delivery: true }));
+    expect(input.recordDelivery).not.toHaveBeenCalled();
+    expect(stubs.emit).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges the verified Bench session before recording delivery", async () => {
+    const input = operationInput();
+    const acknowledge = vi.fn(async () => { input.order.push("acknowledge"); });
+    const priorSession = { settled_action_keys: ["independent", "tail"] };
+    const verifiedSession = { settled_action_keys: ["independent"] };
+    const finalReceipt = { receipt_digest: "verified-page", recoverable_observation_ids: ["independent"] };
+    input.recall.mockImplementationOnce(async () => {
+      input.order.push("recall");
+      return { active_constraints: [], index: searchResponse("prepared").index, acknowledge_delivery: acknowledge,
+        execution_receipt: { verified_session: priorSession } };
+    });
+    stubs.encode.mockReturnValue(encodedResults());
+    stubs.build.mockImplementationOnce((deliveryId: string) => ({
+      ...searchResponse(deliveryId), execution_receipt: { task_delivery_receipt: finalReceipt, verified_session: verifiedSession }
+    }));
+    const task_evidence = CallerTaskEvidenceRequestSchema.parse({ contract: { objective: { kind: "exact_count" } } });
+    const result = await createBenchRecallOperation(input)("needle", { task_evidence });
+    expect(acknowledge).toHaveBeenCalledWith(result.index, expect.any(Map), undefined, undefined, {
+      task_delivery_receipt: finalReceipt, verified_session: verifiedSession
+    });
+    expect(input.order).toEqual(["recall", "acknowledge", "delivery"]);
+    expect(result.execution_receipt.verified_session).toEqual(verifiedSession);
+  });
+
+  it("discards a page when the remaining work cannot prepare its ACK inputs", async () => {
+    const input = operationInput();
+    const acknowledge = vi.fn();
+    const discard = vi.fn();
+    const budget = { work_units: 0, memory_bytes: 1024 };
+    input.recall.mockImplementationOnce(async () => ({ active_constraints: [], index: searchResponse("prepared").index,
+      acknowledge_delivery: acknowledge, discard_delivery: discard,
+      execution_receipt: { requested_budget: budget, effective_budget: budget } }));
+    stubs.encode.mockReturnValue(encodedResults());
+    stubs.build.mockImplementationOnce((id: string) => ({ ...searchResponse(id), execution_receipt: {} }));
+    await expect(createBenchRecallOperation(input)("needle")).rejects.toMatchObject({ code: "RESOURCE_EXHAUSTED" });
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(discard).toHaveBeenCalledOnce();
+    expect(input.recordDelivery).not.toHaveBeenCalled();
+    expect(stubs.emit).not.toHaveBeenCalled();
   });
 
   it("stops before the lens event when delivery persistence fails", async () => {

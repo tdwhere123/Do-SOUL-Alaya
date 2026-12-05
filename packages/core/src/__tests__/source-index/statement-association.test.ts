@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { SourceSemanticResourceLedger, type EvidenceCondition, type SourceIndexTarget } from "@do-soul/alaya-protocol";
-import { bindEvidenceDemands, evidenceWindow, selectEvidenceWitnesses, quoteStatementAssociation, restrictStatementAssociation,
-  StatementKeyRetention, STATEMENT_ASSOCIATION_KEYS_PER_ROOT, type EvidenceDemands, type StatementAssociation,
-  type StatementWitnessReader } from "../../source-index/statement-association.js";
+import { bindEvidenceDemands, conditionKeyCosines, conditionKeyCosinesPrecomputed, evidenceWindow,
+  selectEvidenceWitnesses, quoteStatementAssociation, restrictStatementAssociation, statementKeyCosine,
+  statementKeyCosineWithNorms, statementVectorNormSq, StatementKeyRetention, STATEMENT_ASSOCIATION_KEYS_PER_ROOT,
+  type EvidenceDemands, type StatementAssociation, type StatementWitnessReader } from "../../source-index/statement-association.js";
 import { orderNativeFieldAccess, type NativeRouteLane } from "../../recall/runtime/native-route-opportunity.js";
 import { sourceEmbeddingInputDigest } from "../../embedding-recall/source-embedding-runtime.js";
 
@@ -186,22 +187,22 @@ describe("statement key retention and evidence coverage", () => {
       keys.forEach((id, i) => retained.consider("a", 1 - i / 10, Float32Array.of(1, i), key(id)));
       return retained.associate(["a", "z"], witnesses(facts, session), window)!;
     };
-    // "last Saturday" said on 2023-03-06 is 2023-03-04: inside March, necessary with that key's cosine.
-    const inside = run("2023-03-06T10:00:00.000Z", { k0: ["user", [], "Last Saturday I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
+    // 2023-03-04 said on 2023-03-06 is inside March, necessary with that key's cosine.
+    const inside = run("2023-03-06T10:00:00.000Z", { k0: ["user", [], "2023-03-04: I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
     expect(inside.coverage).toEqual([[1], [null]]);
     expect(inside.possible).toEqual([[true], [true]]);
     // A stated day outside the window violates; an undated key after the window opens is possible.
-    const outside = run("2023-04-20T10:00:00.000Z", { k0: ["user", [], "On April 2 I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
+    const outside = run("2023-04-20T10:00:00.000Z", { k0: ["user", [], "2023-04-02: I ran a 5K."], k1: ["user", [], "I like running."] }, ["k0", "k1"]);
     expect(outside.coverage).toEqual([[null], [null]]);
     expect(outside.possible).toEqual([[true], [true]]);
     // A session before the window bounds an undated report; an assistant key never witnesses a user condition.
-    const before = run("2023-02-10T10:00:00.000Z", { k0: ["user", [], "I like running."], k1: ["assistant", [], "On March 3 you ran."] }, ["k0", "k1"]);
+    const before = run("2023-02-10T10:00:00.000Z", { k0: ["user", [], "I like running."], k1: ["assistant", [], "2023-03-03: you ran."] }, ["k0", "k1"]);
     expect(before.possible).toEqual([[false], [true]]);
-    expect(run(null, { k0: ["user", [], "On April 2 I ran a 5K."] }, ["k0"]).possible).toEqual([[true], [true]]);
+    expect(run(null, { k0: ["user", [], "2023-04-02: I ran a 5K."] }, ["k0"]).possible).toEqual([[true], [true]]);
     // Without a window the matrix has no possible dimension and time is not read.
     const plain = new StatementKeyRetention(meter(), noRefusal, ready([1, 0]));
     plain.consider("a", 1, Float32Array.of(1, 0), key("k0"));
-    expect(plain.associate(["a"], witnesses({ k0: ["user", [], "On April 2 I ran."] }, "2023-04-20T10:00:00.000Z"))).not.toHaveProperty("possible");
+    expect(plain.associate(["a"], witnesses({ k0: ["user", [], "2023-04-02: I ran."] }, "2023-04-20T10:00:00.000Z"))).not.toHaveProperty("possible");
   });
 
   it("keeps each cell's witnessing host-message span only under a derived relation", () => {
@@ -292,6 +293,91 @@ describe("statement key retention and evidence coverage", () => {
       .toEqual({ status: "unavailable", reason: "preparation_deadline" });
     expect(bindEvidenceDemands([x, y], [vector("x"), vector("y")], query)).toMatchObject({ status: "ready",
       vectors: [expect.any(Float32Array), expect.any(Float32Array)], conditions: [x, y] });
+  });
+
+  it("reserves bounded condition-witness capacity within the 16-key root cap so a 0.85 condition witness beats 0.90 native keys", () => {
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(0, 1)],
+      conditions: [condition("assistant witness", "assistant", ["anchor-x"])]
+    };
+    const retained = new StatementKeyRetention(meter(), noRefusal, demands);
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT; i++) {
+      retained.consider("a", 0.90, Float32Array.of(1, 0), key(`native-${i}`));
+    }
+    retained.consider("a", -1, Float32Array.of(0, 1), auxKey("cond-witness", 400), 0.85);
+    // Subsequent higher-cosine native keys must not evict a protected condition witness.
+    retained.consider("a", 0.95, Float32Array.of(1, 0), key("native-late"));
+    const value = retained.associate(["a"], witnesses({ "cond-witness": ["assistant", ["anchor-x"]] }))!;
+    expect(value.coverage[0]![0]).toBeCloseTo(1, 6);
+    expect(value.openings).toEqual([{ statement: 0, span: [400, 410] }]);
+    expect(retained.availability()).toEqual({
+      status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 1
+    });
+  });
+
+  it("preserves verified condition witnesses against 16 same-root decoys scoring higher on both native and condition cosine", () => {
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(0, 1), Float32Array.of(1, 0)],
+      conditions: [
+        condition("assistant witness", "assistant", ["anchor-x"]),
+        condition("user witness", "user", ["anchor-y"])
+      ]
+    };
+    const retained = new StatementKeyRetention(meter(), noRefusal, demands);
+    const facts: Record<string, [string | null, string[]?, string?]> = {
+      "real-witness-0": ["assistant", ["anchor-x"]],
+      "real-witness-1": ["user", ["anchor-y"]]
+    };
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT; i++) {
+      const id = `decoy-${i}`;
+      facts[id] = ["user", []];
+      retained.consider("a", 0.90, Float32Array.of(1, 0), key(id), [0.95, 0.95]);
+    }
+    retained.consider("a", 0.10, Float32Array.of(0, 1), auxKey("real-witness-0", 400), [0.85, 0.01]);
+    retained.consider("a", 0.05, Float32Array.of(1, 0), auxKey("real-witness-1", 500), [0.01, 0.85]);
+    const value = retained.associate(["a"], witnesses(facts))!;
+    expect(value.coverage[0]![0]).toBeCloseTo(1, 6);
+    expect(value.coverage[0]![1]).toBeCloseTo(1, 6);
+    expect(value.openings).toEqual([{ statement: 0, span: [400, 510] }]);
+    expect(retained.availability()).toEqual({
+      status: "ready", reason: null, roots: 1, keys: STATEMENT_ASSOCIATION_KEYS_PER_ROOT, statements: 2
+    });
+  });
+
+  it("preserves combined possible uncertainty and meters overflow selection within finalizationProtection", () => {
+    const window = evidenceWindow({
+      interpretation_clock: "2023-04-01T00:00:00.000Z",
+      intervals: [{ start: "2023-03-01", end: "2023-03-31" }]
+    })!;
+    const demands: EvidenceDemands = {
+      status: "ready",
+      vectors: [Float32Array.of(1, 0), Float32Array.of(0, 1)],
+      conditions: [condition("cond A", "user", ["anchor-a"]), condition("cond B", "user", ["anchor-b"])]
+    };
+    const budget = meter();
+    const retained = new StatementKeyRetention(budget, noRefusal, demands);
+    const facts: Record<string, [string | null, string[]?, string?]> = {
+      "native-b-unknown": ["user", ["anchor-b"], "Attended class."],
+      "overflow-a": ["user", ["anchor-a"], "2023-03-10: anchor a"]
+    };
+    for (let i = 0; i < STATEMENT_ASSOCIATION_KEYS_PER_ROOT - 1; i++) {
+      const id = `decoy-${i}`;
+      facts[id] = ["user", [], "2023-03-10: decoy"];
+      retained.consider("a", 0.95 - i * 0.01, Float32Array.of(0, 1), key(id));
+    }
+    retained.consider("a", 0.50, Float32Array.of(0, 1), key("native-b-unknown"));
+    retained.consider("a", 0.10, Float32Array.of(1, 0), auxKey("overflow-a", 300), [0.9, 0]);
+    const protection = retained.finalizationProtection(1, 1);
+    const workBefore = budget.spentWork;
+    const bytesBefore = budget.spentBytes;
+    const value = retained.associate(["a"], witnesses(facts, "2023-03-15T10:00:00.000Z"), window)!;
+    budget.retain(value);
+    expect(value.coverage[0]).toEqual([expect.closeTo(1, 6), null]);
+    expect(value.possible).toEqual([[false, true]]);
+    expect(budget.spentWork - workBefore).toBeLessThanOrEqual(protection.work_units);
+    expect(budget.spentBytes - bytesBefore).toBeLessThanOrEqual(protection.memory_bytes);
   });
 });
 
@@ -509,5 +595,32 @@ describe("contiguous joint-lane original prefix head exchange", () => {
     const result = orderNativeFieldAccess(timed(roots, ["h"], value), meter());
     expect(result).toMatchObject({ record_ids: ["a", "m", "b", "c", "d", "h", "f", "g", "e"],
       evidence_variants: [{ root: "f", statement: 0 }] });
+  });
+
+  it("matches statementKeyCosine and conditionKeyCosines bit-identically with precomputed norms and meter accounting", () => {
+    const embedding = new Float32Array([0.125, -0.375, 0.5, 0.75, -0.25, 0.625, 0.0625, -0.875]);
+    const vectors = [
+      new Float32Array([0.25, 0.5, -0.25, 0.125, 0.75, -0.5, 0.375, 0.125]),
+      new Float32Array([0, 0, 0, 0, 0, 0, 0, 0]),
+      new Float32Array([1, 2, 3]),
+      new Float32Array([-0.5, 0.25, 0.125, -0.75, 0.5, -0.25, 0.125, -0.5])
+    ];
+    const demandNormSqs = Float64Array.from(vectors, statementVectorNormSq);
+    const embNormSq = statementVectorNormSq(embedding);
+    expect(Object.is(
+      statementKeyCosineWithNorms(embedding, embNormSq, vectors[0]!, demandNormSqs[0]!),
+      statementKeyCosine(embedding, vectors[0]!)
+    )).toBe(true);
+
+    const baselineMeter = meter();
+    const fastMeter = meter();
+    const baseline = conditionKeyCosines(embedding, vectors, baselineMeter);
+    const fast = conditionKeyCosinesPrecomputed(embedding, vectors, demandNormSqs, fastMeter);
+    expect(fast).toHaveLength(baseline.length);
+    for (let i = 0; i < baseline.length; i++) {
+      expect(Object.is(fast[i], baseline[i])).toBe(true);
+    }
+    expect(fastMeter.spentWork).toBe(baselineMeter.spentWork);
+    expect(fastMeter.spentBytes).toBe(baselineMeter.spentBytes);
   });
 });

@@ -8,7 +8,7 @@ import {
 
 describe("official Garden dual-time observation", () => {
   it("retains unequal event and validity dates in the statement without fabricating temporal metadata", async () => {
-    const source = "The policy was announced on January 1, 2024 and became effective on February 1, 2024.";
+    const source = "The policy was announced on 2024-01-01 and became effective on 2024-02-01.";
     const provider = new OfficialApiGardenProvider({
       apiKey: "sk-test",
       extractor: createExtractor(JSON.stringify({ messages: [{ message_id: "dual-time", statements: [{ text: source, relation: "policy timing" }] }] })),
@@ -28,7 +28,7 @@ describe("official Garden dual-time observation", () => {
 
   it("does not assign a validity cue to the neighboring event date", () => {
     const inspection = inspectObservedTemporalProjection(
-      "The policy was announced on January 1, 2024 and became effective on February 1, 2024.",
+      "The policy was announced on 2024-01-01 and became effective on 2024-02-01.",
       {
         projection_schema_version: 1,
         event_time_start: "2024-01-01T00:00:00.000Z",
@@ -49,7 +49,7 @@ describe("official Garden dual-time observation", () => {
 
   it("keeps a later clause validity cue from the earlier date", () => {
     const inspection = inspectObservedTemporalProjection(
-      "The policy was announced January 1, 2024; effective under the revised charter beginning on February 1, 2024.",
+      "The policy was announced 2024-01-01; effective under the revised charter beginning on 2024-02-01.",
       {
         projection_schema_version: 1,
         event_time_start: "2024-01-01T00:00:00.000Z",
@@ -70,7 +70,7 @@ describe("official Garden dual-time observation", () => {
 
   it("does not assign an earlier clause validity cue to the neighboring event date", () => {
     const inspection = inspectObservedTemporalProjection(
-      "January 1, 2024 was the effective date; the policy was announced on February 1, 2024.",
+      "2024-01-01 was the effective date; the policy was announced on 2024-02-01.",
       {
         projection_schema_version: 1,
         event_time_start: "2024-02-01T00:00:00.000Z",
@@ -91,7 +91,7 @@ describe("official Garden dual-time observation", () => {
 
   it("accepts a validity cue after its date while preserving a later event date", () => {
     const inspection = inspectObservedTemporalProjection(
-      "January 1, 2024 was the effective date; the policy was announced on February 1, 2024.",
+      "2024-01-01 was the effective date; the policy was announced on 2024-02-01.",
       {
         projection_schema_version: 1,
         event_time_start: "2024-02-01T00:00:00.000Z",

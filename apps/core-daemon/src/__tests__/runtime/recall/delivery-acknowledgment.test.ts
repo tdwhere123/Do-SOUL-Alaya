@@ -227,6 +227,47 @@ it("delivers literal omission-marker source bytes through real worker acknowledg
   } finally { await fixture.close(); }
 }, 30_000);
 
+it("carries incurred host work on measured page and issued-span overflow before Worker acknowledgment", async () => {
+  const fixture = await sourceWorkerFixture("Annual inventory. The needle inventory includes three shelves.");
+  let maxEncodedBytes: number | undefined;
+  let initialWork = 0;
+  let acknowledged = 0;
+  fixture.hooks.beforeAcknowledgment = () => { acknowledged++; };
+  try {
+    const handler = createRecallHandler({
+      deps: { ...createDeps(), trustStateRecorder: fixture.recorder, recallService: { recall: async input => {
+        const result = await fixture.service.recall(input);
+        const execution = result.execution_receipt!;
+        initialWork = execution.actual!.request_work_units_spent!;
+        if (maxEncodedBytes === undefined) return result;
+        const view = execution.compile_input.view!;
+        return { ...result, execution_receipt: { ...execution, compile_input: { ...execution.compile_input,
+          view: { ...view, delivery_budget: { ...view.delivery_budget!, max_encoded_bytes: maxEncodedBytes } } } } };
+      } } },
+      now: () => NOW, generateId: randomUUID, warn: () => {}
+    });
+    const args = { ...fixture.request, response_view: "full" as const };
+    const base = await handler(args, fixture.context);
+    const issued = await handler({ ...args, include_issued_spans: true }, fixture.context);
+    const plainSize = Buffer.byteLength(JSON.stringify(base));
+    expect(Buffer.byteLength(JSON.stringify(issued))).toBeGreaterThan(plainSize);
+    expect(acknowledged).toBe(2);
+    const deliveryCounts = fixture.receiptCounts();
+    for (const variant of ["issued", "full", "passage"] as const) {
+      maxEncodedBytes = variant === "issued" ? plainSize : 1;
+      const request = { ...args, response_view: variant === "passage" ? "passage" as const : "full" as const,
+        include_issued_spans: variant === "issued" };
+      const error = await handler(request, fixture.context).then(() => undefined, (failure: unknown) => failure);
+      expect(error).toMatchObject({ code: variant === "issued" ? "VALIDATION" : "CONFLICT",
+        details: { execution_receipt: { actual: { request_work_units_spent: expect.any(Number) } } } });
+      const receipt = (error as { details: { execution_receipt: ConditionalFieldExecutionReceipt } }).details.execution_receipt;
+      expect(receipt.actual!.request_work_units_spent!).toBeGreaterThan(initialWork);
+      expect(acknowledged).toBe(2);
+      expect(fixture.receiptCounts()).toEqual(deliveryCounts);
+    }
+  } finally { await fixture.close(); }
+}, 30_000);
+
 async function sourceWorkerFixture(body: string, count = 1) {
   const directory = await mkdtemp(join(tmpdir(), "alaya-source-delivery-"));
   const filename = join(directory, "alaya.db");

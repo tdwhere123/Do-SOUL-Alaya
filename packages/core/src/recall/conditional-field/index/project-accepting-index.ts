@@ -37,12 +37,11 @@ import {
   PROJECTION_CURSOR,
   continuationCursorInvalid,
   continuationPolicyMismatch,
+  cursorNextRevisionOrdinal,
   emittedRevisionsOf,
   identityDigest,
-  mergeCommittedRevisions,
   missingEmittedIdentities,
   productIdOfEntry,
-  productUpdateFor,
   sortIndexEntries
 } from "../../runtime/index-continuation.js";
 import {
@@ -60,14 +59,21 @@ import { SeedProofIndex } from "./seed-proof-index.js";
 import { projectPageExplanations } from "./project-page-explanations.js";
 import { acceptingEntries } from "./project-accepting-entries.js";
 import {
+  allocateProductRevisions,
+  allocateSingleProductUpdate,
   bindCommittedDelivery,
+  committedAllocatorOf,
+  committedLedgerOf,
   committedProductStatesOf,
   committedRevisionsOf,
-  mergeCommittedProductStates,
+  initialRevisionAllocatorState,
   pagePurposeFor,
   productComponentState,
   productUpdatesBetween,
-  type EmittedProductLedger
+  reconstructLedgerFromEmittedRevisions,
+  retractionUpdatesFor,
+  type EmittedProductLedger,
+  type RevisionAllocatorState
 } from "./product-component-diff.js";
 import { orderClosureFromProjection } from "./order-closure.js";
 import {
@@ -110,6 +116,7 @@ export type AcceptingProjectionInput = Readonly<{
   readonly delivered_product_ids?: ReadonlySet<string>;
   readonly delivered_entry_revisions?: Readonly<Record<string, string>>;
   readonly delivered_product_states?: EmittedProductLedger;
+  readonly revision_allocator?: RevisionAllocatorState;
   readonly ordered_values?: Readonly<{ size: number; at(index: number): FieldValue | undefined }>;
   readonly on_projection_progress?: (offset: number, facet?: FacetVisitProgress) => void;
   readonly projection_facet_offset?: number;
@@ -185,6 +192,7 @@ const MAX_PAYLOAD_MEMORY_BYTES = 16_384;
 type EncodedAcceptingPage = Readonly<{
   readonly projected: ReturnType<typeof acceptingEntries>;
   readonly emitted: ReturnType<typeof emittedRevisionsOf>;
+  readonly ledger: EmittedProductLedger;
   readonly useEmittedSet: boolean;
   readonly entries: readonly IndexEntry[];
   readonly members: readonly IndexEntry[];
@@ -205,10 +213,6 @@ function finalizationAllowance(input: AcceptingProjectionInput): number {
 
 function availableMemory(input: AcceptingProjectionInput): number {
   return input.remaining_memory_bytes ?? input.budget.memory_bytes;
-}
-
-function committedLedgerOf(input: AcceptingProjectionInput): EmittedProductLedger {
-  return input.delivered_product_states ?? committedProductStatesOf(input.prior_continuation) ?? {};
 }
 
 export function projectAcceptingIndex(input: AcceptingProjectionInput): InformationIndex {
@@ -296,7 +300,9 @@ export function continueAcceptingIndex(
     ?? {};
   const products = committedProductStatesOf(previous)
     ?? committedProductStatesOf(continuation)
-    ?? {};
+    ?? reconstructLedgerFromEmittedRevisions(emitted);
+  const allocator = committedAllocatorOf(previous)
+    ?? committedAllocatorOf(continuation);
   return projectAcceptingIndex({
     ...input,
     query_id: previous.query_id,
@@ -305,6 +311,7 @@ export function continueAcceptingIndex(
     prior_continuation: continuation,
     delivered_entry_revisions: emitted,
     delivered_product_states: { ...products, ...input.delivered_product_states },
+    ...(allocator === undefined ? {} : { revision_allocator: allocator }),
     delivered_product_ids: new Set([
       ...input.delivered_product_ids ?? [],
       ...Object.keys(emitted)
@@ -368,12 +375,12 @@ function pageAcceptingIndex(
     return closedIndex(input, representation, invalidatedCompleteness());
   }
   input = prepareProjectionInput(input);
-  // Offset lives with continuation; pass pageEnd so scan/entry does not import it.
+  const ledger = committedLedgerOf(input, emitted);
   const scanSize = !useEmittedSet && input.ordered_values !== undefined
     ? input.ordered_values.size
     : input.snapshot.values.length;
   const pageEnd = resolvePageOffset(input, scanSize) + input.budget.page_budget;
-  const projected = acceptingEntries(input, useEmittedSet ? emitted : undefined, pageEnd);
+  const projected = acceptingEntries(input, useEmittedSet ? emitted : undefined, ledger, pageEnd);
   const entries = useEmittedSet ? projected.entries : sortIndexEntries(projected.entries, policy);
   const blocked = blockedProjectedContinuation(input, representation, entries, projected, useEmittedSet);
   if (blocked !== undefined) return blocked;
@@ -385,7 +392,7 @@ function pageAcceptingIndex(
       cache_misses: projected.facet.cache_misses
     });
   }
-  const allocated = allocateAcceptingPage(input, projected, entries, emitted, useEmittedSet);
+  const allocated = allocateAcceptingPage(input, projected, entries, emitted, ledger, useEmittedSet);
   const finalized = input.finalize_payload?.(allocated.members, projected.remaining);
   if (finalized !== undefined) input = { ...input, payload_work: finalized.complete ? "complete" : "open" };
   const explanation = projectPageExplanations({
@@ -394,7 +401,7 @@ function pageAcceptingIndex(
     remaining: allocated.remaining, preparation_origin: preparationOrigin, facet_index: projected.facet?.index,
     available: finalized?.remaining ?? projected.remaining,
     memory: finalized?.remaining_memory_bytes ?? availableMemory(input),
-    updatesFor: entry => componentUpdatesFor(entry, emitted, allocated.ledger)
+    updatesFor: entry => componentUpdatesFor(entry, emitted, ledger)
   });
   input = explanation.input;
   if (explanation.terminal !== undefined) {
@@ -405,7 +412,7 @@ function pageAcceptingIndex(
   if (!useEmittedSet || explanation.members.length > 0) input.on_semantic_entries?.(explanation.members);
   input.on_remaining_reserve?.(explanation.available);
   return encodeAcceptingIndex(input, representation, {
-    projected, emitted, useEmittedSet, entries,
+    projected, emitted, ledger, useEmittedSet, entries,
     members: explanation.members, updates: explanation.updates,
     remaining: explanation.remaining, offset: allocated.offset,
     productUpdates: explanation.productUpdates, explanations: explanation.explanations
@@ -490,6 +497,7 @@ function allocateAcceptingPage(
   projected: ReturnType<typeof acceptingEntries>,
   entries: readonly IndexEntry[],
   emitted: ReturnType<typeof emittedRevisionsOf>,
+  ledger: EmittedProductLedger,
   useEmittedSet: boolean
 ): Readonly<{
   readonly offset: number;
@@ -498,15 +506,13 @@ function allocateAcceptingPage(
   readonly productUpdates: readonly ProductUpdate[];
   readonly retractions: readonly ProductUpdate[];
   readonly remaining: number;
-  readonly ledger: EmittedProductLedger;
 }> {
   const offset = useEmittedSet ? 0 : resolvePageOffset(input, entries.length);
   const candidateMembers = useEmittedSet
     ? projected.members
     : entries.slice(offset, offset + input.budget.page_budget);
   const candidates = useEmittedSet ? projected.updates : [];
-  const ledger = committedLedgerOf(input);
-  const retractions = retractionUpdates(projected.retracted, ledger);
+  const retractions = retractionUpdatesFor(projected.retracted, ledger, emitted);
   const pendingUpdates = [...retractions, ...candidates.flatMap((entry) => componentUpdatesFor(entry, emitted, ledger))];
   // Retractions and retained refinements precede new exposure; only selected
   // envelopes spend page width or advance the component ledger.
@@ -518,7 +524,7 @@ function allocateAcceptingPage(
   const remaining = useEmittedSet
     ? Math.max(projected.truncated ? 1 : 0, projected.unemitted - members.length, deliveryPending)
     : Math.max(projected.truncated ? 1 : 0, entries.length - offset - members.length);
-  return { offset, members, updates, productUpdates, retractions, remaining, ledger };
+  return { offset, members, updates, productUpdates, retractions, remaining };
 }
 
 function encodeAcceptingIndex(
@@ -526,7 +532,7 @@ function encodeAcceptingIndex(
   representation: InformationIndex["representation"],
   page: EncodedAcceptingPage
 ): InformationIndex {
-  const { projected, emitted, useEmittedSet, entries, members, updates, remaining, offset, productUpdates } = page;
+  const { projected, emitted, ledger, useEmittedSet, entries, members, updates, remaining, offset, productUpdates } = page;
   const mixedPayload = mixedPayloadGeneration(input.snapshot_id, input.payload_generation);
   const expandPayload = input.expand_payload !== false && !mixedPayload;
   const retryableOmission = mixedPayload || input.payload_work === "open"
@@ -554,11 +560,22 @@ function encodeAcceptingIndex(
   const nextOffset = offset + members.length;
   const scanOffset = projected.truncated || useEmittedSet
       || PROJECTION_CURSOR.test(input.prior_continuation?.cursor ?? "") ? projected.next : undefined;
-  const committedProducts = mergeCommittedProductStates(committedLedgerOf(input), members, updates, productUpdates);
-  const fullyDeliveredUpdates = updates.filter((entry) => productUpdatesBetween(
-    productStateKeyFromIndexEntry(entry), committedProducts[productIdOfEntry(entry)], productComponentState(entry)
-  ).length === 0);
-  const committedRevisions = mergeCommittedRevisions(emitted, [...members, ...fullyDeliveredUpdates]);
+  const priorAllocator = input.revision_allocator
+    ?? (input.delivered_entry_revisions === undefined ? committedAllocatorOf(input.prior_continuation) : undefined)
+    ?? initialRevisionAllocatorState(
+      emitted,
+      ledger,
+      cursorNextRevisionOrdinal(input.prior_continuation?.cursor)
+    );
+  const allocated = allocateProductRevisions({
+    prior_state: priorAllocator,
+    prior_products: ledger,
+    members,
+    updates,
+    product_updates: productUpdates
+  });
+  const committedRevisions = allocated.emitted_revisions;
+  const finalProductUpdates = allocated.product_updates;
   const order = orderClosureFromProjection({
     view: input.view,
     query_id: input.query_id,
@@ -585,16 +602,16 @@ function encodeAcceptingIndex(
       ...(resourceOpen || retryableOmission ? { resource_work: "open" } : {}),
       delivered_entry_revisions: committedRevisions
     }, remaining, nextOffset, useEmittedSet ? [...members, ...updates] : entries, scanOffset,
-      committedRevisions, useEmittedSet),
+      committedRevisions, useEmittedSet, { nextRevisionOrdinal: allocated.next_state.next_revision_ordinal }),
     representation,
     page_purpose: pagePurposeFor({
       member_count: members.length,
-      update_count: productUpdates.length
+      update_count: finalProductUpdates.length
     }),
-    ...(productUpdates.length === 0 ? {} : { product_updates: productUpdates }),
+    ...(finalProductUpdates.length === 0 ? {} : { product_updates: finalProductUpdates }),
     order_status: order.order_status
   };
-  bindCommittedDelivery(index, committedRevisions, committedProducts);
+  bindCommittedDelivery(index, committedRevisions, allocated.committed_products, allocated.next_state);
   return index;
 }
 
@@ -612,7 +629,7 @@ function componentUpdatesFor(
       productComponentState(entry)
     );
   }
-  return [productUpdateFor(entry, emitted[id])];
+  return [allocateSingleProductUpdate(entry, emitted[id])];
 }
 
 function completenessWithOrder(
@@ -625,17 +642,6 @@ function completenessWithOrder(
     certificate_id: order.certificate.certificate_id,
     ...(order.order_status === "complete" ? { order_coverage: "complete" as const } : {})
   };
-}
-
-function retractionUpdates(
-  retracted: readonly ProductStateKey[],
-  ledger: EmittedProductLedger
-): ReturnType<typeof productUpdatesBetween> {
-  return retracted.flatMap((product) => {
-    const previous = ledger[sharedProductIdentity(product)];
-    if (previous === undefined) return [];
-    return productUpdatesBetween(product, previous, { ...previous, membership_present: false });
-  });
 }
 
 function indexCompleteness(

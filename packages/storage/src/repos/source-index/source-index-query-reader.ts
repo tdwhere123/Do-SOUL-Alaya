@@ -112,7 +112,7 @@ export function quoteSourceIndexQueryCapacity(database: StorageDatabase, workspa
   };
 }
 
-function vectorDecodeReservation(bytes: number, dimensions: number): SourceSemanticResourceBudget {
+export function vectorDecodeReservation(bytes: number, dimensions: number): SourceSemanticResourceBudget {
   const target = targetDecodeReservation(bytes);
   return { work_units: target.work_units + dimensions, memory_bytes: target.memory_bytes + 64 + dimensions * 8 };
 }
@@ -175,7 +175,8 @@ export function readSourceIndexLexicalCandidates(database: StorageDatabase, work
       { lane: "unicode61" as const, table: tables.unicode61, tokens: split.porterTokens },
       { lane: "trigram" as const, table: tables.trigram, tokens: split.trigramTokens }
     ].filter(lane => lane.tokens.length > 0).map(lane => new LexicalLane(database, lane.lane, lane.table,
-      buildFtsMatchExpression(lane.tokens), binding?.generation_id, questionTime));
+      buildFtsMatchExpression(lane.tokens),
+      binding?.generation_id, questionTime));
     meter.ledger.retain(lanes.map(lane => lane.match));
     if (lanes.length === 0) return result("partial", "no_admitted_tokens");
     while (candidates.length < limit && lanes.some(lane => !lane.done)) {
@@ -267,7 +268,7 @@ function lexicalCandidate(lane: LexicalLane, row: LexicalRow, rank: number, work
   const reservation = targetDecodeReservation(row.bytes);
   meter.ledger.reserve(reservation.work_units - (owned === undefined ? 0 : row.bytes), reservation.memory_bytes);
   if (owned === undefined) meter.ledger.charge(row.bytes, 0, "source target decode");
-  const source = owned ?? parseTarget(row.raw, workspaceId, meter);
+  const source = owned ?? parseSourceIndexQueryTarget(row.raw, workspaceId, meter);
   const candidate = { source, lexical: { rank, lane: lane.lane, lane_rank: lane.consumed, bm25: readFiniteNumberField(row.raw, "score") } };
   meter.ledger.retain(candidate);
   capture?.remember(source, meter);
@@ -288,7 +289,7 @@ const VECTOR_TARGETS_SQL = `SELECT root_key,target_json,octet_length(target_json
 
 /** Rows a ledger can still pay for: each needs `headroom` free before it starts and charges at least `charge`.
  * One more is counted for the row whose refusal ends the page. */
-function consumableRows(free: number, headroom: number, charge: number): number {
+export function consumableRows(free: number, headroom: number, charge: number): number {
   return free < headroom ? 1 : Math.floor((free - headroom) / charge) + 1;
 }
 
@@ -368,7 +369,7 @@ export function readSourceIndexVectorCandidates(database: StorageDatabase, works
         next = { binding, after_window_id: window.window_id }; inspected++;
         meter.ledger.charge(dims, dims * 4, "source vector decode");
         const embedding = readIntegerField(row.raw, "dimensions") === dims ? decodeValidEmbeddingBlob(row.blob, dims) : null;
-        const source = known ?? parseTarget(targets.get(row.rootKey), workspaceId, meter);
+        const source = known ?? parseSourceIndexQueryTarget(targets.get(row.rootKey), workspaceId, meter);
         parsedTargets.set(row.rootKey, source);
         if (embedding === null || !sourceIndexWindowWithinSource(window, source)) {
           invalid++; continue;
@@ -443,7 +444,7 @@ export function sourceIndexWindowWithinSource(window: { start_byte: number; end_
   return window.start_byte >= 0 && window.end_byte > window.start_byte && window.end_byte <= source.body_bytes;
 }
 
-function parseTarget(raw: unknown, workspaceId: string, meter: QueryReadMeter): SourceIndexTarget {
+export function parseSourceIndexQueryTarget(raw: unknown, workspaceId: string, meter: QueryReadMeter): SourceIndexTarget {
   const source = SourceIndexTargetSchema.parse(readJsonColumn(readRecord(raw, "source query target"), "target_json"));
   if (source.target.workspace_id !== workspaceId || source.root_key !== sourceIndexRootKey(source.target, source.auxiliary)) {
     throw new StorageError("VALIDATION_FAILED", "source query target identity mismatch");

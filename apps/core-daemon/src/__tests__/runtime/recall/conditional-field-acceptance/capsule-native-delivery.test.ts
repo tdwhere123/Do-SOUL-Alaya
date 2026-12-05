@@ -8,7 +8,7 @@ const isolation = await vi.hoisted(async () => {
   return installProviderFreeBoundary();
 });
 afterAll(() => isolation.restore());
-import { type SoulMemorySearchResponse, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+import { projectPassageRecallResponse, type SoulMemorySearchResponse, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { EventPublisher, RecallService, fieldContractSha256, snapshotIdFromPin } from "@do-soul/alaya-core";
 import { SqliteEvidenceCapsuleRepo, SqliteFieldSourceRecordRepo, SqliteSourceRootRecallReader, SqliteTrustStateRepo,
   SqliteEventLogRepo, SqliteIndexedRecallProjection, initDatabase, type StorageDatabase } from "@do-soul/alaya-storage";
@@ -19,7 +19,40 @@ import { TrustStateRecorder } from "../../../../trust/state.js";
 import { createDeps } from "../../../mcp-memory/tool/mcp-memory-tool-handler-fixture.js";
 import { createDependencies } from "../../../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { openSourceSlice, WS, RUN } from "../../../../../../../packages/core/src/__tests__/recall/conditional-field/vertical/source-slice.js";
+import { buildUnreadTarget } from "../../../../../../../packages/core/src/recall/observation/task-gap-routing.js";
 import { prepareSourceIndex, recallReadWorkerUrl } from "./planted-handler.js";
+
+const CONTINUATION_BYTE_BUDGET = 24_576;
+
+function continuationPointerArgs(
+  target: NonNullable<ReturnType<typeof buildUnreadTarget>>,
+  startOffset: number,
+  passage: ReturnType<typeof projectPassageRecallResponse>
+) {
+  const window = { start_offset: startOffset, byte_budget: CONTINUATION_BYTE_BUDGET };
+  if (target.kind === "delivery_slot") {
+    return { delivery_id: target.delivery_id, label: target.label, ...window };
+  }
+  const matched = passage.items.find((item) =>
+    item.kind === "source_passage" &&
+    item.source_target?.root_id === target.root_id &&
+    item.source_target.source_version === target.source_version &&
+    item.source_target.content_digest === target.content_digest
+  );
+  if (matched?.kind === "source_passage" && matched.source_target !== undefined) {
+    return { source_target: matched.source_target, ...window };
+  }
+  if (target.delivery_id !== undefined && target.label !== undefined) {
+    return { delivery_id: target.delivery_id, label: target.label, ...window };
+  }
+  return {
+    source_target: {
+      root_kind: "evidence_capsule" as const, root_id: target.root_id,
+      source_version: target.source_version, content_digest: target.content_digest
+    },
+    ...window
+  };
+}
 
 const NOW = "2026-09-07T00:00:00.000Z";
 const context = { workspaceId: WS, runId: RUN, agentTarget: "codex", sessionId: RUN };
@@ -98,6 +131,15 @@ describe("standalone capsule delivery through built worker and MCP usage", () =>
       span: { content_start: 0, content_end: Buffer.byteLength(text), retained_extent: extent, original_complete: false } });
     expect(delivered.results[0]?.content_preview).toBe(text);
     expect(delivered.results[0]?.object_id).toBeUndefined();
+    const start = Buffer.byteLength("needle 😀 ");
+    const unread = buildUnreadTarget({ ...target, delivery_id: delivered.delivery_id, label: "R01", next_offset: start });
+    if (unread === undefined) throw new Error("missing continuation target for the issued capsule");
+    const args = continuationPointerArgs(unread, start, projectPassageRecallResponse(delivered));
+    const opened = await live.handler.call({ toolName: "soul.open_pointer", arguments: {
+      ...args, response_view: "passage"
+    }, context });
+    expect(opened).toMatchObject({ ok: true, output: { item: { kind: "source_passage",
+      fragments: [{ start_byte: start, text: "original" }] } } });
     const persisted = await new SqliteTrustStateRepo(slice.database).findDeliveryById(delivered.delivery_id!);
     expect(persisted?.delivered_objects).toContainEqual({ object_kind: "source_evidence", target });
     expect((await recall(live.handler, "project")).results).toEqual([]);

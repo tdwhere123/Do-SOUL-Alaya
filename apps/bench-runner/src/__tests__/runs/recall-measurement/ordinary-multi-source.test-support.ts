@@ -45,10 +45,12 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
         page_budget: 8, finalization_reserve: 100, min_envelope: 10 } }, provider_calls: 0, consumer_calls: 0 };
   copyFileSync(fileURLToPath(import.meta.url), join(root, "operator.mjs"));
   const operator_sha256 = hashRegularFileNoFollow(join(root, "operator.mjs"));
+  const wallStart = Date.now(), clockStart = performance.now();
+  const now = () => new Date(wallStart + Math.floor(performance.now() - clockStart)).toISOString();
   writeJson(join(root, "config.json"), config);
-  writeJson(join(root, "preparation.json"), { status: "prepared_not_executed", prepared_at: new Date().toISOString(),
+  writeJson(join(root, "preparation.json"), { status: "prepared_not_executed", prepared_at: now(),
     candidate, tree, native_implementation_revision: config.implementation_revision, config_identity: chainIdentity(config), operator_sha256 });
-  writeJson(join(execution, "reservation.json"), { candidate, tree, lane: "native-test", reserved_at: new Date().toISOString(),
+  writeJson(join(execution, "reservation.json"), { candidate, tree, lane: "native-test", reserved_at: now(),
     config_identity: chainIdentity(config), operator_sha256, retry: false });
   const working = join(root, "working");
   restoreSnapshotToDataDir({ snapshotDbPath: config.snapshot_path, expectedSha256: config.snapshot_sha256, dataDirRoot: working });
@@ -56,7 +58,7 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
   const stores = sourceLookupStores(new StorageDatabase(config.snapshot_path, connection));
   const daemon = await startBenchDaemon({ dataDirRoot: working, workspaceId: config.workspace_id, runId: config.run_id,
     embeddingMode: "disabled", fieldProjectionAdmissionMode: "explicit_checkpoint" });
-  const contexts: unknown[] = [], tap = observeTransport(daemon, execution, contexts, mode, responseCase);
+  const contexts: unknown[] = [], tap = observeTransport(daemon, execution, contexts, mode, responseCase, now);
   const exposures = new FirstExposureSession(), pages: unknown[] = [], states = new Map<string, SourceState>();
   const delivered = new Map<string, string>(), bodies = new Map<string, string>();
   const issuedTargets = new Map<string, SourceEvidenceTarget>();
@@ -69,7 +71,7 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
       if (phase === "membership") membership += 1; else payloadCalls += 1;
       contexts.length = 0;
       writeJson(join(execution, `${stem}-request.json`), { ordinal, phase, tool: "soul.recall", arguments: request,
-        reserved_at: new Date().toISOString(), retry: false });
+        reserved_at: now(), retry: false });
       const envelope = OrdinaryRecallEnvelopeSchema.parse(await daemon.mcpClient.callTool({ name: "soul.recall", arguments: request }));
       writeJson(join(execution, `${stem}-public-envelope.json`), envelope);
       writeJson(join(execution, `${stem}-trusted-contexts.json`), contexts);
@@ -78,6 +80,7 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
       const decoded = JSON.parse(block.text);
       if (decoded.ok !== true) { stop = "public_error"; break; }
       const output = SoulMemorySearchResponseSchema.parse(decoded.output), index = output.index; assert(index);
+      assert(typeof request.continuation !== "string");
       writeJson(join(execution, `${stem}-first-exposure.json`), exposures.record(output, request.continuation));
       identity ??= [index.query_id, index.snapshot_id, index.result_version, index.interpretation_id, index.as_of];
       if (phase === "membership") membershipComplete = index.completeness.logical_index === "complete" && index.completeness.transport === "complete";
@@ -126,7 +129,7 @@ export async function captureMultipleSources(base: Awaited<ReturnType<typeof ord
     source_complete: membershipComplete && states.size > 0 && [...states.values()].every(state => state.source_complete),
     first_source_exposure: firstSource, pages, trusted_principal: principal, query_identity: identity, stop_reason: stop };
   writeJson(join(execution, "observation-final-state.json"), observation); writeJson(join(execution, "observation.json"), observation);
-  writeJson(join(execution, "shutdown.json"), { at: new Date().toISOString(), shutdown_awaited: true, daemon_started: true,
+  writeJson(join(execution, "shutdown.json"), { at: now(), shutdown_awaited: true, daemon_started: true,
     frozen_source_file_unchanged: hashRegularFileNoFollow(config.snapshot_path) === config.snapshot_sha256,
     snapshot_sha256: config.snapshot_sha256, failure: null, provider_calls: 0, consumer_calls: 0 });
   writeJson(join(execution, "process-result.json"), { status: "closed", close: { code: 0, signal: null },

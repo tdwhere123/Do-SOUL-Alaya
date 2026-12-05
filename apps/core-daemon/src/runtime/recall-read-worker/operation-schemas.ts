@@ -2,25 +2,44 @@ import { z } from "zod";
 import { PreparedQuerySchema } from "./prepared-source-query.js";
 import {
   AuthorizedScopesAdmissionSchema,
+  DeliveryResourceVectorSchema,
   SourceSemanticWorkerRequestSchema, SourceSemanticWorkerResultSchema,
   SoulActiveConstraintSchema,
-  type BoundedActiveConstraintsRequest
+  TaskDeliveryReceiptSchema, TaskObservationSessionSchema,
+  type BoundedActiveConstraintsRequest, type TaskDeliveryReceipt
 } from "@do-soul/alaya-protocol";
 import {
   BoundedActiveConstraintsResultSchema,
   ConditionalFieldRecallPortResultSchema,
   ConditionalFieldRecallWorkerPayloadSchema,
+  PassageEnrichmentItemSchema,
+  PassageProjectionChoiceSchema,
   type RecallReadWorkerOperation
 } from "./protocol.js";
 
 const EmptyObjectSchema = z.object({}).strict();
+// The host already verified and bounded the complete receipt against the public page.
+// The private ACK parses only the fields needed to bind that receipt to its preparation.
+const VerifiedReceiptBindingSchema = TaskDeliveryReceiptSchema.unwrap().pick({
+  schema_version: true, receipt_digest: true, workspace_id: true, request_digest: true,
+  delivery_id: true, snapshot_id: true, task_revision: true, within_wire_budget: true
+}).extend({ resource_vector: DeliveryResourceVectorSchema.unwrap().pick({ work_units_spent: true }).strip() }).strip();
 const AcknowledgeSchema = z.object({
   preparation_id: z.string(),
   issued_entry_ids: z.array(z.string()).readonly(),
   previews: z.record(z.string(), z.string()),
+  passage_enrichment: z.record(z.string(), PassageEnrichmentItemSchema).nullable().optional(),
+  passage_projection: PassageProjectionChoiceSchema.optional(),
+  verified_delivery: z.object({
+    task_delivery_receipt: z.custom<TaskDeliveryReceipt>((value) => VerifiedReceiptBindingSchema.safeParse(value).success),
+    verified_session: TaskObservationSessionSchema.optional()
+  }).strict().optional(),
   settlement: z.instanceof(SharedArrayBuffer)
     .refine(buffer => buffer.byteLength === Int32Array.BYTES_PER_ELEMENT).optional()
-}).strict();
+}).strict().refine(
+  (value) => value.passage_projection === undefined || value.passage_enrichment !== undefined,
+  { message: "passage_projection requires explicit passage_enrichment map or null", path: ["passage_enrichment"] }
+);
 const DiscardSchema = z.object({
   preparation_id: z.string()
 }).strict();

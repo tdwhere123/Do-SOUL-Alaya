@@ -1,18 +1,22 @@
 import { z } from "zod";
 import {
   EnumerationPolicySchema,
+  InformationIndexSchema,
   SourceSemanticQueryPreparationSchema,
   QueryInterpretationProposalSchema,
   QueryViewSchema,
   RequestBudgetSchema,
   ResultKindViewSchema,
+  ScopeCertificateSchema,
+  TaskDeliveryReceiptSchema,
+  TaskObservationSessionSchema,
   capContractId,
   type RequestBudget
 } from "@do-soul/alaya-protocol";
 import { compileConditionalFieldQuery, interpretationIdentity, fieldContractSha256 } from "@do-soul/alaya-core";
 
 const Id = z.string().min(1);
-const Digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
+const SnapshotId = InformationIndexSchema.unwrap().shape.snapshot_id;
 const Clock = z.iso.datetime();
 const Filters = {
   since: Clock.optional(), until: Clock.optional(),
@@ -40,6 +44,7 @@ const PhaseCost = z.object({
   state_creates: NonNegInt, pending_work: NonNegInt, cache_hits: NonNegInt, cache_misses: NonNegInt
 }).strict().readonly();
 const ActualReceipt = z.object({
+  request_work_units_spent: NonNegInt.optional(),
   native_visits: NonNegInt, native_rows: NonNegInt, native_bytes: NonNegInt,
   charged_retained_bytes: NonNegInt,
   retained_states_current: NonNegInt, retained_bytes_current: NonNegInt,
@@ -61,14 +66,19 @@ const WorkerReceipt = z.object({
   rss_sampling_method: z.literal("process.memoryUsage().rss")
 }).strict().readonly();
 
+const AdmissionCost = z.object({ work_units: NonNegInt, memory_bytes: NonNegInt, native_bytes: NonNegInt }).strict().readonly();
+
 export const ConditionalFieldExecutionReceiptSchema = z.object({
   schema_version: z.literal(1), workspace_id: Id, requested_budget: RequestBudgetSchema,
+  effective_budget: RequestBudgetSchema.optional(),
+  admission_cost: z.object({ governance: AdmissionCost, proposal: AdmissionCost.optional() }).strict().readonly().optional(),
+  reserved_delivery_work: NonNegInt.optional(),
   compile_input: z.object({ source: z.literal("ordinary"), text: z.string(),
-    snapshot_id: Digest, budget: RequestBudgetSchema, interpretation_clock: Clock, ...Filters,
+    snapshot_id: SnapshotId, budget: RequestBudgetSchema, interpretation_clock: Clock, ...Filters,
     view: QueryViewSchema.optional(),
     interpretation_proposal: QueryInterpretationProposalSchema.optional()
   }).strict().readonly(),
-  query_id: Id, interpretation_id: Id, snapshot_id: Digest, interpretation_clock: Clock,
+  query_id: Id, interpretation_id: Id, snapshot_id: SnapshotId, interpretation_clock: Clock,
   native_visits: NonNegInt.optional(),
   bytes_read: NonNegInt.optional(),
   row_visits: NonNegInt.optional(),
@@ -77,16 +87,25 @@ export const ConditionalFieldExecutionReceiptSchema = z.object({
   rss_sampling_method: z.literal("process.memoryUsage().rss").optional(),
   worker: WorkerReceipt.optional(),
   actual: ActualReceipt.optional(),
-  query_preparation: SourceSemanticQueryPreparationSchema.optional()
+  query_preparation: SourceSemanticQueryPreparationSchema.optional(),
+  verified_scope_certificate: ScopeCertificateSchema.optional(),
+  verified_session: TaskObservationSessionSchema.optional(),
+  bridge_query_preparations: z.record(z.string(), SourceSemanticQueryPreparationSchema).readonly().optional(),
+  task_delivery_receipt: TaskDeliveryReceiptSchema.optional()
 }).strict().readonly().superRefine((receipt, context) => {
   const compiled = compileConditionalFieldQuery(receipt.compile_input);
   const expectedInterpretation = interpretationIdentity({ interpretation_clock: receipt.compile_input.interpretation_clock });
   const requested = receipt.requested_budget;
   const executed = receipt.compile_input.budget;
+  const effective = receipt.effective_budget ?? requested;
   if (compiled.query_id !== receipt.query_id || receipt.snapshot_id !== receipt.compile_input.snapshot_id
     || receipt.interpretation_id !== expectedInterpretation
     || receipt.interpretation_clock !== receipt.compile_input.interpretation_clock
     || executed.work_units > requested.work_units || executed.memory_bytes > requested.memory_bytes
+    || effective.work_units > requested.work_units || effective.memory_bytes > requested.memory_bytes
+    || executed.work_units > effective.work_units || executed.memory_bytes > effective.memory_bytes
+    || effective.page_budget !== requested.page_budget || effective.finalization_reserve !== requested.finalization_reserve
+    || effective.min_envelope !== requested.min_envelope
     || executed.page_budget !== requested.page_budget || executed.finalization_reserve !== requested.finalization_reserve
     || executed.min_envelope !== requested.min_envelope) {
     context.addIssue({ code: "custom", message: "execution receipt contradicts the canonical request compiler" });

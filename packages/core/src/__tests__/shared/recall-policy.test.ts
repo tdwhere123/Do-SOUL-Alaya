@@ -9,6 +9,7 @@ import {
 import {
   buildMemorySearchRecallPolicy,
   buildRecallPolicy,
+  DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS,
   resolveRecallPolicyFiltersFromSearchRequest
 } from "../../shared/recall-policy.js";
 
@@ -149,6 +150,20 @@ describe("buildMemorySearchRecallPolicy", () => {
       embedding_enabled: false,
       max_supplement: 100
     });
+    expect(policy.fine_assessment.budgets.max_total_tokens).toBe(DEFAULT_MEMORY_SEARCH_MAX_TOTAL_TOKENS);
     expect(policy.fine_assessment).not.toHaveProperty("max_candidates");
+  });
+
+  it.each([
+    ["full", 10, 3_000], ["compact", 10, 3_000], ["passage", 24, 6_000], ["passage", 10, 6_000]
+  ] as const)("uses the %s byte budget with a requested width of %i", (responseView, maxResults, bytes) => {
+    const policy = buildMemorySearchRecallPolicy({
+      runtimeId: "policy-product",
+      taskSurfaceId: "surface-product",
+      maxResults,
+      responseView,
+      filters: { scopeFilter: null, dimensionFilter: null, domainTagFilter: null }
+    });
+    expect(policy.fine_assessment.budgets).toMatchObject({ max_entries: maxResults, max_total_tokens: bytes });
   });
 });

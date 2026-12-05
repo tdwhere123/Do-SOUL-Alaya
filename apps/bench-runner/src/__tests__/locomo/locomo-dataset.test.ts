@@ -47,6 +47,29 @@ describe("LocomoSampleSchema", () => {
     expect(parsed.qa[0]?.evidence).toEqual(["D8:6", "D9:17"]);
   });
 
+  it("normalizes whitespace-separated multi-hop evidence refs used in conv-49", () => {
+    const record = {
+      sample_id: "conv-49",
+      conversation: {
+        speaker_a: "Alice",
+        speaker_b: "Bob",
+        session_1_date_time: "2026-05-16 10:00 am",
+        session_1: [{ speaker: "Alice", dia_id: "D9:1", text: "hello" }]
+      },
+      qa: [
+        {
+          question: "Which turns matter?",
+          answer: "All three",
+          evidence: ["D9:1 D4:4 D4:6"],
+          category: 3
+        }
+      ]
+    };
+
+    const parsed = LocomoSampleSchema.parse(record);
+    expect(parsed.qa[0]?.evidence).toEqual(["D9:1", "D4:4", "D4:6"]);
+  });
+
   it("fails closed when a non-adversarial row omits its gold answer", () => {
     const record = {
       sample_id: "conv-3",

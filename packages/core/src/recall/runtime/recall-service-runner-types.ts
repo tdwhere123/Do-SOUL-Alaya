@@ -23,8 +23,17 @@ import type { RecallReadSnapshotPort } from "./recall-read-snapshot.js";
 
 export type RecallDiagnosticCapture = "answer_features" | "packet_trace";
 
+/** Work and memory already debited by the caller's trusted proposal admission. */
+export type RecallAdmissionCost = Readonly<{ work_units: number; memory_bytes: number; native_bytes: number }>;
+
 export type ConditionalFieldRecallRequest = Readonly<{
-  readonly prepared_query?: Awaited<ReturnType<typeof import("../../source-index/source-index-acquisition.js").SourceIndexAcquisition.prepareQuery>>;
+  readonly prepared_query?: Awaited<ReturnType<typeof import("../../source-index/source-index-acquisition.js").SourceIndexAcquisition.prepareQuery>> & {
+    readonly bridge_routes?: Readonly<Record<string, Readonly<{
+      readonly vector: import("@do-soul/alaya-protocol").SourceIndexQueryVector;
+      readonly receipt: import("@do-soul/alaya-protocol").SourceSemanticQueryPreparation;
+    }>>>;
+    readonly bridge_preflight_cost?: import("@do-soul/alaya-protocol").BridgePreflightCost;
+  };
   readonly requested_budget?: RequestBudget;
   readonly delivery_context?: string;
   readonly delivery_budget?: NonNullable<import("@do-soul/alaya-protocol").QueryView["delivery_budget"]>;
@@ -35,6 +44,8 @@ export type ConditionalFieldRecallRequest = Readonly<{
   readonly observe_page_attempt?: (capture: () => import("./recall-page-fit.js").RecallPageAttempt) => void;
   /** Private diagnostics observe the completed native navigation, without choosing it. */
   readonly observe_navigation?: (capture: () => import("./native-navigation-projection.js").NativeNavigationObservation) => void;
+  /** Optional request-local measurements, excluded from retained or digested input. */
+  readonly task_work_counters?: import("../observation/task-evidence-work-counters.js").TaskEvidenceWorkCounters;
   /** Private field-admission evidence, outside retained state and request identity. */
   readonly observe_source_association?: (capture: () => StatementAssociationRetentionObservation) => void;
   readonly encode_page?: (index: import("@do-soul/alaya-protocol").InformationIndex,
@@ -72,6 +83,8 @@ export type ConditionalFieldRecallRequest = Readonly<{
   readonly supported_result_kinds?: readonly RecallTargetKind[];
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
+  readonly response_view?: "full" | "compact" | "passage";
+  readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
 }>;
 
 export interface RecallExecutionParams {
@@ -79,6 +92,7 @@ export interface RecallExecutionParams {
   readonly abortSignal?: AbortSignal;
   readonly continuation?: Continuation | null;
   readonly defer_delivery?: boolean;
+  readonly proposal_admission_cost?: RecallAdmissionCost;
   readonly taskSurface: Readonly<TaskObjectSurface>;
   readonly workspaceId: string;
   readonly strategy: NodeStrategy;
@@ -107,6 +121,8 @@ export interface RecallExecutionParams {
   readonly supported_result_kinds?: readonly RecallTargetKind[];
   readonly supports_source_evidence?: boolean;
   readonly supports_product_updates?: boolean;
+  readonly response_view?: "full" | "compact" | "passage";
+  readonly task_evidence?: import("@do-soul/alaya-protocol").RecallTaskEvidenceContext;
 }
 
 export interface RecallExecutionContext {

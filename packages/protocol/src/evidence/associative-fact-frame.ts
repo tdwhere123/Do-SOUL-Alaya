@@ -3,7 +3,7 @@ import { NonEmptyStringSchema } from "../shared/schema-primitives.js";
 import type { EvidenceSearchProjection } from "./evidence-capsule.js";
 
 const ASSOCIATIVE_FACT_FRAME_SCHEMA_VERSION = 1 as const;
-export const ASSOCIATIVE_FACT_FRAME_SLOT_LIMIT = 6;
+const ASSOCIATIVE_FACT_FRAME_SLOT_LIMIT = 6;
 
 const AssociativeFactSlotRoleSchema = z.enum([
   "subject",
@@ -127,6 +127,11 @@ export function verifyEvidenceFactFrameFormationCapture(
   return capture;
 }
 
+export interface EvidenceFactFrameProposalNormalizer {
+  readonly operator_id: string;
+  propose(sourceAssertion: string): Readonly<EvidenceFactFrameFormationProposal> | undefined;
+}
+
 const REQUIRED_ROLES: readonly AssociativeFactSlotRole[] = [
   "subject",
   "relation",
@@ -156,6 +161,19 @@ export function groundAssociativeFactFrameSlots(frame: AssociativeFactFrame,
       source_span: Object.freeze([start, cursor]) as readonly [number, number] }));
   }
   return Object.freeze(grounded);
+}
+
+/** A proposed partition preserves the source only when every lexical character has a grounded span. */
+export function groundCompleteAssociativeFactFrameSlots(frame: AssociativeFactFrame, source: string):
+  ReturnType<typeof groundAssociativeFactFrameSlots> {
+  const grounded = groundAssociativeFactFrameSlots(frame, source);
+  if (grounded === null || REQUIRED_ROLES.some((role) => grounded.filter((slot) => slot.role === role).length !== 1)) return null;
+  let cursor = 0;
+  for (const { source_span: [start, end] } of grounded) {
+    if (/[\p{L}\p{M}\p{N}]/u.test(source.slice(cursor, start))) return null;
+    cursor = end;
+  }
+  return /[\p{L}\p{M}\p{N}]/u.test(source.slice(cursor)) ? null : grounded;
 }
 
 export function buildAssociativeFactKeyProjections(

@@ -29,7 +29,7 @@ const sources = ["first", "second"].map(id => ({ id, text, vector: [1, 0, 0], sp
 ] }));
 
 it("defers a partial recorded line to the next membership page without skipping it or changing replay", async () => {
-  const message = `needle ${"é".repeat(600)}\n`;
+  const message = `needle ${"é".repeat(900)}\n`;
   const body = `${message}${"tail ".repeat(600)}`;
   const roots = ["first-line", "next-line"].map(id => ({ id, text: body, vector: [1, 0, 0], spans: [
     { start_offset: 0, end_offset: Buffer.byteLength(message), purpose: "line" as const },
@@ -330,7 +330,11 @@ it("charges native boundary lookup and distinguishes known absence, unreadable a
     expect(aligned.metadataBytes).toBeGreaterThan(baseline.metadataBytes!);
     const limited = reader.hydrate(WS, target, 1500, 0, 100_000, baseline.nativeWork!, true);
     expect(limited.row?.delivery_boundaries).toEqual({ status: "unavailable", reason: "resource_limited" });
-    fixture.database.connection.prepare("UPDATE source_spans SET producer_version='corrupt' WHERE workspace_id=?").run(WS);
+    fixture.database.connection.prepare("UPDATE source_spans SET recorded_at = CAST(? AS TEXT) WHERE workspace_id=?").run(Buffer.alloc(640, 0xff), WS);
+    const badUtf8Boundary = reader.hydrate(WS, target, 1500, 0, 5_516, 1000, true);
+    expect(badUtf8Boundary.row?.delivery_boundaries).toEqual({ status: "unavailable", reason: "unreadable" });
+    expect(badUtf8Boundary.bytesRead + (badUtf8Boundary.metadataBytes ?? 0)).toBeLessThanOrEqual(5_516);
+    fixture.database.connection.prepare("UPDATE source_spans SET recorded_at='2026-09-09T00:00:00.000Z', producer_version='corrupt' WHERE workspace_id=?").run(WS);
     const unreadable = reader.hydrate(WS, target, 1500, 0, 100_000, 1000, true);
     expect(unreadable.row?.delivery_boundaries).toEqual({ status: "unavailable", reason: "unreadable" });
     expect(unreadable.row?.content).toEqual(baseline.row?.content);

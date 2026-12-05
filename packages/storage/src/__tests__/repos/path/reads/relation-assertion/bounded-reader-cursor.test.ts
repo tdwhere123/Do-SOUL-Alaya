@@ -1,8 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { initDatabase, type StorageDatabase } from "../../../../../sqlite/db.js";
 import { SqliteRelationRecallReader } from "../../../../../repos/path/reads/relation-assertion/bounded-reader.js";
+import { readAdjacentSourceRoots } from "../../../../../repos/field/adjacent-source-root-reader.js";
+import { SqliteSourceRootRecallReader } from "../../../../../repos/field/bounded-source-root-reader.js";
+import { SqliteEvidenceCapsuleRepo } from "../../../../../repos/capsules/evidence-capsule-repo.js";
+import { readContainerInventoryManifest } from "../../../../../repos/field/container-inventory-read.js";
+import { SqliteFieldSourceRecordRepo } from "../../../../../repos/field/source-repo.js";
 import { SqliteWorkspaceRepo } from "../../../../../repos/runtime/workspace-repo.js";
-import { WorkspaceKind, WorkspaceState } from "@do-soul/alaya-protocol";
+import { WorkspaceKind, WorkspaceState, canonicalJson } from "@do-soul/alaya-protocol";
+import { createHash } from "node:crypto";
+import { CLOCK, fieldSha256, hashedOriginalRecord } from "../../../field/field-contract-fixture.js";
 
 const databases = new Set<StorageDatabase>();
 
@@ -62,12 +69,16 @@ describe("SqliteRelationRecallReader cursor", () => {
     expect(read("2026-09-09T00:00:00.000200Z")?.resolutionKind).toBe("retracted");
   });
 
-  it("uses the prepared subject index without requiring it in SQL", () => {
+  it("uses the prepared subject and bridged statement indexes without requiring them in SQL", () => {
     const database = openDatabase();
     plantAssertions(database, 3);
     const reader = new SqliteRelationRecallReader(database);
     reader.prepareIndex();
     expect(JSON.stringify(reader.explain("workspace-1", "vega", "owns"))).toContain("idx_relation_recall_subject");
+    const planText = JSON.stringify(reader.explainBridged("workspace-1", "rec-1", "owns"));
+    expect(planText).toContain("idx_source_statement_record_lower");
+    expect(planText).toContain("idx_statement_memory_binding_artifact");
+    expect(planText).toContain("idx_relation_recall_subject");
   });
 
   it("reads and advances a query-only snapshot without optional recall indexes", () => {
@@ -223,6 +234,202 @@ describe("SqliteRelationRecallReader cursor", () => {
     const row = reader.read("workspace-1", "vega", "owns", 1).observations[0];
     expect(row?.sourceObservations).toEqual([{ source_id: "event-assert-01", source_sha256: digest }]);
     expect(row?.resultObjectId).toBe("person-01");
+  });
+
+  it("preserves adjacent target-open reserves and refuses oversized relation receipts before materialization", () => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const reader = new SqliteRelationRecallReader(database);
+    const hugeReceipt = JSON.stringify({
+      operator_id: "session_structural_relation_v1",
+      parameters: { container_key: "c1", prev_round: 0, next_round: 1, padding: "x".repeat(32_768) },
+      decision: { relation_kind: "next_round_in_session", source_object_id: "rec-a", target_object_id: "rec-b" },
+      source_observations: [{ source_kind: "event_log_entry", source_id: "ev-1", source_sha256: "a".repeat(64) }]
+    });
+    database.connection.prepare(`
+      INSERT INTO relation_assertions (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at)
+      VALUES ('adj-huge', 'workspace-1', 'ev-adj', 'id-adj', ?, 'next_round_in_session', ?, ?, '2026-01-01T00:00:00.000Z')
+    `).run(
+      JSON.stringify({ source_anchor: { kind: "object", object_id: "rec-a" }, target_anchor: { kind: "object", object_id: "rec-b" } }),
+      JSON.stringify({ kind: "open", valid_from: "2026-01-01T00:00:00.000Z" }),
+      hugeReceipt
+    );
+    database.connection.prepare(`
+      INSERT INTO relation_assertion_evidence (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at)
+      VALUES ('adj-huge', 'evid-adj', 'soul.signal.emitted', 'ev-adj', '2026-01-01T00:00:00.000Z')
+    `).run();
+
+    // Work allowance at or below target-open reserve (5) does not consume reserve on relation reads
+    const reserveReads: { nativeVisits: number; bytesRead: number; rowVisits: number }[] = [];
+    const underReserve = readAdjacentSourceRoots({
+      records, relations: reader, openCurrent: () => ({ status: "not_found" }),
+      workspaceId: "workspace-1", rootId: "rec-a", steps: 1, asOf: "2026-02-01T00:00:00.000Z",
+      remainingByteBudget: 2048, anchorScopeClass: "project", authorizedScopes: ["project"],
+      onRead: (r) => reserveReads.push(r), allowance: { workLimit: 6, nativeByteLimit: 16_384 }
+    });
+    expect(underReserve).toEqual([]);
+    expect(reserveReads).toEqual([]);
+
+    // Tight nativeByteLimit aborts at locator preflight before materializing the 32 KiB receipt
+    const byteReads: { nativeVisits: number; bytesRead: number; rowVisits: number }[] = [];
+    const overByte = readAdjacentSourceRoots({
+      records, relations: reader, openCurrent: () => ({ status: "not_found" }),
+      workspaceId: "workspace-1", rootId: "rec-a", steps: 1, asOf: "2026-02-01T00:00:00.000Z",
+      remainingByteBudget: 2048, anchorScopeClass: "project", authorizedScopes: ["project"],
+      onRead: (r) => byteReads.push(r), allowance: { workLimit: 32, nativeByteLimit: 14_000 }
+    });
+    expect(overByte).toEqual([]);
+    const totalBytesCharged = byteReads.reduce((sum, r) => sum + r.bytesRead, 0);
+    expect(totalBytesCharged).toBeLessThan(1024);
+  });
+
+  it("reports resource_limited rather than container_exceeds_limit when maxWork = 1025 is exhausted at 1025 rows", () => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const insRound = database.connection.prepare(
+      `INSERT INTO host_session_rounds (workspace_id, container_key, round_index, root_id, state) VALUES ('workspace-1', 'big-rounds', ?, ?, 'done')`
+    );
+    for (let i = 0; i < 1030; i += 1) insRound.run(i, `root-${i}`);
+    const atSimulLimit = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1", domainId: "big-rounds", authorizedScopes: ["project"], workLimit: 1025
+    });
+    expect(atSimulLimit).toMatchObject({ status: "open", reason: "resource_limited", rowsRead: 1025 });
+    const aboveLimit = readContainerInventoryManifest(database, records, {
+      workspaceId: "workspace-1", domainId: "big-rounds", authorizedScopes: ["project"], workLimit: 5000
+    });
+    expect(aboveLimit).toMatchObject({ status: "open", reason: "container_exceeds_limit", rowsRead: 1025 });
+  });
+
+  it("sets resourceLimited: true on empty truncated pageFamilies page when workLimit = 1", () => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const capsules = new SqliteEvidenceCapsuleRepo(database);
+    const sourceReader = new SqliteSourceRootRecallReader(records, capsules);
+    const page = sourceReader.page({
+      workspaceId: "workspace-1",
+      limit: 4,
+      nativeLimit: 4,
+      workLimit: 1,
+      afterCursor: null
+    });
+    expect(page.rows).toEqual([]);
+    expect(page.truncated).toBe(true);
+    expect(page.resourceLimited).toBe(true);
+  });
+
+  it("rejects out-of-bounds directional requests before reading adjacency", () => {
+    const database = openDatabase();
+    const sourceReader = new SqliteSourceRootRecallReader(new SqliteFieldSourceRecordRepo(database, (value) =>
+      `sha256:${createHash("sha256").update(canonicalJson(value)).digest("hex")}`), new SqliteEvidenceCapsuleRepo(database));
+    const input = { workspaceId: "workspace-1", rootId: "anchor", asOf: "2026-02-01T00:00:00.000Z", remainingByteBudget: 2048 };
+    for (const budget of [{ beforeSteps: -1 }, { afterSteps: 1.5 }, { beforeSteps: 3, afterSteps: 2 },
+      { steps: 0 as const, afterSteps: 4 }]) {
+      expect(() => sourceReader.readAdjacentSourceTargets({ ...input, ...budget })).toThrow(
+        expect.objectContaining({ code: "VALIDATION_FAILED" })
+      );
+    }
+    expect(sourceReader.readAdjacentSourceTargets({ ...input, steps: 0 })).toEqual([]);
+  });
+
+  it("limits byte-window reads to four hops per side only when requested", () => {
+    const database = openDatabase();
+    const workspaceId = "workspace-1";
+    const records = new SqliteFieldSourceRecordRepo(database, fieldSha256);
+    const reader = new SqliteSourceRootRecallReader(records, new SqliteEvidenceCapsuleRepo(database), new SqliteRelationRecallReader(database));
+    const ids = Array.from({ length: 20 }, (_, index) => records.insert({
+      ...hashedOriginalRecord(workspaceId, `Short turn ${index}.`, `short-turn-${index}`), scope_class: "project"
+    }).record_id);
+    const message = database.connection.prepare(`INSERT INTO host_session_messages
+      (workspace_id, container_key, message_id, position, container_scope, container_id, role, completeness, fidelity,
+       host_reported_at, content_digest, run_id, producer, admitted_at, round_index, round_root_id)
+      VALUES (?, 'short-turns', ?, ?, 'session', 'short-turns', 'user', 'complete', 'original_bytes', ?, ?, 'run', 'test', ?, ?, ?)`);
+    const edge = database.connection.prepare(`INSERT INTO relation_assertions
+      (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, admitted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    const evidence = database.connection.prepare(`INSERT INTO relation_assertion_evidence
+      (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at) VALUES (?, ?, 'soul.signal.emitted', ?, ?)`);
+    for (const [index, id] of ids.entries()) {
+      message.run(workspaceId, `message-${index}`, index, CLOCK, records.findById(workspaceId, id)!.content_digest, CLOCK, index, id);
+      for (const [direction, target] of [["prev_round_in_session", ids[index - 1]], ["next_round_in_session", ids[index + 1]]] as const) {
+        if (target === undefined) continue;
+        const assertionId = `${direction}-${index}`;
+        edge.run(assertionId, workspaceId, `event-${assertionId}`, `identity-${assertionId}`, JSON.stringify({
+          source_anchor: { kind: "object", object_id: id }, target_anchor: { kind: "object", object_id: target }
+        }), direction, JSON.stringify({ kind: "open", valid_from: CLOCK }), CLOCK);
+        evidence.run(assertionId, `evidence-${assertionId}`, `event-${assertionId}`, CLOCK);
+      }
+    }
+    const read = (maxWindowSteps?: number) => {
+      let work = 0;
+      const visited: string[] = [];
+      const rows = reader.readAdjacentSourceTargets({ workspaceId, rootId: ids[9]!, asOf: CLOCK,
+        adjacentWindow: "byte_budget", ...(maxWindowSteps === undefined ? {} : { maxWindowSteps }),
+        remainingByteBudget: 1536, authorizedScopes: ["project"], onRead: ({ nativeVisits }) => { work += nativeVisits; },
+        isCovered: ({ root_id }) => { visited.push(root_id); return false; }
+      });
+      return { work, visited, roots: rows.map(({ row }) => row.root_id) };
+    };
+    const bounded = read(4);
+    const full = read();
+    expect(bounded.roots).toEqual([...ids.slice(5, 9), ...ids.slice(10, 14)]);
+    expect(bounded.visited).toEqual([ids[8], ids[10], ids[7], ids[11], ids[6], ids[12], ids[5], ids[13]]);
+    expect(full.roots).toEqual([...ids.slice(0, 9), ...ids.slice(10)]);
+    expect(bounded.work).toBeLessThan(full.work);
+  });
+
+  it.each([{ steps: 1 }, { adjacentWindow: "byte_budget" }] as const)(
+    "reports resource interruption when the work allowance truncates the relation page for %j", (adjacency) => {
+    const database = openDatabase();
+    const sha = (v: string) => `sha256:${createHash("sha256").update(canonicalJson(v)).digest("hex")}`;
+    const records = new SqliteFieldSourceRecordRepo(database, sha);
+    const capsules = new SqliteEvidenceCapsuleRepo(database);
+    const relations = new SqliteRelationRecallReader(database);
+    const sourceReader = new SqliteSourceRootRecallReader(records, capsules, relations);
+    const insAssertion = database.connection.prepare(`
+      INSERT INTO relation_assertions (assertion_id, workspace_id, admission_event_id, identity_key, anchors_json, relation_kind, validity_json, formation_receipt_json, admitted_at)
+      VALUES (?, 'workspace-1', ?, ?, ?, 'next_round_in_session', ?, ?, '2026-01-01T00:00:00.000Z')
+    `);
+    const insEvid = database.connection.prepare(`
+      INSERT INTO relation_assertion_evidence (assertion_id, evidence_id, source_event_type, source_event_id, source_occurred_at)
+      VALUES (?, ?, 'soul.signal.emitted', ?, '2026-01-01T00:00:00.000Z')
+    `);
+    for (let i = 1; i <= 3; i += 1) {
+      const targetId = `rec-b-${i}`;
+      insAssertion.run(
+        `adj-trunc-${i}`,
+        `ev-trunc-${i}`,
+        `id-trunc-${i}`,
+        JSON.stringify({ source_anchor: { kind: "object", object_id: "rec-a" }, target_anchor: { kind: "object", object_id: targetId } }),
+        JSON.stringify({ kind: "open", valid_from: "2026-01-01T00:00:00.000Z" }),
+        JSON.stringify({
+          operator_id: "session_structural_relation_v1",
+          parameters: { container_key: "c1", prev_round: 0, next_round: 1 },
+          decision: { relation_kind: "next_round_in_session", source_object_id: "rec-a", target_object_id: targetId },
+          source_observations: [{ source_kind: "event_log_entry", source_id: `ev-${i}`, source_sha256: "a".repeat(64) }]
+        })
+      );
+      insEvid.run(`adj-trunc-${i}`, `evid-trunc-${i}`, `ev-trunc-${i}`);
+    }
+    let resourceLimitedCalled = false;
+    const reads: { nativeVisits: number; bytesRead: number; rowVisits: number }[] = [];
+    const adjacent = sourceReader.readAdjacentSourceTargets({
+      workspaceId: "workspace-1",
+      rootId: "rec-a",
+      ...adjacency,
+      asOf: "2026-02-01T00:00:00.000Z",
+      remainingByteBudget: 2048,
+      anchorScopeClass: "project",
+      authorizedScopes: ["project"],
+      onRead: (r) => reads.push(r),
+      onResourceLimited: () => { resourceLimitedCalled = true; },
+      allowance: { workLimit: 20, nativeByteLimit: 16_384 }
+    });
+    expect(adjacent).toEqual([]);
+    expect(reads.length).toBeGreaterThanOrEqual(2);
+    expect(resourceLimitedCalled).toBe(true);
   });
 });
 
