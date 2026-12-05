@@ -11,6 +11,7 @@ import {
 } from "@do-soul/alaya-core";
 import {
   AlayaError,
+  SourceEvidenceRootKindSchema,
   SourceSemanticResourceLedger,
   canonicalJson,
   sourceDisclosure,
@@ -112,25 +113,41 @@ export async function loadExposureCatalog(input: Readonly<{
   if (cached !== undefined) return { key, catalog: cached };
   const requestedBytes = input.sliceRange.endByte - input.sliceRange.startByte;
   input.account.reserveSliceBytes(requestedBytes, input.observationId);
+  const exposure = await reopenSourceExposure({
+    ...input, startByte: input.sliceRange.startByte, byteBudget: requestedBytes, minimumEnd: input.sliceRange.endByte
+  });
+  if (exposure === undefined || exposure.end_byte !== input.sliceRange.endByte) {
+    throw new AlayaError("NOT_FOUND", `Delivered source slice [${input.sliceRange.startByte}, ${input.sliceRange.endByte}) could not be reopened verbatim for ${input.observationId}`);
+  }
+  const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true, requested_span_ids: input.requestedSpanIds }, input.meter);
+  input.cache.set(key, catalog);
+  return { key, catalog };
+}
+
+async function reopenSourceExposure(input: Readonly<{
+  reader: SourceTargetOpenPort; workspaceId: string; sourceTarget: SourceOpenTarget; asOf: string;
+  startByte: number; byteBudget: number; minimumEnd: number; account: StorageAccountant;
+  deliverySlot?: { delivery_id: string; label: string };
+}>): Promise<SourceExposureDescriptor | undefined> {
   const opened = await openWorkspaceSourceTarget({
     reader: input.reader, workspaceId: input.workspaceId, sourceTarget: input.sourceTarget,
-    startOffset: input.sliceRange.startByte, byteBudget: requestedBytes, evaluatedAsOf: input.asOf,
-    allowance: input.account.currentStorageAllowance(requestedBytes),
+    startOffset: input.startByte, byteBudget: input.byteBudget, evaluatedAsOf: input.asOf,
+    allowance: input.account.currentStorageAllowance(input.byteBudget),
     onRead: (read) => input.account.onStorageRead(read)
   });
   const span = opened.content.span, text = opened.content.content;
   const target = opened.target, disclosure = opened.content.source_disclosure;
-  if (span === undefined || text === null || span.content_start !== input.sliceRange.startByte || span.content_end !== input.sliceRange.endByte ||
+  if (span === undefined || text === null || span.content_start !== input.startByte || span.content_end < input.minimumEnd ||
       target?.kind !== "source_evidence" || target.root_kind !== input.sourceTarget.root_kind ||
       versionedPinKey(target) !== versionedPinKey(input.sourceTarget, input.workspaceId)) {
-    throw new AlayaError("NOT_FOUND", `Delivered source slice [${input.sliceRange.startByte}, ${input.sliceRange.endByte}) could not be reopened verbatim for ${input.observationId}`);
+    return undefined;
   }
   const eof = hasTaskGroundingEof(span.content_end, {
     end_byte: span.content_end, complete: span.content_complete, retainedExtent: span.retained_extent,
     pinnedSourceRecord: target.root_kind === "source_record", originalBody: span.original_complete,
     disclosure: disclosure === undefined ? undefined : sourceDisclosure(disclosure)
   });
-  const exposure: SourceExposureDescriptor = {
+  return {
     workspace_id: input.workspaceId, root_id: input.sourceTarget.root_id,
     source_version: input.sourceTarget.source_version, content_digest: input.sourceTarget.content_digest,
     start_byte: span.content_start, end_byte: span.content_end, text,
@@ -138,9 +155,6 @@ export async function loadExposureCatalog(input: Readonly<{
     ...(opened.content.source_time?.kind === "known" ? { recorded_at: opened.content.source_time.at } : {}),
     ...(input.deliverySlot === undefined ? {} : { delivery_slot: input.deliverySlot })
   };
-  const catalog = issueHostSpanCatalog(exposure, { pin_span_ids: true, requested_span_ids: input.requestedSpanIds }, input.meter);
-  input.cache.set(key, catalog);
-  return { key, catalog };
 }
 
 type SessionCatalogAccess = Readonly<{
@@ -247,13 +261,28 @@ export async function prevalidateAllSubmittedEdges(input: SessionCatalogAccess &
 export async function verifyCallerObservationCatalogs(input: SessionCatalogAccess & Readonly<{
   observations: readonly GroundedObservation[];
   requirePinnedHandles: boolean;
-}>): Promise<readonly GroundedObservation[]> {
+  asOf: string;
+  remainingSourceBytes: () => number;
+}>): Promise<Readonly<{ observations: readonly GroundedObservation[]; legacyExposures: readonly SourceExposureDescriptor[] }>> {
   const verified: GroundedObservation[] = [];
+  const legacyEnds = new Map<string, number>();
+  const legacyExposures = new Map<string, SourceExposureDescriptor | null>();
+  if (!input.requirePinnedHandles) {
+    for (const obs of input.observations) {
+      const spans = observationOperandSpans(obs);
+      if (spans.some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined)) continue;
+      const pin = versionedPinKey(obs);
+      legacyEnds.set(pin, Math.max(legacyEnds.get(pin) ?? 0, ...spans.map(({ abs_end }) => abs_end)));
+    }
+  }
   for (const obs of input.observations) {
     if (obs.workspace_id !== input.workspaceId) throw new AlayaError("VALIDATION", `Referenced observation ${obs.observation_id} workspace_id mismatch`);
     const operands = observationOperandSpans(obs);
     if (!input.requirePinnedHandles && !operands.some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined)) {
-      // Legacy rows cite current-delivery bytes, which the receipt verifier checks after encoding.
+      const pin = versionedPinKey(obs);
+      if (!legacyExposures.has(pin)) {
+        legacyExposures.set(pin, await reopenLegacySource(input, obs, legacyEnds.get(pin)!) ?? null);
+      }
       verified.push(obs);
       continue;
     }
@@ -294,5 +323,31 @@ export async function verifyCallerObservationCatalogs(input: SessionCatalogAcces
       }
     });
   }
-  return verified;
+  return { observations: verified, legacyExposures: [...legacyExposures.values()].filter((exp) => exp !== null) };
+}
+
+async function reopenLegacySource(
+  input: SessionCatalogAccess & Readonly<{ asOf: string; remainingSourceBytes: () => number }>,
+  obs: GroundedObservation, minimumEnd: number
+): Promise<SourceExposureDescriptor | undefined> {
+  // Full legacy rows carry a versioned source pin but no issued slice. Open the source
+  // prefix so cited subspans cannot hide their governing clause or quantity qualifiers.
+  const byteBudget = Math.min(65_536, input.remainingSourceBytes());
+  if (minimumEnd > byteBudget || minimumEnd <= 0) return undefined;
+  const { root_id, source_version, content_digest } = obs;
+  for (const root_kind of SourceEvidenceRootKindSchema.options) {
+    try {
+      const exposure = await reopenSourceExposure({
+        ...input, sourceTarget: { root_kind, root_id, source_version, content_digest },
+        startByte: 0, minimumEnd, byteBudget
+      });
+      if (exposure === undefined) continue;
+      input.account.reserveSliceBytes(exposure.end_byte, obs.observation_id);
+      input.meter.retain(exposure, "legacy reopened proposal exposure");
+      return exposure;
+    } catch (error) {
+      if (!(error instanceof AlayaError) || (error.code !== "NOT_FOUND" && error.code !== "CONFLICT")) throw error;
+    }
+  }
+  return undefined;
 }

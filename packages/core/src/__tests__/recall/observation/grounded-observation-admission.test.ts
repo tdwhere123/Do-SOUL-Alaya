@@ -177,11 +177,15 @@ describe("caller state value admission", () => {
       .toMatchObject({ status: "rejected", reason: "quote_mismatch" });
   });
 
-  it("rejects a literal report of an earlier scalar and an incompatible unit for the nominated measure", () => {
+  it("rejects a contradictory state value and strips a measure with an unwitnessed unit", () => {
     const earlier = admitState("Humidity was 40%, now 61%.", "40%", measure(61, "%"), { valueQuote: "61%" });
     const wrongUnit = admitState("The distance was 61 kilometers.", "61 kilometers", measure(61, "miles"));
-    for (const { proposal, fullCallerRow } of [earlier, wrongUnit]) {
-      for (const result of [proposal, fullCallerRow]) expect(result).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    for (const result of [earlier.proposal, earlier.fullCallerRow]) {
+      expect(result).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    }
+    for (const result of [wrongUnit.proposal, wrongUnit.fullCallerRow]) {
+      expect(result).toMatchObject({ status: "admitted", observation: { state_value: "61 kilometers" } });
+      expect(result.status === "admitted" && result.observation.measure).toBeUndefined();
     }
   });
 
@@ -235,13 +239,24 @@ describe("caller state value admission", () => {
   it("grounds the measure unit when a scalar state omits it", () => {
     const result = admitState("Distance was 61 kilometers", "61", measure(61, "miles"), { valueQuote: "61" });
     for (const path of [result.proposal, result.direct, result.fullCallerRow]) {
-      expect(path).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+      expect(path).toMatchObject({ status: "admitted", observation: { state_value: "61" } });
+      expect(path.status === "admitted" && path.observation.measure).toBeUndefined();
     }
     expect(admitState("Distance was 61 kilometers", "61", measure(61, "kilometers")).proposal)
       .toMatchObject({ status: "admitted" });
     expect(admitState("Price was USD 61", "USD 61", measure(61, "EUR")).proposal)
-      .toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+      .toMatchObject({ status: "admitted", observation: { state_value: "USD 61" } });
   });
+
+  it.each(["over", "more than", "at least", "under", "less than", "about", "around", "~"])(
+    "strips a scalar state whose enclosing source qualifies it with %s", (qualifier) => {
+      const { proposal, fullCallerRow } = admitState(`The fee was ${qualifier} $1,000.`, "1,000");
+      for (const result of [proposal, fullCallerRow]) {
+        expect(result.status).toBe("admitted");
+        expect(result.status === "admitted" && result.observation.state_value).toBeUndefined();
+      }
+    }
+  );
 
   it("grounds qualitative state and numeric measure independently", () => {
     const text = "Pump is online at 61 rpm";
@@ -253,11 +268,12 @@ describe("caller state value admission", () => {
     expect(admitState(text, "online", measure(60, "rpm")).proposal).toMatchObject({ status: "rejected", reason: "ungrounded_measure_operand" });
   });
 
-  it("rejects a qualitative state paired with a unit absent from the measure quote", () => {
+  it("keeps a witnessed qualitative state while stripping a measure with an absent unit", () => {
     const { proposal, direct, fullCallerRow } = admitState("Pump is online at 61 rpm", "online", measure(61, "miles"),
       { valueQuote: "61 rpm" });
     for (const path of [proposal, direct, fullCallerRow]) {
-      expect(path).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+      expect(path).toMatchObject({ status: "admitted", observation: { state_value: "online" } });
+      expect(path.status === "admitted" && path.observation.measure).toBeUndefined();
     }
   });
 });

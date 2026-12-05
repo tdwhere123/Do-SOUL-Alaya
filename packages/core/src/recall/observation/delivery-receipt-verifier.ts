@@ -148,7 +148,7 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       : extractOrdinaryWire(input.wire, input.workspace_id, meter, input.companion_projection_options);
     let byPin: ReturnType<typeof indexFragmentsByPin> | undefined = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
     partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds,
-      input.task_evidence.observation_producer === "caller_proposed");
+      input.task_evidence.observation_producer === "caller_proposed", input.task_evidence.contract);
     const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
     const eqPart = partitionEdges(input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const diffPart = partitionEdges(input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);

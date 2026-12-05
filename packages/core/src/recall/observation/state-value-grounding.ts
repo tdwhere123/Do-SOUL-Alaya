@@ -114,13 +114,16 @@ function sourceScalarRange(
   return spelling === undefined ? undefined : [start, unitStart + spelling.length];
 }
 
-function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: SourceSemanticResourceLedger): string | undefined {
+function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: SourceSemanticResourceLedger): string | null | undefined {
   const { source } = evidence;
   const prose = PROSE.test(value);
   const { text, citedInterval } = normalizeSource(evidence, prose, meter);
-  for (const { start, end } of findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, prose ? foldProse(value) : value, meter)) {
+  const alreadyQualified = hasQualifiedQuantity(value, meter);
+  for (const { start, end, spanTokens } of findUnsplitQuoteCodeRanges({ text, rel_start: 0 }, prose ? foldProse(value) : value, meter)) {
     const bytes = citedInterval(start, end);
     if (bytes === undefined || !hasLiteralBoundaries(text, start, end, source, prose)) continue;
+    if (!alreadyQualified && spanTokens.some((token) => start <= token.start && token.end <= end &&
+      (isQualifiedQuantity(text, token.start, token.end) || isQualifiedQuantity(text, start, end)))) return null;
     meter?.charge(0, Buffer.byteLength(source.text, "utf8"), "state display source bytes");
     return Buffer.from(source.text, "utf8").toString("utf8", bytes.start - source.start_byte, bytes.end - source.start_byte);
   }
@@ -129,7 +132,7 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
 
 type MeasureGrounding = "exact" | "bounded" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
-const QUANTITY_RANGE_END = /^\s*(?:\+|(?:to|or)\s+\d|[-–—]\s*\d|or\s+(?:more|less|fewer)\b)/iu;
+const QUANTITY_RANGE_END = /^\s*(?:\+|(?:to|or)\s+\d|[-–—]\s*\d|(?:[\p{L}%]+\s+)?or\s+(?:more|less|fewer)\b)/iu;
 
 function isQualifiedQuantity(text: string, start: number, end: number): boolean {
   const before = text.slice(Math.max(0, start - 40), start).replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
@@ -138,7 +141,7 @@ function isQualifiedQuantity(text: string, start: number, end: number): boolean 
     /\d\s*(?:to|or|[-–—])\s*$/iu.test(before);
 }
 
-export function hasQualifiedQuantity(text: string, meter?: SourceSemanticResourceLedger): boolean {
+function hasQualifiedQuantity(text: string, meter?: SourceSemanticResourceLedger): boolean {
   return extractCompleteNumericTokens(text, meter).some(({ start, end }) => isQualifiedQuantity(text, start, end));
 }
 
@@ -178,10 +181,10 @@ export function groundObservationMeasure(
   return measureGrounding(measure, unit, canonicalDecimalLiteral(String(measure.value)), undefined, valueQuote, evidence, meter);
 }
 
-/** Returns the display spelling after checking complete source tokens within cited spans. */
+/** Returns the witnessed display, null for a bounded literal nominated as exact, or undefined for an unwitnessed state. */
 export function groundStateValue(
   operand: StateOperand, evidence: readonly StateEvidence[], meter?: SourceSemanticResourceLedger
-): string | undefined {
+): string | null | undefined {
   const { state_value: proposed, measure, value_quote: valueQuote } = operand;
   if (proposed === undefined) return undefined;
   meter?.charge(Math.max(1, Math.ceil(proposed.length / 64)), proposed.length * 4, "state value normalization");
@@ -197,10 +200,20 @@ export function groundStateValue(
   }
   for (const item of evidence) {
     const display = findLiteralDisplay(value, item, meter);
+    if (display === null) return null;
     if (display !== undefined) {
       // Markdown escapes and whitespace can expand a match beyond the wire field's size limit.
       return GroundedObservationSchema.shape.state_value.safeParse(display).success ? display : proposed;
     }
+  }
+  if (measure === undefined && !hasQualifiedQuantity(value, meter)) {
+    const nominated = scalarState(value, "", meter);
+    if (nominated !== undefined && evidence.some((item) => {
+      const { text, citedInterval } = normalizeSource(item, false, meter);
+      return extractCompleteNumericTokens(text, meter).some(({ start, end }) =>
+        citedInterval(start, end) !== undefined && canonicalDecimalLiteral(text.slice(start, end)) === nominated.decimal &&
+        isQualifiedQuantity(text, start, end));
+    })) return null;
   }
   return scalar === undefined ? undefined : proposed;
 }

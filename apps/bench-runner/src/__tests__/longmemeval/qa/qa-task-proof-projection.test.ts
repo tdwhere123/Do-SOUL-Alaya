@@ -53,6 +53,24 @@ function receiptFor(components: readonly SynthesizedComponentSummary[]): TaskDel
 
 afterEach(() => vi.unstubAllEnvs());
 
+it.each([
+  [{ goal_ids: "one" }, "invalid_goal_ids"],
+  [{ bindings: 42 }, "invalid_bindings"]
+])("preserves a substantive mention when an optional claim is malformed (%s)", async (fields, reason) => {
+  const built = await buildQaTaskProposals({
+    contract: CallerTaskContractInputSchema.parse({ objective: { kind: "open_qa" } }),
+    question: "Which book did I read?", questionDate: clock, delivered: passage("Dune"),
+    chat: async () => JSON.stringify({ observations: [{
+      mention_row: "S1", subject_match: "true", category_match: "true", realization_state: "realized_current", ...fields
+    }] })
+  });
+  expect(built.rejectedBeforeTransport).toBe(0);
+  expect(built.proposals).toHaveLength(1);
+  expect(built.proposals[0]?.goal_ids).toBeUndefined();
+  expect(built.proposals[0]?.bindings).toBeUndefined();
+  expect(built.optionalFieldDiagnostics).toEqual([{ observationId: "obs-1", reason }]);
+});
+
 it("keeps a valid nomination and diagnoses malformed optional operands individually", async () => {
   const text = "The application fee was over $1,000.";
   const built = await buildQaTaskProposals({

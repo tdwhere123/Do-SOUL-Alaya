@@ -28,8 +28,10 @@ type Address = { delivery_id: string; label: string } | { source_target: SourceO
 type OptionalFieldDiagnostic = Readonly<{
   observationId: string;
   reason: "invalid_state_value" | "invalid_canonical_key" | "unwitnessed_canonical_key" |
-    "invalid_measure" | "invalid_temporal_reading" | "invalid_effective_at" | "invalid_value_quote";
+    "invalid_measure" | "invalid_temporal_reading" | "invalid_effective_at" | "invalid_value_quote" |
+    "invalid_goal_ids" | "invalid_bindings";
 }>;
+const optionalClaims = CallerObservationProposalSchema.unwrap().shape;
 
 interface SpanRow {
   readonly span: PublicIssuedSpan;
@@ -168,16 +170,20 @@ function optionalOperands(
   const groundedKey = key.data !== undefined && witnessedKey(mention.fragment.text, key.data) ? key.data : undefined;
   const measure = ObservationMeasureSchema.optional().safeParse(proposalMeasure(row.measure === undefined ? row.quantity : row.measure));
   const effectiveAt = ObservationInstantStringSchema.optional().safeParse(row.effective_at_iso);
+  const bindings = optionalClaims.bindings.safeParse(row.bindings);
+  const goals = optionalClaims.goal_ids.safeParse(row.goal_ids);
   const valueQuote = exactQuote(row.value_quote, [mention.span, ...supporting]);
   if (!state.success) report("invalid_state_value");
   if (!key.success) report("invalid_canonical_key");
   else if (key.data !== undefined && groundedKey === undefined) report("unwitnessed_canonical_key");
   if (!measure.success) report("invalid_measure");
   if (!effectiveAt.success) report("invalid_effective_at");
+  if (!bindings.success) report("invalid_bindings");
+  if (!goals.success) report("invalid_goal_ids");
   if (row.value_quote !== undefined && valueQuote === undefined) report("invalid_value_quote");
   return {
     state_value: state.data, canonical_key: groundedKey, measure: measure.data,
-    effective_at_iso: effectiveAt.data, value_quote: valueQuote
+    effective_at_iso: effectiveAt.data, value_quote: valueQuote, bindings: bindings.data, goal_ids: goals.data
   };
 }
 
@@ -238,7 +244,7 @@ export async function buildQaTaskProposals(input: Readonly<{
       caller_quote: row.caller_quote === mention.span.text ? exactQuote(row.caller_quote, [mention.span]) : undefined,
       subject_match: row.subject_match, category_match: row.category_match, realization_state: row.realization_state,
       ...optionalOperands(row, mention, supporting, observationId, optionalFieldDiagnostics),
-      temporal_reading: temporal.reading, bindings: row.bindings, goal_ids: row.goal_ids
+      temporal_reading: temporal.reading
     });
     if (!proposal.success) {
       rejectedBeforeTransport += 1;

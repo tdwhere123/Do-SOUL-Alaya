@@ -1,7 +1,7 @@
 import type {
   GroundedObservation, IssuedSpanEntry, ObservationAdmissionResult, ObservationIdentitySort, SourceExposureDescriptor, SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
-import { citedClauses, spanReopenedIn } from "./cited-observation-clause.js";
+import { citedClauses, enclosingCitedClause, spanReopenedIn } from "./cited-observation-clause.js";
 import { findUnsplitQuoteCodeRanges } from "./numeric-quote-grounding.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { deriveCalendarInterval } from "./relative-calendar-grounding.js";
@@ -27,6 +27,11 @@ export function resolveObservationCalendar(input: Readonly<{
   if (citedClauses(mention.text.trim()).length !== 1) return undated;
   const local = deriveCalendarInterval(mention, exposure?.recorded_at);
   if (local.status === "resolved") {
+    if (exposure !== undefined) {
+      const clause = enclosingCitedClause(mention, exposure, Buffer.from(exposure.text, "utf8"));
+      const governing = deriveCalendarInterval({ text: clause, rel_start: 0, rel_end: Buffer.byteLength(clause) }, exposure.recorded_at);
+      if (governing.status !== "resolved" || governing.start_iso !== local.start_iso || governing.end_iso !== local.end_iso) return undated;
+    }
     return { kind: "interval", start_iso: local.start_iso, end_iso: local.end_iso, time_span: mention };
   }
   if (local.reason !== "no_temporal_expression" || timeSpan === mention) return undated;

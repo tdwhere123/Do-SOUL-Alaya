@@ -32,6 +32,7 @@ export type DeliveredByteFragment = Readonly<{
   start_byte: number;
   end_byte: number;
   text: string;
+  recorded_at?: string;
   more_after?: boolean;
 }>;
 
@@ -113,12 +114,15 @@ export function extractOrdinaryWire(
       continue;
     }
     meter.charge(0, 136, "receipt source fragment and exposure");
+    const disclosure = decoded === undefined ? undefined : sourceDisclosure(decoded);
+    const time = disclosure?.source_time;
     const eof = hasTaskGroundingEof(span.content_end, {
       end_byte: span.content_end, complete: span.content_complete, retainedExtent: span.retained_extent,
       pinnedSourceRecord: row.target.root_kind === "source_record", originalBody: span.original_complete,
-      disclosure: decoded === undefined ? undefined : sourceDisclosure(decoded)
+      disclosure
     });
     const exposure = { ...pin, start_byte: span.content_start, end_byte: span.content_end, text: row.content_preview, delivery_slot: slot,
+      ...(time?.kind === "known" ? { recorded_at: time.at } : {}),
       ...(eof ? { more_after: false } : {}) };
     fragments.push(exposure);
     exposures.push(exposure);
@@ -273,6 +277,7 @@ export function extractPassageWire(
         meter.charge(0, 152, "receipt passage fragment and exposure");
         const terminalFragment = frag === item.fragments.at(-1);
         const exposure = { ...pin, start_byte: frag.start_byte, end_byte: frag.end_byte, text: frag.text,
+          ...(item.source_time?.kind === "known" ? { recorded_at: item.source_time.at } : {}),
           more_before: cov.more_before === true && frag === item.fragments[0],
           ...(terminalFragment && cov.more_after === true ? { more_after: true } : {}),
           ...(hasTaskGroundingEof(frag.end_byte, terminal) ? { more_after: false } : {}),

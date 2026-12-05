@@ -27,22 +27,23 @@ describe("MCP task evidence delivery over SQLite and stdio", () => {
       const exp1 = exposureForTarget(target1, t1Text);
       const exp2 = exposureForTarget(target2, t2Text);
       const cat1 = catalogForSubspans(exp1, ["120 EUR"]);
-      const cat2 = catalogForSubspans(exp2, ["80 EUR"]);
+      // The smallest delivery must witness both lexical boundaries of the quantity.
+      const cat2 = catalogForSubspans(exp2, [" 80 EUR "]);
       const obs1 = admitMeasureObservation({
         catalog: cat1, observationId: "obs-alpha", subspan: "120 EUR", taskRevision: "rev-boundary-1",
-        canonicalKey: "alpha-spend", bindings: { entity: "alpha-spend" }, measureValue: 120, measureUnit: "EUR"
+        canonicalKey: "120-eur", bindings: { entity: "120-eur" }, measureValue: 120, measureUnit: "EUR"
       });
       const obs2 = admitMeasureObservation({
-        catalog: cat2, observationId: "obs-beta", subspan: "80 EUR", taskRevision: "rev-boundary-1",
-        canonicalKey: "beta-spend", bindings: { entity: "beta-spend" }, measureValue: 80, measureUnit: "EUR"
+        catalog: cat2, observationId: "obs-beta", subspan: " 80 EUR ", taskRevision: "rev-boundary-1",
+        canonicalKey: "80-eur", bindings: { entity: "80-eur" }, measureValue: 80, measureUnit: "EUR"
       });
       const obs1Untyped = admitMeasureObservation({
         catalog: cat1, observationId: "obs-alpha-untyped", subspan: "120 EUR", taskRevision: "rev-boundary-1",
-        canonicalKey: "alpha-spend", measureValue: 120, measureUnit: "EUR"
+        canonicalKey: "120-eur", measureValue: 120, measureUnit: "EUR"
       });
       const obs2Untyped = admitMeasureObservation({
-        catalog: cat2, observationId: "obs-beta-untyped", subspan: "80 EUR", taskRevision: "rev-boundary-1",
-        canonicalKey: "beta-spend", measureValue: 80, measureUnit: "EUR"
+        catalog: cat2, observationId: "obs-beta-untyped", subspan: " 80 EUR ", taskRevision: "rev-boundary-1",
+        canonicalKey: "80-eur", measureValue: 80, measureUnit: "EUR"
       });
       const diffEdge = {
         edge_id: "diff-alpha-beta", left_observation_id: obs1.observation_id, right_observation_id: obs2.observation_id,

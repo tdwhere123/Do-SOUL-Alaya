@@ -38,8 +38,8 @@ afterAll(() => {
 const swimming = "I swim on Tuesdays and Thursdays.";
 const pine = "I collected 7 shells at Pine beach.";
 const cedar = "I collected 13 shells at Cedar beach.";
-const baked = "I baked a dessert: a lemon tart.";
-const planned = "I plan to bake a dessert: a plum pie.";
+const baked = "I baked a lemon tart.";
+const planned = "I plan to bake a plum pie.";
 const port = "The Aster boat has a solar motor.";
 const initial = "The greenhouse humidity was 40 percent that morning.";
 const updated = "The greenhouse humidity went from 40% to 61.0% today.";
@@ -352,10 +352,10 @@ async function verifyStateValueGrounding(recall: Recall, navigation: readonly Qa
     ],
     verify: () => {}
   }, navigation, clock, recall);
-  expect(mixed.receipt.rejected_observation_proposals).toEqual([{ observation_id: "obs-1", reason: "quote_mismatch" }]);
-  expect(mixed.receipt.recoverable_observation_ids).toEqual(["obs-2"]);
+  expect(mixed.receipt.rejected_observation_proposals ?? []).toEqual([]);
+  expect(mixed.receipt.recoverable_observation_ids).toEqual(["obs-1", "obs-2"]);
   expect(mixed.receipt.evidence_synthesis?.intensive_state_resolutions).toMatchObject([
-    { value: "online", numeric_value: 61, unit: "rpm" }
+    { value: "online", numeric_value: null, unit: null }, { value: "online", numeric_value: 61, unit: "rpm" }
   ]);
 }
 

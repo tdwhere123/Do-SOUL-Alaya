@@ -4,7 +4,7 @@ import { monthIndexFromName } from "../../memory/object-keys/normalize/month-nam
 type Granularity = "day" | "week" | "weekend" | "month" | "year";
 type UnresolvedReason =
   | "missing_clock" | "no_temporal_expression" | "ambiguous_date" | "invalid_calendar_date"
-  | "approximate_quantity" | "conflicting_anchors" | "yearless_unbound";
+  | "approximate_quantity" | "conflicting_anchors" | "yearless_unbound" | "non_exact_temporal_relation";
 
 type CalendarInterval =
   | Readonly<{ status: "unresolved"; reason: UnresolvedReason }>
@@ -24,6 +24,8 @@ const TENS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty"
 const ORDINAL_DAY = String.raw`\d{1,2}(?:st|nd|rd|th)?`;
 const ISO_DAY = String.raw`\d{4}-\d{1,2}-\d{1,2}`;
 const QUANTITY = String.raw`(?:a few|a couple of|(?:${TENS.join("|")})(?:[- ](?:${INTEGERS.slice(1, 10).join("|")}))?|[+-]?\d+(?:[./]\d+)?|[\p{L}-]+)`;
+const QUANTITY_RANGE = String.raw`${QUANTITY}\s*(?:[-–—]|\b(?:to|or|and)\b)\s*${QUANTITY}`;
+const TEMPORAL_COMPARISON = /\b(?:before|after|prior to|since|until|by|around|about|approximately|roughly|nearly|almost|earlier than|later than)\s*$/iu;
 const ANCHORS = new RegExp([
   String.raw`(?<iso>${ISO_DAY})(?:\s*(?:\.\.|[–—]|\bthrough\b|\bto\b)\s*(?<isoEnd>${ISO_DAY})|[Tt]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?`,
   String.raw`(?<cjkUnbound>\d{1,2}月\d{1,2}日)`,
@@ -34,7 +36,7 @@ const ANCHORS = new RegExp([
   String.raw`(?<dayFirst>${ORDINAL_DAY})\s+(?<dayMonth>${MONTH})\.?(?:,?\s+(?<dayYear>\d{4}))?`,
   String.raw`(?<shift>last|this|next)\s+(?<period>weekend|week|month|${WEEKDAYS.join("|")})`,
   String.raw`(?<day>yesterday|today|tomorrow)`,
-  String.raw`(?<approx>about |around |roughly |approximately |nearly |at least |more than |over |under |at most |less than |minimum of |maximum of )?(?<quantity>${QUANTITY})\s+(?<unit>days?|weeks?|months?)\s+ago`,
+  String.raw`(?<approx>(?:about|around|roughly|approximately|nearly|almost|at least|more than|over|under|at most|less than|minimum of|maximum of)\s+)?(?<quantity>${QUANTITY_RANGE}|${QUANTITY})\s+(?<unit>days?|weeks?|months?)\s+ago`,
   String.raw`(?<year>\d{4})`,
   String.raw`(?<yearless>(?<=\b(?:in|on|since|during)\s)(?:${MONTH}|${WEEKDAYS.join("|")}|\d{1,2}[/.-]\d{1,2})|^(?:${MONTH}|\d{1,2}[/.-]\d{1,2})$)`
 ].map((pattern) => pattern.includes("cjk")
@@ -147,7 +149,7 @@ function standaloneYear(match: RegExpMatchArray, text: string): boolean {
   const before = text.slice(0, match.index).trimEnd();
   const after = text.slice(match.index! + match[0].length);
   if (/^-|^\s*[%\p{Sc}]|^\s+\p{Lu}{3}\b/u.test(after)) return false;
-  return /\b(?:in|since|during|before|after|until|around|by|from|year)\s*$/iu.test(before) ||
+  return TEMPORAL_COMPARISON.test(before) || /\b(?:in|during|from|year)\s*$/iu.test(before) ||
     /^\s*(?:$|[,.;!?])/u.test(after) && (!before || /\b(?:place|was)\s*$/iu.test(before));
 }
 
@@ -161,6 +163,9 @@ export function deriveCalendarInterval(
   let interval: Extract<CalendarInterval, { status: "resolved" }> | undefined;
   for (const match of text.matchAll(ANCHORS)) {
     if (!standaloneYear(match, text)) continue;
+    if (TEMPORAL_COMPARISON.test(text.slice(0, match.index))) {
+      return { status: "unresolved", reason: "non_exact_temporal_relation" };
+    }
     if (match.groups?.quantity !== undefined &&
       /\b(?:hundred|thousand|million)(?:\s+and)?\s*$/iu.test(text.slice(Math.max(0, match.index - 24), match.index))) {
       return { status: "unresolved", reason: "approximate_quantity" };

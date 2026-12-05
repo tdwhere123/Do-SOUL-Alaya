@@ -1,6 +1,7 @@
 import type {
-  GroundedDifferenceEdge, GroundedEqualityEdge, GroundedObservation, GuardConstraint, IssuedSpanEntry, SourceSemanticResourceLedger
+  GroundedDifferenceEdge, GroundedEqualityEdge, GroundedObservation, GuardConstraint, IssuedSpanEntry, SourceSemanticResourceLedger, TaskContract
 } from "@do-soul/alaya-protocol";
+import { admitFullCallerObservation } from "./grounded-observation-admission.js";
 import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from "./delivery-wire-extraction.js";
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
@@ -8,7 +9,6 @@ import {
 import { groundStateValue } from "./state-value-grounding.js";
 import { parsePinnedPublicSpanPin } from "./span-catalog.js";
 import { hasTaskGroundingEof } from "./task-grounding-eof.js";
-import { resolveObservationCalendar } from "./temporal-quote-grounding.js";
 
 export function indexFragmentsByPin(
   fragments: readonly DeliveredByteFragment[],
@@ -61,7 +61,7 @@ export function partitionObservations(
   meter: SourceSemanticResourceLedger,
   recoverableObs: GroundedObservation[],
   droppedObsIds: string[],
-  callerProposed: boolean
+  callerProposed: boolean, contract?: TaskContract
 ): void {
   for (const obs of observations) {
     meter.charge(1, 32, "receipt observation partition");
@@ -71,61 +71,62 @@ export function partitionObservations(
       return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
     if (!ok) { droppedObsIds.push(obs.observation_id); continue; }
-    const settled = callerProposed ? reopenLegacyCalendar(obs, byPin, defaultWorkspaceId, meter) : obs;
-    if (!callerProposed || settled.state_value === undefined) { recoverableObs.push(settled); continue; }
-    const stateValue = recoverStateDisplay(settled, byPin, defaultWorkspaceId, meter);
-    if (stateValue === undefined) droppedObsIds.push(obs.observation_id);
-    else if (stateValue === settled.state_value) recoverableObs.push(settled);
-    else {
-      meter.charge(0, 32 + stateValue.length * 2, "recovered state display");
-      recoverableObs.push({ ...settled, state_value: stateValue });
-    }
+    if (!callerProposed) { recoverableObs.push(obs); continue; }
+    const legacy = parsePinnedPublicSpanPin(obs.mention_span.span_id) === undefined;
+    if (!legacy && obs.state_value === undefined) { recoverableObs.push(obs); continue; }
+    const fragments = byPin.get(versionedPinKey(obs, obs.workspace_id ?? defaultWorkspaceId)) ?? [];
+    const available = meter.bytes;
+    let settled: GroundedObservation | undefined;
+    try {
+      const exposures = recoverOperandExposures(obs, fragments, meter);
+      if (legacy) {
+        const reopened = admitFullCallerObservation(obs, contract?.task_revision ?? obs.task_revision ?? "legacy",
+          contract?.identity_sort, meter, {
+            exposures, requireHostExposure: true, target_subject: contract?.target_subject,
+            premise_goals: contract?.premise_goals, temporal_requirement_kind: contract?.temporal_requirement.kind,
+            objective_as_of_iso: contract?.objective.as_of_iso
+          });
+        // The host-bound question qualified this row at admission. Replaying source
+        // bytes may remove that qualification but never supply a missing one.
+        if (reopened.status === "admitted") settled = reopened.observation;
+      } else {
+        const spans = [obs.mention_span, ...obs.supporting_spans];
+        const state = groundStateValue(obs, exposures.map((source) => ({ source, spans })), meter);
+        if (state !== undefined) {
+          const { state_value: _prior, ...rest } = obs;
+          settled = state === null ? rest : { ...rest, state_value: state };
+        }
+      }
+    } finally { meter.bytes = available; }
+    if (settled === undefined) droppedObsIds.push(obs.observation_id);
+    else recoverableObs.push(settled);
   }
 }
 
-function reopenLegacyCalendar(
-  obs: GroundedObservation, byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  defaultWorkspaceId: string, meter: SourceSemanticResourceLedger
-): GroundedObservation {
-  if (obs.temporal_reading.kind !== "interval" || parsePinnedPublicSpanPin(obs.mention_span.span_id) !== undefined ||
-      obs.temporal_reading.time_span.span_id === obs.mention_span.span_id) return obs;
-  const timeSpan = obs.temporal_reading.time_span, mention = obs.mention_span;
-  const fragments = byPin.get(versionedPinKey(obs, defaultWorkspaceId)) ?? [];
-  meter.charge(1 + fragments.length, 0, "legacy calendar exposure lookup");
-  const exposure = fragments.find(({ start_byte, end_byte }) =>
-    start_byte <= Math.min(mention.abs_start, timeSpan.abs_start) && end_byte >= Math.max(mention.abs_end, timeSpan.abs_end));
-  const temporal_reading = exposure === undefined ? { kind: "undated" as const }
-    : resolveObservationCalendar({ mention, timeSpan, exposure, meter });
-  return { ...obs, temporal_reading };
-}
-
-function recoverStateDisplay(
-  obs: GroundedObservation,
-  byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
-  workspaceId: string,
-  meter: SourceSemanticResourceLedger
-): string | undefined {
-  const fragments = byPin.get(versionedPinKey(obs, workspaceId));
-  if (fragments === undefined) return undefined;
-  const spans = [obs.mention_span, ...obs.supporting_spans];
-  const available = meter.bytes;
-  try {
-    meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
-      "receipt state enclosing bytes");
-    const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
-    const finalEnd = runs?.at(-1)?.end_byte;
-    const terminalFragments = fragments.filter((frag) => frag.end_byte === finalEnd);
-    const verifiedEnd = terminalFragments.some((frag) => frag.more_after === true) ? undefined
-      : terminalFragments.find((frag) => frag.more_after === false);
-    const evidence = runs?.flatMap(({ start_byte, end_byte, bytes }) => {
-      const cited = spans.filter(({ abs_start, abs_end }) => start_byte <= abs_start && abs_end <= end_byte);
-      if (cited.length === 0) return [];
-      const reachesSourceEnd = verifiedEnd !== undefined && hasTaskGroundingEof(end_byte, verifiedEnd);
-      const source = { start_byte, text: bytes.toString("utf8"), ...(reachesSourceEnd ? { more_after: false } : {}) };
-      return [{ source, spans: cited }];
-    });
-    return evidence === undefined ? undefined : groundStateValue(obs, evidence, meter);
-  } finally { meter.bytes = available; }
+function recoverOperandExposures(
+  obs: GroundedObservation, fragments: readonly DeliveredByteFragment[], meter: SourceSemanticResourceLedger
+): DeliveredByteFragment[] {
+  const spans = observationOperandSpans(obs);
+  meter.charge(1 + fragments.length, 2 * fragments.reduce((sum, f) => sum + f.end_byte - f.start_byte, 0),
+    "receipt enclosing observation bytes");
+  const runs = mergePinnedByteRuns(fragments.map((f) => ({ ...f, bytes: Buffer.from(f.text, "utf8") })));
+  if (runs === undefined || fragments.length === 0) return [];
+  const { workspace_id, root_id, source_version, content_digest } = fragments[0]!;
+  const finalEnd = runs.at(-1)?.end_byte;
+  const terminalFragments = fragments.filter((frag) => frag.end_byte === finalEnd);
+  const verifiedEnd = terminalFragments.some((frag) => frag.more_after === true) ? undefined
+    : terminalFragments.find((frag) => frag.more_after === false);
+  return runs.flatMap(({ start_byte, end_byte, bytes }) => {
+    if (!spans.some((span) => start_byte <= span.abs_start && span.abs_end <= end_byte)) return [];
+    const clocks = new Set(fragments.filter((fragment) => start_byte <= fragment.start_byte && fragment.end_byte <= end_byte)
+      .map(({ recorded_at }) => recorded_at));
+    const recorded_at = clocks.size === 1 ? [...clocks][0] : undefined;
+    const reachesSourceEnd = verifiedEnd !== undefined && hasTaskGroundingEof(end_byte, verifiedEnd);
+    return [{
+      workspace_id, root_id, source_version, content_digest, start_byte, end_byte, text: bytes.toString("utf8"),
+      ...(recorded_at === undefined ? {} : { recorded_at }), ...(reachesSourceEnd ? { more_after: false } : {})
+    }];
+  });
 }
 
 export function partitionEdges<T extends GroundedEqualityEdge | GroundedDifferenceEdge>(

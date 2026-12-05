@@ -24,13 +24,14 @@ import {
   rangesContainNumericTarget
 } from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
+import { spanReopenedIn } from "./cited-observation-clause.js";
 import { applySiblingCalendarLocality, resolveObservationCalendar } from "./temporal-quote-grounding.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
 import { compilePositiveRequirement, groundObservationRealization, verifyPositiveConstraint } from "./positive-constraint-grounding.js";
 import { inferWeekdayIdentitySort } from "./observation-identity-quotient.js";
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
-import { groundObservationMeasure, groundStateValue, hasQualifiedQuantity } from "./state-value-grounding.js";
+import { groundObservationMeasure, groundStateValue } from "./state-value-grounding.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 export type ObservationAdmissionOptions = Readonly<{
@@ -102,7 +103,7 @@ export function admitFullCallerObservation(
   identitySort?: ObservationIdentitySort,
   meter?: SourceSemanticResourceLedger,
   attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals" | "temporal_requirement_kind" | "objective_as_of_iso"> & Readonly<{
-    exposures?: readonly SourceExposureDescriptor[]; requirement?: PositiveRequirement
+    exposures?: readonly SourceExposureDescriptor[]; requirement?: PositiveRequirement; requireHostExposure?: boolean
   }>
 ): ObservationAdmissionResult {
   meter?.charge(1, 256, "full caller observation admission");
@@ -115,6 +116,15 @@ export function admitFullCallerObservation(
   }
   const spans = [obs.mention_span, ...obs.supporting_spans];
   const hostExposure = enclosingStateExposure(obs, obs.mention_span, attribution?.exposures) ?? undefined;
+  if (hostExposure === undefined && attribution?.requireHostExposure === true) {
+    return reject(id, "unknown_mention_span", "caller observation has no reopened source exposure");
+  }
+  if (attribution?.requireHostExposure === true && !observationOperandSpans(obs).every((span) => {
+    const source = enclosingStateExposure(obs, span, attribution.exposures);
+    if (source == null) return false;
+    meter?.charge(1 + Math.ceil(source.text.length / 64), 0, "reopened full operand bytes");
+    return spanReopenedIn(span, source, Buffer.from(source.text, "utf8"));
+  })) return reject(id, "quote_mismatch", "observation operands must match reopened source bytes");
   if (hostExposure !== undefined && obs.recorded_at !== undefined && obs.recorded_at !== hostExposure.recorded_at) {
     return reject(id, "exposure_metadata_mismatch", "caller recorded_at contradicts exposure recorded_at");
   }
@@ -122,9 +132,8 @@ export function admitFullCallerObservation(
     ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter });
   if (groundingFailure !== null) return groundingFailure;
   const exposureFor = (span: IssuedSpanEntry) => enclosingStateExposure(obs, span, attribution?.exposures);
-  const operands = resolveQuantityOperands(obs, spans, exposureFor, meter);
-  const stateValue = resolveProposalStateValue(operands, spans, exposureFor, meter);
-  if (typeof stateValue === "object") return stateValue;
+  const operands = groundProposalOperands(obs, spans, exposureFor, meter);
+  if ("reason" in operands) return operands;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
   if (hostExposure !== undefined && obs.canonical_key !== undefined &&
@@ -162,7 +171,7 @@ export function admitFullCallerObservation(
       ...(recordedAt === undefined ? {} : { recorded_at: recordedAt }),
       ...(operands.measure === undefined ? {} : { measure: operands.measure }),
       ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
-      ...(stateValue === undefined ? {} : { state_value: stateValue }),
+      ...(operands.state_value === undefined ? {} : { state_value: operands.state_value }),
       ...(binding.bindings === undefined ? {} : { bindings: binding.bindings }),
       subject_match: subjectMatch,
       task_revision: obs.task_revision ?? taskRevision
@@ -193,9 +202,8 @@ function admitObservationWithVerifiedCatalog(
     (candidate.state_value !== undefined && candidate.measure !== undefined);
   const operandFailure = verifyExplicitNumericMeasure(candidate, spans, verifyOperands ? { ...options, verify_proposal_operands: true } : options);
   if (operandFailure !== null) return operandFailure;
-  const operands = verifyOperands ? resolveQuantityOperands(candidate, spans, () => exposure, options?.meter) : candidate;
-  const stateValue = verifyOperands ? resolveProposalStateValue(operands, spans, () => exposure, options?.meter) : operands.state_value;
-  if (typeof stateValue === "object") return stateValue;
+  const operands = verifyOperands ? groundProposalOperands(candidate, spans, () => exposure, options?.meter) : candidate;
+  if ("reason" in operands) return operands;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
   if (options?.verify_proposal_operands === true && !isProposalIdentifierGroundedInExposure(exposure.text, candidate.canonical_key, bindingResult.bindings)) {
@@ -232,7 +240,7 @@ function admitObservationWithVerifiedCatalog(
     temporal_reading: temporal.reading, read_target: expectedReadTarget(exposure),
     ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
-    ...(stateValue === undefined ? {} : { state_value: stateValue }),
+    ...(operands.state_value === undefined ? {} : { state_value: operands.state_value }),
     ...(bindingResult.bindings === undefined ? {} : { bindings: bindingResult.bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
     ...(operands.measure === undefined ? {} : { measure: operands.measure }),
@@ -337,17 +345,16 @@ function enclosingStateExposure(
     computeExposureSlicePin(exp) === slicePin) ?? null;
 }
 
-function resolveProposalStateValue(
-  candidate: Pick<GroundedObservationInput, "observation_id" | "state_value" | "measure" | "value_quote">,
+function groundProposalOperands(
+  candidate: Pick<GroundedObservationInput, "observation_id" | "measure" | "value_quote" | "state_value">,
   spans: readonly IssuedSpanEntry[],
   exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
   meter?: SourceSemanticResourceLedger
-): string | (ObservationAdmissionResult & { status: "rejected" }) | undefined {
-  if (candidate.state_value === undefined) return undefined;
+): Pick<GroundedObservation, "measure" | "state_value"> | Extract<ObservationAdmissionResult, { status: "rejected" }> {
+  if (candidate.measure === undefined && candidate.state_value === undefined) return {};
   const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
   let pendingDelivery = false;
   for (const span of spans) {
-    // Legacy rows are checked against their enclosing bytes when delivery is verified.
     const exposure = exposureFor(span);
     pendingDelivery ||= exposure === undefined;
     if (exposure == null) continue;
@@ -355,36 +362,16 @@ function resolveProposalStateValue(
     group.push(span);
     byExposure.set(exposure, group);
   }
-  if (byExposure.size === 0 && pendingDelivery) return candidate.state_value;
-  return groundStateValue(candidate, [...byExposure].map(([source, spans]) => ({ source, spans })), meter)
-    ?? reject(candidate.observation_id, "quote_mismatch", "state_value and its measure must be grounded in the cited spans");
-}
-
-function resolveQuantityOperands(
-  candidate: Pick<GroundedObservationInput, "observation_id" | "measure" | "value_quote" | "state_value">,
-  spans: readonly IssuedSpanEntry[],
-  exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
-  meter?: SourceSemanticResourceLedger
-): typeof candidate {
-  if (candidate.measure === undefined) return candidate;
-  const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
-  for (const span of spans) {
-    const source = exposureFor(span);
-    if (source == null) continue;
-    const group = byExposure.get(source) ?? [];
-    group.push(span);
-    byExposure.set(source, group);
+  if (byExposure.size === 0 && pendingDelivery) return candidate;
+  const evidence = [...byExposure].map(([source, spans]) => ({ source, spans }));
+  const statuses = candidate.measure === undefined ? [] : evidence.map((item) =>
+    groundObservationMeasure(candidate.measure!, candidate.value_quote, item, meter));
+  const measure = statuses.includes("exact") && !statuses.includes("bounded") ? candidate.measure : undefined;
+  const state = groundStateValue({ ...candidate, measure }, evidence, meter);
+  if (candidate.state_value !== undefined && state === undefined) {
+    return reject(candidate.observation_id, "quote_mismatch", "state_value must be grounded in the cited spans");
   }
-  if (byExposure.size === 0) return candidate;
-  const statuses = [...byExposure].map(([source, spans]) =>
-    groundObservationMeasure(candidate.measure!, candidate.value_quote, { source, spans }, meter));
-  if (statuses.includes("bounded")) {
-    const { measure: _measure, state_value: state, ...rest } = candidate;
-    const preserve = state !== undefined &&
-      (extractCompleteNumericTokens(state, meter).length === 0 || hasQualifiedQuantity(state, meter));
-    return preserve ? { ...rest, state_value: state } : rest;
-  }
-  return candidate;
+  return { measure, state_value: state ?? undefined };
 }
 
 /**
@@ -434,7 +421,10 @@ function groundCallerQualification(
   requirement: PositiveRequirement | undefined, exposure: SourceExposureDescriptor | undefined, meter?: SourceSemanticResourceLedger
 ): Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard"> {
   const categoryMatch = candidate.category_match === "false" || candidate.category_match === "unknown" ? candidate.category_match
-    : verifyPositiveConstraint(candidate, requirement, exposure, meter).status === "true" ? candidate.category_match : "unknown";
+    : (() => {
+        const { status } = verifyPositiveConstraint(candidate, requirement, exposure, meter);
+        return status === "true" ? candidate.category_match : status;
+      })();
   return { category_match: categoryMatch, ...groundObservationRealization(candidate, candidate.mention_span, exposure) };
 }
 

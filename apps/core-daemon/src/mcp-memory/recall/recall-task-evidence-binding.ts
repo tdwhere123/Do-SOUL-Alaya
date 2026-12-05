@@ -8,7 +8,6 @@ import {
   computeExposureSlicePin,
   issuePublicSpansForSlice,
   measureRecallResidentBytes,
-  observationOperandSpans,
   parsePinnedPublicSpanPin,
   prepareVerifiedEdgeCatalogIndex,
   resolveDeliveredFragmentAttribution,
@@ -170,8 +169,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
   const eqProposals = caller.equality_proposals ?? [];
   const diffProposals = caller.difference_proposals ?? [];
   const hasAbbreviatedProposals = obsProposals.length + eqProposals.length + diffProposals.length > 0;
-  const needsCatalogs = hasAbbreviatedProposals || caller.observations?.some((obs) =>
-    observationOperandSpans(obs).some((span) => parsePinnedPublicSpanPin(span.span_id) !== undefined));
+  const needsCatalogs = hasAbbreviatedProposals || (caller.observations?.length ?? 0) > 0;
   const maxSourceBytes = caller.max_source_bytes ?? DEFAULT_MAX_PROPOSAL_SOURCE_BYTES;
   const meter = new SourceSemanticResourceLedger({
     work_units: Math.min(PROPOSAL_WORK_UNITS_BUDGET, DEFAULT_RECALL_REQUEST_ALLOWANCE.work_units),
@@ -278,13 +276,14 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
         resolvedObservationAdmissions[group.items[i]!.index] = batch.results[i]!;
       }
     }
-    const observations = await verifyCallerObservationCatalogs({
-      ...catalogAccess, observations: caller.observations ?? [], requirePinnedHandles: hasAbbreviatedProposals
+    const { observations, legacyExposures } = await verifyCallerObservationCatalogs({
+      ...catalogAccess, observations: caller.observations ?? [], requirePinnedHandles: hasAbbreviatedProposals,
+      asOf: bindOptions.interpretationClock, remainingSourceBytes: () => maxSourceBytes - sliceBytesRead
     });
     const { equality_edges, difference_edges, ...observationRequest } = caller;
-    const hostExposures = [...catalogsBySliceKey.values()].map((catalog) => catalog.exposure);
+    const hostExposures = [...[...catalogsBySliceKey.values()].map((catalog) => catalog.exposure), ...legacyExposures];
     const admission = bindCallerTaskEvidence({ ...observationRequest, observations }, {
-      ...bindOptions, resolvedObservationAdmissions, hostExposures, meter
+      ...bindOptions, resolvedObservationAdmissions, hostExposures, requireHostExposures: true, meter
     });
     const allObservations = admission.observations;
     const rejectedObservationIds = new Set(admission.rejected_observation_proposals?.map((row) => row.observation_id));

@@ -186,6 +186,7 @@ export function bindCallerTaskEvidence(
     interpretationClock?: string;
     resolvedObservationAdmissions?: readonly ObservationAdmissionResult[];
     hostExposures?: readonly SourceExposureDescriptor[];
+    requireHostExposures?: boolean;
     meter?: SourceSemanticResourceLedger;
   }>
 ): RecallTaskEvidenceContext {
@@ -222,6 +223,7 @@ export function bindCallerTaskEvidence(
     ...(queryTokens.length > 0 ? { query_tokens: queryTokens } : {})
   };
   const attribution = {
+    requireHostExposure: options?.requireHostExposures,
     requirement: compilePositiveRequirement(options?.queryText, contract),
     temporal_requirement_kind: contract.temporal_requirement.kind,
     objective_as_of_iso: contract.objective.as_of_iso,

@@ -229,15 +229,16 @@ describe("MCP task evidence synthesis over SQLite and stdio", () => {
       ], async (fixture) => {
         const target1 = fixture.targets.find((t) => t.source_id === `poly-${c.lang}:1`)!;
         const target2 = fixture.targets.find((t) => t.source_id === `poly-${c.lang}:2`)!;
+        const firstKey = `alpha-${c.lang}`, secondKey = `beta-${c.lang}`;
         const obs1 = admitMeasureObservation({
           catalog: catalogForSubspans(exposureForTarget(target1, c.t1), [c.s1]),
           observationId: `obs-${c.lang}-1`, subspan: c.s1, taskRevision: "rev-poly-1",
-          canonicalKey: "spend-base", bindings: { entity: "spend-base" }, measureValue: 30, measureUnit: "EUR"
+          canonicalKey: firstKey, bindings: { entity: firstKey }, measureValue: 30, measureUnit: c.s1.slice(3)
         });
         const obs2 = admitMeasureObservation({
           catalog: catalogForSubspans(exposureForTarget(target2, c.t2), [c.s2]),
           observationId: `obs-${c.lang}-2`, subspan: c.s2, taskRevision: "rev-poly-1",
-          canonicalKey: "spend-extra", bindings: { entity: "spend-extra" }, measureValue: 20, measureUnit: "EUR"
+          canonicalKey: secondKey, bindings: { entity: secondKey }, measureValue: 20, measureUnit: c.s2.slice(3)
         });
         const workerClient = await fixture.openClient();
         await withMcpClient(fixture.database, workerClient, async (client) => {
