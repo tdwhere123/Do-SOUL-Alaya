@@ -122,14 +122,14 @@ it.each([
     };
     const first = await call();
     expect(first.results).toHaveLength(2);
-    for (const row of first.results.slice(0, relocateLaterSlot ? 2 : 1)) {
+    for (const row of relocateLaterSlot ? first.results : []) {
       const root = fixture.targets.find(target => row.target.kind === "source_evidence" && target.target.root_id === row.target.root_id)!;
       const turn = turns.find(item => item.id === root.source_id)!;
       const start = Buffer.byteLength(`user: ${turn.user}\nassistant: `);
       expect(row.content_preview).toBe(turn.assistant);
       expect(row.target).toMatchObject({ span: { content_start: start, content_end: start + Buffer.byteLength(turn.assistant) } });
     }
-    if (!relocateLaterSlot) expect(first.results[1]!.target).toMatchObject({ span: { content_start: 0 } });
+    if (!relocateLaterSlot) for (const row of first.results) expect(row.target).toMatchObject({ span: { content_start: 0 } });
     if (relocateLaterSlot) {
       for (const speaker of ["user", "unhinted"] as const) {
         const control = await call(undefined, speaker);

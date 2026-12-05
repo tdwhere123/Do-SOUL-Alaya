@@ -148,7 +148,7 @@ export function projectMembershipCandidate(context: ProjectionContext) {
       const hold = Math.min(payload.remainingMemoryBytes, deliveryRetention(entries).required_bytes);
       payload.remainingMemoryBytes -= hold;
       try {
-        const result = payload.finalize(entries, allowance, selectedTaskWitnessWindows(context.preparation_origin));
+        const result = payload.finalize(entries, allowance, selectedTaskWitnessWindows(context.preparation_origin), true);
         return { ...result, remaining_memory_bytes: payload.remainingMemoryBytes + hold };
       } finally {
         payload.remainingMemoryBytes += hold;

@@ -26,6 +26,7 @@ import { prepareInitialPageDeltaPacking } from "./page-delta-packing.js";
 import { measureTaskDeliveryReceiptOverhead, recordIndexTaskSelection } from "./task-evidence-page-selection.js";
 
 import { projectMembershipCandidate } from "./recall-membership-candidate.js";
+import { fitAssistantOpening } from "./assistant-opening-fit.js";
 import { annotatePublicIndex, invalidatedPublicIndex } from "./recall-public-index.js";
 
 export function projectFromField(
@@ -250,6 +251,8 @@ function projectMembershipPage(context: ProjectionContext): InformationIndex {
       finally { preFitPreviews.clear(); }
     };
     if (!isPassage) emitPageAttempt(preDepFit);
+    if (candidate.payload.hasAssistantOpenings) fitted = fitAssistantOpening({ context: current, payload: candidate.payload, index: indexForFit,
+      baseline: fitted, meter, firstMessageOnly });
     candidate.payload.remainingMemoryBytes = meter.bytes + prepared.retention_bytes;
     if (!candidate.payload.balancedMembershipHydration || fitted.fits) {
       candidate.payload.sourceMetadata = { ...fitted.metadata };
