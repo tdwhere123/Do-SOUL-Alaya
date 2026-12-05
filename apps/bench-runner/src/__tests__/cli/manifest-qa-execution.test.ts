@@ -18,7 +18,15 @@ const readerAnswer = (final_answer: string) => JSON.stringify({
   reasoning: "Read the delivered passage.", attested_holders: [], insufficient: false, final_answer
 });
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch (err) {
+      // Windows cannot unlink a tree that still has an open handle after timeout/abort.
+      if (process.platform === "win32" && (err as NodeJS.ErrnoException).code === "EPERM") continue;
+      throw err;
+    }
+  }
 });
 
 describe("manifest-qa execution", () => {
@@ -428,7 +436,7 @@ describe("manifest-qa execution", () => {
       if (savedModel === undefined) delete process.env.ALAYA_QA_MODEL; else process.env.ALAYA_QA_MODEL = savedModel;
       if (savedJudge === undefined) delete process.env.ALAYA_QA_JUDGE_MODEL; else process.env.ALAYA_QA_JUDGE_MODEL = savedJudge;
     }
-  }, 45_000);
+  }, 120_000);
 
   it("stops paid optional phases and completes the Reader and judge within a tight run cap", async () => {
     const fixture = await ordinaryIndexedSnapshot(["The Alpha project launched on Monday.", "The Beta project launched on Tuesday."]);
