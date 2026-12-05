@@ -2,6 +2,7 @@ import { indexEntryCacheKey, SourceSemanticResourceLedger, type InformationIndex
 import type { BoundedIndexPayload } from "./index-payload.js";
 import { fitProjectedRecallPage, type RecallPageFit } from "./recall-page-fit.js";
 import type { ProjectionContext } from "./recall-field-payload-projection.js";
+import { projectPayloadCompleteness } from "./recall-result-encoding.js";
 
 /** The measured baseline already owns this membership page. A trial may replace
  * its fragments only when the same width fits with the other previews intact. */
@@ -30,7 +31,9 @@ export function fitAssistantOpening(input: Readonly<{
   let accepted = false;
   try {
     const stamped = payload.applyDeliveredSpans(index);
-    const complete = opening.outcome.complete && stamped.completeness.payload === "partial";
+    const complete = stamped.completeness.payload === "partial" && projectPayloadCompleteness(
+      stamped.completeness.transport, baseline.previews.size < index.entries.length, !opening.outcome.complete
+    ) === "complete";
     const trial = context.cost.time("index", () => fitProjectedRecallPage({
       index: complete ? { ...stamped, completeness: { ...stamped.completeness, payload: "complete" } } : stamped,
       previews: payload.previews, metadata: payload.sourceMetadata, request: context.input,

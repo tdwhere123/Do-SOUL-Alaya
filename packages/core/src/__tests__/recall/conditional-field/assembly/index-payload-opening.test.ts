@@ -178,39 +178,52 @@ it("clears the relocated entry's EOF retry while preserving another failed entry
   expect(fixture.payload.deliveredSpanFor(entry)?.content_complete).toBe(true);
 });
 
-it("rolls back a full-width assistant opening that overflows the real encoded envelope", () => {
+it.each([
+  { name: "keeps the baseline when the assistant overflows the envelope", transport: "complete", maxBytes: 2806, expected: "partial" },
+  { name: "keeps payload partial with a pending member after an EOF opening", transport: "partial", maxBytes: 4096, expected: "partial" },
+  { name: "completes the final page after an EOF opening", transport: "complete", maxBytes: 4096, expected: "complete" }
+] as const)("$name", ({ transport, maxBytes, expected }) => {
   // These lengths pin the baseline and alternate wire sizes under the native encoder.
   const leading = `${user} ${"x".repeat(8)}`, reply = `${assistant} ${"y".repeat(314)}`;
   const entry = variant(0, Buffer.byteLength(leading)), key = indexEntryCacheKey(entry);
   const fixture = openingFixture({ membershipTokenBudget: 4096 }, { prefix: "", user: leading, assistant: reply });
   fixture.payload.finalize([entry], 200_000, undefined, true);
   const disclosure = fixture.payload.sourceMetadata[key];
+  const clock = "2026-01-01T00:00:00.000Z", expires = "2099-01-01T00:00:00.000Z", observe = vi.fn();
+  const query_id = "opening-envelope", snapshot_id = `sha256:${"a".repeat(64)}`, result_version = ORDINARY_NATIVE_FIELD_RESULT_VERSION;
   const index = fixture.payload.applyDeliveredSpans(InformationIndexSchema.parse({
-    schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, query_id: "opening-envelope", snapshot_id: `sha256:${"a".repeat(64)}`,
-    result_version: ORDINARY_NATIVE_FIELD_RESULT_VERSION, entries: [entry], as_of: "2026-01-01T00:00:00.000Z",
+    schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, query_id, snapshot_id, result_version, entries: [entry], as_of: clock,
     completeness: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, logical_index: "complete", observed_coverage: "complete",
-      transport: "complete", payload: "partial", representation: "complete" }, continuation: null,
+      transport, payload: "partial", representation: "complete" },
+    continuation: transport === "partial" ? { schema_version: 1, continuation_id: "pending-member", cursor: "p1r1",
+      query_id, snapshot_id, result_version, expires_at: expires, interpretation_clock: clock } : null,
     representation: { schema_version: CONDITIONAL_FIELD_SCHEMA_VERSION, policy: "construct_index_then_page_then_payload",
       page_budget: 1, identity_tie_break: "serialization" }
   }));
-  const clock = "2026-01-01T00:00:00.000Z", observe = vi.fn();
   const input: ConditionalFieldRecallRequest = { workspace_id: "workspace", query_text: "quartz cedar café", readers: {},
-    snapshot_id: index.snapshot_id, interpretation_clock: clock, as_of: clock, expires_at: "2099-01-01T00:00:00.000Z",
+    snapshot_id, interpretation_clock: clock, as_of: clock, expires_at: expires,
     budget: { schema_version: 1, work_units: 200_000, memory_bytes: 100_000, page_budget: 1, finalization_reserve: 100, min_envelope: 10 },
-    delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: 2806 }, observe_page_fit: observe };
+    delivery_budget: { max_total_tokens: 4096, max_encoded_bytes: maxBytes }, observe_page_fit: observe };
   const meter = new SourceSemanticResourceLedger({ work_units: 200_000, memory_bytes: 100_000 });
   const requestDigest = `sha256:${"c".repeat(64)}`;
   const baseline = fitProjectedRecallPage({ index, previews: fixture.payload.previews, metadata: fixture.payload.sourceMetadata,
     request: input, request_digest: requestDigest, meter });
-  expect(baseline.observation).toMatchObject({ measured_bytes: 2806, byte_overflow: false });
   expect(baseline.fits).toBe(true);
-  expect(fitAssistantOpening({ context: { input, requestDigest, cost: new RequestCostLedger() }, payload: fixture.payload, index,
-    baseline, meter, firstMessageOnly: false })).toBe(baseline);
-  expect(observe.mock.calls.at(-1)?.[0].observation).toMatchObject({ measured_bytes: 3118, byte_overflow: true });
-  expect(fixture.payload.previews.get(key)).toBe(leading);
-  expect(fixture.payload.sourceMetadata[key]).toEqual(disclosure);
-  expect(fixture.payload.deliveredSpanFor(entry)).toEqual(index.entries[0]!.target.kind === "source_evidence"
-    ? index.entries[0]!.target.span : undefined);
+  const fitted = fitAssistantOpening({ context: { input, requestDigest, cost: new RequestCostLedger() }, payload: fixture.payload, index,
+    baseline, meter, firstMessageOnly: false });
+  expect(fitted.index.completeness).toMatchObject({ transport, payload: expected });
+  if (maxBytes === 2806) {
+    expect(baseline.observation).toMatchObject({ measured_bytes: 2806, byte_overflow: false });
+    expect(fitted).toBe(baseline);
+    expect(observe.mock.calls.at(-1)?.[0].observation).toMatchObject({ measured_bytes: 3118, byte_overflow: true });
+    expect(fixture.payload.previews.get(key)).toBe(leading);
+    expect(fixture.payload.sourceMetadata[key]).toEqual(disclosure);
+    expect(fixture.payload.deliveredSpanFor(entry)).toEqual(index.entries[0]!.target.kind === "source_evidence"
+      ? index.entries[0]!.target.span : undefined);
+  } else {
+    expect(fitted.previews.get(key)).toBe(reply);
+    expect(fitted.index.entries[0]!.target).toMatchObject({ span: { content_complete: true } });
+  }
 });
 
 it("keeps a leading-user variant when the assistant ties on distinct terms", () => {
