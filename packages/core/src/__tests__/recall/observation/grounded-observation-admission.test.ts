@@ -6,7 +6,7 @@ import { partitionObservations } from "../../../recall/observation/delivery-span
 import { versionedPinKey } from "../../../recall/observation/physical-interval-coverage.js";
 import { citedClauses } from "../../../recall/observation/cited-observation-clause.js";
 import { groundObservationRealization } from "../../../recall/observation/positive-constraint-grounding.js";
-import { catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
+import { baseContract, catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
 
 const recordedAt = "2023-06-15T19:26:00.000Z";
 
@@ -260,7 +260,7 @@ describe("caller state value admission", () => {
     }
   );
 
-  it.each(["between 900 and 1,000", "from 900 to 1,000", "900 to 1,000", "900-1,000", "900–1,000"])(
+  it.each(["between 900 and 1,000", "from 900 to 1,000", "900 to 1,000", "900-1,000", "900–1,000", "between 900 US dollars and 1,000"])(
     "withholds both exact endpoints of %s from state and measure", (range) => {
       for (const [display, value] of [["900", 900], ["1,000", 1000]] as const) {
         for (const operand of [undefined, measure(value, "dollars")]) {
@@ -307,6 +307,28 @@ describe("governing event clauses", () => {
     expect(citedClauses("I bought paint and brushes yesterday.")).toHaveLength(1);
   });
 
+  it("keeps the date after an explicit sequence marker local regardless of verb spelling", () => {
+    for (const connector of [" and then", "; then", ", then"]) {
+      const text = `I attended a dinner party long ago${connector} swam yesterday.`;
+      expect(admitTemporalProposal(text, "yesterday")).toMatchObject({
+        status: "admitted", observation: { temporal_reading: { kind: "undated" } }
+      });
+    }
+  });
+
+  it("inherits the modal or negation on a coordinated predicate with a shared subject", () => {
+    for (const [prefix, state] of [
+      ["would have skipped", "planned_or_hypothetical"],
+      ["never skipped", "unknown"], ["didn't skip", "unknown"],
+      ["skipped", "realized_current"]
+    ] as const) {
+      const exposure = makeExposure({ root_id: "event", text: `I ${prefix} class and attended a dinner party instead.` });
+      const mention = requireHostSpan(catalogWithSubs(exposure, ["attended a dinner party"]), "attended a dinner party");
+      expect(groundObservationRealization({ realization_state: "realized_current" }, mention, exposure))
+        .toEqual({ realization_state: state });
+    }
+  });
+
   it.each([
     "decided against attending", "opted out of attending", "skipped", "missed", "cancelled", "was supposed to attend",
     "meant to attend", "wanted to attend", "hoped to attend", "tried to attend", "failed to attend", "forgot to attend",
@@ -318,5 +340,37 @@ describe("governing event clauses", () => {
     expect(groundObservationRealization({
       realization_state: "realized_current", realization_guard: { op: "const", value: true }
     }, mention, exposure)).toEqual({ realization_state: "planned_or_hypothetical" });
+  });
+});
+
+describe("caller category qualification", () => {
+  function admit(text: string, question: string, canonicalKey?: string) {
+    const exposure = makeExposure({ root_id: "category", text });
+    const catalog = catalogWithSubs(exposure, []);
+    return admitGroundedObservation(catalog, {
+      observation_id: "observation", root_id: exposure.root_id, source_version: exposure.source_version,
+      content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, text).span_id,
+      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      temporal_reading: { kind: "undated" }, canonical_key: canonicalKey
+    }, { verify_proposal_operands: true, host_question: { text: question, contract: baseContract() } });
+  }
+
+  it("rejects an invented suffix on a witnessed CJK canonical key", () => {
+    const text = "I read a book called 沙丘.";
+    expect(admit(text, "Which book did I read?", "沙丘虚构")).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
+    expect(admit(text, "Which book did I read?", "沙丘")).toMatchObject({ status: "admitted", observation: { canonical_key: "沙丘" } });
+  });
+
+  it("preserves realized attendance in the company of Miss Jones", () => {
+    expect(admit("I attended a dinner party with Miss Jones.", "How many dinner parties did I attend?"))
+      .toMatchObject({ status: "admitted", observation: { category_match: "true", realization_state: "realized_current" } });
+  });
+
+  it("admits standalone titles with either apostrophe and still rejects a finite clause as a title", () => {
+    const question = "Which book did I read?";
+    for (const title of ["Charlotte's Web", "Charlotte’s Web"]) {
+      expect(admit(title, question)).toMatchObject({ status: "admitted", observation: { category_match: "true" } });
+    }
+    expect(admit("The thermometer broke.", question)).toMatchObject({ status: "admitted", observation: { category_match: "unknown" } });
   });
 });

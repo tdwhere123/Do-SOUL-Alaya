@@ -177,13 +177,14 @@ export function isProposalIdentifierGroundedInExposure(
   bindings: Readonly<Record<string, string>> | undefined,
   identitySort?: ObservationIdentitySort
 ): boolean {
-  const expTokens = ftsSurfaceTokens(normalizeBindingValue(exposureText)).map((t) => t.text);
+  const normalizedSource = normalizeBindingValue(exposureText);
+  const expTokens = ftsSurfaceTokens(normalizedSource).map((t) => t.text);
   if (canonicalKey !== undefined) {
     const tokens = ftsSurfaceTokens(normalizeBindingValue(canonicalKey));
     const weekday = identitySort?.kind === "recurrence_slot" && identitySort.projection === "weekday"
       ? parseWeekdayToken(canonicalKey) : undefined;
     const witnessed = weekday === undefined
-      ? tokens.length > 0 && tokens.every(({ text }) =>
+      ? tokens.length > 0 && tokens.every(({ text }) => CJK_RE.test(text) ? normalizedSource.includes(text) :
           expTokens.some((token) => lexicalTokenMatches(token, text) || token === `${text}ment`))
       : expTokens.some((token) => /\p{L}/u.test(token) && parseWeekdayToken(token.replace(/s$/u, "")) === weekday);
     if (!witnessed) return false;

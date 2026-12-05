@@ -29,7 +29,8 @@ const CITATION_VERB = /^(?:mention|say|state|report|write)$/iu;
 const FILLER = /^(?:yes|no|yeah|yep|yup|sure|okay|ok|fine|of course|for sure|no problem|you're welcome|thank(?:s| you)(?: so much)?|absolutely|definitely|sounds good|got it|i see|indeed|right|uh huh|mm hmm|that's (?:great|good|right|fine|what i like to hear)|i agree)(?:[, !.]+(?:yes|yeah|sure|thanks|okay|ok))*$/iu;
 const MODAL = /\b(?:will|would|might|could|should|if|hypothetically|consider(?:ing|s)?|plan(?:s|ning|ned)?\s+(?:to|on)|going\s+to|intend(?:s|ed|ing)?\s+to|hope(?:s|d)?\s+to|want(?:s|ed)?\s+to|scheduled\s+to|tomorrow|next\s+(?:week(?:end)?|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|['’]ll\b/iu;
 const NEGATION = /\b(?:not|never|no|without)\b|n['’]t\b/iu;
-const NON_OCCURRENCE = /\b(?:(?:decid(?:e|es|ed|ing)\s+against|opt(?:s|ed|ing)?\s+out\s+of)|skip(?:s|ped|ping)?|miss(?:es|ed|ing)?|cancel(?:s|l?ed|l?ing)?|(?:supposed|meant|wanted|hoped|tried|failed|forgot)\s+to|almost)\b/iu;
+const SHARED_PREDICATE_SCOPE = /\b(?:would|could|might|should|will|never|if|hypothetically|(?:do|does|did|has|have|had|is|are|was|were)\s+not)\b|n['’]t\b/iu;
+const NON_OCCURRENCE = /\b(?:(?:decid(?:e|es|ed|ing)\s+against|opt(?:s|ed|ing)?\s+out\s+of)|skip(?:s|ped|ping)?|miss(?:es|ed|ing|(?=\s+(?:an?|the|my|your|our|this|that)\b))|cancel(?:s|l?ed|l?ing)?|(?:supposed|meant|wanted|hoped|tried|failed|forgot)\s+to|almost)\b/iu;
 const ROLES = new Set(["user", "assistant", "system", "developer", "human", "speaker", "bot"]);
 const DESSERT_HEAD = /^(?:pudding|cake|cookie|brownie|sorbet|parfait|macaron|meringue|cheesecake|cupcake)s?$/u;
 const SWEET_PASTRY = /\b(?:apple|plum|pear|peach|cherry|lemon|lime|berry|blueberry|raspberry|strawberry|chocolate|custard|caramel|pecan)\s+(?:pie|tart)s?\b/u;
@@ -142,7 +143,7 @@ function utteranceMode(text: string): "asserted" | "question" | "planned" | "neg
   const cleaned = stripSpeakerPrefix(text);
   if (/[?？]\s*$/u.test(cleaned) || QUESTION_START.test(cleaned) && AUXILIARY.test(cleaned)) return "question";
   if (NEGATION.test(cleaned)) return "negated";
-  if (NON_OCCURRENCE.test(cleaned)) return "planned";
+  if (NON_OCCURRENCE.test(cleaned.split(/\s+with\s+/iu, 1)[0]!)) return "planned";
   return MODAL.test(cleaned) ? "planned" : "asserted";
 }
 
@@ -164,7 +165,7 @@ function witnessClauses(
 }
 
 function isNominalItem(text: string): boolean {
-  const words = text.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const words = text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? [];
   // The uncategorized slot accepts a standalone name/title, with closed-class title connectors.
   return words.length > 0 && words.length <= 8 && !/[!?;\n]/u.test(text) && !AUXILIARY.test(text) &&
     !/^(?:i|you|he|she|we|they|it|there|this|that|my|your|our)\b/iu.test(text) &&
@@ -185,7 +186,8 @@ export function verifyPositiveConstraint(
   const roleLabel = /^(?:user|assistant|system|developer|speaker)(?:\s*\[[^\]\n]+\])?\s*:?$/iu.test(mention.text.trim());
   if (roleLabel || ROLES.has(normalized) || names.some((name) => name !== undefined && normalized === normalizeBindingValue(name)) ||
       FILLER.test(stripSpeakerPrefix(mention.text).replace(/[.!?\s]+$/u, "").replace(/’/gu, "'"))) return { status: "unknown" };
-  const governing = exposure !== undefined && bytes !== undefined ? enclosingCitedClause(mention, exposure, bytes) : mention.text;
+  const governing = exposure !== undefined && bytes !== undefined
+    ? enclosingCitedClause(mention, exposure, bytes, (preceding) => SHARED_PREDICATE_SCOPE.test(preceding)) : mention.text;
   const mode = utteranceMode(governing);
   if (mode === "negated") return { status: "false" };
   if (mode === "question") return { status: "unknown" };
@@ -216,7 +218,8 @@ export function groundObservationRealization(
   proposed: Pick<GroundedObservation, "realization_state" | "realization_guard">,
   mention: IssuedSpanEntry, exposure?: SourceExposureDescriptor
 ): typeof proposed {
-  const mode = utteranceMode(exposure === undefined ? mention.text : enclosingCitedClause(mention, exposure, Buffer.from(exposure.text)));
+  const mode = utteranceMode(exposure === undefined ? mention.text
+    : enclosingCitedClause(mention, exposure, Buffer.from(exposure.text), (preceding) => SHARED_PREDICATE_SCOPE.test(preceding)));
   if (mode !== "asserted") return { realization_state: mode === "planned" ? "planned_or_hypothetical" : "unknown" };
   return {
     realization_state: proposed.realization_state,

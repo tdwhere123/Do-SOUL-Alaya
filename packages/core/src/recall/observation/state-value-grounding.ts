@@ -132,7 +132,8 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
 
 type MeasureGrounding = "exact" | "bounded" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
-const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*[\p{L}%°]+)?`;
+const UNIT_WORD = String.raw`(?!(?:and|or|to|but|then|before|after|while|when|because|although|until|since)\b)[\p{L}%°]+`;
+const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*${UNIT_WORD}(?:\s+${UNIT_WORD}){0,3})?`;
 const PREVIOUS_ENDPOINT = new RegExp(String.raw`(?:\bbetween\s+${ENDPOINT}\s+and|${ENDPOINT}\s*(?:\b(?:to|or)\b|[-–—]))\s*$`, "iu");
 const NEXT_ENDPOINT = new RegExp(String.raw`^\s*(?:[\p{L}%°]+\s*)?(?:\b(to|or)\s+|[-–—]\s*)${ENDPOINT}`, "iu");
 const TRANSITION = String.raw`\b(?:went|changed|rose|fell|increased|decreased|dropped|moved|shifted|climbed)\s+from`;
