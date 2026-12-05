@@ -161,6 +161,7 @@ it.each([
   ["When did Mike run with the dog?", "enumerate"],
   ["When did Mike attend the conference in Berlin?", "open_qa"],
   ["When did Mike go on a trip to Berlin?", "open_qa"],
+  ["When did Mike take a bus?", "open_qa"],
   ["When did Mike attend the dinner party?", "open_qa"]
 ] as const)("routes the dated contract for %s to %s", async (question, expected) => {
   const runRecall = vi.fn(async (_args: Record<string, unknown>) => undefined);

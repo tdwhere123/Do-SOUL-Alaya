@@ -19,7 +19,7 @@ const CONTEXT_SUFFIX = /\s+(?:in|during|since|on|at|before|after|between|from|la
 const DETERMINER = /^(?:an?|the|my|your|his|her|their|our|some|any|currently|ever|already|actually|distinct|different|latest|current)\s+/iu;
 const POSSESSOR = /^(?:my|your|his|her|their|our|its)$/u;
 const LOCATION_RELATION = /^(?:move|relocate|live|reside)$/u;
-const NONFACTUAL_STATE_FRAME = /\b(?:whether|if|imagin(?:e[ds]?|ing)|fictional|make[- ]believe|(?:story|novel) about|character named|pretend(?:s|ed|ing)?|dream(?:s|ing|ed|t)?|hypothetical(?:ly)?|wonder(?:s|ed|ing)?)\b/iu;
+const NONFACTUAL_STATE_FRAME = /\b(?:whether|if|imagin\w*|fictional|make[- ]believe|(?:story|novel) about|character named|pretend(?:s|ed|ing)?|dream(?:s|ing|ed|t)?|hypothetical(?:ly)?|wonder(?:s|ed|ing)?)\b/iu;
 const OBJECT_BOUNDARY = /^(?:and|or|but|about|during|with|from|for|on|at|before|after|while|since|because|when|that|which)$/u;
 const EXCLUDED_ALTERNATIVE = /^(?:not|without|except|instead of|rather than|other than|as opposed to)\b/u;
 const COUNT_QUANTIFIER = /^(?:(?:at (?:least|most)|more than|fewer than|exactly)\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+/iu;
@@ -175,6 +175,16 @@ function stripSpeakerPrefix(text: string): string {
     .replace(/^(?:\p{Lu}[\p{L}'’.-]*)(?:\s+\p{Lu}[\p{L}'’.-]*){0,2}:\s*/u, "");
 }
 const QUOTED = /["“”‘»«]|(?:^|\s)'(?=\p{L})/u;
+
+function startsInDoubleQuotation(source: string, start: number): boolean {
+  let straight = false, curlyDepth = 0;
+  for (const [mark] of source.slice(0, start).matchAll(/["“”]/gu)) {
+    if (mark === '"') straight = !straight;
+    else curlyDepth = Math.max(0, curlyDepth + (mark === "“" ? 1 : -1));
+  }
+  return straight || curlyDepth > 0;
+}
+
 const PREDICATE_ADVERBS = /\b(?:actually|already|also|both|finally|just|recently|then)\b/gu;
 function eventFrame(text: string, predicate: Predicate, subject: string, speaker: string | undefined): boolean {
   const cleaned = stripSpeakerPrefix(text);
@@ -289,8 +299,11 @@ export function verifyPositiveConstraint(
   const subject = requirement?.subject;
   if (category?.stateSlot || (category?.event && subject !== undefined && goals.length === 0)) {
     if (subject === undefined || exposure === undefined || bytes === undefined || !spanReopenedIn(mention, exposure, bytes)) return { status: "unknown" };
+    const clauses = overlappingCitedClauses(mention, exposure, bytes, (preceding) => SHARED_PREDICATE_SCOPE.test(preceding));
     if (category.stateSlot) {
-      if (input.state_value === undefined || nonfactualStateClause(category, governing) || QUOTED.test(governing) ||
+      const first = clauses[0];
+      if (first === undefined || input.state_value === undefined || startsInDoubleQuotation(exposure.text, first.start) ||
+          nonfactualStateClause(category, governing) || QUOTED.test(governing) ||
           (exposure.start_byte > 0 && exposure.text.startsWith(governing)) ||
           (mode !== "asserted" && !/\bthink(?:s|ing)? about visiting\b/iu.test(governing))) return { status: "unknown" };
       const relation = category.relation[0]!;
@@ -298,10 +311,10 @@ export function verifyPositiveConstraint(
       return realization === undefined ? { status: "unknown" }
         : { status: "true", witnessSpans: [mention], state: { holder: subject, state_key: relation, realization } };
     }
-    const clause = category.relation.length === 0 ? undefined
-      : overlappingCitedClauses(mention, exposure, bytes, (preceding) => SHARED_PREDICATE_SCOPE.test(preceding)).find(({ start, text }) =>
+    const clause = category.relation.length === 0 ? undefined : clauses.find(({ start, text }) =>
           (start > 0 || exposure.start_byte === 0) && isAssertedClause(text) &&
-          !nonfactualStateClause(category, text) && eventFrame(text, category, subject, speaker));
+          !nonfactualStateClause(category, text) && eventFrame(text, category, subject, speaker) &&
+          !startsInDoubleQuotation(exposure.text, start));
     if (clause === undefined) return { status: "unknown" };
     const startByte = exposure.start_byte + Buffer.byteLength(exposure.text.slice(0, clause.start));
     const eventActor = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject) ? undefined

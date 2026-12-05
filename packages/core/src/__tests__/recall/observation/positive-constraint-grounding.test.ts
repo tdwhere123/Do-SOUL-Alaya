@@ -69,10 +69,29 @@ it("matches the companion within the clause that witnesses the convention", () =
   }
 });
 
+it.each([["“", "”"], ['"', '"']] as const)("preserves quotation scope across sentences with %s and %s", (open, close) => {
+  for (const [statement, question, target_subject, state_value] of [
+    ["Sarah attended a dinner party yesterday.", "When did Sarah attend a dinner party?", "Sarah", undefined],
+    ["Rachel moved to Boston.", "Where did Rachel move to?", "Rachel", "Boston"]
+  ] as const) {
+    for (const [text, category_match] of [
+      [`User: Mike: I read aloud: ${open}Opening line. ${statement} The end.${close}`, "unknown"],
+      [`User: Mike: I read aloud: ${open}Opening line.${close}\n${statement}`, "true"]
+    ] as const) {
+      const { catalog, input } = fixture(text, statement);
+      const contract = baseContract({ target_subject });
+      expect(admitGroundedObservation(catalog, { ...input, state_value }, {
+        verify_proposal_operands: true, host_question: { text: question, contract }
+      })).toMatchObject({ status: "admitted", observation: { category_match } });
+    }
+  }
+});
+
 it.each([
   ["I'm thinking about whether Rachel moved to Boston.", "Rachel moved to Boston."],
   ["I wondered if Rachel moved to Boston.", "Rachel moved to Boston."],
   ["I imagined a fictional Rachel who moved to Boston.", "Rachel who moved to Boston."],
+  ["I made up an imaginary friend named Rachel who moved to Boston.", "Rachel who moved to Boston."],
   ["I wrote a story about a make-believe Rachel who moved to Boston.", "Rachel who moved to Boston."],
   ["I read a novel about a character named Rachel who moved to Boston.", "Rachel who moved to Boston."],
   ["I dreamed that Rachel moved to Boston.", "Rachel moved to Boston."],
