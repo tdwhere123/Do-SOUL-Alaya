@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { CONDITIONAL_FIELD_SCHEMA_VERSION, SourceSemanticResourceLedger, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
+import { CONDITIONAL_FIELD_SCHEMA_VERSION, SourceSemanticResourceLedger, sourceGoldRootIdentity, sourceRecallTarget, type TaskContract } from "@do-soul/alaya-protocol";
 import { CoreError } from "../../../shared/errors.js";
 import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
 import { runConditionalFieldRecallWithReceipt } from "../../../recall/runtime/recall-service-runner.js";
@@ -341,13 +341,14 @@ describe("bridge recall continuation", () => {
       [distractorRow.root_id, distractorRow],
       [witnessRow.root_id, witnessRow]
     ]);
-    const targetFor = (rootId: string) => ({
-      source_id: rootId,
-      target: sourceRecallTarget({
+    const targetFor = (rootId: string) => {
+      const target = sourceRecallTarget({
         workspace_id: "ws-safety", root_kind: "source_record", root_id: rootId,
         source_version: "v1", content_digest: DIG_U, evidence_object_id: null
-      })
-    });
+      });
+      return { source_id: rootId, target, root_key: sourceGoldRootIdentity(target),
+        body_bytes: Buffer.byteLength(rowsById.get(rootId)!.content) };
+    };
     const contract: TaskContract = {
       contract_version: 1, task_revision: "lex-bridge-priority", query_digest: "q-lex",
       query_tokens: ["pottery", "venue"], objective: { kind: "open_qa" },
@@ -396,14 +397,14 @@ describe("bridge recall continuation", () => {
               completion: "complete",
               nominations: [
                 { source: targetFor(seedRow.root_id), lexical: [{ rank: 0, lane: "unicode61", lane_rank: 0, bm25: 1.5 }], vector: null },
-                { source: targetFor(distractorRow.root_id), lexical: [], vector: { rank: 0, cosine: 0.99, window: { window_id: "w-1", start_byte: 0, end_byte: 48, token_count: 8 } } },
+                { source: targetFor(distractorRow.root_id), lexical: [], vector: { rank: 0, cosine: 0.99, window: { window_id: "w-1", start_byte: 0, end_byte: 48, content_digest: DIG_U } } },
                 { source: targetFor(witnessRow.root_id), lexical: [{ rank: 1, lane: "unicode61", lane_rank: 1, bm25: 1.1 }], vector: null }
               ],
               accounting: { attempted: 3, admitted: 3, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0, resource_refused: 0, stale: 0, nomination_limit: 0 },
               resources: { work: 10, memory_bytes: 2_048, native_bytes: 2_048, sql_internal_work: "unknown" },
               resource_refusals: [],
-              lexical: { completion: "complete", index_coverage: "complete", reason: null, limitations: [], tokenization: null },
-              vector: { completion: "complete", state: null, reason: null, inspected_windows: 3, invalid_windows: 0, validation: "complete", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "not_requested" } },
+              lexical: { completion: "complete", index_coverage: "partial", reason: null, limitations: [], tokenization: null },
+              vector: { completion: "complete", state: null, reason: null, inspected_windows: 3, invalid_windows: 0, validation: "validated", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "not_requested" } },
               limitations: []
             },
             witness: []

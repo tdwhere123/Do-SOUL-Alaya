@@ -84,7 +84,7 @@ export async function executeCapturedRecall(context: RecallExecutionContext, par
         preparedId = response.issued_delivery_id;
         if (response.preparation_id !== undefined) {
           const preparationId = response.preparation_id;
-          if (port.acknowledge === undefined || port.discard === undefined) throw new Error("Recall delivery acknowledgment port missing");
+          if (port.acknowledge === undefined || port.discard === undefined) throw new CoreError("OBLIGATION_VIOLATION", "Recall delivery acknowledgment port missing");
           acknowledge = async (issued, captured, settledEnrichment, passageProjection, verifiedDelivery) => {
             params.abortSignal?.throwIfAborted();
             const settled = await port.acknowledge!(

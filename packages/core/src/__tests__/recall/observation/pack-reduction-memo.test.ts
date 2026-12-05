@@ -137,8 +137,9 @@ it.each(objectives)("matches exhaustive reduction and bounds for $kind with equa
   const { input, reference } = expectOptimal(candidates, ctx, 5, fit);
   for (const units of [7, 52, 125]) {
     const partial = selectJointIntervalUnionPack({ ...input, meter: meter(units) });
-    expect(partial.anytime_bounds.lower_bound_L).toBeLessThanOrEqual(reference.optScalar);
-    expect(partial.anytime_bounds.upper_bound_U).toBeGreaterThanOrEqual(reference.optScalar);
+    expect(partial.anytime_bounds).toBeDefined();
+    expect(partial.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(reference.optScalar);
+    expect(partial.anytime_bounds!.upper_bound_U).toBeGreaterThanOrEqual(reference.optScalar);
   }
 });
 
@@ -157,8 +158,9 @@ it.each([false, true])("matches exhaustive search with premise goals (explicit e
   expect(reference.bestScore?.witnessed_goal_count).toBe(2);
   if (explicit) expect(reference.bestScore?.endpoint_temporal_witness_count).toBe(2);
   const interrupted = selectJointIntervalUnionPack({ ...input, meter: meter(85) });
-  expect(interrupted.anytime_bounds.lower_bound_L).toBeLessThanOrEqual(reference.optScalar);
-  expect(interrupted.anytime_bounds.upper_bound_U).toBeGreaterThanOrEqual(reference.optScalar);
+  expect(interrupted.anytime_bounds).toBeDefined();
+  expect(interrupted.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(reference.optScalar);
+  expect(interrupted.anytime_bounds!.upper_bound_U).toBeGreaterThanOrEqual(reference.optScalar);
 });
 
 it("balances the latest as-of horizon and same-instant ties before selecting context", () => {

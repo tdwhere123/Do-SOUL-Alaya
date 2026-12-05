@@ -112,18 +112,22 @@ it("keeps codec-owned references from mutating the page after measurement", () =
 
 it("holds empty delivery retention while a codec spends every available byte", () => {
   const baseline = runConditionalFieldRecallWithReceipt({ ...request, encode_page: () => ({ ok: true }) }, { issue: "defer" });
-  let offered = 0;
+  const offered: number[] = [];
   const result = runConditionalFieldRecallWithReceipt({ ...request, encode_page: (_index, _previews, _metadata, owner) => {
-    offered += owner.bytes; owner.charge(1, owner.bytes, "metadata consumes available memory"); return { ok: true };
+    offered.push(owner.bytes);
+    owner.charge(1, owner.bytes, "metadata consumes available memory");
+    return { ok: true };
   } }, { issue: "defer" });
-  expect(offered).toBeLessThan(budget.memory_bytes);
-  expect(offered + baseline.execution_receipt.actual!.retained_bytes_current).toBe(budget.memory_bytes);
-  expect(result.execution_receipt.actual?.retained_bytes_current).toBe(budget.memory_bytes);
-  // Control admission precedes observation: a codec consuming that allowance
-  // prevents field allocation rather than inheriting baseline preparation costs.
-  expect(result.execution_receipt.actual!.phases.observe.charged_retained_bytes).toBe(0);
-  expect(result.execution_receipt.actual!.charged_retained_bytes)
-    .toBe(offered + baseline.execution_receipt.actual!.retained_bytes_current);
+  const before = baseline.execution_receipt.actual!;
+  const after = result.execution_receipt.actual!;
+  const scratch = budget.memory_bytes - before.retained_bytes_current;
+  expect(scratch).toBeLessThan(budget.memory_bytes);
+  // The paid control and the final page each borrow scratch, with the delivery
+  // retention held across both invocations.
+  expect(offered).toEqual([scratch, scratch]);
+  expect(after.retained_bytes_current).toBe(before.retained_bytes_current);
+  expect(after.phases.observe.charged_retained_bytes).toBe(before.phases.observe.charged_retained_bytes);
+  expect(after.charged_retained_bytes - before.charged_retained_bytes).toBe(scratch * 2);
   expect(result.issue?.({ index: result.index, previews: new Map(), metadata: {} })).toBeTypeOf("string");
 });
 

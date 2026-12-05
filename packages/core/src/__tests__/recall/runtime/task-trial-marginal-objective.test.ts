@@ -3,14 +3,26 @@ import { describe, expect, it } from "vitest";
 import type { PoolSlot } from "../../../recall/runtime/task-pinned-hydration.js";
 import { promoteDistinctiveAdjacency } from "../../../recall/runtime/task-distinction-matcher.js";
 import { trialPreservesOrImprovesIncumbent } from "../../../recall/runtime/task-trial-marginal-objective.js";
+import { verifyDecodedDeliveryEvidence } from "../../../recall/observation/delivery-receipt-verifier.js";
 import { admitObs, catWith, contractFor, makeExp } from "../observation/task-selector-fixtures.js";
 
 const observationIds = ["a", "b"];
 const edgeIds = ["edge"];
-const incumbent = {
+const emptyReceipt = verifyDecodedDeliveryEvidence({
+  wire: { delivery_id: "marginal", total_count: 0, results: [] },
+  workspace_id: "ws-plan", request_digest: "marginal", snapshot_id: "snapshot",
+  program_kind: "native_query", selector_mode: "select", candidate_count: 0, selected_roots: [],
+  task_evidence: { mode: "select", contract: contractFor({ kind: "open_qa" }), observations: [] },
+  stage_timings_ms: { compile_ms: 0, acquire_ms: 0, observe_ms: 0, select_ms: 0, encode_ms: 0, verify_ms: 0, total_ms: 0 },
+  resource_vector: { max_encoded_bytes: 100_000, max_total_tokens: 2_000, max_total_tokens_unit: "utf8_bytes",
+    page_budget: 8, work_units_spent: 0, memory_bytes_spent: 0, native_bytes_read: 0, provider_calls: 0,
+    garden_enqueue: 0, open_actions_taken: 0 }
+});
+const incumbent: TaskDeliveryReceipt = {
+  ...emptyReceipt,
   semantic_status: "partial_with_bounds", scope_status: "open",
-  observed_count_bounds: { min: 1, max: 2 }, recoverable_observation_ids: observationIds, recoverable_edge_ids: edgeIds
-} as TaskDeliveryReceipt;
+  observed_count_bounds: { min: 1, max: 2, bound_status: "clique_lower_bound" }, recoverable_observation_ids: observationIds, recoverable_edge_ids: edgeIds
+};
 
 describe("decoded marginal objective", () => {
   it.each([
@@ -39,13 +51,19 @@ describe("decoded marginal objective", () => {
   });
 
   it("retains qualified revision identities and joined tuples even with unchanged counts", () => {
-    const revisions = [{ observation_id: "a", qualification: "true" }, { observation_id: "b", qualification: "true" }];
-    const joined = { joined_bindings: [{ actor: "Ada", city: "Taipei" }, { actor: "Lin", city: "Taipei" }] };
-    const synthesis = { ordered_state_revisions: revisions, relational_join: joined } as TaskDeliveryReceipt["evidence_synthesis"];
+    const revisions = observationIds.map((observation_id) => ({
+      observation_id, qualification: "true" as const, state_key: "city",
+      state_value: "Taipei", effective_iso: "2026-01-01T00:00:00.000Z", measure: null, superseded: false
+    }));
+    const joined = { joined_bindings: [{ actor: "Ada", city: "Taipei" }, { actor: "Lin", city: "Taipei" }],
+      goal_satisfaction: [], partial_bindings: [], goal_pair_day_delta: null, goal_pair_day_range: null };
+    const baseline = emptyReceipt.evidence_synthesis;
+    expect(baseline).toBeDefined();
+    const synthesis = { ...baseline!, ordered_state_revisions: revisions, relational_join: joined };
     const verified = { ...incumbent, evidence_synthesis: synthesis };
-    const withoutRevision = { ...verified, evidence_synthesis: { ...synthesis!, ordered_state_revisions: synthesis!.ordered_state_revisions.slice(1) } };
+    const withoutRevision = { ...verified, evidence_synthesis: { ...synthesis, ordered_state_revisions: revisions.slice(1) } };
     const withoutTuple = { ...verified, evidence_synthesis: {
-      ...synthesis!, relational_join: { ...synthesis!.relational_join!, joined_bindings: [{ city: "Taipei", actor: "Ada" }] }
+      ...synthesis, relational_join: { ...joined, joined_bindings: [{ city: "Taipei", actor: "Ada" }] }
     } };
     expect(trialPreservesOrImprovesIncumbent(withoutRevision, verified)).toBe(false);
     expect(trialPreservesOrImprovesIncumbent(withoutTuple, verified)).toBe(false);

@@ -1,4 +1,5 @@
 import { SnapshotIdSchema, structuralStamp, structuralStampHex } from "@do-soul/alaya-protocol";
+import { CoreError } from "../../shared/errors.js";
 import { stableStringify } from "../../shared/stable-stringify.js";
 import { digestRecallFieldIdentity } from "./field-identity.js";
 
@@ -106,15 +107,15 @@ export function verifyRecallFiniteFieldSeal(seal: RecallFiniteFieldSeal): void {
   ], "finite field channel receipt"));
   if (seal.schema_version !== 1 ||
       seal.operator_id !== RECALL_FINITE_FIELD_SEAL_OPERATOR_ID) {
-    throw new Error("finite field schema or operator mismatch");
+    throw new CoreError("VALIDATION", "finite field schema or operator mismatch");
   }
   if (seal.channels.length !== seal.channel_catalog.length ||
       seal.channels.some((channel, index) => channel.channel_id !== seal.channel_catalog[index])) {
-    throw new Error("finite field channels must match channel_catalog order");
+    throw new CoreError("VALIDATION", "finite field channels must match channel_catalog order");
   }
   const useLegacySha256 = seal.seal_digest.startsWith("sha256:");
   if (!useLegacySha256 && !seal.seal_digest.startsWith("rseal:v1:")) {
-    throw new Error("finite field digest mismatch");
+    throw new CoreError("VALIDATION", "finite field digest mismatch");
   }
   const built = buildValidatedSealBody({
     upstream_snapshot_digest: seal.upstream_snapshot_digest,
@@ -127,7 +128,7 @@ export function verifyRecallFiniteFieldSeal(seal: RecallFiniteFieldSeal): void {
   if (expectedDigest !== seal.seal_digest ||
       built.body.channels.some((channel, index) =>
         channel.channel_digest !== seal.channels[index]?.channel_digest)) {
-    throw new Error("finite field digest mismatch");
+    throw new CoreError("VALIDATION", "finite field digest mismatch");
   }
 }
 
@@ -140,7 +141,7 @@ export function assertRecallFiniteFieldRefinement(
   if (previous.upstream_snapshot_digest !== next.upstream_snapshot_digest ||
       previous.channel_catalog.length !== next.channel_catalog.length ||
       previous.channel_catalog.some((channelId, index) => channelId !== next.channel_catalog[index])) {
-    throw new Error("finite field refinement requires one catalog and upstream snapshot");
+    throw new CoreError("CONFLICT", "finite field refinement requires one catalog and upstream snapshot");
   }
   previous.channels.forEach((channel, index) =>
     assertChannelRefinement(channel, next.channels[index]!)
@@ -193,25 +194,25 @@ function assertChannel(input: Readonly<RecallFiniteFieldChannelInput>): void {
   "finite field channel");
   assertIdentity(input.channel_id, "channel id");
   if (!CHANNEL_STATUSES.has(input.status)) {
-    throw new Error("finite field channel status is invalid");
+    throw new CoreError("VALIDATION", "finite field channel status is invalid");
   }
   if (!Number.isSafeInteger(input.depth) || input.depth < 0) {
-    throw new Error("finite field channel depth must be a non-negative safe integer");
+    throw new CoreError("VALIDATION", "finite field channel depth must be a non-negative safe integer");
   }
   if ((input.status === "complete" || input.status === "truncated") &&
       !isUnit(input.unseen_upper_bound)) {
-    throw new Error(`${input.status} finite field channel requires an unseen bound`);
+    throw new CoreError("VALIDATION", `${input.status} finite field channel requires an unseen bound`);
   }
   if ((input.status === "unavailable" || input.status === "ineligible") &&
       input.unseen_upper_bound !== null) {
-    throw new Error(`${input.status} finite field channel cannot claim an unseen bound`);
+    throw new CoreError("VALIDATION", `${input.status} finite field channel cannot claim an unseen bound`);
   }
   if (input.status === "complete" && input.unseen_upper_bound !== 0) {
-    throw new Error("complete finite field channel requires a zero unseen upper bound");
+    throw new CoreError("VALIDATION", "complete finite field channel requires a zero unseen upper bound");
   }
   if ((input.status === "unavailable" || input.status === "ineligible") &&
       (input.depth !== 0 || input.observations.length !== 0)) {
-    throw new Error(`${input.status} finite field channel cannot contain observations`);
+    throw new CoreError("VALIDATION", `${input.status} finite field channel cannot contain observations`);
   }
   assertObservations(input.observations, input.depth);
 }
@@ -228,11 +229,11 @@ function assertObservations(
     assertIdentity(observation.observation_id, "observation id");
     assertIdentity(observation.candidate_key, "candidate key");
     if (identities.has(observation.observation_id)) {
-      throw new Error("finite field observation identities must be unique");
+      throw new CoreError("VALIDATION", "finite field observation identities must be unique");
     }
     if (!Number.isSafeInteger(observation.rank) || observation.rank < previousRank ||
         observation.rank < 1 || observation.rank > depth) {
-      throw new Error("finite field observation ranks must be ordered within depth");
+      throw new CoreError("VALIDATION", "finite field observation ranks must be ordered within depth");
     }
     identities.add(observation.observation_id);
     previousRank = observation.rank;
@@ -244,34 +245,34 @@ function assertChannelRefinement(
   next: Readonly<RecallFiniteFieldChannelReceipt>
 ): void {
   if (previous.channel_id !== next.channel_id) {
-    throw new Error("finite field refinement channel order changed");
+    throw new CoreError("CONFLICT", "finite field refinement channel order changed");
   }
   if (previous.status !== "truncated") {
     if (previous.channel_digest === next.channel_digest) return;
     const crossFormat =
       previous.channel_digest.startsWith("sha256:") !== next.channel_digest.startsWith("sha256:");
     if (crossFormat && sameVerifiedChannelContent(previous, next)) return;
-    throw new Error("sealed finite field channel cannot change within one snapshot");
+    throw new CoreError("CONFLICT", "sealed finite field channel cannot change within one snapshot");
   }
   if (next.status !== "truncated" && next.status !== "complete") {
-    throw new Error("truncated finite field channel may only remain truncated or complete");
+    throw new CoreError("CONFLICT", "truncated finite field channel may only remain truncated or complete");
   }
   if (next.depth < previous.depth ||
       (next.unseen_upper_bound !== null && previous.unseen_upper_bound !== null &&
         next.unseen_upper_bound > previous.unseen_upper_bound)) {
-    throw new Error("finite field refinement widened depth or unseen bound");
+    throw new CoreError("CONFLICT", "finite field refinement widened depth or unseen bound");
   }
   const prevLen = previous.observations.length;
   if (next.observations.length < prevLen ||
       (next.depth === previous.depth && next.observations.length !== prevLen)) {
-    throw new Error("finite field refinement must preserve the observation prefix");
+    throw new CoreError("CONFLICT", "finite field refinement must preserve the observation prefix");
   }
   if (prevLen === 0) return;
   const prevStamps = (previous.observations as ObservationsWithPrefixStamps)[PREFIX_STAMPS];
   const nextStamps = (next.observations as ObservationsWithPrefixStamps)[PREFIX_STAMPS];
   if (prevStamps !== undefined && nextStamps !== undefined) {
     if (prevStamps[prevLen] !== nextStamps[prevLen]) {
-      throw new Error("finite field refinement must preserve the observation prefix");
+      throw new CoreError("CONFLICT", "finite field refinement must preserve the observation prefix");
     }
     return;
   }
@@ -282,7 +283,7 @@ function assertChannelRefinement(
     if (prevObs.observation_id !== nextObs.observation_id ||
         prevObs.candidate_key !== nextObs.candidate_key ||
         prevObs.rank !== nextObs.rank) {
-      throw new Error("finite field refinement must preserve the observation prefix");
+      throw new CoreError("CONFLICT", "finite field refinement must preserve the observation prefix");
     }
   }
 }
@@ -320,11 +321,11 @@ function indexChannels(
 ): ReadonlyMap<string, Readonly<RecallFiniteFieldChannelInput>> {
   const byId = new Map<string, Readonly<RecallFiniteFieldChannelInput>>();
   for (const channel of channels) {
-    if (byId.has(channel.channel_id)) throw new Error("finite field channel ids must be unique");
+    if (byId.has(channel.channel_id)) throw new CoreError("VALIDATION", "finite field channel ids must be unique");
     byId.set(channel.channel_id, channel);
   }
   if (byId.size !== catalog.length || catalog.some((channelId) => !byId.has(channelId))) {
-    throw new Error("finite field channels must exactly cover the channel catalog");
+    throw new CoreError("VALIDATION", "finite field channels must exactly cover the channel catalog");
   }
   return byId;
 }
@@ -334,13 +335,13 @@ function freezeUniqueIdentities(values: readonly string[], field: string): reado
     assertIdentity(value, field);
     return value;
   });
-  if (new Set(output).size !== output.length) throw new Error(`${field} must be unique`);
+  if (new Set(output).size !== output.length) throw new CoreError("VALIDATION", `${field} must be unique`);
   return Object.freeze(output);
 }
 
 function assertIdentity(value: string, field: string): void {
   if (value.length === 0 || value.trim() !== value) {
-    throw new Error(`${field} must be a non-empty canonical identity`);
+    throw new CoreError("VALIDATION", `${field} must be a non-empty canonical identity`);
   }
 }
 
@@ -349,7 +350,7 @@ function isUnit(value: number | null): value is number {
 }
 
 function assertSnapshotIdentity(value: string, field: string): void {
-  if (!SnapshotIdSchema.safeParse(value).success) throw new Error(`${field} must be a valid snapshot identity`);
+  if (!SnapshotIdSchema.safeParse(value).success) throw new CoreError("VALIDATION", `${field} must be a valid snapshot identity`);
 }
 
 function assertAllowedKeys(
@@ -361,7 +362,7 @@ function assertAllowedKeys(
   const keys = Object.keys(value);
   if (keys.some((key) => !allowed.includes(key)) || required.some((key) =>
     !Object.prototype.hasOwnProperty.call(value, key))) {
-    throw new Error(`${field} has unknown or missing fields`);
+    throw new CoreError("VALIDATION", `${field} has unknown or missing fields`);
   }
 }
 

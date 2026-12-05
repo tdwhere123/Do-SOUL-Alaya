@@ -298,7 +298,7 @@ describe("navigation from decoded passage delivery", () => {
       budget: defaultBudget({ work_units: 64_000, memory_bytes: 256_000, page_budget: 4, finalization_reserve: 50 }),
       delivery_budget: { max_total_tokens: 8_192, max_encoded_bytes: 32_768 },
       readers: {
-        nominateSources: () => ({ result: null, witness: [], admitted_roots: [sourceRecallTarget({ ...anchor, workspace_id: WORKSPACE })] }),
+        nominateSources: () => ({ result: null, witness: [], admitted_roots: [sourceRecallTarget({ ...anchor, workspace_id: WORKSPACE, evidence_object_id: anchor.evidence_object_id ?? null })] }),
         sourceRoots: () => ({ rows: [seed], nativeVisits: 1, nativeBytes: seed.content_end!, rowsRead: 1,
           bytesRead: seed.content_end!, truncated: false, unavailable: false }),
         sourceRoot: ({ rootId }) => {

@@ -1,4 +1,5 @@
 import { SnapshotIdSchema, structuralStamp } from "@do-soul/alaya-protocol";
+import { CoreError } from "../../shared/errors.js";
 import { stableStringify } from "../../shared/stable-stringify.js";
 import { digestRecallFieldIdentity } from "./field-identity.js";
 import {
@@ -61,7 +62,7 @@ export function verifyRecallFiniteFieldChannelCapture(
 ): void {
   if (capture.schema_version !== 1 ||
       capture.operator_id !== RECALL_FINITE_FIELD_CHANNEL_CAPTURE_OPERATOR_ID) {
-    throw new Error("finite field channel capture operator mismatch");
+    throw new CoreError("VALIDATION", "finite field channel capture operator mismatch");
   }
   const body = buildCaptureBody({
     source_snapshot_digest: capture.source_snapshot_digest,
@@ -73,10 +74,10 @@ export function verifyRecallFiniteFieldChannelCapture(
   } else if (capture.capture_digest.startsWith("rcap:v1:")) {
     expected = structuralStamp("rcap:v1", stableStringify(body));
   } else {
-    throw new Error("finite field channel capture digest mismatch");
+    throw new CoreError("VALIDATION", "finite field channel capture digest mismatch");
   }
   if (expected !== capture.capture_digest) {
-    throw new Error("finite field channel capture digest mismatch");
+    throw new CoreError("VALIDATION", "finite field channel capture digest mismatch");
   }
 }
 
@@ -118,10 +119,10 @@ function assertCatalogChannel(channelId: string): asserts channelId is
   if (!RECALL_RETRIEVAL_FIELD_CHANNEL_CATALOG_V1.includes(
     channelId as RecallRetrievalFieldChannelId
   )) {
-    throw new Error("finite field capture channel is outside the retrieval catalog");
+    throw new CoreError("VALIDATION", "finite field capture channel is outside the retrieval catalog");
   }
 }
 
 function assertSnapshotIdentity(value: string, field: string): void {
-  if (!SnapshotIdSchema.safeParse(value).success) throw new Error(`${field} must be a valid snapshot identity`);
+  if (!SnapshotIdSchema.safeParse(value).success) throw new CoreError("VALIDATION", `${field} must be a valid snapshot identity`);
 }

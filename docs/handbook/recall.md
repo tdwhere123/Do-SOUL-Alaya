@@ -25,7 +25,7 @@ Source records, navigation observations, conditional support (`Q`, `H_s`, `C`), 
 
 ## Ordinary Native Field Delivery
 
-`ORDINARY_NATIVE_FIELD_RESULT_VERSION = "ordinary-native-field.v16"` (Protocol `44.0.0`, library field protocol `15`).
+`ORDINARY_NATIVE_FIELD_RESULT_VERSION = "ordinary-native-field.v16"` (Protocol `51.5.0`, library field protocol `15`).
 
 - **Page-1 fixed-fragment `Delta + Next`:** `BoundedIndexPayload` clips at coarsest structural boundary (`message` > `line` > UTF-8 prefix) under UTF-8 `max_total_tokens` (2,000 B default). Stage 1 (`Delta`) keeps literal virtual-page fragment boundaries invariant and widens prefix `j` via `sourceDisclosureFieldByteSavings` (`disclosure_codec: "page_delta"`, charging omitted-payload placeholder bytes); Stage 2 (`Next`) extends incomplete `source_record` `"body"` slots to the next complete `"message"` boundary only when prerequisite dependency checks pass. Non-`page_delta` wire envelopes reject delta slots. Later partial `evidence_variant.condition` entries defer intact to the next page when they fit a fresh page.
 - The first-page `member_index` lists up to 32 roots. Remaining pool entries come first, followed by up to six structural neighbors reachable within four hops, then interleaved lexical, raw-passage, and statement-key overflow. Callers can pass a `source_target` to `soul.open_pointer` with `start_offset` and `byte_budget <= 65536`. They can omit workspace, kind, and span. The host strips an echoed `kind: "source_evidence"`.

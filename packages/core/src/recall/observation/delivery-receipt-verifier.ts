@@ -27,7 +27,6 @@ import {
   extractOrdinaryWire,
   extractPassageWire,
   isPassageWire,
-  matchesUtf8Length,
   type ExtractedWireDelivery
 } from "./delivery-wire-extraction.js";
 import {

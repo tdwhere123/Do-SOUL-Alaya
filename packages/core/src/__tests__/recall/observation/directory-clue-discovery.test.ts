@@ -140,10 +140,10 @@ describe("bridge-hint and temporal-window directory clue discovery", () => {
       degradation_reason: null,
       results: [{
         object_id: "obj-r01",
-        object_kind: "source_record",
-        score: 0.9,
+        object_kind: "source_evidence",
+        relevance_score: 0.9, evidence_pointers: [], selection_reason: "Source match",
+        source_channels: ["conditional_field"], score_factors: { activation: 1, relevance: 0.9 },
         payload_available: true,
-        pending_incomplete: false,
         content_preview: text,
         target: {
           kind: "source_evidence",
@@ -169,7 +169,8 @@ describe("bridge-hint and temporal-window directory clue discovery", () => {
           temporal_state: "unknown",
           proof_use: { kind: "source_only", qualification: "not_current_proof" }
         }),
-        budget_state: { token_estimate: 64, max_total_tokens: 4096, within_budget: true }
+        budget_state: { token_estimate: 64, max_entries: 1, max_total_tokens: 4096,
+          remaining_entries: 0, remaining_tokens: 4032, within_budget: true }
       }],
       member_index: memberIndex
     };

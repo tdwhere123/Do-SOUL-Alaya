@@ -1743,14 +1743,6 @@
     "max": 1,
     "reason": "remaining production throw new Error; convert to AlayaError family"
   },
-  "packages/core/src/recall/field/finite-field-capture.ts": {
-    "max": 4,
-    "reason": "remaining production throw new Error; convert to AlayaError family"
-  },
-  "packages/core/src/recall/field/finite-field-seal.ts": {
-    "max": 22,
-    "reason": "remaining production throw new Error; convert to AlayaError family"
-  },
   "packages/core/src/recall/field/query-attribution/query-fact-frame-attribution-producer.ts": {
     "max": 12,
     "reason": "remaining production throw new Error; convert to AlayaError family"
@@ -1776,10 +1768,6 @@
     "reason": "remaining production throw new Error; convert to AlayaError family"
   },
   "packages/core/src/recall/runtime/recall-service-helpers.ts": {
-    "max": 1,
-    "reason": "remaining production throw new Error; convert to AlayaError family"
-  },
-  "packages/core/src/recall/runtime/recall-service-runner.ts": {
     "max": 1,
     "reason": "remaining production throw new Error; convert to AlayaError family"
   },

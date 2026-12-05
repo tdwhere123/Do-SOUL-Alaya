@@ -7,10 +7,10 @@ import {
   runConditionalFieldRecall,
   toSourceObserverRow
 } from "../../../../recall/recall-service.js";
-import { defaultBudget, SNAPSHOT_ID, INTERPRETATION_CLOCK } from "../reference/deployment.fixture.js";
+import { FAR_FUTURE_EXPIRY, defaultBudget, SNAPSHOT_ID, INTERPRETATION_CLOCK } from "../reference/deployment.fixture.js";
 import { BoundedIndexPayload } from "../../../../recall/runtime/index-payload.js";
 
-function recall(metadata: boolean, memoryBytes = 1_000_000) {
+function recall(metadata: boolean, encodedBytes?: number) {
   const row = toSourceObserverRow({
     object_id: "memory", sourceRevision: "rev", content: "needle source content",
     lifecycle_state: "active", scope_class: "project", dimension: "episode",
@@ -21,9 +21,10 @@ function recall(metadata: boolean, memoryBytes = 1_000_000) {
     } : {})
   });
   return runConditionalFieldRecall({
-    workspace_id: "workspace", query_text: "needle", budget: defaultBudget({ memory_bytes: memoryBytes }),
+    workspace_id: "workspace", query_text: "needle", budget: defaultBudget(),
+    ...(encodedBytes === undefined ? {} : { delivery_budget: { max_total_tokens: 2_000, max_encoded_bytes: encodedBytes } }),
     snapshot_id: SNAPSHOT_ID, interpretation_clock: INTERPRETATION_CLOCK,
-    as_of: INTERPRETATION_CLOCK, expires_at: "2026-12-01T00:00:00.000Z",
+    as_of: INTERPRETATION_CLOCK, expires_at: FAR_FUTURE_EXPIRY,
     readers: {
       lexical: () => ({ ids: ["memory"], nativeVisits: 1, nativeBytes: 6,
         rowsRead: 1, bytesRead: 6, truncated: false }),

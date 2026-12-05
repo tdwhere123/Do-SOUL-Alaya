@@ -19,7 +19,6 @@ import {
   observationSpanMatchesPin,
   spanOverlapsMergedIntervals,
   uncoveredPhysicalBytes,
-  versionedPinKey,
   type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { evaluatePremiseGoalRow } from "./premise-bindings.js";

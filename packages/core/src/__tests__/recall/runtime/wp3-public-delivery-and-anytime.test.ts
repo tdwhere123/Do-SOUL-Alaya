@@ -16,6 +16,7 @@ import {
   type TaskContract
 } from "@do-soul/alaya-protocol";
 import { SqliteFieldSourceRecordRepo, type StorageDatabase } from "@do-soul/alaya-storage";
+import { CoreError } from "../../../shared/errors.js";
 import {
   RecallService,
   admitGroundedDifferenceEdge,
@@ -232,7 +233,7 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
     expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
   });
 
-  it("accounts selector work against navigationMeter and authoritative field budget within a 220-unit request", async () => {
+  it("accounts selector and receipt framing work against both tight and serviceable request allowances", async () => {
     const slice = await openSourceSlice((db) => databases.add(db));
     const repo = new SqliteFieldSourceRecordRepo(slice.database, fieldSha256);
     const records = ["Alpha", "Beta", "Gamma"].map((n, i) => hashedOriginalRecord(WS, `dog ${n}`, `src-220-${i}`));
@@ -257,29 +258,39 @@ describe("WP3 Public-Entry End-to-End Trace, Parity & Tight Budget", () => {
       coarse_filter: { ...policy.coarse_filter, deterministic_match: { ...policy.coarse_filter.deterministic_match, scope_filter: null } },
       fine_assessment: { ...policy.fine_assessment, budgets: { ...policy.fine_assessment.budgets, max_entries: 2, max_total_tokens: 2000 } }
     };
-    const runBudget = async (workUnits: number, finalizationReserve: number, minEnvelope: number) => {
-      const res = await service.recall({
+    const runBudget = (workUnits: number, finalizationReserve: number, minEnvelope: number) =>
+      service.recall({
         workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "dog" }, strategy: "chat", queryText: "dog",
         policyOverride: tightPolicy, pageBudget: 2, result_kind_view: "source_only",
         budget: { schema_version: 1, work_units: workUnits, memory_bytes: 500_000, finalization_reserve: finalizationReserve, page_budget: 2, min_envelope: minEnvelope },
         task_evidence: { mode: "select", contract, observations: obs, difference_edges: diffs },
         ...capableRecallConsumerDeclaration()
       } as Parameters<RecallService["recall"]>[0]);
-      const receipt = TaskDeliveryReceiptSchema.parse(res.execution_receipt?.task_delivery_receipt);
-      expect(receipt.within_wire_budget).toBe(true);
-      expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(0);
-      expect(receipt.resource_vector.work_units_spent).toBeLessThanOrEqual(workUnits);
-      expect(receipt.anytime_bounds).toBeDefined();
-      expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
-      return { res, receipt };
-    };
-    const r220 = await runBudget(220, 20, 5);
-    if (r220.res.index.entries.length === 0) {
-      expect(r220.res.index.completeness.transport).toBe("interrupted");
-      expect(r220.receipt.anytime_bounds!.lower_bound_L).toBe(0);
-    }
-    const r320 = await runBudget(1500, 100, 10);
-    expect(r320.res.index.entries.length).toBeGreaterThan(0);
-    expect(r320.receipt.anytime_bounds!.lower_bound_L).toBeGreaterThanOrEqual(1);
+
+    // The public path must fund receipt framing after the selector and field debit.
+    const refusal = await runBudget(220, 20, 5).catch((error: unknown) => {
+      if (!(error instanceof CoreError)) throw error;
+      return error;
+    });
+    expect(refusal).toMatchObject({ code: "CONFLICT", details: {
+      outcome: "resource_exhausted", resource: "framing_work",
+      execution_receipt: { requested_budget: { work_units: 220 } }
+    } });
+    if (!(refusal instanceof CoreError)) throw new Error("Expected a framing work refusal");
+    const incurred = refusal.details?.execution_receipt as ConditionalFieldRecallResult["execution_receipt"];
+    expect(incurred?.task_delivery_receipt).toBeUndefined();
+    expect(incurred?.actual?.request_work_units_spent).toBeGreaterThan(0);
+    expect(incurred?.actual?.request_work_units_spent).toBeLessThanOrEqual(220);
+    expect(incurred?.actual?.phases.index.budget_work).toBeGreaterThan(0);
+
+    const result = await runBudget(1500, 100, 10);
+    const receipt = TaskDeliveryReceiptSchema.parse(result.execution_receipt?.task_delivery_receipt);
+    expect(result.index.entries.length).toBeGreaterThan(0);
+    expect(receipt.within_wire_budget).toBe(true);
+    expect(receipt.resource_vector.work_units_spent).toBeGreaterThan(0);
+    expect(receipt.resource_vector.work_units_spent).toBeLessThanOrEqual(1500);
+    expect(receipt.anytime_bounds).toBeDefined();
+    expect(receipt.anytime_bounds!.lower_bound_L).toBeGreaterThanOrEqual(1);
+    expect(receipt.anytime_bounds!.lower_bound_L).toBeLessThanOrEqual(receipt.anytime_bounds!.upper_bound_U);
   });
 });

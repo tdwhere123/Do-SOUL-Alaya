@@ -489,7 +489,7 @@ describe("TaskEvidenceReducer, correlated guard worlds & ScopeCertificate", () =
       interpretation_clock: "2023-01-25T00:00:00Z"
     });
     expect(evaluateTemporalReading({
-      kind: "interval", start_iso: "2023-01-03T00:00:00Z", end_iso: "2023-01-12T23:59:59Z", time_span: janObs.mention_span
+      kind: "interval", start_iso: "2023-01-03T00:00:00Z", end_iso: "2023-01-12T23:59:59Z"
     }, overlappingReq)).toBe("within_window");
   });
 });

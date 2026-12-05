@@ -1017,24 +1017,32 @@ describe("Page-1 fixed-fragment Delta + Next packing", () => {
     }));
     expect(generous.index.entries.length).toBeGreaterThanOrEqual(4);
 
-    // Sweep tight work_units across the boundary where initial 8-entry projection succeeds,
-    // verifying Page 1 never shrinks below firstVirtualWidth (= 4).
+    // Sweep across the paid framing boundary after the eight-entry projection.
+    // A fitted page must retain at least the four-entry literal baseline.
     let succeededCount = 0;
-    for (let work = 180; work <= 470; work += 8) {
-      let res;
+    let interruptedCount = 0;
+    for (let work = 380; work <= 700; work += 8) {
+      let res: ReturnType<typeof runConditionalFieldRecallWithReceipt>;
       try {
         res = runConditionalFieldRecallWithReceipt(makeRequest(heavyReaders, {
           budget: defaultBudget({ page_budget: 10, work_units: work, finalization_reserve: 100 }),
           delivery_budget: { max_total_tokens: 3_000, max_encoded_bytes: 1_000_000 }
         }));
-      } catch {
+      } catch (error) {
+        expect(error).toMatchObject({ code: "CONFLICT", details: { outcome: "resource_exhausted" } });
+        interruptedCount += 1;
         continue;
       }
-      if (res.index.completeness.transport === "interrupted") continue;
+      expect(res.execution_receipt.actual?.request_work_units_spent).toBeLessThanOrEqual(work);
+      if (res.index.completeness.transport === "interrupted") {
+        interruptedCount += 1;
+        continue;
+      }
       succeededCount += 1;
-      expect(res.index.entries.length).toBeGreaterThanOrEqual(4);
+      expect(res.index.entries.length, `framed at ${work} work units`).toBeGreaterThanOrEqual(4);
     }
     expect(succeededCount).toBeGreaterThan(5);
+    expect(interruptedCount).toBeGreaterThan(0);
   });
 
   it("skips already-failed core slots in residual Next without repeating SQLite reads or dependency checks, while extending succeeded core slots", () => {

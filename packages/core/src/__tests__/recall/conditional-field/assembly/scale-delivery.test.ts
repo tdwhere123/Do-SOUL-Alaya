@@ -39,7 +39,9 @@ describe("native lexical delivery at corpus scale", () => {
     const large = { ...small, memory_bytes: 10_000_000 };
     const recovered = run(large, blocked);
     expect(run(large, blocked)).toEqual({ ...recovered, page_purpose: "retry" });
-    expect(run(small, blocked)).toEqual({ ...recovered, page_purpose: "retry" });
+    expect(() => run(small, blocked)).toThrowError(expect.objectContaining({ code: "CONFLICT",
+      details: expect.objectContaining({ outcome: "resource_exhausted", resource: "framing_memory" }) }));
+    expect(run(large, blocked)).toEqual({ ...recovered, page_purpose: "retry" });
     page = recovered;
     ids.push(...page.entries.map((entry) => entry.object_id));
     for (let attempt = 0; attempt < 40 && page.continuation !== null; attempt += 1) {
@@ -156,9 +158,11 @@ describe("native lexical delivery at corpus scale", () => {
     const revisions = pages.flatMap((page) => page.entries.map(indexEntryRevision));
     expect(new Set(revisions).size).toBe(revisions.length);
     for (const page of pages) expect(new Set(page.entries.map((entry) => (entry.object_id ?? ""))).size).toBe(page.entries.length);
-    // Typed updates are not new slots: earlier-sorting discoveries revise proof
-    // without re-listing the already-emitted identity in entries.
-    expect(pages.some((page) => (page.product_updates?.length ?? 0) > 0 || page.page_purpose === "update")).toBe(true);
+    // Each target has one distinct relation proof. Later, earlier-sorting
+    // discoveries must leave the earlier identities and their proofs intact.
+    expect(delivered[0]! > delivered.at(-1)!).toBe(true);
+    expect(pages.flatMap(page => page.product_updates ?? [])).toEqual([]);
+    expect(pages.flatMap(page => page.entries).every(entry => entry.explanation_ids.length > 0)).toBe(true);
     expect(delivered.length).toBe(new Set(delivered).size);
     const latest = new Map(pages.flatMap((page) => page.entries.map((entry) => [(entry.object_id ?? ""), canonicalProductIdentityOfEntry(entry)] as const)));
     const complete = collectPages(readers, defaultBudget({ work_units: 10_000, finalization_reserve: 1_000,

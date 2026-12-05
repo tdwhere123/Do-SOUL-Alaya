@@ -6,13 +6,12 @@ import { SourceSemanticResourceLedger,
   CONDITIONAL_FIELD_SCHEMA_VERSION, sharedProductIdentity, indexEntryCacheKey,
   stableCanonicalStringify,
   type InformationIndex, type QueryInterpretation } from "@do-soul/alaya-protocol";
-import { interpretationIdentity } from "../conditional-field/query/compile-query.js";
 import type { FieldEngineState } from "../conditional-field/engine/field-engine.js";
 import { fieldProgressFingerprint, retainedProjectionPreparationAdvanced } from "../conditional-field/index/facet-visit-accounting.js";
 import { BoundedIndexPayload } from "./index-payload.js";
 import { deliveredPayloadEntry, recallDeliveryIdentity, issuedDeliveryRevoked,
   invalidateFieldDelivery, replayIssuedDelivery, replayIssuedIndex, resumeIndexProjection,
-  observationSettled, facetIndexStillOpen, quoteIndexDeliveryRetention } from "./index-continuation.js";
+  observationSettled, facetIndexStillOpen } from "./index-continuation.js";
 import { attachIndexSurfaces, commitPreparedIndex, prepareIndexCommit, prepareFittedProgressCommit, replayIssuedSurfaces } from "./recall-index-commit.js";
 import { enrichSettledPassagePage } from "./passage-match-enrichment.js";
 import { refitPassageEnrichment } from "./passage-match-refit.js";

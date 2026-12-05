@@ -2,6 +2,7 @@ import { explicitRelationProposal } from "../reference/explicit-relation.fixture
 import { afterEach, describe, expect, it } from "vitest";
 import { MemoryDimension, type Continuation, type InformationIndex, type RequestBudget } from "@do-soul/alaya-protocol";
 import type { StorageDatabase } from "@do-soul/alaya-storage";
+import { CoreError } from "../../../../shared/errors.js";
 import {
   runConditionalFieldRecallWithReceipt,
   toSourceObserverRow,
@@ -17,12 +18,12 @@ const QUERY = "find observed_log from x to y";
 const CLOCK = "2026-09-07T00:00:00.000Z";
 
 describe("runner facet hold does not trap a truncated-open index", () => {
-  it("retains bounded facet preparation and recovers every member after an explicit proof resource rejection", async () => {
+  it("recovers every member from retained facet preparation after a framing work refusal", async () => {
     const slice = await openSourceSlice((database) => databases.add(database));
     const ids = await plantHub(slice, 24);
     const readers = readersFor(slice);
-    // The memory payload read reserve is 6, so hold = min(page_budget, n) * 7.
-    // page_budget 800 with 24 spokes zeros cap against this remaining reserve.
+    // A wide page on a small work allowance can advance preparation before
+    // there is enough work to frame the membership.
     const starved = defaultBudget({
       memory_bytes: 10_000_000,
       work_units: 64,
@@ -32,18 +33,26 @@ describe("runner facet hold does not trap a truncated-open index", () => {
     });
     const first = recall(readers, starved);
     expect(first.index.entries).toEqual([]);
-    expect(first.index.representation.page_budget).toBe(starved.page_budget);
-    expect(first.index.completeness.logical_index).toBe("open");
+    expect(first.index.representation.page_budget).toBe(0);
+    expect(first.index.completeness.transport).toBe("interrupted");
     expect(first.index.continuation).not.toBeNull();
 
-    const starvedPages = collect(readers, starved, 64, first.index);
-    const delivered = new Set(starvedPages.flatMap((page) => page.entries.map((entry) => entry.object_id ?? "")));
-    for (const page of starvedPages) {
-      if (delivered.size === 0) {
-        expect(page.completeness.logical_index).toBe("open");
-        expect(page.continuation, JSON.stringify(page.completeness)).not.toBeNull();
+    const starvedPages = [first.index];
+    let refusal: CoreError | undefined;
+    for (let attempt = 0; attempt < 64; attempt += 1) {
+      const token = starvedPages.at(-1)!.continuation;
+      expect(token).not.toBeNull();
+      try {
+        starvedPages.push(recall(readers, starved, token).index);
+      } catch (error) {
+        if (!(error instanceof CoreError)) throw error;
+        refusal = error;
+        break;
       }
     }
+    expect(refusal).toMatchObject({ code: "CONFLICT", details: {
+      outcome: "resource_exhausted", resource: "framing_work"
+    } });
 
     const ample = defaultBudget({
       memory_bytes: 10_000_000,
@@ -52,15 +61,13 @@ describe("runner facet hold does not trap a truncated-open index", () => {
       min_envelope: 1,
       page_budget: 4
     });
-    const seed = starvedPages.at(-1) ?? first.index;
-    expect(seed.continuation).toBeNull();
-    expect(seed.completeness.logical_index).toBe("resource_rejected");
-    expect(seed.completeness.payload).toBe("resource_rejected");
-    expect(seed.completeness.transport).toBe("resource_rejected");
-    const recovery = recall(readers, ample).index;
-    const pages = collect(readers, ample, 40, recovery);
-    const members = new Set(pages.flatMap((page) => page.entries.map((entry) => entry.object_id ?? "")));
-    expect([...members]).toEqual(expect.arrayContaining(ids.slice(1)));
+    const seed = starvedPages.at(-1)!;
+    expect(seed.continuation).not.toBeNull();
+    const recovery = recall(readers, ample, seed.continuation).index;
+    const recovered = collect(readers, ample, 40, recovery);
+    expect(recovered.at(-1)!.continuation).toBeNull();
+    const members = [...starvedPages, ...recovered].flatMap(page => page.entries.map(entry => entry.object_id));
+    expect(members.sort()).toEqual(ids.slice(1).sort());
   });
 });
 

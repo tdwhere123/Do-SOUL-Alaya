@@ -12,6 +12,7 @@ import {
   requireHostSpan
 } from "../../../index.js";
 import { scoreOperandActions } from "../../../recall/observation/task-operand-actions.js";
+import { initializeTaskObservationSession } from "../../../recall/observation/task-observation-loop.js";
 import { buildCorpusTokenStats, computeActionKey, type RouteCtx } from "../../../recall/observation/task-gap-routing.js";
 import { admitObs, catWith, contractFor, makeExp } from "./task-selector-fixtures.js";
 
@@ -124,6 +125,7 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
     const [o1, o2, o3] = [obs("d1", "tabby cat Mochi"), obs("d2", "beagle Milo"), obs("d3", "parrot Kiwi")] as const;
     const route: RouteCtx = {
       queryTokens: ["pets"], unreadByRoot: new Map(), exposuresByPin: new Map(), exposedSlots: new Set(),
+      incumbentCoverage: new Map(), discoveryCoverage: new Map(),
       exposureWorkspaces: ["ws-disc"], directoryEntries: [], isSettled: () => false,
       actionIdentity: computeActionKey, unaddressableClues: [], stats: buildCorpusTokenStats([exp], []), defaultWorkspaceId: "ws-disc"
     };
@@ -205,10 +207,8 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
       contract, reduction, observations: [obs], exposures: [exp],
       bridge_hints: [{ query_hint: "settled", bridge_tokens: ["alreadydone"] }],
       session: {
-        schema_version: 1, total_budget: 10, remaining_budget: 10, spent_budget: 0, finalization_reserve: 1,
-        min_envelope: 0, max_steps: 4, remaining_steps: 4, steps_taken: 0,
-        settled_action_keys: [computeActionKey(settledHintAction)], failed_action_keys: [],
-        zero_gain_action_keys: [], attempted_action_keys: [], cancelled: false
+        ...initializeTaskObservationSession({ maxObservationSteps: 4, remainingWorkUnits: 10, finalizationReserve: 1 }),
+        settled_action_keys: [computeActionKey(settledHintAction)]
       }
     });
     expect(settledHintPlan.gaps.some((g) => g.legal_action.kind === "bridge_recall" && g.legal_action.bridge_tokens.includes("ice"))).toBe(true);

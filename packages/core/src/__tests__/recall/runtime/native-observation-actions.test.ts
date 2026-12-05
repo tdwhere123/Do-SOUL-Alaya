@@ -58,7 +58,7 @@ describe("bounded native observation actions", () => {
           resource_refusals: [], limitations: [],
           accounting: { attempted: 5, admitted: 5, duplicate: 0, rejected: 0, scope_denied: 0, native_unknown: 0,
             resource_refused: 0, stale: 0, nomination_limit: 0 },
-          lexical: { completion: "complete", index_coverage: "complete", reason: null, limitations: [], tokenization: null },
+          lexical: { completion: "complete", index_coverage: "partial", reason: null, limitations: [], tokenization: null },
           vector: { completion: "not_run", state: null, reason: null, inspected_windows: 0, invalid_windows: 0,
             validation: "not_run", ranking: "exact_over_inspected_subset", input: { status: "unavailable", reason: "test" } }
         }

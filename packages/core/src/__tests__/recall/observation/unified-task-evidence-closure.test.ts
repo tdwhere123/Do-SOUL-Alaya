@@ -156,7 +156,7 @@ describe("Unified Cross-Layer Contract, Algebra, PackScore & Receipt Closure", (
       temporal_grounded_count: 1, residual_count: 0, latest_support: 0,
       joined_binding_count: 0, endpoint_delta_resolved: 0, endpoint_evidence_tier: 0, endpoint_temporal_witness_count: 0,
       witnessed_goal_count: 0, latest_order_key: "",
-      unlocked_component_count: 0, obligation_count: 0, covered_obligations: [], slot_count: 2,
+      unlocked_component_count: 0, obligation_count: 0, retention_priority_sum: 0, covered_obligations: [], slot_count: 2,
       interval_union_bytes: 200, access_position_sum: 2, has_tentative_conflict: false
     };
     const joinedPair: PackScore = {

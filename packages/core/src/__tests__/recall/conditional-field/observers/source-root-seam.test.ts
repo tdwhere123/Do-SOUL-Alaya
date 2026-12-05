@@ -179,7 +179,7 @@ describe("source-root seam membership", () => {
     const observed = observeConditionalField(seedInput({
       program: literalProgram(needle),
       readers: readerFor(reader),
-      actionWork: 10,
+      actionWork: 11,
       page_limit: 4
     }));
     expect(observed.page.observations.some((row) => row.object_id === capsuleId)).toBe(true);
