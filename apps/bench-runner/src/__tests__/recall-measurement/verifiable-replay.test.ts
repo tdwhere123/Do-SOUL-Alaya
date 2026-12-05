@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -673,7 +673,11 @@ it("passes WP4b natural/human predictions and rejects total/subset/extra/swapped
   }).structured_reasons).toEqual(expect.arrayContaining(["wrong_stated_count"]));
 });
 
-it("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
+// EXP2/CF2/D23 archives live in uncommitted .do-it/bench-runs; CI clones do not carry them.
+it.skipIf(!existsSync(join(
+  WP1_HISTORICAL_ALAYA_ROOT,
+  ".do-it/bench-runs/openai-gpt-4o-mini/c54-stage2b-exp2/summary.json"
+)))("covers every saved historical record and writes closure artifacts only under tmpdir", () => {
   const predictions = loadHistoricalPredictions(WP1_HISTORICAL_ALAYA_ROOT);
   const coverage = historicalCoverage(predictions);
   expect(coverage).toEqual({ reader_answers: 18, selector_only: 8 });

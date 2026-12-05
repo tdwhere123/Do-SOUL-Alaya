@@ -30,7 +30,10 @@ function walkKernelSegments(
 ): string {
   let current = baseDir;
   onStep?.(current);
-  for (const seg of splitPlatformSegments(rawPath)) {
+  // Absolute Win32 paths put the drive in both rootOf() and the first split
+  // segment (`C:`). Re-joining that segment onto `C:\` yields `C:\C:\...`.
+  const toWalk = isAbsolute(rawPath) ? rawPath.slice(rootOf(rawPath).length) : rawPath;
+  for (const seg of splitPlatformSegments(toWalk)) {
     if (seg.length === 0 || seg === ".") continue;
     if (seg === "..") {
       current = dirname(current);

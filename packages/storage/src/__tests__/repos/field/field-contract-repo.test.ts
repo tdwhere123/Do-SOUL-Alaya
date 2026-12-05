@@ -422,6 +422,8 @@ describe("field contract repos", () => {
       const roRepo = new SqliteFieldProjectionGenerationRepo(roDb, fieldSha256);
       expect(roRepo.readActive("workspace-1")?.generation_id).toBe(bigNext.generation_id);
     } finally {
+      for (const database of tracked) database.close();
+      tracked.clear();
       rmSync(dir, { recursive: true, force: true });
     }
   });

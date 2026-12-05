@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { AlayaError } from "@do-soul/alaya-protocol";
 import {
   C50_CACHE_COUNT,
@@ -29,7 +30,7 @@ import {
   type HistoricalRescoreRow
 } from "./historical-rescore.js";
 
-export const WP1_HISTORICAL_ALAYA_ROOT = "/home/tdwhere/vibe/Do-SOUL-Alaya";
+export const WP1_HISTORICAL_ALAYA_ROOT = resolve(fileURLToPath(new URL("../../../../../../", import.meta.url)));
 export const WP1_MEASUREMENT_CLOSURE_REL = ".do-it/bench-runs/openai-gpt-4o-mini/c54-wp1-measurement-closure";
 export const WP1_READER_ANSWER_COUNT = 18;
 export const WP1_SELECTOR_ONLY_COUNT = 8;

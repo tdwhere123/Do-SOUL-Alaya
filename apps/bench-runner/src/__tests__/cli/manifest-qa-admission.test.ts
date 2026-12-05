@@ -87,8 +87,12 @@ describe("manifest-qa admission", () => {
       writeFileSync(replacement, "replaced-bytes");
       const openedSnap = openAndHashAdmittedRegularFile(swapTarget, "snapshot_path");
       try {
-        renameSync(replacement, swapTarget);
-        expect(() => copyFromOpenAdmittedFile(openedSnap, join(swapDir, "copied.bin"), "snapshot_path")).toThrow(/descriptor changed|mutated or unlinked/);
+        if (process.platform === "win32") {
+          expect(() => renameSync(replacement, swapTarget)).toThrow(/EPERM|EACCES|EBUSY/u);
+        } else {
+          renameSync(replacement, swapTarget);
+          expect(() => copyFromOpenAdmittedFile(openedSnap, join(swapDir, "copied.bin"), "snapshot_path")).toThrow(/descriptor changed|mutated or unlinked|pathname no longer binds/u);
+        }
       } finally {
         try { closeSync(openedSnap.fd); } catch { /* Closed */ }
       }

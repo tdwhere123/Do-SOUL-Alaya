@@ -6,6 +6,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { resolveKernelPath } from "../../cli/manifest-qa/held-out.js";
 import { createAuditedSourceAdmission, fieldContractSha256 } from "@do-soul/alaya-core";
 import { SqliteEventLogRepo, initDatabase, prepareIndexedRecallProjection } from "@do-soul/alaya-storage";
 import BetterSqlite3 from "better-sqlite3";
@@ -151,13 +152,14 @@ describe("preproduce-manifest CLI", () => {
       derivedDb.close();
     }
 
-    expect(rewritten.panel24.items[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
-    expect(rewritten.lme60[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
+    const publishedDerivedPath = resolveKernelPath(expectedDerivedPath);
+    expect(rewritten.panel24.items[0]).toMatchObject({ snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha });
+    expect(rewritten.lme60[0]).toMatchObject({ snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha });
     expect(rewritten.locomo60[0]).toMatchObject({
-      snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha,
-      config: { snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha }
+      snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha,
+      config: { snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha }
     });
-    expect(rewritten.preflight12[0]).toMatchObject({ snapshot_path: expectedDerivedPath, snapshot_sha256: derivedSha });
+    expect(rewritten.preflight12[0]).toMatchObject({ snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha });
 
     const receipt = JSON.parse(readFileSync(join(outDir, "preproduction_receipt.json"), "utf8")) as {
       unique_snapshot_count: number;
@@ -309,8 +311,9 @@ describe("preproduce-manifest CLI", () => {
     const derivedSha = rewritten.panel24[0]!.snapshot_sha256;
     const derivedPath = join(outDir, "snapshots", derivedSha, "source-index.sqlite");
     expect(hashRegularFileNoFollow(derivedPath)).toBe(derivedSha);
-    expect(rewritten.panel24[0]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws1" });
-    expect(rewritten.panel24[1]).toMatchObject({ snapshot_path: derivedPath, snapshot_sha256: derivedSha, workspace_id: "ws2" });
+    const publishedDerivedPath = resolveKernelPath(derivedPath);
+    expect(rewritten.panel24[0]).toMatchObject({ snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha, workspace_id: "ws1" });
+    expect(rewritten.panel24[1]).toMatchObject({ snapshot_path: publishedDerivedPath, snapshot_sha256: derivedSha, workspace_id: "ws2" });
 
     const receipt = JSON.parse(readFileSync(join(outDir, "preproduction_receipt.json"), "utf8")) as {
       unique_snapshot_count: number;
@@ -470,8 +473,8 @@ describe("preproduce-manifest CLI", () => {
     };
     const derived1 = okRewritten.panel24[0]!.snapshot_path;
     const derived2 = okRewritten.panel24[1]!.snapshot_path;
-    expect(derived1).toBe(join(outDir, "snapshots", okRewritten.panel24[0]!.snapshot_sha256, "source-index.sqlite"));
-    expect(derived2).toBe(join(outDir, "snapshots", okRewritten.panel24[1]!.snapshot_sha256, "source-index.sqlite"));
+    expect(derived1).toBe(resolveKernelPath(join(outDir, "snapshots", okRewritten.panel24[0]!.snapshot_sha256, "source-index.sqlite")));
+    expect(derived2).toBe(resolveKernelPath(join(outDir, "snapshots", okRewritten.panel24[1]!.snapshot_sha256, "source-index.sqlite")));
     const receiptPath = join(outDir, "preproduction_receipt.json");
     const prior = { d1: sha256File(derived1), d2: sha256File(derived2), m: sha256File(outManifest), r: sha256File(receiptPath) };
     const retryRes = await runWithCapturedStderr(["--manifest", failManifest, "--out-dir", outDir, "--manifest-out", outManifest]);
@@ -567,7 +570,7 @@ describe("preproduce-manifest CLI", () => {
       panel24: Array<{ snapshot_path: string; snapshot_sha256: string }>;
     };
     const dbV1Path = publishedV1.panel24[0]!.snapshot_path;
-    expect(dbV1Path).toBe(join(outDir, "snapshots", publishedV1.panel24[0]!.snapshot_sha256, "source-index.sqlite"));
+    expect(dbV1Path).toBe(resolveKernelPath(join(outDir, "snapshots", publishedV1.panel24[0]!.snapshot_sha256, "source-index.sqlite")));
     const priorHashes = {
       manifestV1: sha256File(manifestV1Out),
       receipt: sha256File(receiptPath),
@@ -666,7 +669,7 @@ describe("preproduce-manifest CLI", () => {
       preflight12: { lme: string[]; locomo: string[]; all: string[] };
     };
     const derivedSha = rewritten.lme60[0]!.snapshot_sha256;
-    expect(rewritten.lme60[0]!.snapshot_path).toBe(join(outDir, "snapshots", derivedSha, "source-index.sqlite"));
+    expect(rewritten.lme60[0]!.snapshot_path).toBe(resolveKernelPath(join(outDir, "snapshots", derivedSha, "source-index.sqlite")));
     expect(rewritten.preflight12).toEqual(preflightMeta);
   });
 
@@ -722,6 +725,6 @@ describe("preproduce-manifest CLI", () => {
       preflight12: { items: Array<{ snapshot_path: string; snapshot_sha256: string }> };
     };
     const derivedSha = rewritten.preflight12.items[0]!.snapshot_sha256;
-    expect(rewritten.preflight12.items[0]!.snapshot_path).toBe(join(outDir, "snapshots", derivedSha, "source-index.sqlite"));
+    expect(rewritten.preflight12.items[0]!.snapshot_path).toBe(resolveKernelPath(join(outDir, "snapshots", derivedSha, "source-index.sqlite")));
   });
 });
