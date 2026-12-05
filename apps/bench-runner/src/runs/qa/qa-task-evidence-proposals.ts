@@ -323,7 +323,7 @@ function sourceLiteralMeasure(raw: unknown, mention: CatalogRow, spans: readonly
     source: { text: fragment.text, start_byte: fragment.startByte, more_after: false },
     spans, measure: parsed.data
   }, quote);
-  if (witness === "bounded") return witness;
+  if (witness === "bounded" || witness === "non_additive") return witness;
   if (typeof witness === "object" && (witness.duration === true ||
       (witness.currency !== undefined && (!fromState || witness.currency.additive)) ||
       (!fromState && /^\d+(?:,\d{3})*(?:\.\d+)?-[a-z]+$/iu.test(witness.literal)))) {
@@ -350,16 +350,17 @@ function optionalOperands(
   const grounded = row.value_quote !== undefined && valueQuote === undefined ? undefined
     : sourceLiteralMeasure(measure.data ?? (fromState ? row.state_value : undefined), mention, spans, valueQuote, fromState);
   const literal = typeof grounded === "object" ? grounded : undefined;
+  const excludedMeasure = grounded === "bounded" || grounded === "non_additive";
   if (!state.success) report("invalid_state_value");
   if (!key.success) report("invalid_canonical_key");
   else if (key.data !== undefined && groundedKey === undefined) report("unwitnessed_canonical_key");
-  if (!measure.success || (grounded === "bounded" && measure.data !== undefined)) report("invalid_measure");
+  if (!measure.success || (excludedMeasure && measure.data !== undefined)) report("invalid_measure");
   if (!effectiveAt.success) report("invalid_effective_at");
   if (!bindings.success) report("invalid_bindings");
   if (!goals.success) report("invalid_goal_ids");
   if (row.value_quote !== undefined && valueQuote === undefined) report("invalid_value_quote");
   return {
-    state_value: state.data, canonical_key: groundedKey, measure: grounded === "bounded" ? undefined : literal?.measure ?? measure.data,
+    state_value: state.data, canonical_key: groundedKey, measure: excludedMeasure ? undefined : literal?.measure ?? measure.data,
     effective_at_iso: effectiveAt.data, value_quote: literal?.value_quote ?? valueQuote, bindings: bindings.data, goal_ids: goals.data
   };
 }

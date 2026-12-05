@@ -149,13 +149,15 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
   return undefined;
 }
 
-type MeasureGrounding = Readonly<{ literal: string; unit: string; currency?: CurrencyWitness; duration?: boolean }> | "bounded" | "ungrounded";
+type MeasureGrounding = Readonly<{ literal: string; unit: string; currency?: CurrencyWitness; duration?: boolean }> |
+  "bounded" | "non_additive" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
 const UNIT_WORD = String.raw`(?!(?:and|or|to|but|then|before|after|while|when|because|although|until|since)\b)[\p{L}%°]+`;
 const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[-–—]?\s*${UNIT_WORD}(?:\s+${UNIT_WORD}){0,3})?`;
 const PREVIOUS_ENDPOINT = new RegExp(String.raw`(?:\bbetween\s+${ENDPOINT}\s+and|${ENDPOINT}\s*(?:[-–—]?\s*\b(?:to|or)\b|[-–—]))\s*$`, "iu");
 const NEXT_ENDPOINT = new RegExp(String.raw`^\s*(?:[-–—]?[\p{L}%°]+\s*)?(?:\b(to|or)\s+|[-–—]\s*)${ENDPOINT}`, "iu");
-const TRAILING_QUALIFIER = /^\s*(?:\+|[-–—]?\s*ish\b|plus\b|approx(?:\.|imately\b|\b)|or\s+(?:so|more|less|fewer)\b|(?:hundred|thousand|million|billion|trillion)\b)/iu;
+const TRAILING_QUALIFIER = /^\s*(?:,\s*)?(?:\+|[-–—]?\s*ish\b|plus\b|approx(?:\.|imately\b|\b)|roughly\b|more or less\b|give or take\b|or\s+(?:so|more|less|fewer)\b|(?:hundred|thousand|million|billion|trillion)\b)/iu;
+const RATE_DENOMINATOR = /^\s*(?:,\s*)?(?:per\b|each\b|(?:an?\s+|\/\s*)(?:night|day|hour|hr|week|wk|month|mo|year|yr)s?\b)/iu;
 const TRANSITION = String.raw`\b(?:went|changed|rose|fell|increased|decreased|dropped|moved|shifted|climbed)\s+from`;
 const TRANSITION_FROM = new RegExp(String.raw`${TRANSITION}\s*$`, "iu");
 const TRANSITION_TO = new RegExp(String.raw`${TRANSITION}\s+${ENDPOINT}\s+to\s*$`, "iu");
@@ -222,9 +224,12 @@ function measureGrounding(
       const relation = symbol ? MONEY_PREDICATE.exec(before)?.[1] : undefined;
       if (symbol && (relation === undefined || OTHER_DOLLAR.test(text.slice(range[1], range[1] + 40)))) continue;
       const tail = clause === undefined ? "" : sourceBytes.toString("utf8", bytes.end - source.start_byte, clause.clauseEnd - source.start_byte);
+      const rate = RATE_DENOMINATOR.test(text.slice(range[1], range[1] + 96)) ||
+        /\b(?:each|per)\b/iu.test(tail);
+      if (rate && measure.kind === "extensive") return "non_additive";
       const currency = relation === undefined || clause === undefined ? undefined : {
         relation, tail, clauseStart: clause.clauseStart, clauseEnd: clause.clauseEnd,
-        additive: relation.toLowerCase() !== "cost" && !/\b(?:each|per)\b/iu.test(tail)
+        additive: relation.toLowerCase() !== "cost" && !rate
       };
       result = { literal, unit: symbol ? "USD" : measure.unit, currency,
         duration: text[end] === "-" && DURATION_UNIT.test(unit) && ELAPSED_ACTIVITY.test(before) };

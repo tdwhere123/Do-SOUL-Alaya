@@ -5,10 +5,13 @@ import type {
   IssuedSpanEntry,
   PremiseGoal,
   SourceExposureDescriptor,
+  SourceSemanticResourceLedger,
   VariableBindings
 } from "@do-soul/alaya-protocol";
 import { versionedPinKey } from "./physical-interval-coverage.js";
-import { evaluatePremiseGoalRow, normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
+import { spanReopenedIn } from "./cited-observation-clause.js";
+import { evaluatePremiseGoalRow, normalizeBindingValue, reconcileObservationBindings, resolveObservationGoalIds } from "./premise-bindings.js";
+import type { EventActorWitness } from "./positive-constraint-grounding.js";
 import { resolveSpanTurnAttribution } from "./span-catalog.js";
 
 const HAN_RE = /\p{Script=Han}/u;
@@ -169,6 +172,32 @@ export type SubjectAttributionInput = Readonly<{
   target_subject?: string;
   premise_goals?: readonly PremiseGoal[];
 }>;
+
+/** Preserve a verified named event actor and its clause as reduction and receipt operands. */
+export function groundEventActor(
+  witness: EventActorWitness | undefined, exposure: SourceExposureDescriptor | undefined,
+  mention: IssuedSpanEntry, supporting: readonly IssuedSpanEntry[], bindings: VariableBindings | undefined,
+  meter?: SourceSemanticResourceLedger
+) {
+  if (witness === undefined || exposure === undefined) return { bindings, supporting_spans: supporting };
+  const { actor, startByte, endByte } = witness;
+  const bytes = Buffer.from(exposure.text, "utf8");
+  const hasClause = [mention, ...supporting].some((span) =>
+    span.abs_start <= startByte && span.abs_end >= endByte && spanReopenedIn(span, exposure, bytes));
+  if (!hasClause && supporting.length === 32) return { bindings, supporting_spans: supporting };
+  const bound = reconcileObservationBindings({ bindings, binding_assertions: { actor, holder: actor } });
+  if (hasClause || "reason" in bound) return { ...bound, supporting_spans: supporting };
+  const rel_start = startByte - exposure.start_byte;
+  const rel_end = endByte - exposure.start_byte;
+  const clause: IssuedSpanEntry = {
+    span_id: `event-clause-${startByte}-${endByte}`, kind: "clause",
+    workspace_id: exposure.workspace_id, root_id: exposure.root_id, source_version: exposure.source_version,
+    content_digest: exposure.content_digest, abs_start: startByte, abs_end: endByte, rel_start, rel_end,
+    text: bytes.toString("utf8", rel_start, rel_end)
+  };
+  meter?.retain(clause, "event actor clause");
+  return { ...bound, supporting_spans: [...supporting, clause] };
+}
 
 /** Single semantic authority enforcing target_subject attribution, concrete speaker precedence, and scoped goal exemptions. */
 export function resolveGroundedSubjectMatch(

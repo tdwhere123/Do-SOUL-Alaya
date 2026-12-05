@@ -110,11 +110,15 @@ it.each([
   ["I gave the hotel a 5-star rating.", { value: 5, unit: "stars" }, undefined, undefined],
   ["I gave the hotel a 5-star rating.", { value: 5, unit: "stars", quantity_kind: "intensive" }, undefined, undefined],
   ["The hotel cost $500.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["I paid $500 in total.", { value: 500, unit: "USD" }, "$500", "USD"],
+  ["I paid $500 a night.", { value: 500, unit: "USD" }, undefined, undefined],
   ["I paid $500 per night.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["I paid $500/hr.", { value: 500, unit: "USD" }, undefined, undefined],
   ["A 5-day camping trip is planned.", { value: 5, unit: "days" }, undefined, undefined],
   ["I read a 5-day forecast.", { value: 5, unit: "days" }, undefined, undefined],
   ["I took a 5-day to 7-day camping trip.", { value: 7, unit: "days" }, undefined, undefined],
   ["I raised $500 or so.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["I raised $500, or so.", { value: 500, unit: "USD" }, undefined, undefined],
   ["I raised $5 million.", { value: 5, unit: "USD" }, undefined, undefined],
   ["I helped raise $2,000 for the library.", { value: 2000, unit: "USD", label: "unrelated" }, undefined, undefined],
   ["I spent 5 dollars.", { value: 5, unit: "days" }, undefined, undefined]
@@ -134,10 +138,29 @@ it.each([
     { value: state_value.value, unit, kind: "extensive", basis: "explicit_quantity" });
 });
 
+it("drops a typed extensive rate while preserving a typed intensive rate", async () => {
+  const built = await buildQaTaskProposals({
+    contract: CallerTaskContractInputSchema.parse({ objective: { kind: "open_qa" } }),
+    question: "What was the hotel charge?", questionDate: clock, delivered: passage("I paid $500 a night."),
+    chat: async () => JSON.stringify({ observations: ["extensive", "intensive"].map((quantity_kind) => ({
+      mention_row: "S1", subject_match: "true", category_match: "true", realization_state: "realized_historical",
+      measure: { value: 500, unit: "USD", quantity_kind }, value_quote: "$500"
+    })) })
+  });
+  expect(built.proposals[0]?.measure).toBeUndefined();
+  expect(built.proposals[1]?.measure).toMatchObject({ kind: "intensive", unit: "USD", value: 500 });
+  expect(built.optionalFieldDiagnostics).toEqual([{ observationId: "obs-1", reason: "invalid_measure" }]);
+});
+
 it.each([
   ["When did Mike attend each of the three dinner parties? List all three dates.", "enumerate"],
   ["When did Mike attend both dinner parties?", "enumerate"],
   ["When did Mike attend the conferences?", "enumerate"],
+  ["When did Mike attend the conferences in Berlin?", "enumerate"],
+  ["When did Mike take the trips to Berlin?", "enumerate"],
+  ["When did Mike run with the dog?", "enumerate"],
+  ["When did Mike attend the conference in Berlin?", "open_qa"],
+  ["When did Mike go on a trip to Berlin?", "open_qa"],
   ["When did Mike attend the dinner party?", "open_qa"]
 ] as const)("routes the dated contract for %s to %s", async (question, expected) => {
   const runRecall = vi.fn(async (_args: Record<string, unknown>) => undefined);

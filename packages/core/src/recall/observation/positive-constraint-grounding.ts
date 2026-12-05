@@ -1,7 +1,7 @@
 import type {
   GroundedObservation, IssuedSpanEntry, SourceExposureDescriptor, SourceSemanticResourceLedger, TaskContract
 } from "@do-soul/alaya-protocol";
-import { citedClauses, enclosingCitedClause, spanReopenedIn, startsWithPastVerb } from "./cited-observation-clause.js";
+import { citedClauses, enclosingCitedClause, overlappingCitedClauses, spanReopenedIn, startsWithPastVerb } from "./cited-observation-clause.js";
 import { normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
 import { resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
@@ -9,8 +9,9 @@ type FrozenGoal = Pick<TaskContract, "target_subject" | "premise_goals" | "ident
 type Predicate = Readonly<{ relation: readonly string[]; object: readonly string[]; modifier?: readonly string[]; itemSlot: boolean;
   event?: boolean; companion?: readonly string[]; stateSlot?: boolean; currency?: boolean }>;
 type Requirement = Readonly<{ predicate?: Predicate; requiresPredicate: boolean; subject?: string; goals?: TaskContract["premise_goals"] }>;
+export type EventActorWitness = Readonly<{ actor: string; startByte: number; endByte: number }>;
 type PositiveConstraintResult = Readonly<{ status: "true" | "false" | "unknown"; witnessSpans?: readonly IssuedSpanEntry[];
-  assertedEvent?: boolean; state?: { holder: string; state_key: string; realization: "realized_current" | "realized_historical" } }>;
+  assertedEvent?: true; eventActor?: EventActorWitness; state?: { holder: string; state_key: string; realization: "realized_current" | "realized_historical" } }>;
 export type CurrencyWitness = Readonly<{ relation: string; tail: string; clauseStart: number; clauseEnd: number; additive: boolean }>;
 const AUXILIARY = /\b(?:do|does|did|has|have|had|is|are|was|were|will|would|can|could)\b/iu;
 const QUESTION_START = /^(?:who|what|when|where|why|how|which|did|do|does|is|are|was|were|have|has|can|could|will|would)\b/iu;
@@ -18,7 +19,7 @@ const CONTEXT_SUFFIX = /\s+(?:in|during|since|on|at|before|after|between|from|la
 const DETERMINER = /^(?:an?|the|my|your|his|her|their|our|some|any|currently|ever|already|actually|distinct|different|latest|current)\s+/iu;
 const POSSESSOR = /^(?:my|your|his|her|their|our|its)$/u;
 const LOCATION_RELATION = /^(?:move|relocate|live|reside)$/u;
-const NONFACTUAL_STATE = /\b(?:whether|if|imagin\w*|fictional|pretend\w*|dream(?:s|ing|ed|t)?|hypothetical(?:ly)?|wonder\w*)\b/iu;
+const NONFACTUAL_STATE_FRAME = /\b(?:whether|if|imagin(?:e[ds]?|ing)|fictional|make[- ]believe|(?:story|novel) about|character named|pretend(?:s|ed|ing)?|dream(?:s|ing|ed|t)?|hypothetical(?:ly)?|wonder(?:s|ed|ing)?)\b/iu;
 const OBJECT_BOUNDARY = /^(?:and|or|but|about|during|with|from|for|on|at|before|after|while|since|because|when|that|which)$/u;
 const EXCLUDED_ALTERNATIVE = /^(?:not|without|except|instead of|rather than|other than|as opposed to)\b/u;
 const COUNT_QUANTIFIER = /^(?:(?:at (?:least|most)|more than|fewer than|exactly)\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+/iu;
@@ -108,15 +109,9 @@ function locationPredicate(relation: string): Predicate {
   return { relation: [relation], object: [], itemSlot: false, stateSlot: true };
 }
 
-/** The host has already bound the state slot to this holder and relation at admission. */
-export function replayAttestedStateRequirement(obs: GroundedObservation, contract: TaskContract | undefined): Requirement | undefined {
-  const subject = contract?.target_subject;
-  const { holder, state_key: relation } = obs.bindings ?? {};
-  if (subject === undefined || holder === undefined || normalizeBindingValue(holder) !== normalizeBindingValue(subject) ||
-      relation === undefined || !LOCATION_RELATION.test(relation) || obs.state_value === undefined ||
-      obs.category_match === "unknown" || obs.category_match === "false" ||
-      (obs.realization_state !== "realized_historical" && obs.realization_state !== "realized_current")) return undefined;
-  return { predicate: locationPredicate(relation), requiresPredicate: true, subject, goals: contract?.premise_goals };
+function nonfactualStateClause(predicate: Predicate | undefined, text: string): boolean {
+  return (predicate?.stateSlot === true || predicate?.event === true && LOCATION_RELATION.test(predicate.relation[0] ?? "")) &&
+    NONFACTUAL_STATE_FRAME.test(text);
 }
 
 function variants(word: string): readonly string[] {
@@ -150,12 +145,12 @@ function hasCompanion(tokens: readonly string[], companion: readonly string[]): 
 }
 function amountModifierMatches(tail: string, modifier: readonly string[] | undefined): boolean {
   if (modifier === undefined) return true;
-  const words = affirmativeTokens(lexemes(tail));
   const articles = /^(?:a|an|the)$/u;
   const expected = modifier.filter((word) => !articles.test(word));
-  const witnessed = words.filter((word) => !articles.test(word));
-  return phraseAt(witnessed, expected, 0) ||
-    (expected.join(" ") === "for charity" && /^at charity (?:fundraiser|fundraising event)\b/u.test(witnessed.join(" ")));
+  const phrase = tail.trim().split(/[.!?,;]|\s+(?:(?:in|on|at|during|since|before|after|last|this|next|today|yesterday)\b|and\s+\p{Sc})/iu, 1)[0]!;
+  const witnessed = lexemes(phrase).filter((word) => !articles.test(word)).join(" ");
+  return !/['’]s\s*$/iu.test(phrase) && (witnessed === expected.join(" ") ||
+    (expected.join(" ") === "for charity" && /^(?:at|for) charity (?:fundraiser|fundraising event)$/u.test(witnessed)));
 }
 function witnessesPredicate(tokens: readonly string[], { object, relation, modifier, itemSlot, companion }: Predicate, standalone: boolean): boolean {
   tokens = affirmativeTokens(tokens);
@@ -293,18 +288,25 @@ export function verifyPositiveConstraint(
   const standalone = isNominalItem(stripSpeakerPrefix(mention.text)) && isNominalItem(stripSpeakerPrefix(governing));
   const subject = requirement?.subject;
   if (category?.stateSlot || (category?.event && subject !== undefined && goals.length === 0)) {
-    if (subject === undefined || exposure === undefined || bytes === undefined || !spanReopenedIn(mention, exposure, bytes) ||
-        (exposure.start_byte > 0 && exposure.text.startsWith(governing)) || QUOTED.test(governing)) return { status: "unknown" };
+    if (subject === undefined || exposure === undefined || bytes === undefined || !spanReopenedIn(mention, exposure, bytes)) return { status: "unknown" };
     if (category.stateSlot) {
-      if (input.state_value === undefined || NONFACTUAL_STATE.test(governing) ||
+      if (input.state_value === undefined || nonfactualStateClause(category, governing) || QUOTED.test(governing) ||
+          (exposure.start_byte > 0 && exposure.text.startsWith(governing)) ||
           (mode !== "asserted" && !/\bthink(?:s|ing)? about visiting\b/iu.test(governing))) return { status: "unknown" };
       const relation = category.relation[0]!;
       const realization = stateFrame(governing, input.state_value, subject, relation, speaker, mode !== "asserted");
       return realization === undefined ? { status: "unknown" }
         : { status: "true", witnessSpans: [mention], state: { holder: subject, state_key: relation, realization } };
     }
-    return mode === "asserted" && category.relation.length > 0 && eventFrame(governing, category, subject, speaker)
-      ? { status: "true", witnessSpans: [mention], assertedEvent: true } : { status: "unknown" };
+    const clause = category.relation.length === 0 ? undefined
+      : overlappingCitedClauses(mention, exposure, bytes, (preceding) => SHARED_PREDICATE_SCOPE.test(preceding)).find(({ start, text }) =>
+          (start > 0 || exposure.start_byte === 0) && isAssertedClause(text) &&
+          !nonfactualStateClause(category, text) && eventFrame(text, category, subject, speaker));
+    if (clause === undefined) return { status: "unknown" };
+    const startByte = exposure.start_byte + Buffer.byteLength(exposure.text.slice(0, clause.start));
+    const eventActor = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject) ? undefined
+      : { actor: subject, startByte, endByte: startByte + Buffer.byteLength(clause.text) };
+    return { status: "true", witnessSpans: [mention], assertedEvent: true, eventActor };
   }
   const amount = input.currencyWitness;
   if (category?.currency && amount !== undefined && goals.length === 0) {
@@ -325,10 +327,11 @@ export function verifyPositiveConstraint(
 /** Realization remains independent of whether a date or category can be witnessed. */
 export function groundObservationRealization(
   proposed: Pick<GroundedObservation, "realization_state" | "realization_guard">,
-  mention: IssuedSpanEntry, exposure?: SourceExposureDescriptor
+  mention: IssuedSpanEntry, exposure?: SourceExposureDescriptor, requirement?: Requirement
 ): typeof proposed {
-  const mode = utteranceMode(exposure === undefined ? mention.text
-    : enclosingCitedClause(mention, exposure, Buffer.from(exposure.text), (preceding) => SHARED_PREDICATE_SCOPE.test(preceding)));
+  const governing = exposure === undefined ? mention.text
+    : enclosingCitedClause(mention, exposure, Buffer.from(exposure.text), (preceding) => SHARED_PREDICATE_SCOPE.test(preceding));
+  const mode = nonfactualStateClause(requirement?.predicate, governing) ? "planned" : utteranceMode(governing);
   if (mode !== "asserted") return { realization_state: mode === "planned" ? "planned_or_hypothetical" : "unknown" };
   return {
     realization_state: proposed.realization_state,

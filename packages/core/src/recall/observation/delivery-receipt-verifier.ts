@@ -34,6 +34,7 @@ import {
   mergeVersionedPhysicalIntervals, observationOperandPins, versionedPinKey, type MergedVersionedIntervalMap
 } from "./physical-interval-coverage.js";
 import { indexFragmentsByPin, partitionEdges, partitionGuards, partitionObservations } from "./delivery-span-recovery.js";
+import { hostQuestionRequirement } from "./task-question-context.js";
 import { admitRecurrenceWeekdayOperands } from "./recurrence-weekday-operands.js";
 import { reduceTaskEvidenceWithGrounding } from "./task-evidence-reducer.js";
 import type { ActionCostQuoteProvider } from "./task-action-cost-quote.js";
@@ -148,7 +149,8 @@ export function verifyDecodedDeliveryWithPlan(input: VerifyDecodedDeliveryEviden
       : extractOrdinaryWire(input.wire, input.workspace_id, meter, input.companion_projection_options);
     let byPin: ReturnType<typeof indexFragmentsByPin> | undefined = indexFragmentsByPin(extracted.fragments, input.workspace_id, meter);
     partitionObservations(input.task_evidence.observations, byPin, input.workspace_id, meter, recoverableObs, droppedObsIds,
-      input.task_evidence.observation_producer === "caller_proposed", input.task_evidence.contract);
+      input.task_evidence.observation_producer === "caller_proposed", input.task_evidence.contract,
+      hostQuestionRequirement(input.task_evidence.contract));
     const obsIdSet = new Set(recoverableObs.map((o) => o.observation_id));
     const eqPart = partitionEdges(input.task_evidence.equality_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);
     const diffPart = partitionEdges(input.task_evidence.difference_edges ?? [], obsIdSet, byPin, input.workspace_id, meter);

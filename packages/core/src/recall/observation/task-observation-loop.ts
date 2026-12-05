@@ -37,7 +37,7 @@ import {
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, readJoinDomainValue, resolveObservationGoalIds } from "./premise-bindings.js";
-import { compilePositiveRequirement } from "./positive-constraint-grounding.js";
+import { bindHostQuestion } from "./task-question-context.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -224,7 +224,7 @@ export function bindCallerTaskEvidence(
   };
   const attribution = {
     requireHostExposure: options?.requireHostExposures,
-    requirement: compilePositiveRequirement(options?.queryText, contract),
+    requirement: bindHostQuestion(contract, options?.queryText),
     temporal_requirement_kind: contract.temporal_requirement.kind,
     objective_as_of_iso: contract.objective.as_of_iso,
     ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),

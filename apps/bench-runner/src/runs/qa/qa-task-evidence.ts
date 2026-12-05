@@ -32,11 +32,13 @@ function asksForOneDatedEvent(question: string, subject: string): boolean {
   if (match === null || !match[1]!.toLowerCase().startsWith(subject.toLowerCase() + " ")) return false;
   const predicate = match[1]!.slice(subject.length).trim();
   if (/\b(?:each|all|every|list|both|several|multiple|respectively|dates|times|parties|events|occasions|and|or|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/iu.test(predicate)) return false;
-  const argument = predicate.split(/\s+(?:with|for|during|since|last|next|this|together|yesterday|today)\b/iu, 1)[0]!;
-  const nominal = /\b(an?|the|my|his|her|their)\s+(\p{L}[\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}'’-]+)*)$/iu.exec(argument);
-  if (nominal === null) return false;
-  const head = nominal[2]!.split(/\s+/u).at(-1)!;
-  return /^(?:a|an)$/iu.test(nominal[1]!) || (!/(?<!s)s$/iu.test(head) && !/^(?:children|people|men|women)$/iu.test(head));
+  const lead = /^\p{L}+(?:\s+(?:up|out|off|back|down|to|on|at))*\s+(?:an?|the|my|his|her|their)\s+/iu.exec(predicate);
+  if (lead === null) return false;
+  const argument = predicate.slice(lead[0].length)
+    .split(/\s+(?:in|on|at|of|to|with|for|during|since|last|next|this|together|yesterday|today)\b/iu, 1)[0]!;
+  if (!/^\p{L}[\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}'’-]+)*$/u.test(argument)) return false;
+  const head = argument.split(/\s+/u).at(-1)!;
+  return !/(?<!s)s$/iu.test(head) && !/^(?:children|people|men|women)$/iu.test(head);
 }
 
 async function interpretQaTaskContract(input: QuestionContractInput): Promise<

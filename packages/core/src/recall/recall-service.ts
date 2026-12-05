@@ -22,10 +22,13 @@ import type {
 import { buildDefaultPolicy } from "./runtime/orchestration.js";
 import {
   executeRecall,
+  runConditionalFieldRecall as runRecall,
+  runConditionalFieldRecallWithReceipt as runRecallWithReceipt,
   type ConditionalFieldRecallPort,
   type ConditionalFieldRecallResult,
   type RecallExecutionParams
 } from "./runtime/recall-service-runner.js";
+import { withHostQuestion } from "./observation/task-question-context.js";
 import type { ObserverReaders } from "./conditional-field/observers/observe.js";
 import { SESSION_STRUCTURAL_GRADES } from "./runtime/conditional-field-observe-session.js";
 
@@ -68,13 +71,21 @@ export {
   captureIndexPreviews,
   captureIndexSourceMetadata,
   encodeRecallResult,
-  runConditionalFieldRecall,
-  runConditionalFieldRecallWithReceipt,
   type ConditionalFieldRecallPort,
   type ConditionalFieldRecallPortResult,
   type ConditionalFieldRecallRequest,
   type ConditionalFieldRecallResult
 } from "./runtime/recall-service-runner.js";
+export const runConditionalFieldRecall: typeof runRecall = (input) => input.task_evidence?.observation_producer === "caller_proposed"
+  ? runConditionalFieldRecallWithReceipt(input).index
+  : runRecall(input);
+
+export const runConditionalFieldRecallWithReceipt: typeof runRecallWithReceipt = (input, options) => {
+  const task = input.task_evidence;
+  return task?.observation_producer === "caller_proposed"
+    ? withHostQuestion(task.contract, input.query_text, () => runRecallWithReceipt(input, options))
+    : runRecallWithReceipt(input, options);
+};
 export { snapshotIdFromPin } from "./runtime/snapshot-pin-budget.js";
 export {
   RECALL_CONSUMER_PROTOCOL_VERSION,
@@ -154,13 +165,17 @@ export class RecallService {
   }
 
   public async recall(params: ConditionalFieldRecallParams): Promise<ConditionalFieldRecallResult> {
-    return executeRecall({
+    const execute = () => executeRecall({
       dependencies: this.dependencies,
       now: this.now,
       buildDefaultPolicy: (strategy, taskSurfaceRef, capturedAt) =>
         this.buildDefaultPolicy(strategy, taskSurfaceRef, capturedAt),
       readSnapshot: this.dependencies.readSnapshot
     }, params);
+    const task = params.task_evidence;
+    return task?.observation_producer === "caller_proposed"
+      ? withHostQuestion(task.contract, params.queryText, execute)
+      : execute();
   }
 
   public buildDefaultPolicy(

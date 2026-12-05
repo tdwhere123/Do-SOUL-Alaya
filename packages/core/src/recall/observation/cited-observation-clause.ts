@@ -54,11 +54,17 @@ export function citedClauses(
   return clauses;
 }
 
+export function overlappingCitedClauses(
+  span: IssuedSpanEntry, exposure: SourceExposureDescriptor, bytes: Buffer, keepSharedScope?: (preceding: string) => boolean
+) {
+  const start = bytes.subarray(0, span.abs_start - exposure.start_byte).toString("utf8").length;
+  const end = start + span.text.length;
+  return citedClauses(exposure.text, keepSharedScope).filter((clause) => clause.start < end && start < clause.end);
+}
+
 export function enclosingCitedClause(
   span: IssuedSpanEntry, exposure: SourceExposureDescriptor, bytes: Buffer, keepSharedScope?: (preceding: string) => boolean
 ): string {
-  const start = bytes.subarray(0, span.abs_start - exposure.start_byte).toString("utf8").length;
-  const end = start + span.text.length;
-  const clauses = citedClauses(exposure.text, keepSharedScope).filter((clause) => clause.start < end && start < clause.end);
+  const clauses = overlappingCitedClauses(span, exposure, bytes, keepSharedScope);
   return clauses.length === 0 ? "" : exposure.text.slice(clauses[0]!.start, clauses.at(-1)!.end);
 }

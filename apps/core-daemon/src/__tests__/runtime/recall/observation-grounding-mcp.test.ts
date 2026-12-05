@@ -20,12 +20,20 @@ const SOURCE_CLOCK = "2023-01-01T18:12:00.000Z";
 const frames = {
   actor: "User: Mike: Sarah attended a dinner party yesterday.",
   otherCompanion: "User: John: I went to a convention with her colleagues last month.",
+  separateCompanion: "User: John: I went to a convention with her colleagues. I later had dinner with my colleagues.",
   myCompanion: "User: John: I went to a convention with my colleagues last month.",
   hisCompanion: "User: John: I went to a convention with his colleagues last month.",
   embeddedQuestion: "User: Sam: I'm thinking about whether Rachel moved to Boston.",
   fiction: "User: Sam: I imagined a fictional Rachel who moved to Boston.",
+  story: "User: Sam: I wrote a story about a make-believe Rachel who moved to Boston.",
   city: "User: Sam: I'm thinking about visiting my friend Rachel who recently moved to a new apartment in the city.",
-  suburbs: "User: Sam: Rachel actually just moved back to the suburbs again."
+  suburbs: "User: Sam: Rachel actually just moved back to the suburbs again.",
+  datedMove: "User: Rachel: I moved to Boston on Monday.",
+  library: "User: Sam: I raised $500 for the library.",
+  personalVacation: "User: Sam: I raised $500 for the library director's personal vacation.",
+  payment: "User: Sam: I paid $500 in total.",
+  approximatePayment: "User: Sam: I paid $500, or so.",
+  rate: "User: Sam: I paid $500 a night."
 } as const;
 
 it.each(["pinned", "legacy"] as const)("replays %s full rows with the actor, possessor, and state frame attested by SQLite/MCP", async (form) => {
@@ -62,14 +70,18 @@ it.each(["pinned", "legacy"] as const)("replays %s full rows with the actor, pos
 
     const wrongActor = await submit("When did Mike attend a dinner party?", "Mike", [await row("actor", "attended a dinner party yesterday.")]);
     expect(wrongActor.confirmed_components).toEqual([]);
+    const rightActor = await submit("When did Sarah attend a dinner party?", "Sarah",
+      [await row("actor", form === "legacy" ? "attended a dinner party yesterday." : undefined)]);
+    expect(rightActor.confirmed_components.flatMap(({ observation_ids }) => observation_ids)).toEqual(["actor"]);
     const companions = await submit("When did John go to a convention with his colleagues?", "John",
-      [await row("otherCompanion"), await row("myCompanion"), await row("hisCompanion")]);
+      [await row("otherCompanion"), await row("separateCompanion"), await row("myCompanion"), await row("hisCompanion")]);
     expect(companions.confirmed_components.flatMap(({ observation_ids }) => observation_ids).sort())
       .toEqual(["hisCompanion", "myCompanion"]);
 
     const question = "Where did Rachel move to?";
     const negatives = await submit(question, "Rachel", [
-      await row("embeddedQuestion", "Rachel moved to Boston.", "Boston"), await row("fiction", undefined, "Boston")
+      await row("embeddedQuestion", "Rachel moved to Boston.", "Boston"), await row("fiction", undefined, "Boston"),
+      await row("story", undefined, "Boston")
     ], true);
     expect(negatives.confirmed_components).toEqual([]);
     expect(negatives.intensive_state_resolutions.every(({ status }) => status !== "unique_observed")).toBe(true);
@@ -80,8 +92,24 @@ it.each(["pinned", "legacy"] as const)("replays %s full rows with the actor, pos
     expect(moves.ordered_state_revisions.map(({ observation_id, qualification }) => [observation_id, qualification]))
       .toEqual([["city", "true"], ["suburbs", "true"]]);
     expect(moves.intensive_state_resolutions).toMatchObject([{ status: "unique_observed", value: "the suburbs again" }]);
+
+    const datedMove = await submit("When did Rachel move to Boston?", "Rachel", [{
+      ...await row("datedMove", undefined, "Boston"), category_match: "true", bindings: { holder: "Rachel", state_key: "move" }
+    }]);
+    expect(datedMove.confirmed_components.flatMap(({ observation_ids }) => observation_ids)).toEqual(["datedMove"]);
+
+    async function amount(id: Parameters<typeof row>[0]): Promise<GroundedObservation> {
+      return { ...await row(id), category_match: "true", measure: { kind: "extensive", unit: "USD", value: 500 } };
+    }
+    const funds = await submit("How much money did Sam raise for the library?", "Sam", [await amount("library"), await amount("personalVacation")]);
+    expect(funds.confirmed_components.flatMap(({ observation_ids }) => observation_ids)).toEqual(["library"]);
+    const payments = await submit("How much money did Sam pay?", "Sam", [
+      await amount("payment"), await amount("approximatePayment"), await amount("rate")
+    ]);
+    expect(payments.confirmed_components.flatMap(({ observation_ids }) => observation_ids)).toEqual(["payment"]);
+    expect(payments.extensive_sums).toMatchObject([{ unit: "USD", certified_complete: false, terms: [{ value: 500 }] }]);
   }));
-}, 30_000);
+}, 45_000);
 
 const sources = [
   ["filler", "For sure.\nNo problem.\nAssistant\nDune\nDo you read Dune?\nI read a thermometer.\nUser: For sure.\nThe thermometer broke.\nI read a book called Dune."],

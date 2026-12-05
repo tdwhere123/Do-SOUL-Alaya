@@ -32,7 +32,7 @@ import { compilePositiveRequirement, groundObservationRealization, verifyPositiv
 import { inferWeekdayIdentitySort } from "./observation-identity-quotient.js";
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
 import { groundObservationMeasure, groundStateValue } from "./state-value-grounding.js";
-import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
+import { findExposureForObservation, groundEventActor, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -144,18 +144,20 @@ export function admitFullCallerObservation(
     mention: obs.mention_span, timeSpan: obs.temporal_reading.kind === "interval" ? obs.temporal_reading.time_span : undefined,
     exposure: hostExposure, identitySort, temporalKind: attribution?.temporal_requirement_kind, asOf: attribution?.objective_as_of_iso, meter
   });
-  const { state, ...qualification } = groundCallerQualification({ ...obs, ...operands }, attribution?.requirement, hostExposure, meter);
+  const { state, eventActor, ...qualification } = groundCallerQualification({ ...obs, ...operands }, attribution?.requirement, hostExposure, meter);
   const grounded = state === undefined ? binding : reconcileObservationBindings({
     bindings: { ...binding.bindings, holder: state.holder, state_key: state.state_key }
   });
   if ("reason" in grounded) return reject(id, grounded.reason, grounded.detail);
-  const { bindings } = grounded;
+  const actor = groundEventActor(eventActor, hostExposure, obs.mention_span, obs.supporting_spans, grounded.bindings, meter);
+  if ("reason" in actor) return reject(id, actor.reason, actor.detail);
+  const { bindings, supporting_spans } = actor;
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: obs.subject_match,
         turn_speaker: resolveObservationTurnSpeaker(hostExposure, obs.mention_span, obs.supporting_spans),
         mention_span: obs.mention_span,
-        supporting_spans: obs.supporting_spans,
+        supporting_spans,
         bindings,
         goal_ids: obs.goal_ids,
         referent_resolution: obs.referent_resolution,
@@ -172,7 +174,7 @@ export function admitFullCallerObservation(
   return {
     status: "admitted",
     observation: {
-      ...rest, ...qualification, temporal_reading: temporalReading,
+      ...rest, ...qualification, supporting_spans, temporal_reading: temporalReading,
       ...(recordedAt === undefined ? {} : { recorded_at: recordedAt }),
       ...(operands.measure === undefined ? {} : { measure: operands.measure }),
       ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
@@ -216,21 +218,23 @@ function admitObservationWithVerifiedCatalog(
     return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
   }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
-  const { state, ...qualification } = options?.verify_proposal_operands === true
+  const { state, eventActor, ...qualification } = options?.verify_proposal_operands === true
     ? groundCallerQualification({ ...candidate, ...operands, mention_span: mentionSpan, supporting_spans: supporting.spans }, requirement, exposure, options.meter)
-    : { category_match: candidate.category_match, realization_state: candidate.realization_state, state: undefined,
+    : { category_match: candidate.category_match, realization_state: candidate.realization_state, state: undefined, eventActor: undefined,
         ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }) };
   const grounded = state === undefined ? bindingResult : reconcileObservationBindings({
     bindings: { ...bindingResult.bindings, holder: state.holder, state_key: state.state_key }
   });
   if ("reason" in grounded) return reject(candidate.observation_id, grounded.reason, grounded.detail);
-  const { bindings } = grounded;
+  const actor = groundEventActor(eventActor, exposure, mentionSpan, supporting.spans, grounded.bindings, options?.meter);
+  if ("reason" in actor) return reject(candidate.observation_id, actor.reason, actor.detail);
+  const { bindings, supporting_spans } = actor;
   const subjectMatch = options?.verify_proposal_operands === true && candidate.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: candidate.subject_match,
         turn_speaker: resolveObservationTurnSpeaker(exposure, mentionSpan, supporting.spans),
         mention_span: mentionSpan,
-        supporting_spans: supporting.spans,
+        supporting_spans,
         bindings,
         goal_ids: candidate.goal_ids,
         referent_resolution: candidate.referent_resolution,
@@ -244,7 +248,7 @@ function admitObservationWithVerifiedCatalog(
   const observation = GroundedObservationSchema.parse({
     observation_id: candidate.observation_id, workspace_id: exposure.workspace_id,
     root_id: exposure.root_id, source_version: exposure.source_version, content_digest: exposure.content_digest,
-    mention_span: mentionSpan, supporting_spans: supporting.spans, verbatim_text: mentionSpan.text,
+    mention_span: mentionSpan, supporting_spans, verbatim_text: mentionSpan.text,
     observation_kind: candidate.observation_kind ?? "instance_mention",
     compatibility_keys: candidate.compatibility_keys ?? [],
     subject_match: subjectMatch, ...qualification,
@@ -379,7 +383,7 @@ function groundProposalOperands(
   const statuses = candidate.measure === undefined ? [] : evidence.map((item) =>
     groundObservationMeasure(candidate.measure!, candidate.value_quote, item, meter));
   const exact = statuses.find((status) => typeof status === "object");
-  const measure = candidate.measure !== undefined && exact !== undefined && !statuses.includes("bounded")
+  const measure = candidate.measure !== undefined && exact !== undefined && !statuses.includes("bounded") && !statuses.includes("non_additive")
     ? { ...candidate.measure, unit: exact.unit } : undefined;
   const state = groundStateValue({ ...candidate, measure }, evidence, meter);
   if (candidate.state_value !== undefined && state === undefined) {
@@ -442,9 +446,9 @@ function groundCallerQualification(
   const category_match = candidate.category_match === "unknown"
     ? state !== undefined || witness?.assertedEvent === true ? "true" : "unknown"
     : witness === undefined || witness.status === "true" ? candidate.category_match : witness.status;
-  const realization = state === undefined ? groundObservationRealization(candidate, candidate.mention_span, exposure)
+  const realization = state === undefined ? groundObservationRealization(candidate, candidate.mention_span, exposure, requirement)
     : { realization_state: state.realization };
-  return { category_match, ...realization, state };
+  return { category_match, ...realization, state, eventActor: witness?.eventActor };
 }
 
 function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {

@@ -6,7 +6,7 @@ import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from 
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
-import { replayAttestedStateRequirement } from "./positive-constraint-grounding.js";
+import type { compilePositiveRequirement } from "./positive-constraint-grounding.js";
 import { groundStateValue } from "./state-value-grounding.js";
 import { parsePinnedPublicSpanPin } from "./span-catalog.js";
 import { hasTaskGroundingEof } from "./task-grounding-eof.js";
@@ -62,7 +62,7 @@ export function partitionObservations(
   meter: SourceSemanticResourceLedger,
   recoverableObs: GroundedObservation[],
   droppedObsIds: string[],
-  callerProposed: boolean, contract?: TaskContract
+  callerProposed: boolean, contract?: TaskContract, requirement?: ReturnType<typeof compilePositiveRequirement>
 ): void {
   for (const obs of observations) {
     meter.charge(1, 32, "receipt observation partition");
@@ -81,7 +81,6 @@ export function partitionObservations(
     try {
       const exposures = recoverOperandExposures(obs, fragments, meter);
       if (legacy) {
-        const requirement = replayAttestedStateRequirement(obs, contract);
         const reopened = admitFullCallerObservation(obs, contract?.task_revision ?? obs.task_revision ?? "legacy",
           contract?.identity_sort, meter, {
             exposures, requireHostExposure: true, target_subject: contract?.target_subject,
@@ -90,8 +89,9 @@ export function partitionObservations(
           });
         // The host-bound question qualified this row at admission. Replaying source
         // bytes may remove that qualification but never supply a missing one.
-        if (reopened.status === "admitted" && (requirement === undefined ||
-            reopened.observation.realization_state === obs.realization_state)) settled = reopened.observation;
+        if (reopened.status === "admitted") {
+          settled = obs.category_match === "unknown" ? { ...reopened.observation, category_match: "unknown" } : reopened.observation;
+        }
       } else {
         const spans = [obs.mention_span, ...obs.supporting_spans];
         const state = groundStateValue(obs, exposures.map((source) => ({ source, spans })), meter);
