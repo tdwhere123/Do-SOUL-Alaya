@@ -256,6 +256,7 @@ export function prepareQaTaskReaderContext(
     selectedWitnesses: readonly QaDeliveredCandidate[];
     backgroundPool: readonly QaDeliveredCandidate[];
     bundleDelivery?: ReaderTaskContext["bundleDelivery"];
+    withholdReduction?: "authorized_source_replay_failed";
   }>
 ): ReaderTaskContext {
   const packOptions = { maxPassages: MAX_PACKED_READER_PASSAGES, allowPartialFallback: false, workspaceId: receipt.workspace_id };
@@ -271,6 +272,7 @@ export function prepareQaTaskReaderContext(
       : packQaBundlesWithinBudget(covered ? buildQaCandidateBundles(navigation, navigation, receipt.workspace_id) : candidateBundles, packOptions);
     return { ...packing, withheldReason, withheldDependencyVerification };
   };
+  if (provenance?.withholdReduction !== undefined) return fallback(provenance.withholdReduction);
   const reduction = renderVerifiedReduction(contract, receipt);
   if (reduction === undefined) return fallback("no_grounded_reduction");
   const { block: verifiedReductionBlock, proofDigest: licensedProofDigest } = reduction;

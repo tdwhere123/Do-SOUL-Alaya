@@ -37,7 +37,7 @@ it("counts a passage as visible only when the Reader sees bytes outside navigati
   const seen = (ranges: readonly (readonly [number, number])[], version?: string) =>
     measureQaTaskPassageNovelty(workspaceId, nav, task, buildQaAnswerContextReceipt(passages(ranges, { version })).exposures);
   expect(seen([[0, 13]])).toEqual({ task_novel_passages_returned: 1, task_novel_passages_reader_visible: 0 });
-  expect(seen([[0, 13], [13, 16]], "2")).toEqual({ task_novel_passages_returned: 1, task_novel_passages_reader_visible: 0 });
+  expect(seen([[0, 13], [13, 16]], "2")).toEqual({ task_novel_passages_returned: 0, task_novel_passages_reader_visible: 0 });
   expect(seen([[0, 6], [6, 15]])).toEqual({ task_novel_passages_returned: 1, task_novel_passages_reader_visible: 1 });
 });
 

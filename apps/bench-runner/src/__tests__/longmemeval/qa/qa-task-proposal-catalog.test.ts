@@ -71,6 +71,40 @@ it("recovers eight fully emitted, schema-valid proposals and ignores the unfinis
     }
   });
   expect(result.proposals.map(({ observation_id }) => observation_id)).toEqual(Array.from({ length: 8 }, (_, i) => `obs-${i + 1}`));
-  expect(result.replyDiagnostic).toEqual({ reason: "truncated_observation_array", recovered_proposals: 8 });
+  expect(result.replyDiagnostic).toEqual({ reason: "truncated_proposal_reply", recovered_proposals: 8 });
+  expect(result.equality).toEqual([]);
+});
+
+it("keeps a standalone numeric answer and filters numbered list markers with sibling ordinals", async () => {
+  const direct = passageLines(["42."], "aaaaaaaaaaaaaaaa", "R01");
+  direct.fragments[0]!.issued_spans.length = 1;
+  const list = passageLines(["1.", "Read the notice.", "2.", "Call the clinic.", "3.", "Bring the form."], "bbbbbbbbbbbbbbbb", "R02");
+  const { passages } = collectPublicQaEvidence({ items: [direct, list] });
+  const chat = vi.fn(async (_system: string, prompt: string) => {
+    const rows = promptRows(prompt);
+    expect(rows.map(({ text }) => text)).toEqual(expect.arrayContaining(["42.", "Read the notice.", "Call the clinic.", "Bring the form."]));
+    expect(rows.some(({ text }) => /^[123]\.$/u.test(text))).toBe(false);
+    return JSON.stringify({ observations: [{
+      mention_row: rows.find(({ text }) => text === "42.")!.row, subject_match: "true", category_match: "true",
+      realization_state: "realized_current", value_quote: "42", measure: { value: 42, unit: "items", quantity_kind: "extensive" }
+    }] });
+  });
+  const result = await buildQaTaskProposals({ contract, questionDate, question: "How many items?", delivered: passages, chat });
+  expect(chat).toHaveBeenCalledTimes(1);
+  expect(result.proposals).toMatchObject([{ value_quote: "42", measure: { value: 42 } }]);
+});
+
+it("recovers a completed Dune observation when the subsequent equality array is truncated", async () => {
+  const { passages } = collectPublicQaEvidence({ items: [passageLines(["Dune"], "aaaaaaaaaaaaaaaa", "R01")] });
+  const result = await buildQaTaskProposals({ contract, questionDate, question: "Which book?", delivered: passages,
+    chat: async (_system, prompt) => {
+      const mention = promptRows(prompt).find(({ text }) => text === "Dune")!;
+      const proposal = JSON.stringify({ mention_row: mention.row, canonical_key: "Dune",
+        subject_match: "true", category_match: "true", realization_state: "realized_historical" });
+      return `{"observations":[${proposal}],"equality_proposals":[`;
+    }
+  });
+  expect(result.proposals).toMatchObject([{ canonical_key: "Dune" }]);
+  expect(result.replyDiagnostic).toEqual({ reason: "truncated_proposal_reply", recovered_proposals: 1 });
   expect(result.equality).toEqual([]);
 });

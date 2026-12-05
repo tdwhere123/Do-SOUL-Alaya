@@ -14,7 +14,9 @@ export interface QaAuthoritativeReplayResult {
 
 type OpenPointer = (args: Record<string, unknown>) => Promise<unknown>;
 
-async function resolveReplayTarget(exposure: QaContextExposure, runOpenPointer: OpenPointer):
+export async function resolveQaReplayTarget(
+  exposure: Pick<QaContextExposure, "sourceTarget" | "deliveryId" | "label">, runOpenPointer: OpenPointer
+):
 Promise<{ target: SourceOpenTarget } | { reason: string }> {
   if (exposure.sourceTarget !== undefined) return { target: exposure.sourceTarget };
   if (exposure.deliveryId === undefined || exposure.label === undefined) return { reason: "missing_source_target" };
@@ -84,7 +86,7 @@ export async function verifyAuthorizedSourceReplay({ exposures, deliveredTexts, 
       failures.push({ objectId, rootId, reason: "missing_committed_intervals" });
       continue;
     }
-    const resolved = await resolveReplayTarget(exposure, runOpenPointer);
+    const resolved = await resolveQaReplayTarget(exposure, runOpenPointer);
     const target = "target" in resolved ? resolved.target : undefined;
     const mismatchedTarget = target !== undefined && (
       (rootId !== undefined && rootId !== target.root_id) ||

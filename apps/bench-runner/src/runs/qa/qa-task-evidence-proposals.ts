@@ -98,15 +98,23 @@ function tokens(value: string): string[] {
 function isNoise({ span, fragment }: SpanRow, query: ReadonlySet<string>): boolean {
   const content = span.text.trim();
   if (!/[\p{L}\p{N}]/u.test(content) || /^(?:user|assistant|system|human|st):?\.?$/iu.test(content) ||
-      /^\[image(?:\])?$/iu.test(content) || FILLER.test(content) || /^\d+[.)]$/u.test(content) ||
+      /^\[image(?:\])?$/iu.test(content) || FILLER.test(content) ||
       /^[\p{Lu}][\p{L}'’-]*:$/u.test(content)) return true;
-  if (!/^(?:[\p{Lu}][\p{L}'’-]*|\d+)$/u.test(content)) return false;
+  const numeric = /^(\d+)([.)])?$/u.exec(content);
+  if (numeric === null && !/^[\p{Lu}][\p{L}'’-]*$/u.test(content)) return false;
   const bytes = Buffer.from(fragment.text, "utf8");
   const before = bytes.subarray(0, span.rel_start).toString("utf8");
   const after = bytes.subarray(span.rel_end).toString("utf8");
   if (!/(?:^|\n)[\t ]*$/u.test(before)) return false;
   if (/^[\t ]*:/u.test(after)) return true;
-  return /^\d+$/u.test(content) && !query.has(content) && /^(?:[.)](?:\s|$)|[\t ]*\n[\t ]*\d+[.)](?:\s|$))/u.test(after);
+  if (numeric === null || (numeric[2] === undefined && query.has(content))) return false;
+  const punctuation = numeric[2] ?? /^[.)]/u.exec(after)?.[0];
+  if (punctuation === undefined && !/^[\t ]*(?:\n|$)/u.test(after)) return false;
+  const ordinal = Number(numeric[1]);
+  // A punctuated number can be a complete answer. Require a sibling ordinal
+  // in the issued slice before treating it as a list marker.
+  return [...fragment.text.matchAll(/^[\t ]*(\d+)(?:([.)])(?=[\t ]|$)|(?=[\t ]*$))/gmu)]
+    .some((sibling) => Math.abs(Number(sibling[1]) - ordinal) === 1 && (punctuation !== undefined || sibling[2] !== undefined));
 }
 
 function rankedRows(rows: readonly SpanRow[], query: ReadonlySet<string>, pinned: ReadonlySet<string>) {
@@ -188,7 +196,7 @@ function recoverObservationPrefix(text: string): unknown[] | undefined {
   const observations: unknown[] = [];
   while (observations.length < MAX_PROPOSALS) {
     while (/\s/u.test(text[cursor] ?? "")) cursor++;
-    if (cursor === text.length) return observations;
+    if (cursor === text.length || (text[cursor] === "]" && observations.length === 0 && /^\s*(?:,|$)/u.test(text.slice(cursor + 1)))) return observations;
     if (text[cursor] !== "{") return undefined;
     const boundary = objectBoundary(text, cursor);
     if (boundary === undefined) return observations;
@@ -198,7 +206,7 @@ function recoverObservationPrefix(text: string): unknown[] | undefined {
     observations.push(row);
     cursor = boundary;
     while (/\s/u.test(text[cursor] ?? "")) cursor++;
-    if (cursor === text.length || text[cursor] === "]" && text.slice(cursor + 1).trim() === "") return observations;
+    if (cursor === text.length || text[cursor] === "]" && /^\s*(?:,|$)/u.test(text.slice(cursor + 1))) return observations;
     if (text[cursor++] !== ",") return undefined;
   }
   return observations;
@@ -239,7 +247,7 @@ function objectBoundary(text: string, start: number): number | undefined {
 }
 
 export interface QaProposalReplyDiagnostic {
-  readonly reason: "truncated_observation_array";
+  readonly reason: "truncated_proposal_reply";
   readonly recovered_proposals: number;
 }
 
@@ -409,7 +417,7 @@ export async function buildQaTaskProposals(input: Readonly<{
   rejectedBeforeTransport += observations.length - Math.min(MAX_PROPOSALS, observations.length) +
     eqRows.length - equality.length + diffRows.length - difference.length;
   const replyDiagnostic: QaProposalReplyDiagnostic | undefined = partial === undefined ? undefined :
-    { reason: "truncated_observation_array", recovered_proposals: proposals.length };
+    { reason: "truncated_proposal_reply", recovered_proposals: proposals.length };
   return { proposals, equality, difference, droppedInvalidRows, downgradedTemporalCount, rejectedBeforeTransport, optionalFieldDiagnostics,
     replyDiagnostic, catalogInspected: raw !== undefined,
     represented: inspected.flatMap(({ span, physicalKey }) => [span.span_id, physicalKey]) };

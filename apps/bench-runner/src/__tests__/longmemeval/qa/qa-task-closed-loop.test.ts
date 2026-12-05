@@ -1,7 +1,10 @@
 import { expect, it, vi } from "vitest";
-import { CallerTaskEvidenceRequestSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
+import { computeExposureSlicePin } from "@do-soul/alaya-core";
+import { CallerTaskEvidenceRequestSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
+import { QaChatError } from "../../../runs/qa/qa-chat.js";
 import { collectPublicQaEvidence, buildQaSourceRecallArgs } from "../../../runs/qa/qa-public-recall.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
+import { measureQaTaskPassageNovelty } from "../../../runs/qa/qa-task-passage-novelty.js";
 import { createQaTaskReader } from "../../../runs/qa/qa-task-reader.js";
 import { callToolJson, withMcpClient } from "../../../../../core-daemon/src/__tests__/runtime/recall/public-issued-spans-mcp.test-support.js";
 import { CLOCK, withIndexedSources } from "../../../../../core-daemon/src/__tests__/runtime/recall/source-semantic-index-acquisition.test-support.js";
@@ -32,7 +35,7 @@ function sessionSources(turns: readonly string[]) {
   }));
 }
 
-it.each(["acquires evidence", "finds no novel evidence", "declines the delta at the exit reserve"])(
+it.each(["acquires evidence", "finds no novel evidence", "declines the delta at the exit reserve", "withholds a proof after failed replay"])(
   "runs one Reader call through a real Daemon MCP session when s1 %s", async (mode) => {
     const sources = sessionSources(mode === "finds no novel evidence" ? [first] : [first, second]);
     await withIndexedSources(sources, async (fixture) => {
@@ -41,7 +44,16 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
         const recall = (args: Record<string, unknown>) => callToolJson(client, "soul.recall", args);
         const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 16, CLOCK)));
         expect(delivered.map(({ content }) => content)).toEqual([first]);
-        const readerChat = vi.fn(async (_system: string, _prompt: string) => '{"final_answer":"the archived vouchers"}');
+        const replayFails = mode === "withholds a proof after failed replay";
+        const openPointer = vi.fn(async (args: Record<string, unknown>) => {
+          if (replayFails && openPointer.mock.calls.length === 1) throw new Error("transient open_pointer failure");
+          return callToolJson(client, "soul.open_pointer", args);
+        });
+        const readerChat = vi.fn(async (_system: string, prompt: string) => {
+          expect(openPointer).toHaveBeenCalled();
+          return JSON.stringify({ final_answer: prompt.includes("Verified Core Evidence Reduction:")
+            ? "the verified vouchers" : "the archived vouchers" });
+        });
         const proposalChat = vi.fn(async (system: string, prompt: string) => {
           if (system.includes("newly exposed rows")) {
             expect(readerChat).not.toHaveBeenCalled();
@@ -55,11 +67,12 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
         });
         const reader = createQaTaskReader({ question, questionDate: CLOCK,
           navigation: { delivered, selectedWitnesses: delivered, backgroundPool: [] }, chat: readerChat, upgradeChat: readerChat,
-          runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args) });
+          runOpenPointer: openPointer });
         const requests: ReturnType<typeof CallerTaskEvidenceRequestSchema.parse>[] = [];
         const receipts: NonNullable<ReturnType<typeof SoulRecallPassageResponseSchema.parse>["task_delivery_receipt"]>[] = [];
         const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered,
           chat: async () => contractReply, proposalChat, maxObservationSteps: 1, onStepSettled: reader.settle,
+          runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args),
           budgetGuard: async (run) => mode === "declines the delta at the exit reserve" && requests.length === 1 ? "budget_exhausted" : run(),
           runRecall: async (args) => {
             requests.push(CallerTaskEvidenceRequestSchema.parse(args.task_evidence));
@@ -69,7 +82,7 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
           }
         });
         const settled = await reader.finish();
-        const acquired = mode === "acquires evidence";
+        const acquired = mode === "acquires evidence" || replayFails;
         expect(result.outcome, JSON.stringify(receipts.map((receipt) => ({
           roots: receipt.selected_roots, pins: receipt.recoverable_observation_ids, rejected: receipt.rejected_observation_proposals,
           open: receipt.resource_vector.open_actions_taken, synthesis: receipt.evidence_synthesis?.confirmed_canonical_keys
@@ -81,7 +94,7 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
         expect(readerChat).toHaveBeenCalledTimes(1);
         expect(readerChat.mock.calls[0]![1].includes("Verified Core Evidence Reduction:"),
           JSON.stringify({ withheld: settled.withheldReason, quotient: settled.attached?.receipt.evidence_synthesis?.identity_quotient }))
-          .toBe(acquired);
+          .toBe(acquired && !replayFails);
         expect(settled.reason).toBe("initial");
         expect(settled.answer.render.replayVerified).toBe(true);
         expect(settled.authorizedReplay.status).toBe("verified");
@@ -95,12 +108,28 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
             .toEqual(["copper-batch-voucher", "initial-batch-voucher"]);
           expect(settled.attached?.receipt).toEqual(receipts[1]);
         }
+        if (replayFails) {
+          expect(settled.withheldReason).toBe("authorized_source_replay_failed");
+          expect(settled.withheldProofReplay).toMatchObject({ status: "failed", failures: [
+            expect.objectContaining({ reason: "transient open_pointer failure" })
+          ] });
+          expect(settled.proofDigest).toBeUndefined();
+          expect(settled.answer.modelAnswer).toBe("the archived vouchers");
+          expect(settled.contextExposure).toHaveLength(settled.answer.render.exposures.length);
+          await reader.settle(result.attached);
+          const duplicate = await reader.finish();
+          expect(duplicate.reason).toBe("incumbent_preserved");
+          expect(duplicate.answer).toBe(settled.answer);
+          expect(duplicate.contextExposure).toBe(settled.contextExposure);
+          expect(readerChat).toHaveBeenCalledTimes(1);
+        }
       });
     });
   }, 30_000
 );
 
-it.each([false, true])("binds the returned s2 answer and pin ledger to the licensed Reader request (upgrade=%s)", async (upgrade) => {
+it.each(["background only", "proof upgrade", "transient provider failure"])("binds the s2 answer and pin ledger with %s", async (mode) => {
+  const upgrade = mode !== "background only";
   // Constrain the first page to the incumbent pin. The next page has room
   // for both the incumbent operand and the adjacent turn.
   const sources = sessionSources([first, upgrade ? third : background]);
@@ -111,14 +140,20 @@ it.each([false, true])("binds the returned s2 answer and pin ledger to the licen
       const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 1, CLOCK)));
       const read = vi.fn(async (_system: string, prompt: string) =>
         JSON.stringify({ final_answer: prompt.includes("Verified Core Evidence Reduction:") ? "initial and silver" : "initial" }));
+      const upgradeRead = vi.fn(async (system: string, prompt: string) => {
+        expect(prompt).toContain("Verified Core Evidence Reduction:");
+        if (mode === "transient provider failure") throw new QaChatError("retryable provider failure");
+        return read(system, prompt);
+      });
       const reader = createQaTaskReader({ question, questionDate: CLOCK,
-        navigation: { delivered, selectedWitnesses: delivered, backgroundPool: [] }, chat: read, upgradeChat: read,
+        navigation: { delivered, selectedWitnesses: delivered, backgroundPool: [] }, chat: read, upgradeChat: upgradeRead,
         runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args) });
       const stages: Awaited<ReturnType<typeof reader.finish>>[] = [];
       const requests: number[] = [];
       const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered,
         chat: async () => contractReply, proposalChat: async (_system, prompt) =>
           emitObservations(prompt, new Map([[first, "initial batch voucher"], [third, "silver batch voucher"]])),
+        runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args),
         maxObservationSteps: 2, runRecall: (args) => {
           requests.push(CallerTaskEvidenceRequestSchema.parse(args.task_evidence).max_observation_steps!);
           return recall({ ...args, max_results: requests.length === 1 ? 1 : 2 });
@@ -138,7 +173,8 @@ it.each([false, true])("binds the returned s2 answer and pin ledger to the licen
         .toContain(sources[1]!.text);
       expect(settled.answer.render.replayVerified).toBe(true);
       expect(settled.authorizedReplay.status).toBe("verified");
-      if (upgrade) {
+      expect(upgradeRead).toHaveBeenCalledTimes(Number(upgrade));
+      if (mode === "proof upgrade") {
         expect(read).toHaveBeenCalledTimes(2);
         expect(settled.reason).toBe("licensed_proof_upgrade");
         expect(settled.answer.modelAnswer).toBe("initial and silver");
@@ -151,7 +187,107 @@ it.each([false, true])("binds the returned s2 answer and pin ledger to the licen
         expect(settled.contextExposure).toBe(stages[0]!.contextExposure);
         expect(settled.attached?.receipt).toBe(stages[0]!.attached?.receipt);
         expect(settled.answer.verifiedReductionBlock).toBeUndefined();
+        expect(settled.authorizedReplay).toBe(stages[0]!.authorizedReplay);
+        expect(settled.upgradeFailure).toBe(mode === "transient provider failure" ? "provider_error" : undefined);
       }
+    });
+  });
+}, 30_000);
+
+it("spends one task-level delta pass across two acquiring steps with different new evidence", async () => {
+  const sources = sessionSources([first, background, third]);
+  await withIndexedSources(sources, async (fixture) => {
+    const turns = await linkFixtureSessionTurns(fixture.database, "qa-vouchers", sources.map(({ id }) => id));
+    await withMcpClient(fixture, async (client) => {
+      const recall = async (args: Record<string, unknown>) =>
+        SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", args));
+      const open = (args: Record<string, unknown>) => callToolJson(client, "soul.open_pointer", args);
+      const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 1, CLOCK)));
+      const target = { root_kind: "source_record", root_id: turns[2]!.record_id, source_version: turns[2]!.source_version,
+        content_digest: turns[2]!.content_digest, evidence_object_id: null };
+      const { content } = SoulOpenPointerResponseSchema.parse(await open({
+        source_target: target, response_view: "full", include_issued_spans: true
+      }));
+      expect(content.content).toBe(third);
+      const next = { source_target: target, fragments: [{ text: content.content, start_byte: content.span?.content_start,
+        end_byte: content.span?.content_end, issued_spans: content.issued_spans }] };
+      const propose = vi.fn(async (_system: string, prompt: string) => emitObservations(prompt, new Map([[first, "initial batch voucher"]])));
+      const staged: string[][] = [];
+      const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered,
+        chat: async () => contractReply, proposalChat: propose, maxObservationSteps: 2,
+        runOpenPointer: open,
+        runRecall: async (args) => {
+          const page = await recall({ ...args, max_results: 2 });
+          // Deliver an independently opened, pinned next turn at the host port.
+          return staged.length === 0 ? page : { ...page, items: [...page.items, next] };
+        },
+        onStepSettled: async ({ passages }) => { staged.push(passages.map(({ content }) => content)); }
+      });
+      expect(staged).toHaveLength(2);
+      expect(staged[0]).toContain(background);
+      expect(staged[0]).not.toContain(third);
+      expect(staged[1]).toContain(third);
+      expect(result.outcome).toMatchObject({ open_actions_taken: 2, i5_delta_rounds: 1 });
+      expect(propose).toHaveBeenCalledTimes(2);
+      expect(propose.mock.calls[1]![1]).toContain(background);
+    });
+  });
+}, 30_000);
+
+it.each([true, false])("skips a narrowed label-addressed slice without novel bytes (lookup succeeds=%s)", async (lookupSucceeds) => {
+  const wide = "Harbor Labs archived two vouchers";
+  const narrow = wide.slice(0, 12);
+  expect(Buffer.byteLength(wide)).toBe(33);
+  const sources = sessionSources([wide, second]);
+  await withIndexedSources(sources, async (fixture) => {
+    await linkFixtureSessionTurns(fixture.database, "qa-vouchers", sources.map(({ id }) => id));
+    await withMcpClient(fixture, async (client) => {
+      const recall = async (args: Record<string, unknown>) =>
+        SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", args));
+      const nav = await recall(buildQaSourceRecallArgs(question, 1, CLOCK));
+      const original = nav.items.find((row) => row.kind === "source_passage")!;
+      const opened = SoulOpenPointerResponseSchema.parse(await callToolJson(client, "soul.open_pointer", {
+        delivery_id: nav.delivery_id, label: original.label, start_offset: 0, byte_budget: 12, response_view: "full", include_issued_spans: true
+      }));
+      const { target, content } = opened;
+      expect(target?.kind).toBe("source_evidence");
+      if (target?.kind !== "source_evidence") return;
+      expect(content.content).toBe(narrow);
+      const makeFragment = (text: string, end_byte: number, inspected?: string) => {
+        const pin = computeExposureSlicePin({ ...target, start_byte: 0, end_byte });
+        const row = (body: string, kind: "exposure" | "clause", index: number) =>
+          ({ span_id: `sp_${pin}_S${index}`, kind, text: body, abs_start: 0, abs_end: body.length, rel_start: 0, rel_end: body.length });
+        return { text, start_byte: 0, end_byte, issued_spans: [row(text, "exposure", 1),
+          ...(inspected === undefined ? [] : [row(inspected, "clause", 2)])] };
+      };
+      const labelRow = { label: original.label, fragments: [makeFragment(wide, 33, narrow)] };
+      const { passages: delivered } = collectPublicQaEvidence({ delivery_id: nav.delivery_id, items: [labelRow] });
+      expect(delivered[0]).toMatchObject({ pinned: true, label: original.label });
+      expect(delivered[0]?.sourceVersion).toBeUndefined();
+      const propose = vi.fn(async (_system: string, prompt: string) => {
+        expect(prompt).toContain(narrow);
+        return '{"observations":[]}';
+      });
+      const runOpenPointer = vi.fn(async (args: Record<string, unknown>) => {
+        if (!lookupSucceeds) throw new Error("label lookup unavailable");
+        return callToolJson(client, "soul.open_pointer", args);
+      });
+      const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered, runOpenPointer,
+        chat: async () => contractReply, proposalChat: propose, maxObservationSteps: 1,
+        runRecall: async (args) => {
+          const task = await recall(args);
+          const seed = task.items.find((row) => row.kind === "source_passage" && row.fragments.some(({ text }) => text === wide));
+          expect(seed?.label).toBeDefined();
+          return { ...task, items: [{ label: seed!.label, fragments: [makeFragment(narrow, 12)] }] };
+        }
+      });
+      expect(result.attached?.passages[0]).toMatchObject({ content: narrow, pinned: true });
+      expect(result.outcome).toMatchObject({ open_actions_taken: 1, i5_delta_rounds: 0, i5_delta_submitted: 0 });
+      expect(runOpenPointer).toHaveBeenCalled();
+      expect(propose).toHaveBeenCalledTimes(1);
+      const visible = result.attached!.passages;
+      expect(measureQaTaskPassageNovelty(result.attached!.receipt.workspace_id, delivered, visible))
+        .toMatchObject({ task_novel_passages_returned: 0 });
     });
   });
 }, 30_000);

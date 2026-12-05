@@ -1,4 +1,4 @@
-import type { QaChatFn } from "./qa-chat.js";
+import { QaChatError, type QaChatFn } from "./qa-chat.js";
 import { verifyAuthorizedSourceReplay } from "./qa-authoritative-replay.js";
 import { answerQaReaderRequest, prepareQaReaderRequest } from "./qa-harness.js";
 import { optionalQaStep } from "./qa-host-task-state.js";
@@ -19,7 +19,9 @@ export function createQaTaskReader(input: Readonly<{
 }>) {
   const { question, questionDate, navigation, chat, upgradeChat, runOpenPointer } = input;
   let reason: "initial" | "licensed_proof_upgrade" | "incumbent_preserved" = "initial";
+  let upgradeFailure: "provider_error" | undefined;
   let replayMs = 0;
+  const consideredProofs = new Set<string>();
 
   async function replay(request: ReturnType<typeof prepareQaReaderRequest>) {
     const start = performance.now();
@@ -42,6 +44,7 @@ export function createQaTaskReader(input: Readonly<{
     readonly attached?: QaAttachedTaskEvidence;
     readonly answer: Awaited<ReturnType<typeof answerQaReaderRequest>>;
     readonly proofDigest?: string;
+    readonly withheldProofReplay?: Awaited<ReturnType<typeof replay>>["authorizedReplay"];
     readonly withheldReason?: string;
     readonly withheldDependencyVerification?: ReturnType<typeof prepareQaTaskReaderContext>["withheldDependencyVerification"];
     readonly deliveredCount: number;
@@ -49,28 +52,42 @@ export function createQaTaskReader(input: Readonly<{
   let incumbent: SettledReader | undefined;
 
   async function settle(attached?: QaAttachedTaskEvidence) {
-    const context = attached === undefined ? undefined : prepareQaTaskReaderContext(
-      attached.contract, attached.receipt, attached.passages, navigation.delivered, navigation
-    );
+    const prepare = (withholdReduction?: "authorized_source_replay_failed") => attached === undefined
+      ? undefined : prepareQaTaskReaderContext(attached.contract, attached.receipt, attached.passages, navigation.delivered,
+        { ...navigation, withholdReduction });
+    const context = prepare();
     const delivered = context ?? navigation;
     const request = prepareQaReaderRequest({ question, questionDate, ...delivered });
     const digest = request.verifiedReductionBlock === undefined ? undefined : context?.licensedProofDigest;
-    const counts = { deliveredCount: delivered.delivered.length };
     if (incumbent === undefined) {
-      const answer = await answerQaReaderRequest(request, chat);
+      if (digest !== undefined) consideredProofs.add(digest);
       const verified = await replay(request);
-      incumbent = { ...verified, ...counts, attached, answer,
-        proofDigest: verified.authorizedReplay.status === "verified" ? digest : undefined,
+      if (request.verifiedReductionBlock !== undefined && verified.authorizedReplay.status !== "verified") {
+        const fallback = prepare("authorized_source_replay_failed")!;
+        const fallbackRequest = prepareQaReaderRequest({ question, questionDate, ...fallback });
+        const fallbackReplay = await replay(fallbackRequest);
+        incumbent = { ...fallbackReplay, attached, deliveredCount: fallback.delivered.length,
+          answer: await answerQaReaderRequest(fallbackRequest, chat), withheldReason: fallback.withheldReason,
+          withheldProofReplay: verified.authorizedReplay };
+        return;
+      }
+      incumbent = { ...verified, attached, deliveredCount: delivered.delivered.length,
+        answer: await answerQaReaderRequest(request, chat), proofDigest: digest,
         withheldReason: context?.withheldReason, withheldDependencyVerification: context?.withheldDependencyVerification };
       return;
     }
     reason = "incumbent_preserved";
-    if (digest === undefined || digest === incumbent.proofDigest) return;
+    if (digest === undefined || consideredProofs.has(digest)) return;
+    consideredProofs.add(digest);
     const verified = await replay(request);
     if (verified.authorizedReplay.status !== "verified") return;
-    const answer = await optionalQaStep(() => answerQaReaderRequest(request, upgradeChat));
-    if (answer === "budget_exhausted" || answer.modelAnswer.length === 0) return;
-    incumbent = { ...verified, ...counts, attached, answer, proofDigest: digest };
+    const answer = await optionalQaStep(() => answerQaReaderRequest(request, upgradeChat)).catch((error: unknown) => {
+      if (!(error instanceof QaChatError)) throw error;
+      upgradeFailure = "provider_error";
+      return undefined;
+    });
+    if (answer === undefined || answer === "budget_exhausted" || answer.modelAnswer.length === 0) return;
+    incumbent = { ...verified, attached, deliveredCount: delivered.delivered.length, answer, proofDigest: digest };
     reason = "licensed_proof_upgrade";
   }
 
@@ -78,7 +95,7 @@ export function createQaTaskReader(input: Readonly<{
     settle,
     async finish() {
       if (incumbent === undefined) await settle();
-      return { ...incumbent!, reason, replayMs };
+      return { ...incumbent!, reason, replayMs, upgradeFailure };
     }
   };
 }

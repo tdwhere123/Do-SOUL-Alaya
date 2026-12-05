@@ -63,6 +63,7 @@ interface QaTaskEvidenceInput extends QuestionContractInput {
   readonly budgetGuard?: typeof optionalQaStep;
   readonly delivered: readonly QaDeliveredCandidate[];
   readonly runRecall: (args: Record<string, unknown>) => Promise<unknown>;
+  readonly runOpenPointer?: Parameters<typeof newlyAcquiredQaTaskPassages>[3];
   readonly onStepSettled?: (attached: QaAttachedTaskEvidence) => Promise<void>;
 }
 
@@ -221,8 +222,15 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
   for (let step = 1; step <= Math.max(1, steps); step++) {
     const result = await loop.submit(batch, steps === 0 ? 0 : 1, step === 1 ? batch.proposals.length : 0);
     if (result.status !== "attached") return loop.finish(result);
-    if (result.attached.receipt.resource_vector.open_actions_taken > 0 && batch.proposals.length < 512) {
-      const novel = newlyAcquiredQaTaskPassages(result.attached.receipt.workspace_id, loop.known, result.attached.passages);
+    if (loop.deltaRounds === 0 && result.attached.receipt.resource_vector.open_actions_taken > 0 && batch.proposals.length < 512) {
+      const novel = await newlyAcquiredQaTaskPassages(
+        result.attached.receipt.workspace_id, loop.known, result.attached.passages, input.runOpenPointer
+      );
+      if (novel.length === 0) {
+        loop.retain(result.attached);
+        await input.onStepSettled?.(loop.attached!);
+        continue;
+      }
       const delta = await guard(() => buildQaTaskProposals({
         ...proposalInput, delivered: novel, operandPins: result.attached.receipt.operand_pins,
         operandSpanIds: acceptedSpanIds(result.attached.receipt, batch.proposals),

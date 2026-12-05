@@ -259,10 +259,11 @@ async function evaluateItem(
     try { return await chat(system, prompt, options); }
     finally { timings[phase] += performance.now() - start; }
   };
+  const replayOpenPointer = host.call("authorized_source_replay", runOpenPointer);
   const reader = createQaTaskReader({
     question: item.question, questionDate, navigation: nav,
     chat: timeChat("reader_ms", answer(host, "reader")), upgradeChat: timeChat("reader_ms", answer(host, "reader", true)),
-    runOpenPointer: host.call("authorized_source_replay", runOpenPointer)
+    runOpenPointer: replayOpenPointer
   });
   Object.assign(receiptRow, {
     execution_stop_reason: nav.stats.executionStopReason,
@@ -285,7 +286,7 @@ async function evaluateItem(
       : await runQaTaskEvidence({
         question: item.question, questionDate, isoClock, chat: selector(host, "task_contract"),
         proposalChat: selector(host, "task_proposal"), budgetGuard: optionalQaStep, delivered: nav.delivered,
-        maxObservationSteps: taskObservationSteps, onStepSettled: reader.settle,
+        maxObservationSteps: taskObservationSteps, onStepSettled: reader.settle, runOpenPointer: replayOpenPointer,
         runRecall: async (args) => {
           if (!host.canAffordOptionalStep(0).allowed) throw new QaExitReserveProtected();
           return taskRecall(args);
@@ -313,7 +314,9 @@ async function evaluateItem(
   Object.assign(receiptRow, {
     i5_delta_rounds: outcome.i5_delta_rounds, i5_delta_submitted: outcome.i5_delta_submitted, i5_delta_admitted: outcome.i5_delta_admitted,
     incumbent_answer_preserved: reason === "incumbent_preserved", answer_replacement_reason: reason,
+    answer_upgrade_failure: settled.upgradeFailure,
     licensed_proof_digest: settled.proofDigest,
+    withheld_proof_replay: settled.withheldProofReplay,
     task_open_actions_taken: outcome.open_actions_taken,
     delivered_count: settled.deliveredCount, dependencyVerification, usedPartialFallback,
     withheldDependencyVerification: settled.withheldDependencyVerification,

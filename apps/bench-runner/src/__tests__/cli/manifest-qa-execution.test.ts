@@ -4,8 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as cacheModule from "../../cli/manifest-qa/cache.js";
 import { openCompletionCache, requireQaModelPricing, resolveQaModelPricing } from "../../cli/manifest-qa/cache.js";
+import { cachedChat } from "../../cli/manifest-qa/provider-chat.js";
 import { buildSummary } from "../../cli/manifest-qa/summary.js";
 import { runCli } from "../../cli/index.js";
+import { QaChatError } from "../../runs/qa/qa-chat.js";
+import { QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
 import { QUESTION, nativeRecallFixture } from "../runs/recall-measurement/native-recall.test-support.js";
 import { ordinaryIndexedSnapshot, simulateIndexedQueryPreparation } from "../runs/recall-measurement/ordinary-indexed-snapshot.test-support.js";
 
@@ -467,4 +470,24 @@ describe("manifest-qa execution", () => {
       vi.unstubAllEnvs();
     }
   }, 45_000);
+
+  it("charges each failed optional Reader attempt before returning a recoverable error", async () => {
+    const config = { url: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "fixture-key" };
+    const cache = openCompletionCache(undefined);
+    const host = new QaHostTaskState();
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}, { status: 503 }));
+    try {
+      const upgrade = cachedChat(config, requireQaModelPricing(config.url, config.model), cache, 1, 450, true)(host, "reader", true);
+      await expect(upgrade("system", "upgraded evidence")).rejects.toBeInstanceOf(QaChatError);
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(cache.stats.failed_attempts).toBe(4);
+      const ledger = host.provider.phases.reader!;
+      expect(ledger).toMatchObject({ coldApiCalls: 4, failedAttempts: 4, settledUsd: ledger.reservedUsd });
+      expect(ledger.settledUsd).toBeGreaterThan(0);
+      expect(cache.stats.estimated_usd).toBe(ledger.settledUsd);
+    } finally {
+      fetch.mockRestore();
+      cache.close();
+    }
+  }, 20_000);
 });

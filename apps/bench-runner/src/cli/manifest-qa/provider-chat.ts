@@ -1,6 +1,6 @@
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
-import type { QaChatConfig, QaChatFn } from "../../runs/qa/qa-chat.js";
+import { QaChatError, type QaChatConfig, type QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaContextCharCap } from "../../runs/qa/qa-answer-context.js";
 import { buildAnswerPrompt, buildJudgePrompt, QA_READER_MAX_TOKENS } from "../../runs/qa/qa-harness.js";
 import { QaExitReserveProtected, type QaChatPhase, type QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
@@ -121,7 +121,11 @@ export function cachedChat(
         cache.failReservedAttempt();
         host.recordProvider(phase, { failedAttempts: 1, settledUsd: upperAttemptUsd });
         lastError = error;
-        if (attempt >= MAX_PAID_RETRIES || !isRetryableAttemptError(error)) throw error;
+        if (!isRetryableAttemptError(error)) throw error;
+        if (attempt >= MAX_PAID_RETRIES) {
+          if (optionalReader === true) throw new QaChatError("Optional Reader upgrade exhausted provider retries", { cause: error });
+          throw error;
+        }
         await delayMs(RETRY_DELAYS_MS[attempt] ?? 800);
       }
     }
