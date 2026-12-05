@@ -1,9 +1,12 @@
 import { hostOccurrenceIsMessage, indexEntryCacheKey, indexMemoryObjectId, sameSourceEvidenceRoot,
-  sourceEvidenceRootKey, SourceScopeClassSchema, type IndexEntry, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
+  sourceEvidenceRootKey, SourceScopeClassSchema, type HostOccurrence, type IndexEntry, type SourceEvidenceTarget } from "@do-soul/alaya-protocol";
 import { sourceFactKey } from "../conditional-field/engine/binding-environment.js";
 import { versionedPinKey } from "../observation/physical-interval-coverage.js";
-import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage } from "../conditional-field/observers/observe-ports.js";
+import { SOURCE_IDENTITY_HYDRATE_RESERVE, sourceNativeReadCounts, validateSourceObserverPage,
+  type SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
+import { isTaskDistinctionToken, tokenizeNeutral } from "../observation/task-gap-routing.js";
 import { createContentPreview } from "./recall-service-helpers.js";
+import { RecallEnvelopeFraming } from "./recall-envelope-framing.js";
 import { minHydratedSourceEntryBytes } from "./source-delivery-prefix.js";
 import type { SelectedTaskWitnessWindow } from "./task-witness-windows.js";
 import { SourceIndexPayload } from "./source-index-payload.js";
@@ -12,6 +15,8 @@ import { sourceMetadataFrom, rememberPreview, forgetPreview, rememberMetadata } 
 export { sourceMetadataFrom } from "./source-payload-metadata.js";
 
 export const MEMORY_PAYLOAD_READ_RESERVE = 2 + SOURCE_IDENTITY_HYDRATE_RESERVE;
+const ASSISTANT_OPENING_WORK_LIMIT = 16_384;
+type SpeakerOpening = Readonly<{ work: number; first?: HostOccurrence; match?: HostOccurrence }>;
 
 export class BoundedIndexPayload extends SourceIndexPayload {
   public finalize(entries: readonly IndexEntry[], allowance: number, witnessWindows?: ReadonlyMap<string, SelectedTaskWitnessWindow>): Readonly<{
@@ -25,6 +30,8 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     let hydratedMinBytes = 0;
     let hydratedSourceCount = 0;
     const tokenBudget = this.input.membershipTokenBudget;
+    // Keep optional inventory work in a small share of the page allowance.
+    let openingWork = Math.min(ASSISTANT_OPENING_WORK_LIMIT, Math.floor(allowance / 16));
     // The fully assembled page needs row and schema copies in addition to its
     // previews. Hold this inside the request allowance while reading sources.
     const framingBytes = this.input.balanceMembershipHydration === true
@@ -133,12 +140,24 @@ export class BoundedIndexPayload extends SourceIndexPayload {
         let location = this.input.readers.sourceRootPayloadRange?.(entry.target)
           ?? entry.navigation?.task_observation?.conditional_binding?.support_span
           ?? entry.navigation?.evidence_variant?.support_span;
-        if (position === 0 && continued === undefined && location === undefined) {
-          const opening = this.readSpeakerOpening(entry.target, remaining);
-          remaining -= opening.work;
-          location = opening.range;
+        const target = entry.target;
+        const unbound = continued === undefined && location === undefined;
+        const head = position === 0 && unbound ? this.readSpeakerOpening(target, Math.floor(remaining / 2),
+          Math.floor(this.remainingMemoryBytes / 2)) : undefined;
+        remaining -= head?.work ?? 0;
+        if (head?.match !== undefined && tokenBudget !== undefined) {
+          const [start_byte, end_byte] = head.match.utf8_span;
+          if (end_byte - start_byte < tokenBudget) location = { start_byte, end_byte };
         }
-        const hydrated = this.hydrateSourceTarget(entry.target, cacheKey, remaining, location, framingBytes, position);
+        const compareOpening = unbound && location === undefined && this.input.openingSpeaker === "assistant"
+          && target.root_kind === "source_record" && tokenBudget !== undefined;
+        const hydrated = this.hydrateSourceTarget(target, cacheKey, remaining, location, framingBytes, position,
+          !compareOpening ? undefined : (row, available) => {
+            const opening = this.selectAssistantOpening(target, row, tokenBudget - hydratedMinBytes, head,
+              Math.min(openingWork, Math.floor(available / 16)), Math.floor((this.remainingMemoryBytes - framingBytes) / 8));
+            openingWork -= opening.work;
+            return opening;
+          });
         remaining = hydrated.remaining;
         if (hydrated.retryable) retryable = true;
         if (hydrated.ok) { trackMinBytes(entry, cacheKey); continue; }
@@ -180,13 +199,11 @@ export class BoundedIndexPayload extends SourceIndexPayload {
 
   /** The page head can open on the requested speaker's physical message when
    * the ordinary opening belongs to a different speaker. */
-  private readSpeakerOpening(target: SourceEvidenceTarget, remaining: number):
-    { work: number; range?: { start_byte: number; end_byte: number } } {
+  private readSpeakerOpening(target: SourceEvidenceTarget, workLimit: number, memoryLimit: number): SpeakerOpening {
     const { openingSpeaker, authorizedScopes, readers, membershipTokenBudget } = this.input;
     const readInventory = readers.sourceHostInventory;
     if (openingSpeaker === undefined || authorizedScopes === undefined || readInventory === undefined
       || membershipTokenBudget === undefined || target.root_kind !== "source_record") return { work: 0 };
-    const workLimit = Math.floor(remaining / 2), memoryLimit = Math.floor(this.remainingMemoryBytes / 2);
     const read = readInventory({ workspaceId: this.input.workspaceId, rootId: target.root_id,
       sourceVersion: target.source_version, contentDigest: target.content_digest,
       authorizedScopes: authorizedScopes === null ? null : SourceScopeClassSchema.options.filter(scope => authorizedScopes.includes(scope)),
@@ -200,10 +217,33 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     if (work > workLimit) return { work: read.work };
     const first = occurrences.find(hostOccurrenceIsMessage);
     if (first === undefined || first.role === openingSpeaker) return { work };
-    const match = occurrences.find(occurrence => occurrence.role === openingSpeaker && hostOccurrenceIsMessage(occurrence));
-    if (match === undefined) return { work };
-    const [start_byte, end_byte] = match.utf8_span;
-    return end_byte - start_byte < membershipTokenBudget ? { work, range: { start_byte, end_byte } } : { work };
+    return { work, first, match: occurrences.find(row => row.role === openingSpeaker && hostOccurrenceIsMessage(row)) };
+  }
+
+  private selectAssistantOpening(target: SourceEvidenceTarget, row: SourceRootObserverRow, tokenBudget: number,
+    head: SpeakerOpening | undefined, workLimit: number, memoryLimit: number):
+    Readonly<{ work: number; row?: SourceRootObserverRow & { content: string } }> {
+    const query = this.input.openingQuery;
+    if (!query || workLimit < 1024 || memoryLimit < 4096 || tokenBudget < 1 || row.content_start !== 0
+      || row.content === undefined || row.content_end === undefined) return { work: 0 };
+    const opening = head ?? this.readSpeakerOpening(target, workLimit, memoryLimit);
+    const work = head === undefined ? opening.work : 0;
+    if (opening.first?.role !== "user" || opening.match === undefined) return { work };
+    const [userStart, userEnd] = opening.first.utf8_span, [start, end] = opening.match.utf8_span;
+    const compareBytes = 4 * end + 4 * query.length;
+    const compareWork = RecallEnvelopeFraming.workForBytes(compareBytes);
+    // Compare complete occurrences from the existing pinned hydration read.
+    if (start < userEnd || end > row.content_end || end - start > tokenBudget
+      || compareBytes * 4 > memoryLimit || work + compareWork > workLimit) return { work };
+    const bytes = Buffer.from(row.content.slice(0, end));
+    const terms = new Set(tokenizeNeutral(query).filter(isTaskDistinctionToken));
+    const overlap = (text: string) => new Set(tokenizeNeutral(text).filter(term => terms.has(term))).size;
+    const content = bytes.subarray(start, end).toString("utf8");
+    const spent = work + compareWork;
+    if (overlap(content) <= overlap(bytes.subarray(userStart, userEnd).toString("utf8"))) return { work: spent };
+    return { work: spent, row: { ...row, content, content_start: start, content_end: end,
+      content_complete: row.content_complete === true && end === row.content_end,
+      delivery_boundaries: { status: "available", spans: [{ purpose: "message", end_offset: end }] } } };
   }
 
   /** Called only after ordinary explanation, commit preparation and envelope fitting.

@@ -92,10 +92,13 @@ it("restores a current statement-bound source through real SQLite, built Worker 
   });
 }, 30_000);
 
-it("fits a recorded assistant opening and keeps later membership openings within one recorded message", async () => {
+it.each([
+  { query: "needle details", relocateLaterSlot: true },
+  { query: "needle", relocateLaterSlot: false }
+])("frames first-page speaker openings for '$query' and replays membership continuation", async ({ query, relocateLaterSlot }) => {
   const turns = Array.from({ length: 6 }, (_, i) => ({
     id: `turn-${i}`, user: `needle question ${i}`,
-    assistant: `Réponse ${i}. ${"details ".repeat(100)}`
+    assistant: `Réponse ${i}. needle ${"details ".repeat(100)}`
   }));
   const rows = turns.map(turn => ({
     id: turn.id, text: `user: ${turn.user}\nassistant: ${turn.assistant}\n`,
@@ -107,11 +110,11 @@ it("fits a recorded assistant opening and keeps later membership openings within
       activeConstraintsPort: client.activeConstraintsPort });
     const handler = createMcpMemoryToolHandler({ ...createDeps(), now: () => CLOCK, recallService: service });
     const { question_time: _questionTime, ...speakerProposal } = proposal;
-    const call = async (continuation?: unknown) => {
+    const call = async (continuation?: unknown, speaker: "assistant" | "user" | "unhinted" = "assistant") => {
       const output = await handler.call({ toolName: "soul.recall", arguments: { ...capableRecallConsumerDeclaration(),
-        query: "needle", max_results: 2, scope_class: "project", result_kind_view: "source_only",
-        interpretation_proposal: { ...speakerProposal,
-          source_template: { interpretation_clock: CLOCK, asked_speaker: "assistant", evidence_statements: ["The reply gave details."] } },
+        query, max_results: 2, scope_class: "project", result_kind_view: "source_only",
+        ...(speaker === "unhinted" ? {} : { interpretation_proposal: { ...speakerProposal, original_query_digest: digest(query),
+          source_template: { interpretation_clock: CLOCK, asked_speaker: speaker, evidence_statements: ["The reply gave details."] } } }),
         ...(continuation === undefined ? {} : { continuation }) }, context: { workspaceId: WS, runId: "run-1",
         sessionId: "speaker-opening-session", agentTarget: "codex" } });
       if (!output.ok) throw new Error(JSON.stringify(output.error));
@@ -119,12 +122,21 @@ it("fits a recorded assistant opening and keeps later membership openings within
     };
     const first = await call();
     expect(first.results).toHaveLength(2);
-    const head = first.results[0]!;
-    const root = fixture.targets.find(target => head.target.kind === "source_evidence" && target.target.root_id === head.target.root_id)!;
-    const turn = turns.find(row => row.id === root.source_id)!;
-    const start = Buffer.byteLength(`user: ${turn.user}\nassistant: `);
-    expect(head.content_preview).toBe(turn.assistant);
-    expect(head.target).toMatchObject({ span: { content_start: start, content_end: start + Buffer.byteLength(turn.assistant) } });
+    for (const row of first.results.slice(0, relocateLaterSlot ? 2 : 1)) {
+      const root = fixture.targets.find(target => row.target.kind === "source_evidence" && target.target.root_id === row.target.root_id)!;
+      const turn = turns.find(item => item.id === root.source_id)!;
+      const start = Buffer.byteLength(`user: ${turn.user}\nassistant: `);
+      expect(row.content_preview).toBe(turn.assistant);
+      expect(row.target).toMatchObject({ span: { content_start: start, content_end: start + Buffer.byteLength(turn.assistant) } });
+    }
+    if (!relocateLaterSlot) expect(first.results[1]!.target).toMatchObject({ span: { content_start: 0 } });
+    if (relocateLaterSlot) {
+      for (const speaker of ["user", "unhinted"] as const) {
+        const control = await call(undefined, speaker);
+        expect(control.results).toHaveLength(2);
+        for (const row of control.results) expect(row.target).toMatchObject({ span: { content_start: 0 } });
+      }
+    }
     const continuation = first.index!.continuation!;
     expect(continuation).not.toBeNull();
     const next = await call(continuation);

@@ -5,7 +5,7 @@ import {
   type SourceEvidenceTarget
 } from "@do-soul/alaya-protocol";
 import type { BoundSourceFacts } from "../conditional-field/engine/binding-environment.js";
-import type { ObserverReaders } from "../conditional-field/observers/observe.js";
+import type { ObserverReaders, SourceRootObserverRow } from "../conditional-field/observers/observe-ports.js";
 import type { RecallSourceMetadata } from "./recall-service-results.js";
 import { deliveredSpanFromHydrate, sourceMetadataFrom, rememberPreview, forgetPreview, rememberMetadata } from "./source-payload-metadata.js";
 import { sourceDeliveryEnds } from "./source-delivery-prefix.js";
@@ -29,12 +29,12 @@ type SourcePayloadInput = Readonly<{
   /** Admitted-condition delivery opens ordinary roots at one physical unit even without association. */
   readonly ordinaryDeliveryUnit?: boolean;
   readonly openingSpeaker?: "user" | "assistant";
+  readonly openingQuery?: string;
   readonly shortTurnBracket?: NonNullable<import("../conditional-field/observers/observe-ports.js").NativeSourceNomination["short_turn_bracket"]>;
   readonly manifestationFor: (objectId: string) => ManifestationState;
   readonly payloadContinuation?: PayloadContinuationRequest;
   readonly onSourceReadFailure?: (work: Readonly<{ native_visits?: number; native_bytes?: number }>) => void;
 }>;
-
 export class SourceIndexPayload {
   public readonly previews: Map<string, string>;
   public sourceMetadata: Record<string, RecallSourceMetadata> = {};
@@ -365,14 +365,16 @@ export class SourceIndexPayload {
     remaining: number,
     location?: Readonly<{ start_byte: number; end_byte: number }>,
     framingBytes = 0,
-    rank = 0
+    rank = 0,
+    selectOpening?: (row: SourceRootObserverRow, remaining: number) =>
+      Readonly<{ work: number; row?: SourceRootObserverRow & { content: string } }>
   ): Readonly<{ readonly ok: boolean; readonly remaining: number; readonly retryable: boolean }> {
     const reader = this.input.readers.sourceRoot;
     if (reader === undefined || remaining < 5 || this.remainingMemoryBytes < 1) {
       return { ok: false, remaining, retryable: false };
     }
     const continuation = this.payloadContinuationFor(target);
-    const ordinaryUnit = continuation === undefined && location === undefined && this.input.ordinaryDeliveryUnit === true;
+    let ordinaryUnit = continuation === undefined && location === undefined && this.input.ordinaryDeliveryUnit === true;
     const offset = continuation?.start_offset ?? location?.start_byte ?? 0;
     const nativeByteLimit = this.remainingMemoryBytes - framingBytes;
     const balanced = this.input.balanceMembershipHydration === true;
@@ -384,7 +386,7 @@ export class SourceIndexPayload {
     if (byteLimit < 1) {
       return { ok: false, remaining, retryable: continuation?.byte_budget !== 0 };
     }
-    const { page, remaining: nextRemaining } = readSourcePayload(reader, {
+    const { page: hydratedPage, remaining: readRemaining } = readSourcePayload(reader, {
       purpose: "payload",
       ...(ordinaryUnit ? { firstDeliveryUnit: true } : {}),
       workspaceId: this.input.workspaceId,
@@ -406,6 +408,10 @@ export class SourceIndexPayload {
       return visits + 2;
     }, balanced && rank < 3 && location === undefined && !ordinaryUnit && target.root_kind === "source_record"
       ? Math.min(4096, pageBytes) : undefined);
+    const opening = hydratedPage.row === null || hydratedPage.unavailable ? undefined : selectOpening?.(hydratedPage.row, readRemaining);
+    const page = opening?.row === undefined ? hydratedPage : { ...hydratedPage, row: opening.row };
+    const nextRemaining = readRemaining - (opening?.work ?? 0);
+    if (opening?.row !== undefined) ordinaryUnit = false;
     if (page.row?.content === undefined || page.unavailable) {
       return { ok: false, remaining: nextRemaining, retryable: page.resourceLimited === true };
     }

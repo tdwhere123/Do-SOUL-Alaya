@@ -123,6 +123,7 @@ export function projectFromField(
       && input.readers.sourceRootChunkByteLimit !== undefined,
     ...(payloadContinuation === undefined ? { membershipTokenBudget: deliveryBudget.max_total_tokens } : {}),
     ordinaryDeliveryUnit: (sourceDeliveryConditions(interpretation)?.length ?? 0) > 0,
+    openingQuery: input.query_text,
     openingSpeaker: input.continuation == null && input.task_evidence === undefined && interpretation.source_guard === undefined
       && (input.response_view === undefined || input.response_view === "full")
       ? interpretation.interpretation_proposal?.source_template?.asked_speaker : undefined,
