@@ -5,18 +5,13 @@ import { citedClauses, enclosingCitedClause, spanReopenedIn, startsWithPastVerb 
 import { normalizeBindingValue, resolveObservationGoalIds } from "./premise-bindings.js";
 import { resolveObservationTurnSpeaker } from "./subject-attribution.js";
 
-type FrozenGoal = Pick<TaskContract, "objective" | "target_subject" | "premise_goals" | "allowed_realization_states" | "identity_sort">;
-type Predicate = Readonly<{ relation: readonly string[]; object: readonly string[]; modifier?: readonly string[]; itemSlot: boolean }>;
-type Requirement = Readonly<{
-  predicate?: Predicate;
-  requiresPredicate: boolean;
-  subject?: string;
-  goals?: TaskContract["premise_goals"];
-  realization: FrozenGoal["allowed_realization_states"];
-}>;
-type PositiveConstraintResult = Readonly<{ status: "true" | "false" | "unknown"; witnessSpans?: readonly IssuedSpanEntry[] }>;
-type Clause = Readonly<{ text: string; spans: readonly IssuedSpanEntry[] }>;
-
+type FrozenGoal = Pick<TaskContract, "target_subject" | "premise_goals" | "identity_sort">;
+type Predicate = Readonly<{ relation: readonly string[]; object: readonly string[]; modifier?: readonly string[]; itemSlot: boolean;
+  event?: boolean; companion?: readonly string[]; stateSlot?: boolean; currency?: boolean }>;
+type Requirement = Readonly<{ predicate?: Predicate; requiresPredicate: boolean; subject?: string; goals?: TaskContract["premise_goals"] }>;
+type PositiveConstraintResult = Readonly<{ status: "true" | "false" | "unknown"; witnessSpans?: readonly IssuedSpanEntry[];
+  assertedEvent?: boolean; state?: { holder: string; state_key: string; realization: "realized_current" | "realized_historical" } }>;
+type CurrencyWitness = Readonly<{ literal: string; relation: string }>;
 const AUXILIARY = /\b(?:do|does|did|has|have|had|is|are|was|were|will|would|can|could)\b/iu;
 const QUESTION_START = /^(?:who|what|when|where|why|how|which|did|do|does|is|are|was|were|have|has|can|could|will|would)\b/iu;
 const CONTEXT_SUFFIX = /\s+(?:in|during|since|on|at|before|after|between|from|last|this|next|per)\b/iu;
@@ -27,7 +22,7 @@ const COUNT_QUANTIFIER = /^(?:(?:at (?:least|most)|more than|fewer than|exactly)
 const STATE_SLOT = /\s+(?:state|status|value|amount|level|name|handle|speed)(?:\s+and\s+(?:state|status|value|amount|level|name|handle|speed))*[?.!\s]*$/iu;
 const CITATION_VERB = /^(?:mention|say|state|report|write)$/iu;
 const FILLER = /^(?:yes|no|yeah|yep|yup|sure|okay|ok|fine|of course|for sure|no problem|you're welcome|thank(?:s| you)(?: so much)?|absolutely|definitely|sounds good|got it|i see|indeed|right|uh huh|mm hmm|that's (?:great|good|right|fine|what i like to hear)|i agree)(?:[, !.]+(?:yes|yeah|sure|thanks|okay|ok))*$/iu;
-const MODAL = /\b(?:will|would|might|could|should|if|hypothetically|consider(?:ing|s)?|plan(?:s|ning|ned)?\s+(?:to|on)|going\s+to|intend(?:s|ed|ing)?\s+to|hope(?:s|d)?\s+to|want(?:s|ed)?\s+to|scheduled\s+to|tomorrow|next\s+(?:week(?:end)?|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|['’]ll\b/iu;
+const MODAL = /\b(?:will|would|might|could|should|if|hypothetically|think(?:s|ing)?\s+about|consider(?:ing|s)?|plan(?:s|ning|ned)?\s+(?:to|on)|going\s+to|intend(?:s|ed|ing)?\s+to|hope(?:s|d)?\s+to|want(?:s|ed)?\s+to|scheduled\s+to|tomorrow|next\s+(?:week(?:end)?|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|['’]ll\b/iu;
 const NEGATION = /\b(?:not|never|no|without)\b|n['’]t\b/iu;
 const SHARED_PREDICATE_SCOPE = /\b(?:would|could|might|should|will|never|if|hypothetically|(?:do|does|did|has|have|had|is|are|was|were)\s+not)\b|n['’]t\b/iu;
 const MISS_HONORIFIC = /\bMiss(?=\s+\p{Lu}[\p{L}'’-])/gu;
@@ -37,19 +32,16 @@ const DESSERT_HEAD = /^(?:pudding|cake|cookie|brownie|sorbet|parfait|macaron|mer
 const SWEET_PASTRY = /\b(?:apple|plum|pear|peach|cherry|lemon|lime|berry|blueberry|raspberry|strawberry|chocolate|custard|caramel|pecan)\s+(?:pie|tart)s?\b/u;
 const IRREGULAR = new Map(Object.entries({ got: "get", gotten: "get", took: "take", taken: "take", went: "go",
   gone: "go", bought: "buy", brought: "bring", made: "make", saw: "see", seen: "see", gave: "give", given: "give",
-  written: "write", wrote: "write", ran: "run", has: "have", had: "have", did: "do", done: "do",
+  written: "write", wrote: "write", ran: "run", spent: "spend", paid: "pay", has: "have", had: "have", did: "do", done: "do",
   is: "be", am: "be", are: "be", was: "be", were: "be", been: "be" }));
-
 function lexemes(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().replace(/[’']/gu, "'").replace(/'s\b/gu, "").match(/[\p{L}\p{N}]+/gu) ?? [];
 }
-
 function nounPhrase(text: string): readonly string[] {
   let phrase = text.trim().split(CONTEXT_SUFFIX, 1)[0] ?? "";
   while (DETERMINER.test(phrase)) phrase = phrase.replace(DETERMINER, "");
   return lexemes(phrase).slice(0, 16);
 }
-
 function verbPhrase(text: string, subject: string | undefined): string {
   const words = text.trim().split(/\s+/u);
   const target = lexemes(subject ?? "");
@@ -65,20 +57,29 @@ function compileQuestion(question: string, goal: FrozenGoal): Predicate | undefi
   const count = /^how\s+(?:many|much)\s+(.+)/iu.exec(head);
   const items = /^(?:which|what)\s+(.+)/iu.exec(head);
   const eventQuestion = /^(?:when\b|what\s+(?:date|year|month|day|time)\b)/iu.test(head);
+  const locationQuestion = /^where$/iu.test(head);
   const polar = auxiliary?.index === 0;
   if (/^what$/iu.test(head) && /^(?:is|are|was|were)$/iu.test(auxiliary?.[0] ?? "")) {
     const object = nounPhrase(text.slice(auxiliary!.index + auxiliary![0].length).replace(STATE_SLOT, ""));
     return object.length === 0 ? undefined : { relation: [], object, itemSlot: false };
   }
-  if (count === null && items === null && !eventQuestion && !polar) return undefined;
-  const tail = auxiliary === null ? "" : verbPhrase(text.slice(auxiliary.index + auxiliary[0].length), goal.target_subject);
+  if (count === null && items === null && !eventQuestion && !locationQuestion && !polar) return undefined;
+  const argumentsText = auxiliary === null ? "" : text.slice(auxiliary.index + auxiliary[0].length);
+  const named = lexemes(goal.target_subject ?? "").join(" ");
+  if ((locationQuestion || eventQuestion) && named && !lexemes(argumentsText).join(" ").startsWith(named + " ")) return undefined;
+  const tail = verbPhrase(argumentsText, goal.target_subject);
   const [verb = "", ...afterVerb] = tail.split(/\s+/u);
   const verbTokens = lexemes(verb);
-  const relation = CITATION_VERB.test(verbTokens.join(" ")) ? [] : verbTokens;
+  if (locationQuestion) return goal.target_subject !== undefined && /^(?:move|relocate|live|reside)$/u.test(verbTokens.join(" ")) &&
+    /^(?:to|in|at)?$/iu.test(lexemes(afterVerb.join(" ")).join(" "))
+    ? { relation: verbTokens, object: [], itemSlot: false, stateSlot: true } : undefined;
+  const particle = eventQuestion && /^(?:up|out|off|back|down)$/iu.test(afterVerb[0] ?? "") ? afterVerb.shift() : undefined;
+  const relation = CITATION_VERB.test(verbTokens.join(" ")) ? [] : [...verbTokens, ...lexemes(particle ?? "")];
   const counted = count === null ? [] : nounPhrase(count[1]!);
   const relationObject = goal.identity_sort?.kind === "recurrence_slot" ||
     counted.length > 0 && counted.every((word) => /^(?:times?|occasions?|days?|weekdays?)$/u.test(word));
-  const tailObject = afterVerb.join(" ").replace(COUNT_QUANTIFIER, "");
+  const tailArguments = afterVerb.join(" ").replace(COUNT_QUANTIFIER, "");
+  const [tailObject = "", companionText] = eventQuestion ? tailArguments.split(/\s+with\s+/iu, 2) : [tailArguments];
   const [objectText = "", modifierText] = tailObject.split(/\s+(?=for\s+)/iu, 2);
   const object = count !== null && !relationObject ? counted
     : count !== null || eventQuestion || polar ? nounPhrase(objectText)
@@ -86,14 +87,16 @@ function compileQuestion(question: string, goal: FrozenGoal): Predicate | undefi
   // Interrogatives with an open item slot can be answered by a standalone nominal.
   const itemSlot = count === null && items !== null && !eventQuestion && !polar && object.length === 1;
   if (object.length === 0 && relation.length === 0) return undefined;
-  return { relation, object, modifier: modifierText === undefined ? undefined : nounPhrase(modifierText), itemSlot };
+  return { relation, object, modifier: modifierText === undefined ? undefined : nounPhrase(modifierText), itemSlot,
+    event: eventQuestion, companion: companionText === undefined ? undefined : nounPhrase(companionText),
+    currency: relation.length > 0 && /^(?:money|(?:us )?dollars?)$/u.test(counted.join(" ")) };
 }
 
 /** Compiles host question text and the frozen contract before inspecting any proposed witness. */
 export function compilePositiveRequirement(question: string | undefined, goal: FrozenGoal): Requirement {
   const predicate = question === undefined ? undefined : compileQuestion(question.slice(0, 2048), goal);
   const requiresPredicate = question !== undefined && (QUESTION_START.test(question.trim()) || /[?？]\s*$/u.test(question));
-  return { predicate, requiresPredicate, subject: goal.target_subject, goals: goal.premise_goals, realization: goal.allowed_realization_states };
+  return { predicate, requiresPredicate, subject: goal.target_subject, goals: goal.premise_goals };
 }
 
 function variants(word: string): readonly string[] {
@@ -117,10 +120,18 @@ function phraseAt(tokens: readonly string[], phrase: readonly string[], start: n
   return phrase.every((word, offset) => matchesWord(word, tokens[start + offset] ?? ""));
 }
 
-function witnessesPredicate(tokens: readonly string[], { object, relation, modifier, itemSlot }: Predicate, standalone: boolean): boolean {
+function affirmativeTokens(tokens: readonly string[]): readonly string[] {
   const exclusion = tokens.findIndex((_, index) => EXCLUDED_ALTERNATIVE.test(tokens.slice(index, index + 3).join(" ")));
-  if (exclusion >= 0) tokens = tokens.slice(0, exclusion);
+  return exclusion < 0 ? tokens : tokens.slice(0, exclusion);
+}
+function hasCompanion(tokens: readonly string[], companion: readonly string[]): boolean {
+  return tokens.some((word, index) => word === "with" &&
+    phraseAt(tokens, companion, index + (DETERMINER.test(`${tokens[index + 1]} `) ? 2 : 1)));
+}
+function witnessesPredicate(tokens: readonly string[], { object, relation, modifier, itemSlot, companion }: Predicate, standalone: boolean): boolean {
+  tokens = affirmativeTokens(tokens);
   if (modifier !== undefined && !containsPhrase(tokens, modifier)) return false;
+  if (companion !== undefined && !hasCompanion(tokens, companion)) return false;
   if (itemSlot && standalone) return true;
   if (relation.length === 0 || object.length === 0) return containsPhrase(tokens, object) && containsPhrase(tokens, relation);
   return tokens.some((_, index) => {
@@ -139,7 +150,47 @@ function stripSpeakerPrefix(text: string): string {
   return text.trim().replace(/^(?:user|assistant|system|developer|speaker)(?:\s*\[[^\]\n]+\])?\s*:\s*/iu, "")
     .replace(/^(?:\p{Lu}[\p{L}'’.-]*)(?:\s+\p{Lu}[\p{L}'’.-]*){0,2}:\s*/u, "");
 }
+const QUOTED = /["“”‘»«]|(?:^|\s)'(?=\p{L})/u;
+const PREDICATE_ADVERBS = /\b(?:actually|already|also|both|finally|just|recently|then)\b/gu;
+function eventFrame(text: string, predicate: Predicate, subject: string, speaker: string | undefined): boolean {
+  const tokens = affirmativeTokens(lexemes(stripSpeakerPrefix(text).toLowerCase().replace(PREDICATE_ADVERBS, "")));
+  const actor = lexemes(subject).join(" ");
+  const firstPerson = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject);
+  return tokens.some((_, index) => {
+    if (!phraseAt(tokens, predicate.relation, index)) return false;
+    const parts = tokens.slice(0, index).join(" ").split(" and ");
+    const ownAction = firstPerson && parts.some((part) => part === "i" || part === "");
+    const actorIndex = ownAction ? parts.findIndex((part) => part === "i" || part === "") : parts.indexOf(actor);
+    if (actorIndex < 0 || parts.length > 2) return false;
+    const coSubject = parts.length === 2 ? nounPhrase(parts[1 - actorIndex]!) : [];
+    const possessives = (words: readonly string[], pattern: RegExp) => ownAction
+      ? words.map((word) => pattern.test(word) ? "<speaker>" : word) : words;
+    const { companion, modifier, object } = predicate;
+    if (companion !== undefined && coSubject.join(" ") !== companion.join(" ") &&
+        !hasCompanion(tokens.slice(index), companion)) return false;
+    const expected = /^(?:his|her|their)$/u;
+    return witnessesPredicate(possessives(tokens.slice(index), /^(?:my|our)$/u), { ...predicate, companion: undefined, object: possessives(object, expected),
+      modifier: modifier === undefined ? undefined : possessives(modifier, expected) }, false);
+  });
+}
 
+function stateFrame(text: string, value: string, subject: string, relation: string, speaker: string | undefined) {
+  const cleaned = stripSpeakerPrefix(text);
+  const at = cleaned.indexOf(value);
+  if (at < 0 || !/^(?:[.,!;\s]*$|\s+(?:last|yesterday|today|in \d{4})\b)/iu.test(cleaned.slice(at + value.length))) return;
+  const prefix = lexemes(cleaned.slice(0, at).toLowerCase().replace(PREDICATE_ADVERBS, ""));
+  const past = relation + "d";
+  const verb = /^(?:move|relocate)$/u.test(relation) ? new RegExp(`^(${past})(?: back)? to$`, "u")
+    : new RegExp(`^(${past}|${relation}s?) (?:in|at)$`, "u");
+  const actor = lexemes(subject);
+  const speakerOwns = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject);
+  const relative = prefix.lastIndexOf("who");
+  const isActor = (at: number) => actor.every((word, offset) => prefix[at + offset] === word);
+  const start = isActor(0) ? actor.length : speakerOwns && prefix[0] === "i" ? 1
+    : relative >= actor.length && isActor(relative - actor.length) ? relative + 1 : undefined;
+  const matched = start === undefined ? undefined : verb.exec(prefix.slice(start).join(" "))?.[1];
+  return matched === undefined ? undefined : matched === past ? "realized_historical" : "realized_current";
+}
 function utteranceMode(text: string): "asserted" | "question" | "planned" | "negated" {
   const cleaned = stripSpeakerPrefix(text);
   if (/[?？]\s*$/u.test(cleaned) || QUESTION_START.test(cleaned) && AUXILIARY.test(cleaned)) return "question";
@@ -147,15 +198,17 @@ function utteranceMode(text: string): "asserted" | "question" | "planned" | "neg
   if (NON_OCCURRENCE.test(cleaned.replace(MISS_HONORIFIC, ""))) return "planned";
   return MODAL.test(cleaned) ? "planned" : "asserted";
 }
-
+export function isAssertedClause(text: string): boolean {
+  return !QUOTED.test(text) && utteranceMode(text) === "asserted";
+}
 function witnessClauses(
   mention: IssuedSpanEntry, supporting: readonly IssuedSpanEntry[], exposure: SourceExposureDescriptor | undefined, bytes: Buffer | undefined
-): Clause[] {
+) {
   const direct = citedClauses(mention.text).map(({ text }) => ({ text, spans: [mention] }));
   if (exposure === undefined || bytes === undefined) return direct;
   for (const span of supporting) {
     if (span.abs_start > mention.abs_start || span.abs_end < mention.abs_end || !spanReopenedIn(span, exposure, bytes)) continue;
-    const start = mention.abs_start - span.abs_start, end = mention.abs_end - span.abs_start;
+    const start = mention.abs_start - span.abs_start;
     const supportBytes = Buffer.from(span.text);
     const prefix = supportBytes.subarray(0, start).toString("utf8");
     const mentionEnd = prefix.length + mention.text.length;
@@ -175,7 +228,7 @@ function isNominalItem(text: string): boolean {
 }
 
 export function verifyPositiveConstraint(
-  input: Pick<GroundedObservation, "mention_span" | "supporting_spans" | "goal_ids">,
+  input: Pick<GroundedObservation, "mention_span" | "supporting_spans" | "goal_ids" | "state_value"> & { currencyWitness?: CurrencyWitness },
   requirement: Requirement | undefined, exposure: SourceExposureDescriptor | undefined, meter?: SourceSemanticResourceLedger
 ): PositiveConstraintResult {
   const mention = input.mention_span;
@@ -183,7 +236,8 @@ export function verifyPositiveConstraint(
   meter?.charge(1 + Math.ceil((mention.text.length + input.supporting_spans.reduce((sum, span) => sum + span.text.length, 0) +
     (bytes?.length ?? 0)) / 64), 0, "positive constraint verification");
   const normalized = normalizeBindingValue(mention.text);
-  const names = [requirement?.subject, resolveObservationTurnSpeaker(exposure, mention, input.supporting_spans)];
+  const speaker = resolveObservationTurnSpeaker(exposure, mention, input.supporting_spans);
+  const names = [requirement?.subject, speaker];
   const roleLabel = /^(?:user|assistant|system|developer|speaker)(?:\s*\[[^\]\n]+\])?\s*:?$/iu.test(mention.text.trim());
   if (roleLabel || ROLES.has(normalized) || names.some((name) => name !== undefined && normalized === normalizeBindingValue(name)) ||
       FILLER.test(stripSpeakerPrefix(mention.text).replace(/[.!?\s]+$/u, "").replace(/’/gu, "'"))) return { status: "unknown" };
@@ -203,9 +257,31 @@ export function verifyPositiveConstraint(
   const joinPremise = goals.length > 1 && relevant.some((goal) => goal.predicate !== undefined && (goal.join_vars?.length ?? 0) > 0);
   const category = question !== undefined && joinPremise ? { ...question, relation: [] } : question;
   const standalone = isNominalItem(stripSpeakerPrefix(mention.text)) && isNominalItem(stripSpeakerPrefix(governing));
+  const reopened = (category?.stateSlot || category?.event) && exposure !== undefined && bytes !== undefined && spanReopenedIn(mention, exposure, bytes);
   for (const { text, spans } of witnessClauses(mention, input.supporting_spans, exposure, bytes)) {
-    const tokens = lexemes(text);
     if (utteranceMode(text) === "question" || NEGATION.test(text)) continue;
+    if (category?.currency && input.currencyWitness !== undefined && goals.length === 0) {
+      if (mode === "asserted" && text.includes(input.currencyWitness.literal) &&
+          matchesWord(category.relation[0]!, input.currencyWitness.relation.toLowerCase())) return { status: "true", witnessSpans: spans };
+      continue;
+    }
+    const subject = requirement?.subject;
+    if (category?.stateSlot) {
+      const relation = category.relation[0]!;
+      if (reopened && subject !== undefined && input.state_value !== undefined && !QUOTED.test(governing) &&
+          (mode === "asserted" || /\bthink(?:s|ing)? about\b/iu.test(governing) && !/\bif\b/iu.test(governing))) {
+        const realization = stateFrame(text, input.state_value, subject, relation, speaker);
+        if (realization !== undefined) return { status: "true", witnessSpans: spans, state: { holder: subject, state_key: relation, realization } };
+      }
+      continue;
+    }
+    if (category?.event && subject !== undefined && goals.length === 0) {
+      if (reopened && mode === "asserted" && category.relation.length > 0 && !QUOTED.test(governing) && eventFrame(text, category, subject, speaker)) {
+        return { status: "true", witnessSpans: spans, assertedEvent: true };
+      }
+      continue;
+    }
+    const tokens = lexemes(text);
     if ((category === undefined || witnessesPredicate(tokens, category, standalone)) &&
         (predicates.length === 0 || predicates.some((predicate) => witnessesPredicate(tokens, predicate, false)))) {
       return { status: "true", witnessSpans: spans };
@@ -213,7 +289,6 @@ export function verifyPositiveConstraint(
   }
   return { status: "unknown" };
 }
-
 /** Realization remains independent of whether a date or category can be witnessed. */
 export function groundObservationRealization(
   proposed: Pick<GroundedObservation, "realization_state" | "realization_guard">,

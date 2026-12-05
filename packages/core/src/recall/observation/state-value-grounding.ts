@@ -2,7 +2,9 @@ import { GroundedObservationSchema } from "@do-soul/alaya-protocol";
 import type {
   GroundedObservation, IssuedSpanEntry, ObservationMeasure, SourceExposureDescriptor, SourceSemanticResourceLedger
 } from "@do-soul/alaya-protocol";
-import { canonicalDecimalLiteral, extractCompleteNumericTokens, findUnsplitQuoteCodeRanges } from "./numeric-quote-grounding.js";
+import { canonicalDecimalLiteral, extractCompleteNumericTokens, findMatchingNumericQuoteText as findNumericLiteral, findUnsplitQuoteCodeRanges } from "./numeric-quote-grounding.js";
+import { citedClauses } from "./cited-observation-clause.js";
+import { isAssertedClause } from "./positive-constraint-grounding.js";
 
 type StateOperand = Pick<GroundedObservation, "state_value" | "measure"> & Readonly<{ value_quote?: string }>;
 type StateSpan = Pick<IssuedSpanEntry, "text" | "abs_start" | "abs_end">;
@@ -15,6 +17,9 @@ const PROSE = /^[\p{L}\p{M} ]+$/u;
 const WORD = /[\p{L}\p{M}\p{N}_@]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 const PERCENT = /^(?:%|percent)$/iu;
+const DOLLAR_UNIT = /^(?:USD|(?:US )?dollars?|money)$/iu;
+const OTHER_DOLLAR = /^\s+(?:CAD|AUD|NZD|SGD|HKD|MXN|(?:Canadian|Australian|New Zealand|Hong Kong|Singapore) dollars?)\b/iu;
+const MONEY_PREDICATE = /\b(raised|(?<=\bhelped )raise|donated|spent|paid|gave|contributed|collected|cost)\s+(?:(?:a (?:total|sum) of|in total)\s+)?$/iu;
 
 function literalPart(raw: string, unescaped?: string): string {
   return unescaped ?? (/^\s/u.test(raw) ? " " : raw);
@@ -36,8 +41,10 @@ function normalizeUnit(unit: string): string {
 function scalarState(value: string, unit: string, meter?: SourceSemanticResourceLedger): Scalar | undefined {
   const token = extractCompleteNumericTokens(value, meter)[0];
   if (token === undefined) return undefined;
-  const prefix = normalizeUnit(value.slice(0, token.start));
-  const suffix = normalizeUnit(value.slice(token.end));
+  const rawPrefix = normalizeUnit(value.slice(0, token.start));
+  const prefix = rawPrefix === "$" && DOLLAR_UNIT.test(unit) ? unit : rawPrefix;
+  const rawSuffix = normalizeUnit(value.slice(token.end));
+  const suffix = rawSuffix.startsWith("-") && singularUnit(unit).toLowerCase() === rawSuffix.slice(1).toLowerCase() ? unit : rawSuffix;
   if (prefix && prefix !== unit && !/^(?:[\p{Sc}%]+|[A-Z]{3})$/u.test(prefix)) return undefined;
   return {
     decimal: canonicalDecimalLiteral(value.slice(token.start, token.end)),
@@ -96,10 +103,14 @@ function hasLiteralBoundaries(
     !/[\p{L}\p{M}\p{N}_@][.-]$/u.test(left) && !/^[.-][\p{L}\p{M}\p{N}_@]/u.test(right);
 }
 
+function singularUnit(unit: string): string {
+  return /^[a-z]+[^s]s$/iu.test(unit) ? unit.slice(0, -1) : unit;
+}
+
 function sourceScalarRange(
   text: string, start: number, end: number, unit: string, position: Scalar["position"]
 ): readonly [number, number] | undefined {
-  const spellings = unit === "%" ? ["%", "percent"] : [unit];
+  const spellings = unit === "%" ? ["%", "percent"] : DOLLAR_UNIT.test(unit) ? [unit, "$"] : [unit];
   const matches = (at: number, spelling: string) => {
     const sourceUnit = text.slice(at, at + spelling.length);
     return unit === "%" ? PERCENT.test(sourceUnit) : sourceUnit === spelling;
@@ -108,6 +119,12 @@ function sourceScalarRange(
     const unitEnd = text[start - 1] === " " ? start - 1 : start;
     const spelling = spellings.find((u) => unitEnd >= u.length && matches(unitEnd - u.length, u));
     return spelling === undefined ? undefined : [unitEnd - spelling.length, end];
+  }
+  if (text[end] === "-" && /^[a-z]+$/iu.test(unit)) {
+    const singular = singularUnit(unit);
+    if (text.slice(end + 1, end + 1 + singular.length).toLowerCase() === singular.toLowerCase()) {
+      return [start, end + 1 + singular.length];
+    }
   }
   const unitStart = text[end] === " " ? end + 1 : end;
   const spelling = spellings.find((u) => matches(unitStart, u));
@@ -130,7 +147,7 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
   return undefined;
 }
 
-type MeasureGrounding = "exact" | "bounded" | "ungrounded";
+type MeasureGrounding = Readonly<{ literal: string; unit: string; currencyRelation?: string }> | "bounded" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
 const UNIT_WORD = String.raw`(?!(?:and|or|to|but|then|before|after|while|when|because|although|until|since)\b)[\p{L}%°]+`;
 const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*${UNIT_WORD}(?:\s+${UNIT_WORD}){0,3})?`;
@@ -163,6 +180,8 @@ function measureGrounding(
     : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, valueQuote, meter)
         .filter(({ relStart, relEnd }) => spans.some(({ abs_start, abs_end }) => abs_start <= relStart && relEnd <= abs_end));
   const positions = position === undefined ? ["suffix", "prefix"] as const : [position];
+  const clauses = DOLLAR_UNIT.test(unit) ? citedClauses(text, (preceding) => !isAssertedClause(preceding)) : [];
+  let sourceBytes: Buffer | undefined;
   let result: MeasureGrounding = "ungrounded";
   for (const { start, end, value: numericValue } of extractCompleteNumericTokens(text, meter)) {
     if (numericValue !== measure.value || canonicalDecimalLiteral(text.slice(start, end)) !== decimal) continue;
@@ -173,9 +192,20 @@ function measureGrounding(
     if (citedInterval(start, end) !== undefined && isQualifiedQuantity(text, start, end)) return "bounded";
     for (const position of positions) {
       const range = sourceScalarRange(text, start, end, unit, position);
-      if (range === undefined || citedInterval(...range) === undefined || !hasLiteralBoundaries(text, ...range, source, true)) continue;
+      if (range === undefined || !hasLiteralBoundaries(text, ...range, source, true)) continue;
+      const bytes = citedInterval(...range);
+      if (bytes === undefined) continue;
       if (isQualifiedQuantity(text, ...range)) return "bounded";
-      result = "exact";
+      const symbol = text[range[0]] === "$" && DOLLAR_UNIT.test(unit);
+      if ((symbol || text[end] === "-") &&
+          (/[+-]/u.test(text[start] ?? "") || /(?:[+\-−–—]|\d\/)$/u.test(text.slice(Math.max(0, range[0] - 2), range[0])))) continue;
+      const clause = symbol ? clauses.find((part) => part.start <= range[0] && range[1] <= part.end) : undefined;
+      const currencyRelation = clause !== undefined && isAssertedClause(clause.text)
+        ? MONEY_PREDICATE.exec(text.slice(clause.start, range[0]))?.[1] : undefined;
+      if (symbol && (currencyRelation === undefined || OTHER_DOLLAR.test(text.slice(range[1], range[1] + 40)))) continue;
+      sourceBytes ??= Buffer.from(source.text, "utf8");
+      const literal = sourceBytes.toString("utf8", bytes.start - source.start_byte, bytes.end - source.start_byte);
+      result = { literal, unit: symbol ? "USD" : measure.unit, currencyRelation };
     }
   }
   return result;
@@ -187,6 +217,20 @@ export function groundObservationMeasure(
   const unit = normalizeUnit(measure.unit);
   if (!unit) return "ungrounded";
   return measureGrounding(measure, unit, canonicalDecimalLiteral(String(measure.value)), undefined, valueQuote, evidence, meter);
+}
+
+/** Finds either a numeric quote or its grounded quantity spelling with the cited unit. */
+export function findMatchingNumericQuoteText(
+  text: string, quote: string, target: number, meter?: SourceSemanticResourceLedger
+): string | undefined;
+export function findMatchingNumericQuoteText(
+  evidence: StateEvidence & { measure: ObservationMeasure }, quote?: string
+): MeasureGrounding;
+export function findMatchingNumericQuoteText(
+  source: string | (StateEvidence & { measure: ObservationMeasure }), quote?: string, target?: number, meter?: SourceSemanticResourceLedger
+): string | undefined | MeasureGrounding {
+  if (typeof source !== "string") return groundObservationMeasure(source.measure, quote, source);
+  return quote === undefined || target === undefined ? undefined : findNumericLiteral(source, quote, target, meter);
 }
 
 /** Returns the witnessed display, null for a bounded literal nominated as exact, or undefined for an unwitnessed state. */
@@ -204,7 +248,7 @@ export function groundStateValue(
     const decimal = canonicalDecimalLiteral(String(measure.value));
     if (!unit || (scalar !== undefined && (scalar.decimal !== decimal || (scalar.unit && scalar.unit !== unit)))) return undefined;
     const position = scalar?.unit ? scalar.position : undefined;
-    if (!evidence.some((item) => measureGrounding(measure, unit, decimal, position, valueQuote, item, meter) === "exact")) return undefined;
+    if (!evidence.some((item) => typeof measureGrounding(measure, unit, decimal, position, valueQuote, item, meter) === "object")) return undefined;
   }
   for (const item of evidence) {
     const display = findLiteralDisplay(value, item, meter);

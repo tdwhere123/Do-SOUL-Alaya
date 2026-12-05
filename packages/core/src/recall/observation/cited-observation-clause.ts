@@ -20,6 +20,15 @@ export function startsWithPastVerb(text: string): boolean {
   return FINITE_VERB.test(text);
 }
 
+function coordinatesSubject(before: string, after: string): boolean {
+  const left = before.trim().split(/[:,]\s*/u).at(-1) ?? "";
+  const leftSubject = /^(?:(?:my|our|the)\s+[\p{L}]+(?:\s+[\p{L}]+){0,3}|\p{Lu}[\p{L}'’-]*(?:\s+\p{Lu}[\p{L}'’-]*){0,2})$/u;
+  return leftSubject.test(left.replace(/^(?:My|Our|The)\b/u, (word) => word.toLowerCase())) &&
+    !left.split(/\s+/u).some(startsWithPastVerb) &&
+    /^(?:i|we|he|she|they|you|it)\s+/iu.test(after) &&
+    startsWithPastVerb(after.replace(/^\S+\s+(?:(?:both|also|recently|just)\s+)*/iu, ""));
+}
+
 /** Split at overt clause boundaries without cutting decimal literals or commas in dates and amounts. */
 export function citedClauses(
   text: string, keepSharedScope?: (preceding: string) => boolean
@@ -31,6 +40,7 @@ export function citedClauses(
       const after = text.slice(match.index + match[0].length);
       const sharedSubject = SHARED_SUBJECT.test(after);
       const explicitBoundary = /^(?:,|and\s+then\b)/iu.test(match[0]);
+      if (!explicitBoundary && coordinatesSubject(text.slice(start, match.index), after)) continue;
       if (!explicitBoundary && !sharedSubject && !/^(?:i|we|he|she|they|you|it)\b/iu.test(after)) continue;
       // Only qualification can inherit an operator across a shared-subject coordination.
       if (sharedSubject && keepSharedScope?.(text.slice(start, match.index))) continue;

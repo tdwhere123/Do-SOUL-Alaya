@@ -6,16 +6,16 @@ import type { QaChatFn } from "./qa-chat.js";
 import type { optionalQaStep } from "./qa-host-task-state.js";
 import { parseQaReply } from "./qa-harness.js";
 import { asPublicRecord, buildQaSourceRecallArgs, collectPublicQaEvidence, deduplicateQaPassages, type QaDeliveredCandidate } from "./qa-public-recall.js";
-import { buildQaTaskProposals, type QaProposalReplyDiagnostic } from "./qa-task-evidence-proposals.js";
+import { buildQaTaskProposals, type OptionalFieldDiagnostic, type QaProposalReplyDiagnostic } from "./qa-task-evidence-proposals.js";
 import { qaPointerAddress } from "./qa-open-state.js";
 import { newlyAcquiredQaTaskPassages } from "./qa-task-passage-novelty.js";
 
 const CONTRACT_SYSTEM = [
-  'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract". Return {"status":"ordinary"} when no formal counting, enumeration, latest-state update, numeric total, time window, or linked-premise check is needed. Otherwise return {"status":"contract","contract":{...}}. Use "open_qa" and "latest" only as "contract.objective.kind", never as top-level "status".',
+  'Interpret the Question alone. Top-level "status" must be "ordinary" or "contract". Return {"status":"ordinary"} when no formal counting, enumeration, latest-state update, numeric total, event date, time window, or linked-premise check is needed. Otherwise return {"status":"contract","contract":{...}}. Use "open_qa" and "latest" only as "contract.objective.kind", never as top-level "status".',
   'Inside "contract", "objective" has only "kind", plus "threshold_k" only when "kind":"at_least_k". Valid examples: {"kind":"exact_count"} and {"kind":"at_least_k","threshold_k":1}. Never use "at_least_k" as a key or add extra keys to "objective". Other kinds are "enumerate", "latest", and "open_qa". Use "exact_count" for any "How many..." question; for distinct counts or lists set identity_sort:{kind:"entity"|"event_instance"}, {kind:"holder_item_class",holders:[names]}, or {kind:"recurrence_slot",projection:"weekday"} for distinct weekdays (such as days per week).',
-  'Use latest for a changing value or status. Leave as_of_iso unset for host clock binding. Use open_qa only for extensive numeric totals, temporal order or duration, or linked premises. For a resolved time window, set "temporal_requirement" with exactly "kind":"within_window", "start_iso", "end_iso", and "interpretation_clock" copied from ISO clock. Omit "temporal_requirement" if the window or ISO clock is unavailable.',
+  'Use latest for a changing value or status, including a person’s destination after a move. Leave as_of_iso unset for host clock binding. Use open_qa for a single dated event ("When did ...?"), extensive numeric totals, temporal order or duration, or linked premises. For a resolved time window, set "temporal_requirement" with exactly "kind":"within_window", "start_iso", "end_iso", and "interpretation_clock" copied from ISO clock. Omit "temporal_requirement" if the window or ISO clock is unavailable.',
   '"subject_requirement" must be a string, never an object. Its only allowed strings are "any" and "attributed_match". Never put a person\'s name in "subject_requirement". For first-person or general questions use "any" or omit it, and omit "target_subject". For a contract targeting a specific proper person name appearing verbatim in the Question, use "subject_requirement":"attributed_match","target_subject":"<Exact Person Name>". Never put pronouns ("I","me","my") or generic noun phrases (such as "one of my relatives" or "research paper") in "target_subject".',
-  'Named-person template: {"status":"contract","contract":{"objective":{"kind":"enumerate"},"subject_requirement":"attributed_match","target_subject":"<Exact Person Name>","allowed_realization_states":["realized_current","realized_historical"]}}',
+  'For a named-person list, use this enumeration template: {"status":"contract","contract":{"objective":{"kind":"enumerate"},"subject_requirement":"attributed_match","target_subject":"<Exact Person Name>","allowed_realization_states":["realized_current","realized_historical"]}}',
   'For jointly required conditions use "premise_goals" with "goal_id", "predicate", "join_vars", and "output_vars". For two dated endpoints use "endpoint_order":0 and "endpoint_order":1.',
   '"allowed_realization_states" must always be a JSON array of 1–3 strings from ["realized_current","realized_historical","planned_or_hypothetical"], even for a single state (e.g. ["realized_current"]). Completed actions exclude plans. Include plans when requested. Do not answer the question or supply evidence, scope, or revision fields.'
 ].join("\n");
@@ -54,6 +54,10 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
   if (contract.objective.kind === "latest" && contract.objective.as_of_iso !== undefined) {
     return { status: "contract", contract: { ...contract, objective: { kind: "latest" } } };
   }
+  if (contract.objective.kind === "enumerate" && contract.premise_goals === undefined &&
+      /^when\s+did\b/iu.test(input.question.trim()) && contract.target_subject !== undefined) {
+    return { status: "contract", contract: { ...contract, objective: { kind: "open_qa" } } };
+  }
   return { status: "contract", contract };
 }
 
@@ -74,6 +78,8 @@ export interface QaTaskEvidenceOutcome {
   readonly rejected_before_transport: number;
   readonly dropped_invalid_rows: number;
   readonly downgraded_temporal_count: number;
+  readonly optional_field_diagnostics_count: number;
+  readonly optional_field_diagnostics_by_reason: Readonly<Partial<Record<OptionalFieldDiagnostic["reason"], number>>>;
   readonly accepted_observations: number | null;
   readonly recoverable_observations: number | null;
   readonly i5_delta_rounds: number;
@@ -93,6 +99,7 @@ export function qaTaskEvidenceOutcome(
   return {
     status, attempted: false, proposals_submitted: 0, rejected_before_transport: 0,
     dropped_invalid_rows: 0, downgraded_temporal_count: 0, accepted_observations: null,
+    optional_field_diagnostics_count: 0, optional_field_diagnostics_by_reason: {},
     recoverable_observations: null, i5_delta_rounds: 0, i5_delta_submitted: 0, i5_delta_admitted: 0,
     open_actions_taken: 0, proposal_reply_diagnostics: [], reader_synthesis_consumed: false, ...detail
   };
@@ -275,6 +282,8 @@ class QaTaskEvidenceLoop {
   deltaSubmitted = 0;
   deltaAdmitted: number | null = 0;
   private readonly diagnostics: QaProposalReplyDiagnostic[] = [];
+  private readonly optionalFields: Partial<Record<OptionalFieldDiagnostic["reason"], number>> = {};
+  private optionalFieldCount = 0;
   private rejected = 0;
   private dropped = 0;
   private downgraded = 0;
@@ -293,6 +302,8 @@ class QaTaskEvidenceLoop {
     this.rejected += catalog.rejectedBeforeTransport;
     this.dropped += catalog.droppedInvalidRows;
     this.downgraded += catalog.downgradedTemporalCount;
+    this.optionalFieldCount += catalog.optionalFieldDiagnostics.length;
+    for (const { reason } of catalog.optionalFieldDiagnostics) this.optionalFields[reason] = (this.optionalFields[reason] ?? 0) + 1;
   }
 
   async submit(batch: ProposalBatch, steps: number, newProposals: number): Promise<Submission> {
@@ -322,6 +333,7 @@ class QaTaskEvidenceLoop {
     return qaTaskEvidenceOutcome(status, {
       attempted: this.attempted, proposals_submitted: this.submitted, rejected_before_transport: this.rejected,
       dropped_invalid_rows: this.dropped, downgraded_temporal_count: this.downgraded,
+      optional_field_diagnostics_count: this.optionalFieldCount, optional_field_diagnostics_by_reason: { ...this.optionalFields },
       accepted_observations: this.accepted, recoverable_observations: this.attached?.receipt.recoverable_observation_ids.length ?? null,
       i5_delta_rounds: this.deltaRounds, i5_delta_submitted: this.deltaSubmitted, i5_delta_admitted: this.deltaAdmitted,
       open_actions_taken: this.actions, proposal_reply_diagnostics: this.diagnostics

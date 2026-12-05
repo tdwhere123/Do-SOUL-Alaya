@@ -270,10 +270,10 @@ export { hasTaskGroundingEof } from "./recall/observation/task-grounding-eof.js"
 export {
   exactNumericMatch,
   extractCompleteNumericTokens,
-  findMatchingNumericQuoteText,
   findUnsplitQuoteText,
   type NumericSpanToken
 } from "./recall/observation/numeric-quote-grounding.js";
+export { findMatchingNumericQuoteText } from "./recall/observation/state-value-grounding.js";
 export {
   computeExposureSlicePin,
   issueHostSpanCatalog,

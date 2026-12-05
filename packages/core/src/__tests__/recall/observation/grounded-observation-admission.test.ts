@@ -99,6 +99,43 @@ describe("caller state value admission", () => {
   const measure = (value: number, unit: string) => ({ kind: "intensive", value, unit } as const);
 
   it.each([
+    ["I took a 5-day camping trip.", "5-day", 5, "days", "days"],
+    ["I took a 3-day camping trip.", "3-day", 3, "days", "days"],
+    ["I took a 5-Day camping trip.", "5-Day", 5, "days", "days"],
+    ["I helped raise $2,000 for the library.", "$2,000", 2000, "money", "USD"],
+    ["I donated $500 to the food bank.", "$500", 500, "dollars", "USD"],
+    ["I spent $250 on supplies.", "$250", 250, "USD", "USD"]
+  ])("grounds the complete literal in %s", (text, literal, value, proposedUnit, groundedUnit) => {
+    const { proposal, fullCallerRow } = admitState(text, literal, measure(value, proposedUnit), { valueQuote: literal });
+    for (const result of [proposal, fullCallerRow]) expect(result).toMatchObject({
+      status: "admitted", observation: { state_value: literal, measure: { value, unit: groundedUnit } }
+    });
+  });
+
+  it.each([
+    ["I took a trip for about 5-day stretches.", "about 5-day", 5, "days"],
+    ["I took a 2-3-day trip.", "2-3-day", 3, "days"],
+    ["I spent 5 dollars.", "5 dollars", 5, "days"],
+    ["The tag was X-5-day.", "X-5-day", 5, "days"],
+    ["The date code was 2023-05-day.", "2023-05-day", 5, "days"],
+    ["The test label was +5-day.", "+5-day", 5, "days"],
+    ["The test label was -5-day.", "-5-day", -5, "days"],
+    ["I will donate $500 to the library.", "$500", 500, "money"],
+    ["I donated $500 CAD to the library.", "$500 CAD", 500, "USD"],
+    ["Remember when I got pre-approved for $400,000?", "$400,000", 400000, "dollars"],
+    ["I raised over $1,000.", "over $1,000", 1000, "USD"],
+    ["I raised between $900 and $1,000.", "between $900 and $1,000", 1000, "USD"]
+  ])("keeps %s out of exact arithmetic", (text, literal, value, unit) => {
+    const { proposal, fullCallerRow } = admitState(text, literal, measure(value, unit), { valueQuote: literal });
+    for (const result of [proposal, fullCallerRow]) expect(result).toMatchObject({
+      status: "admitted", observation: { state_value: literal }
+    });
+    for (const result of [proposal, fullCallerRow]) {
+      expect(result.status === "admitted" && result.observation.measure).toBeUndefined();
+    }
+  });
+
+  it.each([
     [`Follow ${handle}.`, handle, undefined],
     [`Follow ${handle}.`, "@jessica_poole_jewellery", undefined, handle],
     ["Moved to NEW\n  YORK.", "New York", undefined, "NEW\n  YORK"],
@@ -194,7 +231,7 @@ describe("caller state value admission", () => {
   it("accepts an exact decimal restatement of the quoted measure", () => {
     const results = admitState("The humidity is 61.0%.", "61 percent", measure(61, "percent"), { valueQuote: "61.0%" });
     for (const result of [results.proposal, results.fullCallerRow]) {
-      expect(result).toMatchObject({ status: "admitted", observation: { state_value: "61 percent" } });
+      expect(result).toMatchObject({ status: "admitted", observation: { state_value: "61 percent", measure: { unit: "percent" } } });
     }
   });
 
@@ -346,14 +383,14 @@ describe("governing event clauses", () => {
 describe("caller category qualification", () => {
   const exposureFor = (text: string) => makeExposure({ root_id: "category", text });
 
-  function admit(text: string, question: string, canonicalKey?: string) {
+  function admit(text: string, question: string, canonicalKey?: string, category_match: GroundedObservationInput["category_match"] = "true") {
     const exposure = exposureFor(text);
     const catalog = catalogWithSubs(exposure, []);
     return admitGroundedObservation(catalog, {
       observation_id: "observation", root_id: exposure.root_id, source_version: exposure.source_version,
       content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, text).span_id,
       task_revision: "rev-1",
-      subject_match: "true", category_match: "true", realization_state: "realized_current",
+      subject_match: "true", category_match, realization_state: "realized_current",
       temporal_reading: { kind: "undated" }, canonical_key: canonicalKey
     }, { verify_proposal_operands: true, host_question: { text: question, contract: baseContract() } });
   }
@@ -362,6 +399,12 @@ describe("caller category qualification", () => {
     const text = "I read a book called 沙丘.";
     expect(admit(text, "Which book did I read?", "沙丘虚构")).toMatchObject({ status: "rejected", reason: "quote_mismatch" });
     expect(admit(text, "Which book did I read?", "沙丘")).toMatchObject({ status: "admitted", observation: { canonical_key: "沙丘" } });
+  });
+
+  it("retains a category guard on an independently witnessed predicate", () => {
+    const category = { kind: "guarded", guard: { op: "var", var_id: "actual-trip" } } as const;
+    expect(admit("I took a camping trip.", "How many camping trips did I take?", undefined, category))
+      .toMatchObject({ status: "admitted", observation: { category_match: category } });
   });
 
   it.each([

@@ -3,11 +3,14 @@ import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import { CallerTaskEvidenceRequestSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
 import { openCompletionCache, requireQaModelPricing } from "../../../cli/manifest-qa/cache.js";
 import { cachedChat } from "../../../cli/manifest-qa/provider-chat.js";
+import { buildSummary } from "../../../cli/manifest-qa/summary.js";
+import { readBenchMcpToolOutput } from "../../../harness/daemon/runtime/daemon-mcp-support.js";
 import { optionalQaStep, QaHostTaskState } from "../../../runs/qa/qa-host-task-state.js";
 import { collectPublicQaEvidence, buildQaSourceRecallArgs } from "../../../runs/qa/qa-public-recall.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { measureQaTaskPassageNovelty } from "../../../runs/qa/qa-task-passage-novelty.js";
 import { createQaTaskReader } from "../../../runs/qa/qa-task-reader.js";
+import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 import { callToolJson, withMcpClient } from "../../../../../core-daemon/src/__tests__/runtime/recall/public-issued-spans-mcp.test-support.js";
 import { CLOCK, withIndexedSources } from "../../../../../core-daemon/src/__tests__/runtime/recall/source-semantic-index-acquisition.test-support.js";
 import { linkFixtureSessionTurns } from "../../../../../core-daemon/src/__tests__/runtime/recall/task-evidence-session.test-support.js";
@@ -38,7 +41,128 @@ function sessionSources(turns: readonly string[]) {
   }));
 }
 
-it.each(["acquires evidence", "finds no novel evidence", "declines the delta at the exit reserve", "withholds a proof after failed replay"])(
+it.each([
+  ["John", "When did John go to a convention with his colleagues?",
+    "My colleagues and I went to a convention together last month.", "2023-04-18", "2023-03-01", "2023-03-31"],
+  ["Joanna", "When did Joanna finish up the writing for her book?",
+    "I finished up my writing for my book last week.", "2022-10-06", "2022-09-26", "2022-10-02"]
+])("licenses the event interval in the reader after SQLite/MCP qualification for %s", async (name, question, clause, at, start, end) => {
+  const text = `User: ${name}: ${clause}`;
+  await withIndexedSources([{ id: "dated-event", text, eventTime: `${at}T12:00:00Z`, vector: [1, 0, 0] }], async (fixture) => {
+    await withMcpClient(fixture, async (client) => {
+      const recall = (args: Record<string, unknown>) => callToolJson(client, "soul.recall", args);
+      const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 16, CLOCK)));
+      const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered, runRecall: recall,
+        chat: async () => JSON.stringify({ status: "contract", contract: {
+          objective: { kind: "enumerate" }, target_subject: name, subject_requirement: "attributed_match"
+        } }),
+        proposalChat: async (_system, prompt) => {
+          const rows = prompt.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line));
+          const row = rows.find((row) => row.text === text) ?? rows.find((row) => row.text === clause);
+          expect(row).toBeDefined();
+          return JSON.stringify({ observations: [{ mention_row: row.row, subject_match: "true", category_match: "unknown",
+            realization_state: "realized_historical" }] });
+        }
+      });
+      expect(result.outcome.status).toBe("attached");
+      const { contract, receipt, passages } = result.attached!;
+      expect(contract.objective.kind).toBe("open_qa");
+      expect(receipt.evidence_synthesis?.confirmed_components).toMatchObject([{
+        resolved_interval: { start_iso: `${start}T00:00:00.000Z`, end_iso: `${end}T23:59:59.999Z` }
+      }]);
+      expect(prepareQaTaskReaderContext(contract, receipt, passages, []).verifiedReductionBlock).toContain('"verified_event_time"');
+      expect(prepareQaTaskReaderContext(contract, receipt, [], []).withheldReason).toBe("operand_pins_missing_from_reader_context");
+    });
+  });
+}, 30_000);
+
+it("carries witnessed currency terms across real MCP and withholds an exact open-corpus total", async () => {
+  const facts = [
+    ["I helped raise $2,000 at the library drive.", "library drive", 2000, "money"],
+    ["I raised $500 for the food bank.", "food bank", 500, "dollars"],
+    ["I raised $250 for the animal shelter.", "animal shelter", 250, "USD"],
+    ["I helped raise over $1,000 for the museum.", "museum", 1000, "USD"],
+    ["I raised $2,100 at the library drive recap.", "library drive recap", 2100, "USD"]
+  ] as const;
+  await withIndexedSources(facts.map(([text, key]) => ({ id: key, text, vector: [1, 0, 0] })), async (fixture) => {
+    await withMcpClient(fixture, async (client) => {
+      const question = "How much money did I raise?";
+      const recall = (args: Record<string, unknown>) => callToolJson(client, "soul.recall", args);
+      const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 16, CLOCK)));
+      const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered, runRecall: recall,
+        chat: async () => '{"status":"contract","contract":{"objective":{"kind":"open_qa"}}}',
+        proposalChat: async (_system, prompt) => {
+          const rows = prompt.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line));
+          return JSON.stringify({ observations: facts.map(([text, canonical_key, value, unit], index) => {
+            const row = rows.find((row) => row.text === text);
+            expect(row).toBeDefined();
+            return { mention_row: row.row, canonical_key, subject_match: "true", category_match: "true",
+              realization_state: "realized_historical", ...(index === 0 || index === 4 ? { bindings: { measure_id: "library drive" } } : {}),
+              ...(index === 3 ? { state_value: "over $1,000", measure: { value, unit, quantity_kind: "extensive" } }
+                : { state_value: { value, unit } }) };
+          }) });
+        }
+      });
+      expect(result.outcome.status).toBe("attached");
+      const { contract, receipt, passages } = result.attached!;
+      const sums = receipt.evidence_synthesis?.extensive_sums;
+      expect(receipt.scope_status).toBe("open");
+      expect(sums).toMatchObject([{ unit: "USD", certified_complete: false, total: null, lower_bound: 2750, upper_bound: 2850 }]);
+      const terms = sums?.[0]?.terms.map(({ value }) => value).sort((a, b) => a - b);
+      expect(terms).toHaveLength(3);
+      expect(terms?.slice(0, 2)).toEqual([250, 500]);
+      const block = prepareQaTaskReaderContext(contract, receipt, passages, []).verifiedReductionBlock;
+      expect(passages.some(({ content }) => content.includes("over $1,000"))).toBe(true);
+      expect(block).toContain("Same-unit terms:");
+      expect(block).not.toContain("Certified total:");
+      expect(block).not.toMatch(/"total":/u);
+    });
+  });
+}, 30_000);
+
+it("reports known delta admission separately from failed and indeterminate outcomes", () => {
+  const empty = { api_calls: 0, unmetered_calls: 0, failed_attempts: 0, cache_hits: 0,
+    prompt_tokens: 0, completion_tokens: 0, estimated_usd: 0 };
+  const summary = buildSummary([], [
+    { i5_delta_submitted: 56, i5_delta_admitted: 47 },
+    { i5_delta_submitted: 5, i5_delta_admitted: null, task_evidence_outcome: { followup_stop_reason: "transport_error" } }
+  ], empty, { status: "complete", plannedItems: [] });
+  expect(summary.audit).toMatchObject({ i5_delta_admitted: null, i5_delta_submitted: 61, i5_delta_admitted_known: 47,
+    i5_delta_submitted_known: 56, i5_delta_submitted_unknown: 5, i5_delta_failed_requests: 1 });
+});
+
+it("licenses two source-attested moves as one open state history over SQLite/MCP", async () => {
+  const city = "User: Sam: I'm thinking about visiting my friend Rachel who recently moved to a new apartment in the city.";
+  const suburbs = "User: Sam: Rachel actually just moved back to the suburbs again.";
+  const moves = [[city, "a new apartment in the city"], [suburbs, "the suburbs again"]] as const;
+  await withIndexedSources(moves.map(([text], i) =>
+    ({ id: `move-${i}`, text, eventTime: `2023-0${i + 4}-18T12:00:00Z`, vector: [1, 0, 0] })), async (fixture) => {
+    await withMcpClient(fixture, async (client) => {
+      const question = "Where did Rachel move to?";
+      const recall = (args: Record<string, unknown>) => callToolJson(client, "soul.recall", args);
+      const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 16, CLOCK)));
+      const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered, runRecall: recall,
+        chat: async () => '{"status":"contract","contract":{"objective":{"kind":"latest"},"target_subject":"Rachel","subject_requirement":"attributed_match"}}',
+        proposalChat: async (_system, prompt) => {
+          const rows = prompt.split("Span table:\n")[1]!.split("\n").map((line) => JSON.parse(line));
+          return JSON.stringify({ observations: moves.map(([text, state_value]) => ({
+            mention_row: (rows.find((row) => row.text === text) ?? rows.find((row) => text.endsWith(row.text) && row.text.includes(state_value))).row,
+            subject_match: "true", category_match: "unknown", realization_state: "realized_historical", state_value
+          })) });
+        }
+      });
+      expect(result.outcome.status).toBe("attached");
+      const { receipt } = result.attached!;
+      expect(receipt.scope_status).toBe("open");
+      expect(receipt.evidence_synthesis?.ordered_state_revisions.map(({ state_value, qualification }) => [state_value, qualification]))
+        .toEqual(moves.map(([, value]) => [value, "true"]));
+      expect(receipt.evidence_synthesis?.intensive_state_resolutions).toMatchObject([{ status: "unique_observed", value: "the suburbs again" }]);
+    });
+  });
+}, 30_000);
+
+it.each(["acquires evidence", "finds no novel evidence", "declines the delta at the exit reserve", "withholds a proof after failed replay",
+  "receives a public MCP error on the delta"])(
   "runs one Reader call through a real Daemon MCP session when s1 %s", async (mode) => {
     const sources = sessionSources(mode === "finds no novel evidence" ? [first] : [first, second]);
     await withIndexedSources(sources, async (fixture) => {
@@ -48,6 +172,7 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
         const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 16, CLOCK)));
         expect(delivered.map(({ content }) => content)).toEqual([first]);
         const replayFails = mode === "withholds a proof after failed replay";
+        const deltaFails = mode === "receives a public MCP error on the delta";
         const openPointer = vi.fn(async (args: Record<string, unknown>) => {
           if (replayFails && openPointer.mock.calls.length === 1) throw new Error("transient open_pointer failure");
           return callToolJson(client, "soul.open_pointer", args);
@@ -66,7 +191,9 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
             expect(incumbent.length).toBeGreaterThan(0);
             expect(incumbent.every(({ context_only }) => context_only === true)).toBe(true);
           }
-          return emitObservations(prompt, new Map([[first, "initial batch voucher"], [second, "copper batch voucher"]]));
+          const reply = emitObservations(prompt, new Map([[first, "initial batch voucher"], [second, "copper batch voucher"]]));
+          if (!deltaFails) return reply;
+          return reply.replace('"mention_row"', '"effective_at_iso":"invalid","mention_row"');
         });
         const reader = createQaTaskReader({ question, questionDate: CLOCK,
           navigation: { delivered, selectedWitnesses: delivered, backgroundPool: [] }, chat: readerChat, upgradeChat: readerChat,
@@ -78,13 +205,30 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
           runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args),
           budgetGuard: async (run) => mode === "declines the delta at the exit reserve" && requests.length === 1 ? "budget_exhausted" : run(),
           runRecall: async (args) => {
-            requests.push(CallerTaskEvidenceRequestSchema.parse(args.task_evidence));
+            const request = CallerTaskEvidenceRequestSchema.parse(args.task_evidence);
+            requests.push(request);
+            if (deltaFails && requests.length === 2) {
+              const error = await client.callTool({ name: "soul.recall",
+                arguments: { ...args, task_evidence: { ...request, max_observation_steps: -1 } } });
+              expect(error.isError).toBe(true);
+              return readBenchMcpToolOutput("soul.recall", error);
+            }
             const page = SoulRecallPassageResponseSchema.parse(await recall(args));
             receipts.push(page.task_delivery_receipt!);
             return page;
           }
         });
         const settled = await reader.finish();
+        if (deltaFails) {
+          expect(requests.map(({ max_observation_steps }) => max_observation_steps)).toEqual([1, 0]);
+          expect(receipts).toHaveLength(1);
+          expect(result.attached?.receipt).toEqual(receipts[0]);
+          expect(settled.attached?.receipt).toEqual(receipts[0]);
+          expect(result.outcome).toMatchObject({ status: "attached", followup_stop_reason: "transport_error",
+            i5_delta_submitted: 1, i5_delta_admitted: null, optional_field_diagnostics_count: 2,
+            optional_field_diagnostics_by_reason: { invalid_effective_at: 2 } });
+          return;
+        }
         const acquired = mode === "acquires evidence" || replayFails;
         expect(result.outcome, JSON.stringify(receipts.map((receipt) => ({
           roots: receipt.selected_roots, pins: receipt.recoverable_observation_ids, rejected: receipt.rejected_observation_proposals,

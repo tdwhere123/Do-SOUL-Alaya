@@ -100,6 +100,30 @@ it("keeps a valid nomination and diagnoses malformed optional operands individua
   ));
 });
 
+it.each([
+  ["I took a 5-day camping trip.", { value: 5, unit: "days" }, "5-day", "days"],
+  ["I took a 3-day camping trip.", { value: 3, unit: "days" }, "3-day", "days"],
+  ["I helped raise $2,000 for the library.", { value: 2000, unit: "money" }, "$2,000", "USD"],
+  ["I helped raise over $1,000.", { value: 1000, unit: "USD" }, undefined, undefined],
+  ["The displayed price was $500.", { value: 500, unit: "$" }, undefined, undefined],
+  ["I helped raise $2,000 for the library.", { value: 2000, unit: "USD", label: "unrelated" }, undefined, undefined],
+  ["I spent 5 dollars.", { value: 5, unit: "days" }, undefined, undefined]
+] as const)("only decodes a witnessed explicit measure from malformed state in %s", async (text, state_value, quote, unit) => {
+  const built = await buildQaTaskProposals({
+    contract: CallerTaskContractInputSchema.parse({ objective: { kind: "open_qa" } }),
+    question: "What was the total?", questionDate: clock, delivered: passage(text),
+    chat: async () => JSON.stringify({ observations: [{
+      mention_row: "S1", subject_match: "true", category_match: "true", realization_state: "realized_historical", state_value
+    }] })
+  });
+  expect(built.optionalFieldDiagnostics).toEqual([{ observationId: "obs-1", reason: "invalid_state_value" }]);
+  expect(built.proposals).toHaveLength(1);
+  expect(built.proposals[0]?.state_value).toBeUndefined();
+  expect(built.proposals[0]?.value_quote).toBe(quote);
+  expect(built.proposals[0]?.measure).toEqual(unit === undefined ? undefined :
+    { value: state_value.value, unit, kind: "extensive", basis: "explicit_quantity" });
+});
+
 it("names verified weekdays and expresses the open task as a lower bound", () => {
   const keys = ["2", "3", "4", "6"];
   const components = keys.map((key) => component(key, `obs-${key}`));

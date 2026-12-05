@@ -4,6 +4,106 @@ import { admitGroundedObservations, bindCallerTaskEvidence, reduceTaskEvidence, 
 import { evaluatePack } from "../../../recall/observation/interval-union-pack-selector.js";
 import { admitObs, catWith, closedCert, contractFor, makeExp } from "./task-selector-fixtures.js";
 
+function admitQuestionClause(question: string, person: string | undefined, text: string, options?: {
+  value?: string; recordedAt?: string; category?: "true" | "unknown"; measure?: ObservationMeasure;
+}) {
+  const contract = { ...contractFor({ kind: options?.value === undefined ? "open_qa" : "latest" }),
+    subject_requirement: person === undefined ? "any" as const : "attributed_match" as const, target_subject: person,
+    allowed_realization_states: ["realized_current", "realized_historical"] as const,
+    declared_scope: { domain_id: "open", scope_kind: "open_corpus" as const } };
+  const exposure = { ...makeExp(text, text), recorded_at: options?.recordedAt, more_after: false };
+  const cat = catWith(exposure, [text]);
+  const { admitted } = admitGroundedObservations(cat, [{
+    observation_id: text, root_id: exposure.root_id, source_version: exposure.source_version,
+    content_digest: exposure.content_digest, mention_span_id: requireHostSpan(cat, text).span_id,
+    task_revision: contract.task_revision, subject_match: "true", category_match: options?.category ?? "unknown",
+    realization_state: "realized_historical", temporal_reading: { kind: "undated" }, state_value: options?.value, measure: options?.measure
+  }], { verify_proposal_operands: true, target_subject: person, host_question: { text: question, contract } });
+  expect(admitted).toHaveLength(1);
+  return { exposure, contract, observation: admitted[0]! };
+}
+
+it.each([
+  ["When did John go to a convention with his colleagues?", "John", "My colleagues and I went to a convention together last month."],
+  ["When did John go to a convention with his colleagues?", "John", "I went to a convention with my colleagues last month."],
+  ["When did Joanna finish up the writing for her book?", "Joanna", "I finished up my writing for my book last week."]
+])("qualifies a source-bound named event for %s", (question, person, clause) => {
+  const { observation } = admitQuestionClause(question, person, `User: ${person}: ${clause}`);
+  expect(observation).toMatchObject({ category_match: "true", subject_match: "true" });
+});
+
+it.each([
+  ["When did Joanna finish up the writing for her book?", "Joanna", "User: Sarah: I finished up my writing for my book last week."],
+  ["When did Joanna finish up the writing for her book?", "Joanna", "User: Joanna: I finished up my writing for her book last week."],
+  ["When did Joanna finish up the writing for her book?", "Joanna", 'User: Joanna: I said "I finished up my writing for my book last week."'],
+  ["When did John go to a convention with his colleagues?", "John", "User: John: I went to a convention instead of going with colleagues."],
+  ["When did John go to a convention with his colleagues?", "John", "User: John: My colleagues went to a convention without me last month."],
+  ["When did Mike attend a dinner party?", "Mike", "User: Mike: I took a cooking class yesterday."],
+  ["When did John go to a convention with his colleagues?", "John", "User: John: For sure."],
+  ["When did Joanna get her master's degree?", "Joanna", "User: Joanna: I got my bachelor's degree last year."],
+  ["When did John participate in soccer?", "John", "User: John: I will participate in soccer next week."],
+  ["When did Rachel visit her friend?", "Rachel", "User: Rachel: I'm thinking about visiting my friend."]
+])("keeps an uncertain nomination unconfirmed for %s from %s and %s", (question, person, source) => {
+  const result = admitQuestionClause(question, person, source);
+  expect(result.observation.category_match).not.toBe("true");
+  expect(reduceTaskEvidence({ ...result, observations: [result.observation], exposures: [result.exposure] })
+    .evidence_synthesis.confirmed_components).toEqual([]);
+});
+
+it("orders the two source-attested moves in the same holder and state dimension", () => {
+  const question = "Where did Rachel move to?";
+  const city = admitQuestionClause(question, "Rachel",
+    "User: Sam: I'm thinking about visiting my friend Rachel who recently moved to a new apartment in the city.",
+    { value: "a new apartment in the city", recordedAt: "2023-04-18T12:00:00Z" });
+  const suburbs = admitQuestionClause(question, "Rachel", "User: Sam: Rachel actually just moved back to the suburbs again.",
+    { value: "the suburbs again", recordedAt: "2023-06-18T12:00:00Z" });
+  for (const { observation } of [city, suburbs]) expect(observation).toMatchObject({
+    category_match: "true", subject_match: "true", realization_state: "realized_historical", temporal_reading: { kind: "undated" },
+    bindings: { holder: "Rachel", state_key: "move" }
+  });
+  const reduced = reduceTaskEvidence({ contract: city.contract, observations: [city.observation, suburbs.observation],
+    exposures: [city.exposure, suburbs.exposure] });
+  expect(reduced.scope_status).toBe("open");
+  expect(reduced.evidence_synthesis.ordered_state_revisions.map(({ state_value, qualification }) => [state_value, qualification]))
+    .toEqual([["a new apartment in the city", "true"], ["the suburbs again", "true"]]);
+  expect(reduced.evidence_synthesis.intensive_state_resolutions).toMatchObject([{ status: "unique_observed", value: "the suburbs again" }]);
+});
+
+it.each([
+  ["Where did Rachel move to?", "Rachel", "User: Sam: I am thinking about visiting Rachel in the suburbs.", "the suburbs"],
+  ["Where did Rachel move to?", "Rachel", "User: Sam: Rachel asked whether Sam moved to the suburbs.", "the suburbs"],
+  ["Where did Rachel move to?", "Rachel", "User: Rachel: I will move to the suburbs.", "the suburbs"],
+  ["Where did Rachel move to?", "Rachel", "User: Rachel: I moved to the suburbs again.", "the"],
+  ["Which streaming service did Rachel start?", "Rachel", "User: Rachel: I watched a documentary on Disney+.", "Disney+"],
+  ["What amount did I get pre-approved for?", undefined, "Remember when I got pre-approved for $400,000?", "$400,000"]
+])("does not turn another fact or a question into a state assertion for %s", (question, name, text, value) => {
+  expect(admitQuestionClause(question, name, text, { value }).observation.category_match).not.toBe("true");
+});
+
+it("leaves a mortgage assertion and a question-shaped recollection unresolved", () => {
+  const question = "What was my pre-approved mortgage amount?";
+  const recordedAt = "2023-04-18T12:00:00Z";
+  const assertion = admitQuestionClause(question, undefined, "My pre-approved mortgage was $350,000.",
+    { value: "$350,000", category: "true", recordedAt });
+  const questionOnly = admitQuestionClause(question, undefined, "Remember when I got pre-approved for $400,000?",
+    { value: "$400,000", category: "true", recordedAt });
+  expect(assertion.observation.category_match).toBe("true");
+  expect(questionOnly.observation.category_match).toBe("unknown");
+  const { evidence_synthesis } = reduceTaskEvidence({ contract: assertion.contract,
+    observations: [assertion.observation, questionOnly.observation], exposures: [assertion.exposure, questionOnly.exposure] });
+  expect(evidence_synthesis.intensive_state_resolutions).toMatchObject([{ status: "ambiguous",
+    maximal_alternatives: expect.arrayContaining([
+      expect.objectContaining({ value: "$350,000", qualification: "true" }),
+      expect.objectContaining({ value: "$400,000", qualification: "unknown" })
+    ]) }]);
+});
+
+it("does not qualify a witnessed currency operand against a neighboring predicate", () => {
+  const result = admitQuestionClause("How much money did I raise?", undefined, "I raised funds and donated $500 to the museum.",
+    { category: "true", measure: { kind: "extensive", unit: "USD", value: 500 } });
+  expect(result.observation).toMatchObject({ category_match: "unknown", measure: { unit: "USD", value: 500 } });
+});
+
 const measure = (value: number): ObservationMeasure => ({ kind: "extensive", unit: "EUR", value });
 
 describe("caller subject attribution and premise bindings", () => {

@@ -144,14 +144,19 @@ export function admitFullCallerObservation(
     mention: obs.mention_span, timeSpan: obs.temporal_reading.kind === "interval" ? obs.temporal_reading.time_span : undefined,
     exposure: hostExposure, identitySort, temporalKind: attribution?.temporal_requirement_kind, asOf: attribution?.objective_as_of_iso, meter
   });
-  const qualification = groundCallerQualification(obs, attribution?.requirement, hostExposure, meter);
+  const { state, ...qualification } = groundCallerQualification({ ...obs, ...operands }, attribution?.requirement, hostExposure, meter);
+  const grounded = state === undefined ? binding : reconcileObservationBindings({
+    bindings: { ...binding.bindings, holder: state.holder, state_key: state.state_key }
+  });
+  if ("reason" in grounded) return reject(id, grounded.reason, grounded.detail);
+  const { bindings } = grounded;
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: obs.subject_match,
         turn_speaker: resolveObservationTurnSpeaker(hostExposure, obs.mention_span, obs.supporting_spans),
         mention_span: obs.mention_span,
         supporting_spans: obs.supporting_spans,
-        bindings: binding.bindings,
+        bindings,
         goal_ids: obs.goal_ids,
         referent_resolution: obs.referent_resolution,
         support_role: obs.support_role,
@@ -172,7 +177,7 @@ export function admitFullCallerObservation(
       ...(operands.measure === undefined ? {} : { measure: operands.measure }),
       ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
       ...(operands.state_value === undefined ? {} : { state_value: operands.state_value }),
-      ...(binding.bindings === undefined ? {} : { bindings: binding.bindings }),
+      ...(bindings === undefined ? {} : { bindings }),
       subject_match: subjectMatch,
       task_revision: obs.task_revision ?? taskRevision
     }
@@ -211,17 +216,22 @@ function admitObservationWithVerifiedCatalog(
     return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
   }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
-  const qualification = options?.verify_proposal_operands === true
-    ? groundCallerQualification({ ...candidate, mention_span: mentionSpan, supporting_spans: supporting.spans }, requirement, exposure, options.meter)
-    : { category_match: candidate.category_match, realization_state: candidate.realization_state,
+  const { state, ...qualification } = options?.verify_proposal_operands === true
+    ? groundCallerQualification({ ...candidate, ...operands, mention_span: mentionSpan, supporting_spans: supporting.spans }, requirement, exposure, options.meter)
+    : { category_match: candidate.category_match, realization_state: candidate.realization_state, state: undefined,
         ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }) };
+  const grounded = state === undefined ? bindingResult : reconcileObservationBindings({
+    bindings: { ...bindingResult.bindings, holder: state.holder, state_key: state.state_key }
+  });
+  if ("reason" in grounded) return reject(candidate.observation_id, grounded.reason, grounded.detail);
+  const { bindings } = grounded;
   const subjectMatch = options?.verify_proposal_operands === true && candidate.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: candidate.subject_match,
         turn_speaker: resolveObservationTurnSpeaker(exposure, mentionSpan, supporting.spans),
         mention_span: mentionSpan,
         supporting_spans: supporting.spans,
-        bindings: bindingResult.bindings,
+        bindings,
         goal_ids: candidate.goal_ids,
         referent_resolution: candidate.referent_resolution,
         support_role: candidate.support_role,
@@ -242,7 +252,7 @@ function admitObservationWithVerifiedCatalog(
     ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
     ...(operands.state_value === undefined ? {} : { state_value: operands.state_value }),
-    ...(bindingResult.bindings === undefined ? {} : { bindings: bindingResult.bindings }),
+    ...(bindings === undefined ? {} : { bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
     ...(operands.measure === undefined ? {} : { measure: operands.measure }),
     ...(candidate.support_role === undefined ? {} : { support_role: candidate.support_role }),
@@ -351,7 +361,8 @@ function groundProposalOperands(
   spans: readonly IssuedSpanEntry[],
   exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
   meter?: SourceSemanticResourceLedger
-): Pick<GroundedObservation, "measure" | "state_value"> | Extract<ObservationAdmissionResult, { status: "rejected" }> {
+): Pick<GroundedObservation, "measure" | "state_value"> & { currencyWitness?: { literal: string; relation: string } } |
+  Extract<ObservationAdmissionResult, { status: "rejected" }> {
   if (candidate.measure === undefined && candidate.state_value === undefined) return {};
   const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
   let pendingDelivery = false;
@@ -367,12 +378,15 @@ function groundProposalOperands(
   const evidence = [...byExposure].map(([source, spans]) => ({ source, spans }));
   const statuses = candidate.measure === undefined ? [] : evidence.map((item) =>
     groundObservationMeasure(candidate.measure!, candidate.value_quote, item, meter));
-  const measure = statuses.includes("exact") && !statuses.includes("bounded") ? candidate.measure : undefined;
+  const exact = statuses.find((status) => typeof status === "object");
+  const measure = candidate.measure !== undefined && exact !== undefined && !statuses.includes("bounded")
+    ? { ...candidate.measure, unit: exact.unit } : undefined;
   const state = groundStateValue({ ...candidate, measure }, evidence, meter);
   if (candidate.state_value !== undefined && state === undefined) {
     return reject(candidate.observation_id, "quote_mismatch", "state_value must be grounded in the cited spans");
   }
-  return { measure, state_value: state ?? undefined };
+  return { measure, state_value: state ?? undefined, currencyWitness: measure === undefined || exact?.currencyRelation === undefined
+    ? undefined : { literal: exact.literal, relation: exact.currencyRelation } };
 }
 
 /**
@@ -418,15 +432,20 @@ function resolveTemporalReading(
 
 function groundCallerQualification(
   candidate: Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard" |
-    "mention_span" | "supporting_spans" | "goal_ids">,
+    "mention_span" | "supporting_spans" | "goal_ids" | "state_value"> & { currencyWitness?: { literal: string; relation: string } },
   requirement: PositiveRequirement | undefined, exposure: SourceExposureDescriptor | undefined, meter?: SourceSemanticResourceLedger
-): Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard"> {
-  const categoryMatch = candidate.category_match === "false" || candidate.category_match === "unknown" ? candidate.category_match
-    : (() => {
-        const { status } = verifyPositiveConstraint(candidate, requirement, exposure, meter);
-        return status === "true" ? candidate.category_match : status;
-      })();
-  return { category_match: categoryMatch, ...groundObservationRealization(candidate, candidate.mention_span, exposure) };
+) {
+  const predicate = requirement?.predicate;
+  const mayQualify = predicate?.stateSlot === true || (predicate?.event === true && requirement?.subject !== undefined);
+  const verify = candidate.category_match !== "false" && (candidate.category_match !== "unknown" || mayQualify);
+  const witness = verify ? verifyPositiveConstraint(candidate, requirement, exposure, meter) : undefined;
+  const state = witness?.state;
+  const category_match = candidate.category_match === "unknown"
+    ? state !== undefined || witness?.assertedEvent === true ? "true" : "unknown"
+    : witness === undefined || witness.status === "true" ? candidate.category_match : witness.status;
+  const realization = state === undefined ? groundObservationRealization(candidate, candidate.mention_span, exposure)
+    : { realization_state: state.realization };
+  return { category_match, ...realization, state };
 }
 
 function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {

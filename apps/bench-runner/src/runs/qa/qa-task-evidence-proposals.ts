@@ -1,4 +1,4 @@
-import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
+import { findMatchingNumericQuoteText, parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   BoundedIdSchema, CallerDifferenceEdgeProposalSchema, CallerEqualityEdgeProposalSchema,
   CallerObservationProposalSchema, NonEmptyStringSchema, ObservationInstantStringSchema, ObservationMeasureSchema,
@@ -22,13 +22,13 @@ const PROPOSAL_SYSTEM = [
   'Every observation requires subject_match and category_match ("true", "false", or "unknown") and realization_state ("realized_current", "realized_historical", "planned_or_hypothetical", or "unknown"). Mark uncertainty explicitly and include relevant mentions that fail a required qualification.',
   "Use a short source-attested canonical_key for each identity. Keep distinct instances separate. For entity identity, give the exact attested name in bindings.entity. Supply grounded holder, weekday (ISO 1 through 7, as a string), or join variable bindings where attested, and goal_ids for the premises each observation actually supports. For latest state, use the same key for revisions.",
   "Use exact verbatim source spelling for every literal state_value. If you cannot copy it exactly, omit the optional state_value and retain the cited mention.",
-  'For explicitly written numbers, measure is {value,unit,quantity_kind:"extensive"|"intensive"} and value_quote is the exact numeric text. Do not infer a numeric operand. Optional caller_quote must copy the entire mention row verbatim.',
+  'For exact quantities, use measure:{value,unit,quantity_kind:"extensive"|"intensive"} and copy value_quote verbatim, including a currency sign or hyphenated unit ("$2,000", "5-day"). Keep bounded amounts as quoted text, without an exact measure. Use the same source-attested bindings.measure_id for repeated readings of the same amount-bearing event. A shared beneficiary alone does not establish event identity. Optional caller_quote must copy the entire mention row verbatim.',
   'For a source-attested date, use temporal_reading:{kind:"interval",start_iso,end_iso,caller_time_quote} with time_row. Quote only the explicit time expression verbatim from a larger time row. Anchor relative expressions to the row’s recorded or source_time clock when it dates the utterance. Keep event_date distinct and respect disclosure qualifications. Use full ISO instants for interval boundaries, preserve ranges, and omit dates that cannot be grounded.',
   "Optional equality_proposals and difference_proposals each reference 1-based emitted observation indices with {left,right}, only when the cited observations support the relation. Do not output source IDs, offsets, counts, totals, or answers."
 ].join("\n");
 
 type Address = { delivery_id: string; label: string } | { source_target: SourceOpenTarget };
-type OptionalFieldDiagnostic = Readonly<{
+export type OptionalFieldDiagnostic = Readonly<{
   observationId: string;
   reason: "invalid_state_value" | "invalid_canonical_key" | "unwitnessed_canonical_key" |
     "invalid_measure" | "invalid_temporal_reading" | "invalid_effective_at" | "invalid_value_quote" |
@@ -308,6 +308,27 @@ function witnessedKey(text: string, key: string): boolean {
   return required.length > 0 && source.some((_, index) => required.every((token, offset) => source[index + offset] === token));
 }
 
+function sourceLiteralMeasure(raw: unknown, mention: CatalogRow, spans: readonly PublicIssuedSpan[], quote: string | undefined) {
+  const record = asPublicRecord(raw);
+  if (record === undefined || (record.basis !== undefined && record.basis !== "explicit_quantity") ||
+      Object.keys(record).some((key) => !["value", "unit", "kind", "quantity_kind", "basis"].includes(key))) return;
+  const parsed = ObservationMeasureSchema.safeParse(proposalMeasure({
+    ...record, kind: record.kind ?? "extensive"
+  }));
+  if (!parsed.success) return;
+  const fragment = mention.fragment;
+  // The nomination uses the visible fragment. Core enforces the actual boundary when it reopens the source.
+  const witness = findMatchingNumericQuoteText({
+    source: { text: fragment.text, start_byte: fragment.startByte, more_after: false },
+    spans, measure: parsed.data
+  }, quote);
+  if (witness === "bounded") return witness;
+  if (typeof witness === "object" && (witness.currencyRelation !== undefined ||
+      /^\d+(?:,\d{3})*(?:\.\d+)?-[a-z]+$/iu.test(witness.literal))) {
+    return { measure: { ...parsed.data, unit: witness.unit }, value_quote: witness.literal };
+  }
+}
+
 function optionalOperands(
   row: Record<string, unknown>, mention: CatalogRow, supporting: readonly PublicIssuedSpan[],
   observationId: string, diagnostics: OptionalFieldDiagnostic[]
@@ -316,22 +337,28 @@ function optionalOperands(
   const state = NonEmptyStringSchema.max(1024).optional().safeParse(row.state_value);
   const key = BoundedIdSchema.optional().safeParse(row.canonical_key);
   const groundedKey = key.data !== undefined && witnessedKey(mention.fragment.text, key.data) ? key.data : undefined;
-  const measure = ObservationMeasureSchema.optional().safeParse(proposalMeasure(row.measure === undefined ? row.quantity : row.measure));
+  const rawMeasure = row.measure === undefined ? row.quantity : row.measure;
+  const measure = ObservationMeasureSchema.optional().safeParse(proposalMeasure(rawMeasure));
   const effectiveAt = ObservationInstantStringSchema.optional().safeParse(row.effective_at_iso);
   const bindings = optionalClaims.bindings.safeParse(row.bindings);
   const goals = optionalClaims.goal_ids.safeParse(row.goal_ids);
-  const valueQuote = exactQuote(row.value_quote, [mention.span, ...supporting]);
+  const spans = [mention.span, ...supporting];
+  const valueQuote = exactQuote(row.value_quote, spans);
+  const grounded = row.value_quote !== undefined && valueQuote === undefined ? undefined
+    : sourceLiteralMeasure(measure.data ?? (rawMeasure === undefined && !state.success ? row.state_value : undefined),
+      mention, spans, valueQuote);
+  const literal = typeof grounded === "object" ? grounded : undefined;
   if (!state.success) report("invalid_state_value");
   if (!key.success) report("invalid_canonical_key");
   else if (key.data !== undefined && groundedKey === undefined) report("unwitnessed_canonical_key");
-  if (!measure.success) report("invalid_measure");
+  if (!measure.success || (grounded === "bounded" && measure.data !== undefined)) report("invalid_measure");
   if (!effectiveAt.success) report("invalid_effective_at");
   if (!bindings.success) report("invalid_bindings");
   if (!goals.success) report("invalid_goal_ids");
   if (row.value_quote !== undefined && valueQuote === undefined) report("invalid_value_quote");
   return {
-    state_value: state.data, canonical_key: groundedKey, measure: measure.data,
-    effective_at_iso: effectiveAt.data, value_quote: valueQuote, bindings: bindings.data, goal_ids: goals.data
+    state_value: state.data, canonical_key: groundedKey, measure: grounded === "bounded" ? undefined : literal?.measure ?? measure.data,
+    effective_at_iso: effectiveAt.data, value_quote: literal?.value_quote ?? valueQuote, bindings: bindings.data, goal_ids: goals.data
   };
 }
 

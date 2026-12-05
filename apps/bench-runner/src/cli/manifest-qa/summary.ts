@@ -177,15 +177,24 @@ export function buildSummary(
       const renderVerified = receipts.filter((row) => renderConsistency(row) === true).length;
       const renderFailed = receipts.filter((row) => renderConsistency(row) === false).length;
       const replayCount = (status: string) => receipts.filter((row) => asPublicRecord(row.authorized_source_replay)?.status === status).length;
+      const deltaSubmitted = (row: Record<string, unknown>) => Number(row.i5_delta_submitted ?? 0);
+      const knownDelta = receipts.filter((row) => typeof row.i5_delta_admitted === "number");
+      const unknownDelta = receipts.filter((row) => row.i5_delta_admitted === null ||
+        (row.i5_delta_admitted === undefined && deltaSubmitted(row) > 0));
+      const deltaAdmittedKnown = sum(knownDelta, (row) => Number(row.i5_delta_admitted));
       return {
         task_evidence_exercised: taskReceiptCount > 0,
         task_receipt_attached: taskReceiptCount,
         task_evidence_attempted: receipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.attempted === true).length,
         task_evidence_reader_consumed: attachedReceipts.filter((row) => asPublicRecord(row.task_evidence_outcome)?.reader_synthesis_consumed === true).length,
         i5_delta_rounds: sum(receipts, (row) => Number(row.i5_delta_rounds ?? 0)),
-        i5_delta_submitted: sum(receipts, (row) => Number(row.i5_delta_submitted ?? 0)),
-        i5_delta_admitted: receipts.some((row) => row.i5_delta_admitted === null) ? null
-          : sum(receipts, (row) => Number(row.i5_delta_admitted ?? 0)),
+        i5_delta_submitted: sum(receipts, deltaSubmitted),
+        i5_delta_admitted: unknownDelta.length === 0 ? deltaAdmittedKnown : null,
+        i5_delta_admitted_known: deltaAdmittedKnown,
+        i5_delta_submitted_known: sum(knownDelta, deltaSubmitted),
+        i5_delta_submitted_unknown: sum(unknownDelta, deltaSubmitted),
+        i5_delta_failed_requests: unknownDelta.filter((row) =>
+          asPublicRecord(row.task_evidence_outcome)?.followup_stop_reason === "transport_error").length,
         incumbent_answers_preserved: receipts.filter((row) => row.incumbent_answer_preserved === true).length,
         licensed_proof_upgrades: receipts.filter((row) => row.answer_replacement_reason === "licensed_proof_upgrade").length,
         certified_complete_count: taskReceiptCount > 0 ? certifiedCompleteCount : null,

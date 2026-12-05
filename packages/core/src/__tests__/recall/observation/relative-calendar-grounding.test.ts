@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { deriveCalendarInterval } from "../../../recall/observation/relative-calendar-grounding.js";
+import { citedClauses } from "../../../recall/observation/cited-observation-clause.js";
+import { resolveObservationCalendar } from "../../../recall/observation/temporal-quote-grounding.js";
+import { requireHostSpan } from "../../../index.js";
+import { catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
 
 const clock = "2024-03-31T19:30:00.000Z";
 
@@ -71,5 +75,28 @@ describe("civil calendar derivation from reopened bytes", () => {
   it("requires a clock for a relative expression", () => {
     expect(derive("last month", undefined)).toEqual({ status: "unresolved", reason: "missing_clock" });
     expect(derive("today", "2023-02-29")).toEqual({ status: "unresolved", reason: "missing_clock" });
+  });
+
+  it.each([
+    ["My colleagues and I went to a convention together last month.", "2023-04-18", "2023-03-01", "2023-03-31"],
+    ["Alice and Bob visited the museum last month.", "2023-04-18", "2023-03-01", "2023-03-31"],
+    ["I finished up my writing for my book last week.", "2022-10-06", "2022-09-26", "2022-10-02"]
+  ])("keeps the local date of %s", (text, clock, start, end) => {
+    const exposure = makeExposure({ root_id: "calendar", text, recorded_at: `${clock}T12:00:00Z` });
+    const mention = requireHostSpan(catalogWithSubs(exposure, []), text);
+    expect(citedClauses(text).map((clause) => clause.text)).toEqual([text]);
+    expect(resolveObservationCalendar({ mention, exposure })).toMatchObject({
+      kind: "interval", start_iso: `${start}T00:00:00.000Z`, end_iso: `${end}T23:59:59.999Z`
+    });
+  });
+
+  it("does not assign the ice-cream-making time to a following shared predicate", () => {
+    const text = "I made vegan ice cream last Friday and shared it with friends.";
+    const share = "and shared it with friends.";
+    const exposure = makeExposure({ root_id: "shared", text, recorded_at: clock });
+    const catalog = catalogWithSubs(exposure, [share, "last Friday"]);
+    expect(citedClauses(text).map((clause) => clause.text.trim())).toEqual(["I made vegan ice cream last Friday", share]);
+    expect(resolveObservationCalendar({ mention: requireHostSpan(catalog, share), exposure,
+      timeSpan: requireHostSpan(catalog, "last Friday") })).toEqual({ kind: "undated" });
   });
 });
