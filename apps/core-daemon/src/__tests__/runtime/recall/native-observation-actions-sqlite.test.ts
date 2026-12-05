@@ -115,12 +115,14 @@ describe("native task action reads through the SQLite observer", () => {
       gap: { kind: "open_directory_entry", label: "R02", matched_tokens: ["witness"],
         target: { kind: "delivery_slot", workspace_id: WORKSPACE, label: "R02", delivery_id: "delivery" } }
     }))();
+    const suffix = `${opening} trailing text`;
+    const suffixBytes = Buffer.byteLength(suffix);
     expect(sourceRoot).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      rootId: record.record_id, revision: record.source_version, digest: record.content_digest, offset: 24_000, byteLimit: openingBytes
+      rootId: record.record_id, revision: record.source_version, digest: record.content_digest, offset: 24_000, byteLimit: 3000
     }));
-    expect(result).toMatchObject({ outcome: "observed", newlyCoveredBytes: openingBytes, addedRootIds: [record.record_id] });
+    expect(result).toMatchObject({ outcome: "observed", newlyCoveredBytes: suffixBytes, addedRootIds: [record.record_id] });
     expect(result.interruptedByResourceLimit).toBeUndefined();
-    expect(pool.byRoot.get(record.record_id)).toMatchObject({ start_byte: 24_000, preview: opening, content_complete: false });
+    expect(pool.byRoot.get(record.record_id)).toMatchObject({ start_byte: 24_000, preview: suffix, content_complete: true });
   });
 
   it("funds SQLite nomination using the live retained level after released native reads", () => {

@@ -322,12 +322,12 @@ it("orders equal-grade structural neighbors by earliest anchor rank instead of S
   });
 });
 
-it("appends complete nearby turns after the native passage anchors without running Garden", async () => {
+it("appends a bracketed nearby turn between native passage anchors without running Garden", async () => {
   const sources = Array.from({ length: 6 }, (_, index) => ({
     id: `host-session:conv:r${index}`,
-    text: index < 2 ? `Lantern Archive hall ${index}` : `A neighboring turn ${index} records a detail.`,
+    text: index === 0 || index === 2 ? `Lantern Archive hall ${index}` : `A neighboring turn ${index} records a detail.`,
     eventTime: `2026-09-10T10:0${index}:00.000Z`,
-    ...(index < 2 ? { vector: [1, 0, 0] as const } : { indexed: false as const })
+    ...(index === 0 || index === 2 ? { vector: [1, 0, 0] as const } : { indexed: false as const })
   }));
   await withIndexedSources(sources, async (fixture) => {
     const { database } = fixture;
@@ -353,7 +353,10 @@ it("appends complete nearby turns after the native passage anchors without runni
       });
       if (!output.ok) throw new Error(JSON.stringify(output.error));
       return SoulRecallPassageResponseSchema.parse(output.output).items
-        .map(item => item.fragments.map(fragment => fragment.text).join(""));
+        .map(item => {
+          if (item.kind !== "source_passage") throw new Error(`Expected source_passage, got ${item.kind}`);
+          return item.fragments.map(fragment => fragment.text).join("");
+        });
     };
     const countGardenTasks = () => database.connection.prepare("SELECT count(*) AS count FROM garden_tasks").pluck().get();
     const before = await recall("before-continuity");
@@ -365,6 +368,7 @@ it("appends complete nearby turns after the native passage anchors without runni
     const after = await recall("after-continuity");
     expect(countGardenTasks()).toEqual(gardenBefore);
     expect(after.slice(0, 2)).toEqual(before);
-    expect(after.slice(2)).toEqual([sources[2]!.text, sources[3]!.text]);
+    expect(after.slice(2)).toEqual([sources[1]!.text]);
+    expect(after).not.toContain(sources[3]!.text);
   });
 });

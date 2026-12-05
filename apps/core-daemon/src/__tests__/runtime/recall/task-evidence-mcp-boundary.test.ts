@@ -54,7 +54,13 @@ async function withProposalBatch(
         measure: { kind: "extensive" as const, value: 42 + i, unit: "EUR" }
       }));
       const task: CallerTaskEvidenceRequest = {
-        mode: "select", contract: { objective: { kind: "exact_count" }, identity_sort: { kind: "entity" } },
+        mode: "select", contract: {
+          contract_version: 1, task_revision: "caller-task-1",
+          objective: { kind: "exact_count" }, identity_sort: { kind: "entity" },
+          subject_requirement: "any",
+          allowed_realization_states: ["realized_current", "realized_historical"],
+          declared_scope: { domain_id: "recall-open", scope_kind: "open_corpus" }
+        },
         max_observation_steps: 0, max_source_bytes: 65_536, max_delivery_bytes: 65_536,
         observation_proposals: [
           observations[0]!, observations[1]!,

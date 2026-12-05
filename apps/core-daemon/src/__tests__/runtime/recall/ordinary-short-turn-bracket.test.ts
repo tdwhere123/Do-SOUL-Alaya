@@ -17,9 +17,9 @@ afterAll(() => { expect(boundary.violations).toEqual([]); boundary.restore(); })
 it("fits one verified bracketed turn after the protected head and leaves an unrelated neighbor out", async () => {
   const sources = [
     { id: "before", text: "Lantern Archive opening", vector: [1, 0, 0] as const },
-    { id: "between", text: "Brief unindexed middle answer", vector: [-1, 0, 0] as const, indexed: false },
+    { id: "between", text: "Brief unindexed middle answer", vector: [-1, 0, 0] as const, indexed: false as const },
     { id: "after", text: "Lantern Archive conclusion", vector: [1, 0, 0] as const },
-    { id: "outside", text: "Brief later turn", vector: [-1, 0, 0] as const, indexed: false },
+    { id: "outside", text: "Brief later turn", vector: [-1, 0, 0] as const, indexed: false as const },
     ...Array.from({ length: 10 }, (_, i) => ({
       id: `unrelated-${i}`, text: `Other records from the Lantern Archive collection, entry ${i}.`, vector: [0, 1, 0] as const
     }))

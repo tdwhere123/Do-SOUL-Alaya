@@ -6,7 +6,7 @@ import {
 } from "@do-soul/alaya-protocol";
 import {
   RecallService, advanceTaskObservationSession, capableRecallConsumerDeclaration, createTaskObservationSession, encodeIndexResults,
-  encodeRecallPageResponse, verifyFinalRecallDelivery
+  encodeRecallPageResponse, verifyFinalRecallDelivery, type SourceTargetOpenPort
 } from "@do-soul/alaya-core";
 import { createDependencies, createTaskSurface } from "../../../../../packages/core/src/__tests__/recall/recall-service-test-fixtures.js";
 import { admitObs, catWith, contractFor } from "../../../../../packages/core/src/__tests__/recall/observation/task-selector-fixtures.js";
@@ -104,7 +104,7 @@ function navigationFixture() {
   ));
   expect(verifiedSession.settled_action_keys).toEqual(["empty-action", "independent-action", "tail-action"]);
   return { frames, interpretationId, previews, rows, wire, withTail, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
-    rowBytes: rows.reduce((sum, row) => sum + row.budget_state.token_estimate, 0), independent };
+    rowBytes: rows.reduce((sum, row) => sum + row.budget_state.token_estimate, 0), independent, prefix, tail };
 }
 
 it("settles navigation gains at the delivered Core and Daemon boundaries", async () => {
@@ -180,7 +180,7 @@ it("settles navigation gains at the delivered Core and Daemon boundaries", async
 
 it.each(["intact", "clipped", "refused"] as const)("settles the %s production MCP passage at ACK", async (surface) => {
   const { frames, interpretationId, previews, wire, withTail, enrichment, taskEvidence, verifiedSession, verifiedNavigationGains,
-    rowBytes, independent } = navigationFixture();
+    rowBytes, independent, prefix, tail } = navigationFixture();
   const prepared = verifyFinalRecallDelivery({
     payload: projectPassageRecallResponse(wire, withTail), companionWire: wire, companionProjectionOptions: withTail,
     workspaceId: WORKSPACE, snapshotId: DIGEST, taskEvidence, verifiedSession, verifiedNavigationGains,
@@ -239,7 +239,32 @@ it.each(["intact", "clipped", "refused"] as const)("settles the %s production MC
     }
   });
   const deps = createDeps();
-  const handler = createMcpMemoryToolHandler({ ...deps, now: () => TIME,
+  const rootBodies = new Map([
+    ["root-independent", independent],
+    ["root-tail", `${prefix.padEnd(200, " ")}${tail}`]
+  ]);
+  const fieldSource: SourceTargetOpenPort = {
+    isCurrentTarget: (workspaceId, target) => workspaceId === WORKSPACE && rootBodies.has(target.root_id),
+    openCurrentSourceTarget: (workspaceId, target, byteLimit = 65_536, offset = 0, onRead) => {
+      const full = workspaceId === WORKSPACE ? rootBodies.get(target.root_id) : undefined;
+      if (full === undefined || target.root_kind !== "source_record" || target.source_version !== "1" || target.content_digest !== DIGEST) {
+        return { status: "not_found" };
+      }
+      const buf = Buffer.from(full, "utf8");
+      const end = Math.min(buf.length, offset + byteLimit);
+      onRead?.({ nativeVisits: 1, bytesRead: end - offset, rowVisits: 1 });
+      return {
+        status: "ok",
+        row: {
+          kind: "source_record", workspace_id: WORKSPACE, root_id: target.root_id, revision: "1", digest: DIGEST,
+          evidence_object_id: null, event_time: null, content: buf.subarray(offset, end).toString("utf8"),
+          content_start: offset, content_end: end, content_complete: end === buf.length,
+          original_complete: true, retained_extent: "body"
+        }
+      };
+    }
+  };
+  const handler = createMcpMemoryToolHandler({ ...deps, now: () => TIME, fieldSource,
     recallService: { recall: async (input) => {
       const result = await service.recall(input);
       coreReceipt = result.execution_receipt;

@@ -22,7 +22,7 @@ const context = { workspaceId: WS, runId: "run-1", sessionId: "native-bridge-eli
 const baseRequest = { ...capableRecallConsumerDeclaration(), query, result_kind_view: "source_only", scope_class: "project" };
 const taskEvidence = (goal?: string) => ({ mode: "select", max_observation_steps: 1,
   contract: { objective: { kind: "open_qa" }, ...(goal === undefined ? {} : {
-    premise_goals: [{ goal_id: "counterpart", predicate: goal, support_role: "prerequisite" }]
+    premise_goals: [{ goal_id: "counterpart", predicate: goal, focus_tokens: goal.split(/\s+/u), support_role: "prerequisite" }]
   }) } });
 
 function publicTools(fixture: IndexFixture, worker?: Awaited<ReturnType<IndexFixture["openClient"]>>) {
