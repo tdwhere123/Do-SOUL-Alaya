@@ -1,7 +1,9 @@
 import { expect, it, vi } from "vitest";
 import { computeExposureSlicePin } from "@do-soul/alaya-core";
 import { CallerTaskEvidenceRequestSchema, SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema } from "@do-soul/alaya-protocol";
-import { QaChatError } from "../../../runs/qa/qa-chat.js";
+import { openCompletionCache, requireQaModelPricing } from "../../../cli/manifest-qa/cache.js";
+import { cachedChat } from "../../../cli/manifest-qa/provider-chat.js";
+import { optionalQaStep, QaHostTaskState } from "../../../runs/qa/qa-host-task-state.js";
 import { collectPublicQaEvidence, buildQaSourceRecallArgs } from "../../../runs/qa/qa-public-recall.js";
 import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { measureQaTaskPassageNovelty } from "../../../runs/qa/qa-task-passage-novelty.js";
@@ -16,6 +18,7 @@ const second = "Harbor Labs archived the copper batch voucher.";
 const third = "Harbor Labs archived the silver batch voucher.";
 const background = "Which batch vouchers did Harbor Labs archive? The office had a wide hallway and an old fire door.";
 const contractReply = '{"status":"contract","contract":{"objective":{"kind":"enumerate"},"identity_sort":{"kind":"entity"}}}';
+const fixtureProvider = { url: "https://api.openai.com/v1", model: "gpt-4o-mini", apiKey: "fixture-key" };
 
 function emitObservations(prompt: string, facts: ReadonlyMap<string, string>) {
   const table = prompt.split("Span table:\n")[1]!;
@@ -128,7 +131,7 @@ it.each(["acquires evidence", "finds no novel evidence", "declines the delta at 
   }, 30_000
 );
 
-it.each(["background only", "proof upgrade", "transient provider failure"])("binds the s2 answer and pin ledger with %s", async (mode) => {
+it.each(["background only", "proof upgrade", 409, 425] as const)("binds the s2 answer and pin ledger with %s", async (mode) => {
   const upgrade = mode !== "background only";
   // Constrain the first page to the incumbent pin. The next page has room
   // for both the incumbent operand and the adjacent turn.
@@ -142,7 +145,25 @@ it.each(["background only", "proof upgrade", "transient provider failure"])("bin
         JSON.stringify({ final_answer: prompt.includes("Verified Core Evidence Reduction:") ? "initial and silver" : "initial" }));
       const upgradeRead = vi.fn(async (system: string, prompt: string) => {
         expect(prompt).toContain("Verified Core Evidence Reduction:");
-        if (mode === "transient provider failure") throw new QaChatError("retryable provider failure");
+        if (typeof mode === "number") {
+          const cache = openCompletionCache(undefined);
+          const host = new QaHostTaskState();
+          const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}, { status: mode }));
+          try {
+            const price = requireQaModelPricing(fixtureProvider.url, fixtureProvider.model);
+            return await cachedChat(fixtureProvider, price, cache, 1, 450, true)(host, "reader", true)(system, prompt);
+          } finally {
+            const attempts = fetch.mock.calls.length;
+            fetch.mockRestore();
+            cache.close();
+            expect(attempts).toBe(4);
+            expect(cache.stats.failed_attempts).toBe(4);
+            const ledger = host.provider.phases.reader!;
+            expect(ledger).toMatchObject({ coldApiCalls: 4, failedAttempts: 4, settledUsd: ledger.reservedUsd });
+            expect(ledger.settledUsd).toBeGreaterThan(0);
+            expect(cache.stats.estimated_usd).toBe(ledger.settledUsd);
+          }
+        }
         return read(system, prompt);
       });
       const reader = createQaTaskReader({ question, questionDate: CLOCK,
@@ -188,7 +209,48 @@ it.each(["background only", "proof upgrade", "transient provider failure"])("bin
         expect(settled.attached?.receipt).toBe(stages[0]!.attached?.receipt);
         expect(settled.answer.verifiedReductionBlock).toBeUndefined();
         expect(settled.authorizedReplay).toBe(stages[0]!.authorizedReplay);
-        expect(settled.upgradeFailure).toBe(mode === "transient provider failure" ? "provider_error" : undefined);
+        expect(settled.upgradeFailure).toBe(typeof mode === "number" ? "provider_error" : undefined);
+      }
+    });
+  });
+}, 30_000);
+
+it.each([0, 1])("counts %i delta rounds when the exit reserve denies another provider attempt", async (allowAttempts) => {
+  const sources = sessionSources([first, second]);
+  await withIndexedSources(sources, async (fixture) => {
+    await linkFixtureSessionTurns(fixture.database, "qa-vouchers", sources.map(({ id }) => id));
+    await withMcpClient(fixture, async (client) => {
+      const recall = (args: Record<string, unknown>) => callToolJson(client, "soul.recall", args);
+      const { passages: delivered } = collectPublicQaEvidence(await recall(buildQaSourceRecallArgs(question, 1, CLOCK)));
+      const cache = openCompletionCache(undefined);
+      const host = new QaHostTaskState({
+        remainingRunUsdCap: () => 1 - cache.stats.estimated_usd,
+        estimateReaderExitReserveUsd: () => 0.0001,
+        tryHoldExit: () => cache.stats.failed_attempts < allowAttempts ? "exit_and_action_available" : "exit_held",
+        releaseExit: () => undefined
+      });
+      const price = requireQaModelPricing(fixtureProvider.url, fixtureProvider.model);
+      const propose = cachedChat(fixtureProvider, price, cache, 1, 1600, true)(host, "task_proposal");
+      const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({}, { status: 503 }));
+      try {
+        const budgetChecks = vi.spyOn(host, "canAffordOptionalStep");
+        const result = await runQaTaskEvidence({ question, questionDate: CLOCK, isoClock: CLOCK, delivered,
+          chat: async () => contractReply, maxObservationSteps: 1, budgetGuard: optionalQaStep, runRecall: recall,
+          runOpenPointer: (args) => callToolJson(client, "soul.open_pointer", args),
+          proposalChat: (system, prompt, options) => system.includes("newly exposed rows")
+            ? propose(system, prompt, options) : Promise.resolve(emitObservations(prompt, new Map([[first, "initial batch voucher"]])))
+        });
+        expect(result.outcome).toMatchObject({ status: "attached", followup_stop_reason: "budget_exhausted",
+          i5_delta_rounds: allowAttempts, i5_delta_submitted: 0, i5_delta_admitted: 0 });
+        expect(result.attached?.receipt.recoverable_observation_ids).toEqual(["obs-1"]);
+        expect(fetch).toHaveBeenCalledTimes(allowAttempts);
+        expect(budgetChecks).toHaveBeenCalledTimes(allowAttempts + 1);
+        expect(host.provider.totals).toMatchObject({ coldApiCalls: allowAttempts, failedAttempts: allowAttempts });
+        expect(cache.stats.estimated_usd).toBe(host.provider.totals.settledUsd);
+      } finally {
+        fetch.mockRestore();
+        host.releaseExit();
+        cache.close();
       }
     });
   });

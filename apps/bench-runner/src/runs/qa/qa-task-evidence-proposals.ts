@@ -188,15 +188,22 @@ function buildSpanTable(delivered: readonly QaDeliveredCandidate[], question: st
   return { rows, table: lines.join("\n") };
 }
 
-// Recover only complete objects from the prefix of the observations array. No
-// invented closing delimiters or inferred claims enter schema validation.
+// Reuse a complete array, including invalid entries for the normal validator.
+// For a truncated array, recover only complete objects from its prefix.
 function recoverObservationPrefix(text: string): unknown[] | undefined {
-  let cursor = observationArrayStart(text);
-  if (cursor === undefined) return undefined;
+  const start = observationArrayStart(text);
+  if (start === undefined) return undefined;
+  const end = objectBoundary(text, start - 1);
+  if (end !== undefined) {
+    if (end < 0 || !/^\s*(?:,|$)/u.test(text.slice(end))) return undefined;
+    try { return JSON.parse(text.slice(start - 1, end)); }
+    catch { return undefined; }
+  }
+  let cursor = start;
   const observations: unknown[] = [];
   while (observations.length < MAX_PROPOSALS) {
     while (/\s/u.test(text[cursor] ?? "")) cursor++;
-    if (cursor === text.length || (text[cursor] === "]" && observations.length === 0 && /^\s*(?:,|$)/u.test(text.slice(cursor + 1)))) return observations;
+    if (cursor === text.length) return observations;
     if (text[cursor] !== "{") return undefined;
     const boundary = objectBoundary(text, cursor);
     if (boundary === undefined) return observations;
@@ -206,7 +213,7 @@ function recoverObservationPrefix(text: string): unknown[] | undefined {
     observations.push(row);
     cursor = boundary;
     while (/\s/u.test(text[cursor] ?? "")) cursor++;
-    if (cursor === text.length || text[cursor] === "]" && /^\s*(?:,|$)/u.test(text.slice(cursor + 1))) return observations;
+    if (cursor === text.length) return observations;
     if (text[cursor++] !== ",") return undefined;
   }
   return observations;
@@ -341,7 +348,8 @@ export async function buildQaTaskProposals(input: Readonly<{
   delivered: readonly QaDeliveredCandidate[]; chat: QaChatFn;
   operandPins?: OperandPins;
   operandSpanIds?: readonly string[];
-  delta?: { readonly round: number; readonly represented: ReadonlySet<string>; readonly retained: readonly QaDeliveredCandidate[] };
+  delta?: { readonly round: number; readonly represented: ReadonlySet<string>; readonly retained: readonly QaDeliveredCandidate[];
+    readonly onAttemptAdmitted?: () => void };
 }>) {
   const pinned = new Set([...(input.operandSpanIds ?? []), ...(input.operandPins ?? []).flatMap(({ spans }) =>
     spans.map((span) => spanKey(span.root_id, span.source_version, span.start_byte, span.end_byte)))]);
@@ -350,7 +358,7 @@ export async function buildQaTaskProposals(input: Readonly<{
   const raw = inspected.length === 0 ? undefined : await input.chat(PROPOSAL_SYSTEM +
     (input.delta === undefined ? "" : "\nUse only newly exposed rows for mention_row. Rows marked context_only are available as same-slice context."),
     `Question: ${input.question}\nCurrent date: ${input.questionDate}\nFrozen contract: ${JSON.stringify(input.contract)}\nSpan table:\n${table}`,
-    { maxOutputTokens: 1600 });
+    { maxOutputTokens: 1600, ...(input.delta?.onAttemptAdmitted === undefined ? {} : { onAttemptAdmitted: input.delta.onAttemptAdmitted }) });
   const reply = raw === undefined ? undefined : parseQaReply(raw);
   const partial = raw === undefined || reply !== undefined ? undefined : recoverObservationPrefix(raw);
   const suffix = input.delta === undefined ? "" : `delta-${input.delta.round}-`;

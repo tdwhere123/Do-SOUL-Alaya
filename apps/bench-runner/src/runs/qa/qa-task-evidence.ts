@@ -234,7 +234,7 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
       const delta = await guard(() => buildQaTaskProposals({
         ...proposalInput, delivered: novel, operandPins: result.attached.receipt.operand_pins,
         operandSpanIds: acceptedSpanIds(result.attached.receipt, batch.proposals),
-        delta: { round: step, represented: loop.represented, retained: loop.known }
+        delta: { round: step, represented: loop.represented, retained: loop.known, onAttemptAdmitted: () => { loop.deltaRounds = 1; } }
       }));
       loop.retain(result.attached);
       if (delta === "budget_exhausted") {
@@ -242,7 +242,7 @@ export async function runQaTaskEvidence(input: QaTaskEvidenceInput): Promise<{
         return loop.finish({ status: delta });
       }
       loop.recordCatalog(delta);
-      if (delta.catalogInspected) loop.deltaRounds++;
+      if (delta.catalogInspected) loop.deltaRounds = 1;
       const combined = appendProposals(batch, delta);
       const added = combined.proposals.slice(batch.proposals.length);
       if (added.length > 0) {

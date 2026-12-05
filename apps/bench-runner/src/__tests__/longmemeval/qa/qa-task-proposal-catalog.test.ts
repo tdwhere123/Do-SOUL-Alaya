@@ -94,17 +94,18 @@ it("keeps a standalone numeric answer and filters numbered list markers with sib
   expect(result.proposals).toMatchObject([{ value_quote: "42", measure: { value: 42 } }]);
 });
 
-it("recovers a completed Dune observation when the subsequent equality array is truncated", async () => {
+it("validates each completed array element when the subsequent equality array is truncated", async () => {
   const { passages } = collectPublicQaEvidence({ items: [passageLines(["Dune"], "aaaaaaaaaaaaaaaa", "R01")] });
   const result = await buildQaTaskProposals({ contract, questionDate, question: "Which book?", delivered: passages,
     chat: async (_system, prompt) => {
       const mention = promptRows(prompt).find(({ text }) => text === "Dune")!;
       const proposal = JSON.stringify({ mention_row: mention.row, canonical_key: "Dune",
         subject_match: "true", category_match: "true", realization_state: "realized_historical" });
-      return `{"observations":[${proposal}],"equality_proposals":[`;
+      return `{"observations":[${proposal},null],"equality_proposals":[`;
     }
   });
   expect(result.proposals).toMatchObject([{ canonical_key: "Dune" }]);
+  expect(result).toMatchObject({ rejectedBeforeTransport: 1, droppedInvalidRows: 1 });
   expect(result.replyDiagnostic).toEqual({ reason: "truncated_proposal_reply", recovered_proposals: 1 });
   expect(result.equality).toEqual([]);
 });

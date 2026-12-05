@@ -18,7 +18,11 @@ import {
 
 /** A single chat turn: system + user prompt -> assistant text. */
 export type QaChatFn = (
-  system: string, user: string, options?: { readonly maxOutputTokens: number }
+  system: string, user: string, options?: {
+    readonly maxOutputTokens: number;
+    /** Called once, after admitting the first provider attempt. */
+    readonly onAttemptAdmitted?: () => void;
+  }
 ) => Promise<string>;
 
 export interface QaChatConfig {
@@ -74,11 +78,10 @@ export function resolveQaJudgeChatConfig(
 }
 
 // Transient failures retried with exponential backoff so a single network blip
-// or 5xx doesn't crash a 1000-call full-bench run. 4xx (except 408/429) is a
-// client error and fails fast.
+// or transient HTTP response doesn't crash a 1000-call full-bench run.
 const QA_MAX_ATTEMPTS = 5;
 const QA_RETRY_BASE_MS = 600;
-const QA_RETRYABLE_STATUSES = [408, 409, 425, 429, 500, 502, 503, 504] as const;
+export const QA_RETRYABLE_STATUSES: readonly number[] = [408, 409, 425, 429, 500, 502, 503, 504];
 
 /**
  * Terminal QA-chat failure after the transient retries are exhausted (network
@@ -103,6 +106,7 @@ export class QaChatError extends Error {
 export function createGardenChatFn(config: QaChatConfig): QaChatFn {
   return async (system, user, options): Promise<string> => {
     try {
+      options?.onAttemptAdmitted?.();
       const execution = await executeProviderChatCompletion({
         providerUrl: config.url,
         apiKey: config.apiKey,

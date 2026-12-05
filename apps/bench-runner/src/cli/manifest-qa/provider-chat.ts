@@ -1,6 +1,6 @@
 import { AlayaError } from "@do-soul/alaya-protocol";
 import { executeProviderChatCompletion, ProviderChatCompletionError } from "@do-soul/alaya-engine-gateway";
-import { QaChatError, type QaChatConfig, type QaChatFn } from "../../runs/qa/qa-chat.js";
+import { QA_RETRYABLE_STATUSES, QaChatError, type QaChatConfig, type QaChatFn } from "../../runs/qa/qa-chat.js";
 import { resolveQaContextCharCap } from "../../runs/qa/qa-answer-context.js";
 import { buildAnswerPrompt, buildJudgePrompt, QA_READER_MAX_TOKENS } from "../../runs/qa/qa-harness.js";
 import { QaExitReserveProtected, type QaChatPhase, type QaHostTaskState } from "../../runs/qa/qa-host-task-state.js";
@@ -34,11 +34,13 @@ function isRetryableAttemptError(error: unknown): boolean {
   if (error instanceof ProviderChatCompletionError) {
     if (error.kind === "aborted") return false;
     if (error.kind === "timeout" || error.kind === "network_error" || error.kind === "body_read_error") return true;
-    if (error.kind === "http_error" && error.httpStatus !== null) return error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus <= 504);
+    if (error.kind === "http_error" && error.httpStatus !== null) return QA_RETRYABLE_STATUSES.includes(error.httpStatus);
   }
   const msg = error instanceof Error ? error.message : String(error);
   const causeMsg = error instanceof Error && error.cause !== undefined ? (error.cause instanceof Error ? error.cause.message : String(error.cause)) : "";
-  return /(?:408|429|500|502|503|504|ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu.test(`${msg}\n${causeMsg}`);
+  const detail = `${msg}\n${causeMsg}`;
+  return detail.match(/\b\d{3}\b/gu)?.some((status) => QA_RETRYABLE_STATUSES.includes(Number(status))) === true ||
+    /(?:ECONNRESET|ETIMEDOUT|UND_ERR_|timed out|timeout|fetch failed|network)/iu.test(detail);
 }
 
 function delayMs(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -83,6 +85,7 @@ export function cachedChat(
       host.recordProvider(phase, { coldApiCalls: 1, reservedUsd: upperAttemptUsd });
       let settled = false;
       try {
+        if (attempt === 0) options?.onAttemptAdmitted?.();
         const execution = await executeProviderChatCompletion({
           providerUrl: config.url, apiKey: config.apiKey, model: config.model,
           systemPrompt: system, userPrompt: user, temperature: 0, maxOutputTokens,
