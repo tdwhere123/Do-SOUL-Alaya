@@ -44,7 +44,7 @@ export class SourceIndexPayload {
   protected nativeBytes = 0;
   protected admittedBytes = 0;
   protected readonly deliveredSpans = new Map<string, SourceDeliveredSpan>();
-  private readonly deliveryUnits = new Map<string, Readonly<{ start_byte: number; end_byte: number }>>();
+  protected readonly deliveryUnits = new Map<string, Readonly<{ start_byte: number; end_byte: number }>>();
   // Source previews are re-read on every page, so their bytes are page-local, not field retention.
   private sourceBytes = 0;
   private readonly sourcePreviewKeys = new Set<string>();

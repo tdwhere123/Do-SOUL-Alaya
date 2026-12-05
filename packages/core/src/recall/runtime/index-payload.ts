@@ -17,6 +17,8 @@ export { sourceMetadataFrom } from "./source-payload-metadata.js";
 export const MEMORY_PAYLOAD_READ_RESERVE = 2 + SOURCE_IDENTITY_HYDRATE_RESERVE;
 const ASSISTANT_OPENING_WORK_LIMIT = 16_384;
 type SpeakerOpening = Readonly<{ work: number; first?: HostOccurrence; match?: HostOccurrence }>;
+type OpeningRange = Readonly<{ start_byte: number; end_byte: number }>;
+type VariantOpeningCandidate = Readonly<{ entry: IndexEntry; target: SourceEvidenceTarget; range: OpeningRange }>;
 
 export class BoundedIndexPayload extends SourceIndexPayload {
   public finalize(entries: readonly IndexEntry[], allowance: number, witnessWindows?: ReadonlyMap<string, SelectedTaskWitnessWindow>): Readonly<{
@@ -32,6 +34,8 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     const tokenBudget = this.input.membershipTokenBudget;
     // Keep optional inventory work in a small share of the page allowance.
     let openingWork = Math.min(ASSISTANT_OPENING_WORK_LIMIT, Math.floor(allowance / 16));
+    const surplusWork = (available: number) => Math.min(openingWork, Math.floor(available / 16));
+    const variants: VariantOpeningCandidate[] = [];
     // The fully assembled page needs row and schema copies in addition to its
     // previews. Hold this inside the request allowance while reading sources.
     const framingBytes = this.input.balanceMembershipHydration === true
@@ -135,12 +139,11 @@ export class BoundedIndexPayload extends SourceIndexPayload {
           complete = false;
           continue;
         }
-        // An explicit support range takes priority over the requested speaker's opening.
-        // Roots without a bound range start in document order.
-        let location = this.input.readers.sourceRootPayloadRange?.(entry.target)
-          ?? entry.navigation?.task_observation?.conditional_binding?.support_span
-          ?? entry.navigation?.evidence_variant?.support_span;
         const target = entry.target;
+        const verified = this.input.readers.sourceRootPayloadRange?.(target)
+          ?? entry.navigation?.task_observation?.conditional_binding?.support_span;
+        const variant = entry.navigation?.evidence_variant;
+        let location = verified ?? variant?.support_span;
         const unbound = continued === undefined && location === undefined;
         const head = position === 0 && unbound ? this.readSpeakerOpening(target, Math.floor(remaining / 2),
           Math.floor(this.remainingMemoryBytes / 2)) : undefined;
@@ -149,16 +152,20 @@ export class BoundedIndexPayload extends SourceIndexPayload {
           const [start_byte, end_byte] = head.match.utf8_span;
           if (end_byte - start_byte < tokenBudget) location = { start_byte, end_byte };
         }
-        const compareOpening = unbound && location === undefined && this.input.openingSpeaker === "assistant"
+        const assistant = continued === undefined && verified === undefined && this.input.openingSpeaker === "assistant"
           && target.root_kind === "source_record" && tokenBudget !== undefined;
+        const compareOpening = assistant && location === undefined;
         const hydrated = this.hydrateSourceTarget(target, cacheKey, remaining, location, framingBytes, position,
           !compareOpening ? undefined : (row, available) => {
             const opening = this.selectAssistantOpening(target, row, tokenBudget - hydratedMinBytes, head,
-              Math.min(openingWork, Math.floor(available / 16)), Math.floor((this.remainingMemoryBytes - framingBytes) / 8));
+              surplusWork(available), Math.floor((this.remainingMemoryBytes - framingBytes) / 8));
             openingWork -= opening.work;
             return opening;
           });
         remaining = hydrated.remaining;
+        if (assistant && variant !== undefined && this.previews.has(cacheKey)) {
+          variants.push({ entry, target, range: variant.support_span });
+        }
         if (hydrated.retryable) retryable = true;
         if (hydrated.ok) { trackMinBytes(entry, cacheKey); continue; }
         complete = false;
@@ -194,12 +201,16 @@ export class BoundedIndexPayload extends SourceIndexPayload {
       rememberMetadata(this.sourceMetadata, cacheKey, objectId, metadata);
       rememberPreview(this.previews, cacheKey, objectId, createContentPreview(page.row.content, "excerpt"));
     }
+    if (variants.length > 0 && tokenBudget !== undefined) {
+      remaining = this.relocateVariants(entries, variants, remaining, openingWork, framingBytes, tokenBudget);
+    }
     return { remaining: Math.max(0, remaining), complete, retryable: !complete && retryable };
   }
 
   /** The page head can open on the requested speaker's physical message when
    * the ordinary opening belongs to a different speaker. */
-  private readSpeakerOpening(target: SourceEvidenceTarget, workLimit: number, memoryLimit: number): SpeakerOpening {
+  private readSpeakerOpening(target: SourceEvidenceTarget, workLimit: number, memoryLimit: number,
+    adjacentOnly = false): SpeakerOpening {
     const { openingSpeaker, authorizedScopes, readers, membershipTokenBudget } = this.input;
     const readInventory = readers.sourceHostInventory;
     if (openingSpeaker === undefined || authorizedScopes === undefined || readInventory === undefined
@@ -215,9 +226,85 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     const occurrences = read.inventory.occurrences;
     const work = read.work + occurrences.length;
     if (work > workLimit) return { work: read.work };
-    const first = occurrences.find(hostOccurrenceIsMessage);
+    const firstIndex = occurrences.findIndex(hostOccurrenceIsMessage);
+    const first = occurrences[firstIndex];
     if (first === undefined || first.role === openingSpeaker) return { work };
-    return { work, first, match: occurrences.find(row => row.role === openingSpeaker && hostOccurrenceIsMessage(row)) };
+    const next = occurrences[firstIndex + 1];
+    const matches = (row: HostOccurrence) => row.role === openingSpeaker && hostOccurrenceIsMessage(row);
+    return { work, first, match: adjacentOnly ? (next !== undefined && matches(next) ? next : undefined) : occurrences.find(matches) };
+  }
+
+  private readVariantAssistantOpening(target: SourceEvidenceTarget, variant: OpeningRange, tokenBudget: number,
+    workLimit: number, memoryLimit: number): Readonly<{ work: number;
+      fragment?: { range: OpeningRange; content: string; complete: boolean } }> {
+    const { openingQuery: query, readers } = this.input;
+    if (!query || readers.sourceRoot === undefined || workLimit < 1024 || memoryLimit < 4096 || tokenBudget < 1) return { work: 0 };
+    const { first, match, work } = this.readSpeakerOpening(target, workLimit, memoryLimit, true);
+    if (first?.role !== "user" || match === undefined || variant.end_byte > first.utf8_span[1]) return { work };
+    const [userStart, userEnd] = first.utf8_span, [start, end] = match.utf8_span;
+    const byteLimit = end - userStart;
+    const compareBytes = 4 * (byteLimit + query.length), compareWork = RecallEnvelopeFraming.workForBytes(compareBytes);
+    if (end - start > Math.min(tokenBudget, this.input.contentByteBudget ?? Infinity)
+      || byteLimit > (readers.sourceRootChunkByteLimit ?? 4096)
+      || compareBytes * 4 > memoryLimit || work + compareWork >= workLimit) return { work };
+    // Use the pinned body lookup without the delivery-boundary lookup. Hydration
+    // still owns the final range, its framing, and its dependency exposure.
+    const page = readers.sourceRoot({ workspaceId: this.input.workspaceId, rootKind: target.root_kind, rootId: target.root_id,
+      revision: target.source_version, digest: target.content_digest, evidenceObjectId: target.evidence_object_id,
+      offset: userStart, byteLimit, workLimit: workLimit - work - compareWork, nativeByteLimit: memoryLimit - compareBytes * 4 });
+    const visits = Math.max(1, page.nativeWork ?? page.rowsRead);
+    this.nativeVisits += visits;
+    this.nativeRows += page.rowsRead;
+    this.nativeBytes += page.bytesRead + (page.metadataBytes ?? 0);
+    const spent = work + visits + compareWork;
+    if (page.unavailable || page.row?.content === undefined || page.row.content_start !== userStart
+      || page.row.content_end !== end) return { work: spent };
+    const bytes = Buffer.from(page.row.content);
+    if (!assistantOverlapWins(query, bytes, [0, userEnd - userStart], [start - userStart, byteLimit])) return { work: spent };
+    return { work: spent, fragment: { range: { start_byte: start, end_byte: end },
+      content: bytes.subarray(start - userStart, byteLimit).toString("utf8"), complete: page.row.content_complete === true } };
+  }
+
+  private relocateVariants(entries: readonly IndexEntry[], variants: readonly VariantOpeningCandidate[], remaining: number,
+    openingWork: number, framingBytes: number, tokenBudget: number): number {
+    if (Math.min(openingWork, Math.floor(remaining / 16)) < 1024
+      || this.remainingMemoryBytes - framingBytes < 32_768) return remaining;
+    // Spend only literal slack after baseline hydration. Delta savings still belong
+    // to the packer and a wider opening must not displace an existing root.
+    let slack = tokenBudget;
+    for (const entry of entries) {
+      const key = indexEntryCacheKey(entry), preview = this.previews.get(key), meta = this.sourceMetadata[key];
+      if (!preview || (entry.target.kind === "source_evidence" && !meta?.source_disclosure)
+        || meta?.evidence_refs?.length || meta?.staged_warnings?.length) {
+        slack = -Infinity;
+        break;
+      }
+      slack -= Buffer.byteLength(preview);
+      if (meta?.source_disclosure !== undefined) {
+        slack -= Buffer.byteLength(JSON.stringify({ source_disclosure: meta.source_disclosure }));
+      }
+    }
+    for (const { entry, target, range } of variants) {
+      const key = indexEntryCacheKey(entry), preview = this.previews.get(key), span = this.deliveredSpanFor(entry);
+      if (!preview || span === undefined) continue;
+      const bytes = Buffer.byteLength(preview);
+      const opening = this.readVariantAssistantOpening(target, range, bytes + Math.max(0, slack),
+        Math.min(openingWork, Math.floor(remaining / 16)), Math.floor((this.remainingMemoryBytes - framingBytes) / 8));
+      remaining -= opening.work;
+      openingWork -= opening.work;
+      if (opening.fragment === undefined) continue;
+      const { range: picked, content, complete } = opening.fragment;
+      const extraBytes = picked.end_byte - picked.start_byte - bytes;
+      slack -= extraBytes;
+      this.consumeSourceMemory(Math.max(0, extraBytes), key);
+      this.lockDeliveredFragment(entry, content, { ...span, content_start: picked.start_byte, content_end: picked.end_byte,
+        content_complete: complete });
+      this.sourceMetadata[key] = { ...this.sourceMetadata[key], delivery_boundaries: {
+        status: "available", spans: [{ purpose: "message", end_offset: picked.end_byte }]
+      } };
+      if (entry.navigation?.evidence_variant?.condition === undefined) this.deliveryUnits.set(sourceEvidenceRootKey(target), picked);
+    }
+    return remaining;
   }
 
   private selectAssistantOpening(target: SourceEvidenceTarget, row: SourceRootObserverRow, tokenBudget: number,
@@ -236,12 +323,9 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     if (start < userEnd || end > row.content_end || end - start > tokenBudget
       || compareBytes * 4 > memoryLimit || work + compareWork > workLimit) return { work };
     const bytes = Buffer.from(row.content.slice(0, end));
-    const terms = new Set(tokenizeNeutral(query).filter(isTaskDistinctionToken));
-    const overlap = (text: string) => new Set(tokenizeNeutral(text).filter(term => terms.has(term))).size;
-    const content = bytes.subarray(start, end).toString("utf8");
     const spent = work + compareWork;
-    if (overlap(content) <= overlap(bytes.subarray(userStart, userEnd).toString("utf8"))) return { work: spent };
-    return { work: spent, row: { ...row, content, content_start: start, content_end: end,
+    if (!assistantOverlapWins(query, bytes, [userStart, userEnd], [start, end])) return { work: spent };
+    return { work: spent, row: { ...row, content: bytes.subarray(start, end).toString("utf8"), content_start: start, content_end: end,
       content_complete: row.content_complete === true && end === row.content_end,
       delivery_boundaries: { status: "available", spans: [{ purpose: "message", end_offset: end }] } } };
   }
@@ -301,6 +385,13 @@ export class BoundedIndexPayload extends SourceIndexPayload {
     return work;
   }
 
+}
+
+function assistantOverlapWins(query: string, bytes: Buffer, user: readonly [number, number], assistant: readonly [number, number]): boolean {
+  const terms = new Set(tokenizeNeutral(query).filter(isTaskDistinctionToken));
+  const overlap = ([start, end]: readonly [number, number]) =>
+    new Set(tokenizeNeutral(bytes.subarray(start, end).toString("utf8")).filter(term => terms.has(term))).size;
+  return overlap(assistant) > overlap(user);
 }
 
 function observedMemoryRevisionMatches(
