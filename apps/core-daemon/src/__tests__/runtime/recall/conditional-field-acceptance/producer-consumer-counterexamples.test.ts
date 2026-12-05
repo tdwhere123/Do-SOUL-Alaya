@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { CONDITIONAL_FIELD_SCHEMA_VERSION, MemoryDimension, ScopeClass } from "@do-soul/alaya-protocol";
 import { type StorageDatabase } from "@do-soul/alaya-storage";
-import { encodeIndexResults, frameEncodedIndex } from "@do-soul/alaya-core";
+import { encodeIndexResults, frameEncodedIndex, runConditionalFieldRecall } from "@do-soul/alaya-core";
 import {
+  INTERPRETATION_CLOCK,
   MEM,
+  SNAPSHOT_ID,
   WS,
   countingReaders,
   defaultBudget,
@@ -184,14 +186,24 @@ describe("conditional-field MCP/CLI producer-consumer counterexamples", () => {
       outcome: "resource_exhausted", resource: "framing_work"
     }) }));
     expect(counted.counters.nativeVisits).toBeLessThanOrEqual(101);
-    expect(() => runRecall(slice, {
+    // Separate execution memory (sufficient to finish framing) from delivery_budget.max_encoded_bytes: 1
+    // so handler encoding is reached and refuses on encoded_page with available_bytes: 1.
+    expect(() => runConditionalFieldRecall({
+      workspace_id: WS,
       query_text: "needle",
       budget: defaultBudget({
         work_units: 10_000,
-        memory_bytes: 1,
+        memory_bytes: 1_000_000,
         min_envelope: 1,
         page_budget: 800
-      })
+      }),
+      delivery_budget: { max_total_tokens: 1, max_encoded_bytes: 1 },
+      snapshot_id: SNAPSHOT_ID,
+      interpretation_clock: INTERPRETATION_CLOCK,
+      as_of: INTERPRETATION_CLOCK,
+      expires_at: "2099-01-01T00:00:00.000Z",
+      readers: readersFor(slice),
+      authorized_scopes: null
     })).toThrow(expect.objectContaining({ details: expect.objectContaining({
       outcome: "resource_exhausted", resource: "encoded_page", available_bytes: 1,
       required_bytes: expect.any(Number)

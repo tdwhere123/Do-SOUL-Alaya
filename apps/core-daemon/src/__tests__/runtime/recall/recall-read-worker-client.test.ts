@@ -661,6 +661,9 @@ describe("RecallReadWorkerClient", () => {
                   { goal_id: "g-vec", predicate: "alpha", focus_tokens: ["alpha", "beta"], support_role: "prerequisite" }
                 ]
               }),
+              bridge_hints: [
+                { query_hint: "surface tokens", bridge_tokens: ["alpha", "beta"] }
+              ],
               observations: []
             }
           };

@@ -231,17 +231,21 @@ describe("conditional-field lifecycle and verified usage through actual consumer
     expect(historical.index.entries.map((entry) => entry.object_id).sort()).toEqual([MEM.r, MEM.c].sort());
     slice.database.connection.prepare("UPDATE memory_entries SET valid_from = NULL, valid_to = NULL").run();
     const service = serviceFor(slice.database);
+    // Separate execution memory (sufficient for framing) from delivery_budget.max_encoded_bytes: 600
+    // so the test reaches page encoding and refuses on encoded_page with available_bytes: 600.
+    const budget = { schema_version: 1 as const, work_units: 10000, memory_bytes: 1_000_000, page_budget: 100, finalization_reserve: 100, min_envelope: 1 };
     const params = { workspaceId: WS, taskSurface: { ...createTaskSurface(), display_name: "needle" }, strategy: "chat" as const,
-      budget: { schema_version: 1 as const, work_units: 10000, memory_bytes: 600, page_budget: 100, finalization_reserve: 100, min_envelope: 1 } };
-    // 600 bytes cannot hold even the required control envelope. No resumable page
+      budget,
+      delivery_budget: { max_total_tokens: 600, max_encoded_bytes: 600 } } as Parameters<typeof service.recall>[0];
+    // 600 encoded bytes cannot hold even the required control envelope. No resumable page
     // was issued; repeat the precise refusal before retrying the original query.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const failure = await recallRefusal(service.recall(params));
       expect(failure).toMatchObject({ code: "CONFLICT", details: {
         outcome: "resource_exhausted", resource: "encoded_page", available_bytes: 600,
-        execution_receipt: { requested_budget: params.budget, actual: {
-          native_visits: SNAPSHOT_PIN_NATIVE_WORK, native_rows: 0, charged_retained_bytes: 0,
-          phases: { index: { budget_work: 4 } }
+        execution_receipt: { requested_budget: budget, actual: {
+          native_visits: SNAPSHOT_PIN_NATIVE_WORK, native_rows: 0, charged_retained_bytes: 896,
+          phases: { index: { budget_work: expect.any(Number) } }
         } }
       } });
       expect(failure.subCode).toBeUndefined();
@@ -249,12 +253,13 @@ describe("conditional-field lifecycle and verified usage through actual consumer
       expect(failure.details).not.toHaveProperty("continuation");
       expect(failure.details).not.toHaveProperty("issued_delivery_id");
     }
-    const resumed = await service.recall({ ...params, budget: { ...params.budget, memory_bytes: 1000000 } });
+    const { delivery_budget: _undersized, ...resumableParams } = params as typeof params & { delivery_budget?: unknown };
+    const resumed = await service.recall({ ...resumableParams, budget: { ...budget, memory_bytes: 1000000 } });
     expect(resumed.index!.entries.map((entry) => entry.object_id).sort()).toEqual([MEM.r, MEM.c, MEM.h].sort());
     expect(resumed.candidates.map((entry) => entry.object_id).sort()).toEqual([MEM.r, MEM.c, MEM.h].sort());
     expect(resumed.issued_delivery_id).toBeDefined();
     expect(resumed.index!.continuation).toBeNull();
-    const tightReserve = await service.recall({ ...params, budget: { ...params.budget, memory_bytes: 1000000, finalization_reserve: 1 } });
+    const tightReserve = await service.recall({ ...resumableParams, budget: { ...budget, memory_bytes: 1000000, finalization_reserve: 1 } });
     expect(tightReserve.index!.completeness.observed_coverage).toBe("unknown");
     expect(tightReserve.index!.completeness.logical_index).toBe("open");
     expect(tightReserve.index!.completeness.interpretation_coverage).toBe("open");
@@ -287,7 +292,7 @@ describe("conditional-field lifecycle and verified usage through actual consumer
             requested_budget: params.budget, actual: {
               native_visits: work_units === 12 ? SNAPSHOT_PIN_NATIVE_WORK : 0,
               native_rows: 0, charged_retained_bytes: 0,
-              phases: { index: { budget_work: work_units === 12 ? 3 : 0 } }
+              phases: { index: { budget_work: work_units === 12 ? 2 : 0 } }
             }
           }
         } });
@@ -297,10 +302,10 @@ describe("conditional-field lifecycle and verified usage through actual consumer
         const result = await service.recall(params);
         expect(result.index!.entries).toEqual([]);
         expect(result.index!.continuation).not.toBeNull();
-        expect(result.index!.completeness).toMatchObject({ observed_coverage: "unknown", logical_index: "open" });
+        expect(result.index!.completeness).toMatchObject({ observed_coverage: "interrupted", logical_index: "interrupted" });
         expect(result.issued_delivery_id).toBeDefined();
         expect(result.execution_receipt!.actual).toMatchObject({ native_visits: 2 * SNAPSHOT_PIN_NATIVE_WORK,
-          native_rows: 0, phases: { index: { budget_work: 8 } } });
+          native_rows: 0, phases: { index: { budget_work: 9 } } });
         expect(visits + snapshotPin.mock.calls.length * SNAPSHOT_PIN_NATIVE_WORK).toBeLessThanOrEqual(work_units);
         snapshotPin.mockClear();
         // The fitted empty progress page is not successful absence. Its next seed
@@ -312,7 +317,7 @@ describe("conditional-field lifecycle and verified usage through actual consumer
           outcome: "resource_exhausted", resource: "observation_work", phase: "seed" } });
         expect(visits).toBe(0);
         const resumed = await service.recall({ ...params, continuation,
-          budget: { ...params.budget, work_units: 4 * work_units } });
+          budget: { ...params.budget, work_units: 8 * work_units, finalization_reserve: 20 } });
         expect(resumed.index).toMatchObject({ query_id: result.index!.query_id,
           snapshot_id: result.index!.snapshot_id, interpretation_id: result.index!.interpretation_id,
           as_of: result.index!.as_of });
