@@ -22,7 +22,7 @@ const PROPOSAL_SYSTEM = [
   'Every observation requires subject_match and category_match ("true", "false", or "unknown") and realization_state ("realized_current", "realized_historical", "planned_or_hypothetical", or "unknown"). Mark uncertainty explicitly and include relevant mentions that fail a required qualification.',
   "Use a short source-attested canonical_key for each identity. Keep distinct instances separate. For entity identity, give the exact attested name in bindings.entity. Supply grounded holder, weekday (ISO 1 through 7, as a string), or join variable bindings where attested, and goal_ids for the premises each observation actually supports. For latest state, use the same key for revisions.",
   "Use exact verbatim source spelling for every literal state_value. If you cannot copy it exactly, omit the optional state_value and retain the cited mention.",
-  'For exact quantities, use measure:{value,unit,quantity_kind:"extensive"|"intensive"} and copy value_quote verbatim, including a currency sign or hyphenated unit ("$2,000", "5-day"). Keep bounded amounts as quoted text, without an exact measure. Use the same source-attested bindings.measure_id for repeated readings of the same amount-bearing event. A shared beneficiary alone does not establish event identity. Optional caller_quote must copy the entire mention row verbatim.',
+  'For exact quantities, use measure:{value,unit,quantity_kind:"extensive"|"intensive"} and copy value_quote verbatim, including a currency sign or hyphenated unit ("$2,000", "5-day"). Use intensive for ratings. Keep bounded amounts as quoted text, without an exact measure. Use the same source-attested bindings.measure_id for repeated readings of the same amount-bearing event. A shared beneficiary alone does not establish event identity. Optional caller_quote must copy the entire mention row verbatim.',
   'For a source-attested date, use temporal_reading:{kind:"interval",start_iso,end_iso,caller_time_quote} with time_row. Quote only the explicit time expression verbatim from a larger time row. Anchor relative expressions to the row’s recorded or source_time clock when it dates the utterance. Keep event_date distinct and respect disclosure qualifications. Use full ISO instants for interval boundaries, preserve ranges, and omit dates that cannot be grounded.',
   "Optional equality_proposals and difference_proposals each reference 1-based emitted observation indices with {left,right}, only when the cited observations support the relation. Do not output source IDs, offsets, counts, totals, or answers."
 ].join("\n");
@@ -308,7 +308,8 @@ function witnessedKey(text: string, key: string): boolean {
   return required.length > 0 && source.some((_, index) => required.every((token, offset) => source[index + offset] === token));
 }
 
-function sourceLiteralMeasure(raw: unknown, mention: CatalogRow, spans: readonly PublicIssuedSpan[], quote: string | undefined) {
+function sourceLiteralMeasure(raw: unknown, mention: CatalogRow, spans: readonly PublicIssuedSpan[], quote: string | undefined,
+  fromState: boolean) {
   const record = asPublicRecord(raw);
   if (record === undefined || (record.basis !== undefined && record.basis !== "explicit_quantity") ||
       Object.keys(record).some((key) => !["value", "unit", "kind", "quantity_kind", "basis"].includes(key))) return;
@@ -323,8 +324,9 @@ function sourceLiteralMeasure(raw: unknown, mention: CatalogRow, spans: readonly
     spans, measure: parsed.data
   }, quote);
   if (witness === "bounded") return witness;
-  if (typeof witness === "object" && (witness.currencyRelation !== undefined ||
-      /^\d+(?:,\d{3})*(?:\.\d+)?-[a-z]+$/iu.test(witness.literal))) {
+  if (typeof witness === "object" && (witness.duration === true ||
+      (witness.currency !== undefined && (!fromState || witness.currency.additive)) ||
+      (!fromState && /^\d+(?:,\d{3})*(?:\.\d+)?-[a-z]+$/iu.test(witness.literal)))) {
     return { measure: { ...parsed.data, unit: witness.unit }, value_quote: witness.literal };
   }
 }
@@ -344,9 +346,9 @@ function optionalOperands(
   const goals = optionalClaims.goal_ids.safeParse(row.goal_ids);
   const spans = [mention.span, ...supporting];
   const valueQuote = exactQuote(row.value_quote, spans);
+  const fromState = rawMeasure === undefined && !state.success;
   const grounded = row.value_quote !== undefined && valueQuote === undefined ? undefined
-    : sourceLiteralMeasure(measure.data ?? (rawMeasure === undefined && !state.success ? row.state_value : undefined),
-      mention, spans, valueQuote);
+    : sourceLiteralMeasure(measure.data ?? (fromState ? row.state_value : undefined), mention, spans, valueQuote, fromState);
   const literal = typeof grounded === "object" ? grounded : undefined;
   if (!state.success) report("invalid_state_value");
   if (!key.success) report("invalid_canonical_key");

@@ -5,6 +5,7 @@ import { qaReductionPrefix } from "../../../runs/qa/qa-answer-context.js";
 import { ANSWER_SYSTEM_UNIVERSAL, buildAnswerPrompt, prepareQaReaderRequest } from "../../../runs/qa/qa-harness.js";
 import { collectPublicQaEvidence } from "../../../runs/qa/qa-public-recall.js";
 import { buildQaTaskProposals } from "../../../runs/qa/qa-task-evidence-proposals.js";
+import { runQaTaskEvidence } from "../../../runs/qa/qa-task-evidence.js";
 import { prepareQaTaskReaderContext } from "../../../runs/qa/qa-task-evidence-render.js";
 
 const clock = "2023-01-01T18:12:00.000Z";
@@ -106,6 +107,15 @@ it.each([
   ["I helped raise $2,000 for the library.", { value: 2000, unit: "money" }, "$2,000", "USD"],
   ["I helped raise over $1,000.", { value: 1000, unit: "USD" }, undefined, undefined],
   ["The displayed price was $500.", { value: 500, unit: "$" }, undefined, undefined],
+  ["I gave the hotel a 5-star rating.", { value: 5, unit: "stars" }, undefined, undefined],
+  ["I gave the hotel a 5-star rating.", { value: 5, unit: "stars", quantity_kind: "intensive" }, undefined, undefined],
+  ["The hotel cost $500.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["I paid $500 per night.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["A 5-day camping trip is planned.", { value: 5, unit: "days" }, undefined, undefined],
+  ["I read a 5-day forecast.", { value: 5, unit: "days" }, undefined, undefined],
+  ["I took a 5-day to 7-day camping trip.", { value: 7, unit: "days" }, undefined, undefined],
+  ["I raised $500 or so.", { value: 500, unit: "USD" }, undefined, undefined],
+  ["I raised $5 million.", { value: 5, unit: "USD" }, undefined, undefined],
   ["I helped raise $2,000 for the library.", { value: 2000, unit: "USD", label: "unrelated" }, undefined, undefined],
   ["I spent 5 dollars.", { value: 5, unit: "days" }, undefined, undefined]
 ] as const)("only decodes a witnessed explicit measure from malformed state in %s", async (text, state_value, quote, unit) => {
@@ -122,6 +132,30 @@ it.each([
   expect(built.proposals[0]?.value_quote).toBe(quote);
   expect(built.proposals[0]?.measure).toEqual(unit === undefined ? undefined :
     { value: state_value.value, unit, kind: "extensive", basis: "explicit_quantity" });
+});
+
+it.each([
+  ["When did Mike attend each of the three dinner parties? List all three dates.", "enumerate"],
+  ["When did Mike attend both dinner parties?", "enumerate"],
+  ["When did Mike attend the conferences?", "enumerate"],
+  ["When did Mike attend the dinner party?", "open_qa"]
+] as const)("routes the dated contract for %s to %s", async (question, expected) => {
+  const runRecall = vi.fn(async (_args: Record<string, unknown>) => undefined);
+  await runQaTaskEvidence({ question, questionDate: clock, delivered: passage("Mike attended a dinner party yesterday."),
+    runRecall,
+    chat: async () => JSON.stringify({ status: "contract", contract: {
+      objective: { kind: "enumerate" }, identity_sort: { kind: "event_instance" },
+      target_subject: "Mike", subject_requirement: "attributed_match"
+    } }),
+    proposalChat: async () => JSON.stringify({ observations: [{
+      mention_row: "S1", subject_match: "true", category_match: "true", realization_state: "realized_historical"
+    }] })
+  });
+  expect(runRecall).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    task_evidence: expect.objectContaining({
+      contract: expect.objectContaining({ objective: { kind: expected }, identity_sort: { kind: "event_instance" } })
+    })
+  }));
 });
 
 it("names verified weekdays and expresses the open task as a lower bound", () => {

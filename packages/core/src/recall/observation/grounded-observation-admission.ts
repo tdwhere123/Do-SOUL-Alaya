@@ -28,7 +28,7 @@ import { spanReopenedIn } from "./cited-observation-clause.js";
 import { applySiblingCalendarLocality, resolveObservationCalendar } from "./temporal-quote-grounding.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
-import { compilePositiveRequirement, groundObservationRealization, verifyPositiveConstraint } from "./positive-constraint-grounding.js";
+import { compilePositiveRequirement, groundObservationRealization, verifyPositiveConstraint, type CurrencyWitness } from "./positive-constraint-grounding.js";
 import { inferWeekdayIdentitySort } from "./observation-identity-quotient.js";
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
 import { groundObservationMeasure, groundStateValue } from "./state-value-grounding.js";
@@ -361,7 +361,7 @@ function groundProposalOperands(
   spans: readonly IssuedSpanEntry[],
   exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
   meter?: SourceSemanticResourceLedger
-): Pick<GroundedObservation, "measure" | "state_value"> & { currencyWitness?: { literal: string; relation: string } } |
+): Pick<GroundedObservation, "measure" | "state_value"> & { currencyWitness?: CurrencyWitness } |
   Extract<ObservationAdmissionResult, { status: "rejected" }> {
   if (candidate.measure === undefined && candidate.state_value === undefined) return {};
   const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
@@ -385,8 +385,7 @@ function groundProposalOperands(
   if (candidate.state_value !== undefined && state === undefined) {
     return reject(candidate.observation_id, "quote_mismatch", "state_value must be grounded in the cited spans");
   }
-  return { measure, state_value: state ?? undefined, currencyWitness: measure === undefined || exact?.currencyRelation === undefined
-    ? undefined : { literal: exact.literal, relation: exact.currencyRelation } };
+  return { measure, state_value: state ?? undefined, currencyWitness: measure === undefined ? undefined : exact?.currency };
 }
 
 /**
@@ -432,7 +431,7 @@ function resolveTemporalReading(
 
 function groundCallerQualification(
   candidate: Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard" |
-    "mention_span" | "supporting_spans" | "goal_ids" | "state_value"> & { currencyWitness?: { literal: string; relation: string } },
+    "mention_span" | "supporting_spans" | "goal_ids" | "state_value"> & { currencyWitness?: CurrencyWitness },
   requirement: PositiveRequirement | undefined, exposure: SourceExposureDescriptor | undefined, meter?: SourceSemanticResourceLedger
 ) {
   const predicate = requirement?.predicate;

@@ -6,6 +6,7 @@ import { copyVerifiedUtf8, matchesUtf8Length, type DeliveredByteFragment } from 
 import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
+import { replayAttestedStateRequirement } from "./positive-constraint-grounding.js";
 import { groundStateValue } from "./state-value-grounding.js";
 import { parsePinnedPublicSpanPin } from "./span-catalog.js";
 import { hasTaskGroundingEof } from "./task-grounding-eof.js";
@@ -80,15 +81,17 @@ export function partitionObservations(
     try {
       const exposures = recoverOperandExposures(obs, fragments, meter);
       if (legacy) {
+        const requirement = replayAttestedStateRequirement(obs, contract);
         const reopened = admitFullCallerObservation(obs, contract?.task_revision ?? obs.task_revision ?? "legacy",
           contract?.identity_sort, meter, {
             exposures, requireHostExposure: true, target_subject: contract?.target_subject,
             premise_goals: contract?.premise_goals, temporal_requirement_kind: contract?.temporal_requirement.kind,
-            objective_as_of_iso: contract?.objective.as_of_iso
+            objective_as_of_iso: contract?.objective.as_of_iso, requirement
           });
         // The host-bound question qualified this row at admission. Replaying source
         // bytes may remove that qualification but never supply a missing one.
-        if (reopened.status === "admitted") settled = reopened.observation;
+        if (reopened.status === "admitted" && (requirement === undefined ||
+            reopened.observation.realization_state === obs.realization_state)) settled = reopened.observation;
       } else {
         const spans = [obs.mention_span, ...obs.supporting_spans];
         const state = groundStateValue(obs, exposures.map((source) => ({ source, spans })), meter);

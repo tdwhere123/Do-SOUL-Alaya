@@ -5,7 +5,7 @@ import { admitFullCallerObservation } from "../../../recall/observation/grounded
 import { partitionObservations } from "../../../recall/observation/delivery-span-recovery.js";
 import { versionedPinKey } from "../../../recall/observation/physical-interval-coverage.js";
 import { citedClauses } from "../../../recall/observation/cited-observation-clause.js";
-import { groundObservationRealization } from "../../../recall/observation/positive-constraint-grounding.js";
+import { compilePositiveRequirement, groundObservationRealization } from "../../../recall/observation/positive-constraint-grounding.js";
 import { baseContract, catalogWithSubs, makeExposure } from "./task-evidence-fixtures.js";
 
 const recordedAt = "2023-06-15T19:26:00.000Z";
@@ -115,6 +115,10 @@ describe("caller state value admission", () => {
   it.each([
     ["I took a trip for about 5-day stretches.", "about 5-day", 5, "days"],
     ["I took a 2-3-day trip.", "2-3-day", 3, "days"],
+    ["I took a 5-day to 7-day camping trip.", "5-day to 7-day", 7, "days"],
+    ["I took a 5-day to 7-day camping trip.", "5-day to 7-day", 5, "days"],
+    ["I took a 5- to 7-day camping trip.", "5- to 7-day", 7, "days"],
+    ["I took a 5-7-day camping trip.", "5-7-day", 7, "days"],
     ["I spent 5 dollars.", "5 dollars", 5, "days"],
     ["The tag was X-5-day.", "X-5-day", 5, "days"],
     ["The date code was 2023-05-day.", "2023-05-day", 5, "days"],
@@ -124,6 +128,15 @@ describe("caller state value admission", () => {
     ["I donated $500 CAD to the library.", "$500 CAD", 500, "USD"],
     ["Remember when I got pre-approved for $400,000?", "$400,000", 400000, "dollars"],
     ["I raised over $1,000.", "over $1,000", 1000, "USD"],
+    ["I raised $500 or so.", "$500 or so", 500, "USD"],
+    ["I raised $500 ish.", "$500 ish", 500, "USD"],
+    ["I raised $500 plus.", "$500 plus", 500, "USD"],
+    ["I raised $500+.", "$500+", 500, "USD"],
+    ["I raised $500 or more.", "$500 or more", 500, "USD"],
+    ["I raised $500 or less.", "$500 or less", 500, "USD"],
+    ["I raised $500 approx.", "$500 approx", 500, "USD"],
+    ["I raised $5 million.", "$5 million", 5, "USD"],
+    ["I raised $5M.", "$5M", 5, "USD"],
     ["I raised between $900 and $1,000.", "between $900 and $1,000", 1000, "USD"]
   ])("keeps %s out of exact arithmetic", (text, literal, value, unit) => {
     const { proposal, fullCallerRow } = admitState(text, literal, measure(value, unit), { valueQuote: literal });
@@ -381,19 +394,33 @@ describe("governing event clauses", () => {
 });
 
 describe("caller category qualification", () => {
-  const exposureFor = (text: string) => makeExposure({ root_id: "category", text });
+  const exposureFor = (text: string) => makeExposure({ root_id: "category", text, more_after: false });
 
-  function admit(text: string, question: string, canonicalKey?: string, category_match: GroundedObservationInput["category_match"] = "true") {
+  function admit(text: string, question: string, canonicalKey?: string, category_match: GroundedObservationInput["category_match"] = "true",
+    state?: { value: string; quote: string }) {
     const exposure = exposureFor(text);
-    const catalog = catalogWithSubs(exposure, []);
+    const mention = state?.quote ?? text;
+    const catalog = catalogWithSubs(exposure, state === undefined ? [] : [mention]);
     return admitGroundedObservation(catalog, {
       observation_id: "observation", root_id: exposure.root_id, source_version: exposure.source_version,
-      content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, text).span_id,
+      content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, mention).span_id,
       task_revision: "rev-1",
       subject_match: "true", category_match, realization_state: "realized_current",
-      temporal_reading: { kind: "undated" }, canonical_key: canonicalKey
-    }, { verify_proposal_operands: true, host_question: { text: question, contract: baseContract() } });
+      temporal_reading: { kind: "undated" }, canonical_key: canonicalKey, state_value: state?.value
+    }, { verify_proposal_operands: true, host_question: {
+      text: question, contract: baseContract(state === undefined ? {} : { target_subject: "Rachel" })
+    } });
   }
+
+  it.each([
+    ["I'm thinking about whether Rachel moved to Boston.", "Rachel moved to Boston.", "Boston", "unknown"],
+    ["I imagined a fictional Rachel who moved to Boston.", "Rachel who moved to Boston.", "Boston", "unknown"],
+    ["I'm thinking about visiting my friend Rachel who recently moved to a new apartment in the city.",
+      "Rachel who recently moved to a new apartment in the city.", "a new apartment in the city", "true"]
+  ] as const)("grounds the state category of a clipped clause in %s", (text, quote, value, category_match) => {
+    expect(admit(text, "Where did Rachel move to?", undefined, "unknown", { value, quote }))
+      .toMatchObject({ status: "admitted", observation: { category_match } });
+  });
 
   it("rejects an invented suffix on a witnessed CJK canonical key", () => {
     const text = "I read a book called 沙丘.";
@@ -428,4 +455,45 @@ describe("caller category qualification", () => {
     }
     expect(admit("The thermometer broke.", question)).toMatchObject({ status: "admitted", observation: { category_match: "unknown" } });
   });
+});
+
+it("reads the grammatical subject from a reopened clause when the cited event starts at its verb", () => {
+  const text = "User: Mike: Sarah attended a dinner party yesterday.";
+  const clip = "attended a dinner party yesterday.";
+  const question = "When did Mike attend a dinner party?";
+  const exposure = makeExposure({ root_id: "dinner", text, recorded_at: recordedAt, more_after: false });
+  const contract = baseContract({ objective: { kind: "open_qa" }, target_subject: "Mike" });
+  const requested = [{ rel_start: Buffer.byteLength(text.slice(0, text.indexOf(clip))), rel_end: Buffer.byteLength(text) }];
+  for (const pin_span_ids of [false, true]) {
+    const catalog = issueHostSpanCatalog(exposure, { pin_span_ids, requested_subspans: requested });
+    const input = {
+      observation_id: "dinner", root_id: exposure.root_id, source_version: exposure.source_version,
+      content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, clip).span_id,
+      category_match: "unknown", subject_match: "true", realization_state: "realized_historical", temporal_reading: { kind: "undated" }
+    } as const;
+    const row = admitGroundedObservation(catalog, input);
+    if (row.status !== "admitted") throw new Error(row.detail);
+    const full = admitFullCallerObservation(row.observation, contract.task_revision, undefined, undefined, {
+      exposures: [exposure], requireHostExposure: true, requirement: compilePositiveRequirement(question, contract), target_subject: "Mike"
+    });
+    expect(full).toMatchObject({ status: "admitted", observation: { category_match: "unknown" } });
+  }
+});
+
+it.each([
+  ["How much money did I raise for the library?", "I raised $500 for the animal shelter.", "unknown"],
+  ["How much money did I raise for the library?", "I raised $500 for the shelter and $250 for the library.", "unknown"],
+  ["How much money did I raise for the library?", "I raised $500 for the library.", "true"],
+  ["How much money did I raise for charity?", "I raised $500 for a charity fundraiser.", "true"],
+  ["How much money did I raise for charity?", "I raised $500 at the charity fundraiser.", "true"]
+] as const)("qualifies %s against the beneficiary of the cited amount in %s", (question, text, category_match) => {
+  const exposure = makeExposure({ root_id: "fundraiser", text, more_after: false });
+  const catalog = catalogWithSubs(exposure, []);
+  const row = admitGroundedObservation(catalog, {
+    observation_id: "fundraiser", root_id: exposure.root_id, source_version: exposure.source_version,
+    content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, text).span_id,
+    category_match: "true", subject_match: "true", realization_state: "realized_historical", temporal_reading: { kind: "undated" },
+    measure: { kind: "extensive", unit: "money", value: 500 }, value_quote: "$500"
+  }, { verify_proposal_operands: true, host_question: { text: question, contract: baseContract({ objective: { kind: "open_qa" } }) } });
+  expect(row).toMatchObject({ status: "admitted", observation: { category_match, measure: { unit: "USD", value: 500 } } });
 });

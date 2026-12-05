@@ -4,7 +4,7 @@ import type {
 } from "@do-soul/alaya-protocol";
 import { canonicalDecimalLiteral, extractCompleteNumericTokens, findMatchingNumericQuoteText as findNumericLiteral, findUnsplitQuoteCodeRanges } from "./numeric-quote-grounding.js";
 import { citedClauses } from "./cited-observation-clause.js";
-import { isAssertedClause } from "./positive-constraint-grounding.js";
+import { isAssertedClause, type CurrencyWitness } from "./positive-constraint-grounding.js";
 
 type StateOperand = Pick<GroundedObservation, "state_value" | "measure"> & Readonly<{ value_quote?: string }>;
 type StateSpan = Pick<IssuedSpanEntry, "text" | "abs_start" | "abs_end">;
@@ -20,6 +20,8 @@ const PERCENT = /^(?:%|percent)$/iu;
 const DOLLAR_UNIT = /^(?:USD|(?:US )?dollars?|money)$/iu;
 const OTHER_DOLLAR = /^\s+(?:CAD|AUD|NZD|SGD|HKD|MXN|(?:Canadian|Australian|New Zealand|Hong Kong|Singapore) dollars?)\b/iu;
 const MONEY_PREDICATE = /\b(raised|(?<=\bhelped )raise|donated|spent|paid|gave|contributed|collected|cost)\s+(?:(?:a (?:total|sum) of|in total)\s+)?$/iu;
+const DURATION_UNIT = /^(?:second|minute|hour|day|week|month|year)s?$/iu;
+const ELAPSED_ACTIVITY = /\b(?:took|went on|completed|spent|attended|finished|held|hosted|joined|lasted|returned from)(?:\s+(?:for|an?|the|another|our|my|their|his|her))*\s+$/iu;
 
 function literalPart(raw: string, unescaped?: string): string {
   return unescaped ?? (/^\s/u.test(raw) ? " " : raw);
@@ -147,20 +149,23 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
   return undefined;
 }
 
-type MeasureGrounding = Readonly<{ literal: string; unit: string; currencyRelation?: string }> | "bounded" | "ungrounded";
+type MeasureGrounding = Readonly<{ literal: string; unit: string; currency?: CurrencyWitness; duration?: boolean }> | "bounded" | "ungrounded";
 const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
 const UNIT_WORD = String.raw`(?!(?:and|or|to|but|then|before|after|while|when|because|although|until|since)\b)[\p{L}%°]+`;
-const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:\s*${UNIT_WORD}(?:\s+${UNIT_WORD}){0,3})?`;
-const PREVIOUS_ENDPOINT = new RegExp(String.raw`(?:\bbetween\s+${ENDPOINT}\s+and|${ENDPOINT}\s*(?:\b(?:to|or)\b|[-–—]))\s*$`, "iu");
-const NEXT_ENDPOINT = new RegExp(String.raw`^\s*(?:[\p{L}%°]+\s*)?(?:\b(to|or)\s+|[-–—]\s*)${ENDPOINT}`, "iu");
+const ENDPOINT = String.raw`(?:\p{Sc}\s*)?[+-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[-–—]?\s*${UNIT_WORD}(?:\s+${UNIT_WORD}){0,3})?`;
+const PREVIOUS_ENDPOINT = new RegExp(String.raw`(?:\bbetween\s+${ENDPOINT}\s+and|${ENDPOINT}\s*(?:[-–—]?\s*\b(?:to|or)\b|[-–—]))\s*$`, "iu");
+const NEXT_ENDPOINT = new RegExp(String.raw`^\s*(?:[-–—]?[\p{L}%°]+\s*)?(?:\b(to|or)\s+|[-–—]\s*)${ENDPOINT}`, "iu");
+const TRAILING_QUALIFIER = /^\s*(?:\+|[-–—]?\s*ish\b|plus\b|approx(?:\.|imately\b|\b)|or\s+(?:so|more|less|fewer)\b|(?:hundred|thousand|million|billion|trillion)\b)/iu;
 const TRANSITION = String.raw`\b(?:went|changed|rose|fell|increased|decreased|dropped|moved|shifted|climbed)\s+from`;
 const TRANSITION_FROM = new RegExp(String.raw`${TRANSITION}\s*$`, "iu");
 const TRANSITION_TO = new RegExp(String.raw`${TRANSITION}\s+${ENDPOINT}\s+to\s*$`, "iu");
 
 function isQualifiedQuantity(text: string, start: number, end: number): boolean {
-  const before = text.slice(Math.max(0, start - 96), start).replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
+  const prefix = text.slice(Math.max(0, start - 96), start);
+  const before = prefix.replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
   const after = text.slice(end, end + 96);
-  if (QUANTITY_QUALIFIER.test(before) || /^\s*(?:\+|(?:[\p{L}%]+\s+)?or\s+(?:more|less|fewer)\b)/iu.test(after)) return true;
+  if (QUANTITY_QUALIFIER.test(before) || TRAILING_QUALIFIER.test(after)) return true;
+  if ((/\p{Sc}\s*$/u.test(prefix) || /^\p{Sc}/u.test(text[start] ?? "")) && /^\s*[kmb]\b/iu.test(after)) return true;
   if (PREVIOUS_ENDPOINT.test(before) && !TRANSITION_TO.test(before)) return true;
   const next = NEXT_ENDPOINT.exec(after);
   return next !== null && (next[1]?.toLowerCase() !== "to" || !TRANSITION_FROM.test(before));
@@ -168,6 +173,16 @@ function isQualifiedQuantity(text: string, start: number, end: number): boolean 
 
 function hasQualifiedQuantity(text: string, meter?: SourceSemanticResourceLedger): boolean {
   return extractCompleteNumericTokens(text, meter).some(({ start, end }) => isQualifiedQuantity(text, start, end));
+}
+
+function quantityClauses(source: StateSource) {
+  let cursor = 0, byte = source.start_byte;
+  return citedClauses(source.text, (preceding) => !isAssertedClause(preceding)).map(({ start, end, text }) => {
+    const clauseStart = byte + Buffer.byteLength(source.text.slice(cursor, start));
+    cursor = end;
+    byte = clauseStart + Buffer.byteLength(text);
+    return { text, clauseStart, clauseEnd: byte };
+  });
 }
 
 function measureGrounding(
@@ -180,7 +195,7 @@ function measureGrounding(
     : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, valueQuote, meter)
         .filter(({ relStart, relEnd }) => spans.some(({ abs_start, abs_end }) => abs_start <= relStart && relEnd <= abs_end));
   const positions = position === undefined ? ["suffix", "prefix"] as const : [position];
-  const clauses = DOLLAR_UNIT.test(unit) ? citedClauses(text, (preceding) => !isAssertedClause(preceding)) : [];
+  const clauses = DOLLAR_UNIT.test(unit) || DURATION_UNIT.test(unit) ? quantityClauses(source) : [];
   let sourceBytes: Buffer | undefined;
   let result: MeasureGrounding = "ungrounded";
   for (const { start, end, value: numericValue } of extractCompleteNumericTokens(text, meter)) {
@@ -199,13 +214,20 @@ function measureGrounding(
       const symbol = text[range[0]] === "$" && DOLLAR_UNIT.test(unit);
       if ((symbol || text[end] === "-") &&
           (/[+-]/u.test(text[start] ?? "") || /(?:[+\-−–—]|\d\/)$/u.test(text.slice(Math.max(0, range[0] - 2), range[0])))) continue;
-      const clause = symbol ? clauses.find((part) => part.start <= range[0] && range[1] <= part.end) : undefined;
-      const currencyRelation = clause !== undefined && isAssertedClause(clause.text)
-        ? MONEY_PREDICATE.exec(text.slice(clause.start, range[0]))?.[1] : undefined;
-      if (symbol && (currencyRelation === undefined || OTHER_DOLLAR.test(text.slice(range[1], range[1] + 40)))) continue;
       sourceBytes ??= Buffer.from(source.text, "utf8");
       const literal = sourceBytes.toString("utf8", bytes.start - source.start_byte, bytes.end - source.start_byte);
-      result = { literal, unit: symbol ? "USD" : measure.unit, currencyRelation };
+      const clause = clauses.find(({ clauseStart, clauseEnd }) => clauseStart <= bytes.start && bytes.end <= clauseEnd);
+      const before = clause === undefined || !isAssertedClause(clause.text) ? ""
+        : sourceBytes.toString("utf8", clause.clauseStart - source.start_byte, bytes.start - source.start_byte);
+      const relation = symbol ? MONEY_PREDICATE.exec(before)?.[1] : undefined;
+      if (symbol && (relation === undefined || OTHER_DOLLAR.test(text.slice(range[1], range[1] + 40)))) continue;
+      const tail = clause === undefined ? "" : sourceBytes.toString("utf8", bytes.end - source.start_byte, clause.clauseEnd - source.start_byte);
+      const currency = relation === undefined || clause === undefined ? undefined : {
+        relation, tail, clauseStart: clause.clauseStart, clauseEnd: clause.clauseEnd,
+        additive: relation.toLowerCase() !== "cost" && !/\b(?:each|per)\b/iu.test(tail)
+      };
+      result = { literal, unit: symbol ? "USD" : measure.unit, currency,
+        duration: text[end] === "-" && DURATION_UNIT.test(unit) && ELAPSED_ACTIVITY.test(before) };
     }
   }
   return result;

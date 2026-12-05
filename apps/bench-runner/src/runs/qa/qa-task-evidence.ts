@@ -27,6 +27,18 @@ interface QuestionContractInput {
   readonly chat: QaChatFn;
 }
 
+function asksForOneDatedEvent(question: string, subject: string): boolean {
+  const match = /^when\s+did\s+([^?!.]+)\?\s*$/iu.exec(question.trim());
+  if (match === null || !match[1]!.toLowerCase().startsWith(subject.toLowerCase() + " ")) return false;
+  const predicate = match[1]!.slice(subject.length).trim();
+  if (/\b(?:each|all|every|list|both|several|multiple|respectively|dates|times|parties|events|occasions|and|or|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/iu.test(predicate)) return false;
+  const argument = predicate.split(/\s+(?:with|for|during|since|last|next|this|together|yesterday|today)\b/iu, 1)[0]!;
+  const nominal = /\b(an?|the|my|his|her|their)\s+(\p{L}[\p{L}\p{M}'’-]*(?:\s+[\p{L}\p{M}'’-]+)*)$/iu.exec(argument);
+  if (nominal === null) return false;
+  const head = nominal[2]!.split(/\s+/u).at(-1)!;
+  return /^(?:a|an)$/iu.test(nominal[1]!) || (!/(?<!s)s$/iu.test(head) && !/^(?:children|people|men|women)$/iu.test(head));
+}
+
 async function interpretQaTaskContract(input: QuestionContractInput): Promise<
   { status: "ordinary" | "invalid_contract" } | { status: "contract"; contract: CallerTaskContractInput }
 > {
@@ -55,7 +67,7 @@ async function interpretQaTaskContract(input: QuestionContractInput): Promise<
     return { status: "contract", contract: { ...contract, objective: { kind: "latest" } } };
   }
   if (contract.objective.kind === "enumerate" && contract.premise_goals === undefined &&
-      /^when\s+did\b/iu.test(input.question.trim()) && contract.target_subject !== undefined) {
+      contract.target_subject !== undefined && asksForOneDatedEvent(input.question, contract.target_subject)) {
     return { status: "contract", contract: { ...contract, objective: { kind: "open_qa" } } };
   }
   return { status: "contract", contract };

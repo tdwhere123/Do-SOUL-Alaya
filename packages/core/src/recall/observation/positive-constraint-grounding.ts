@@ -11,11 +11,14 @@ type Predicate = Readonly<{ relation: readonly string[]; object: readonly string
 type Requirement = Readonly<{ predicate?: Predicate; requiresPredicate: boolean; subject?: string; goals?: TaskContract["premise_goals"] }>;
 type PositiveConstraintResult = Readonly<{ status: "true" | "false" | "unknown"; witnessSpans?: readonly IssuedSpanEntry[];
   assertedEvent?: boolean; state?: { holder: string; state_key: string; realization: "realized_current" | "realized_historical" } }>;
-type CurrencyWitness = Readonly<{ literal: string; relation: string }>;
+export type CurrencyWitness = Readonly<{ relation: string; tail: string; clauseStart: number; clauseEnd: number; additive: boolean }>;
 const AUXILIARY = /\b(?:do|does|did|has|have|had|is|are|was|were|will|would|can|could)\b/iu;
 const QUESTION_START = /^(?:who|what|when|where|why|how|which|did|do|does|is|are|was|were|have|has|can|could|will|would)\b/iu;
 const CONTEXT_SUFFIX = /\s+(?:in|during|since|on|at|before|after|between|from|last|this|next|per)\b/iu;
 const DETERMINER = /^(?:an?|the|my|your|his|her|their|our|some|any|currently|ever|already|actually|distinct|different|latest|current)\s+/iu;
+const POSSESSOR = /^(?:my|your|his|her|their|our|its)$/u;
+const LOCATION_RELATION = /^(?:move|relocate|live|reside)$/u;
+const NONFACTUAL_STATE = /\b(?:whether|if|imagin\w*|fictional|pretend\w*|dream(?:s|ing|ed|t)?|hypothetical(?:ly)?|wonder\w*)\b/iu;
 const OBJECT_BOUNDARY = /^(?:and|or|but|about|during|with|from|for|on|at|before|after|while|since|because|when|that|which)$/u;
 const EXCLUDED_ALTERNATIVE = /^(?:not|without|except|instead of|rather than|other than|as opposed to)\b/u;
 const COUNT_QUANTIFIER = /^(?:(?:at (?:least|most)|more than|fewer than|exactly)\s+)?(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+/iu;
@@ -37,9 +40,11 @@ const IRREGULAR = new Map(Object.entries({ got: "get", gotten: "get", took: "tak
 function lexemes(text: string): string[] {
   return text.normalize("NFKC").toLowerCase().replace(/[’']/gu, "'").replace(/'s\b/gu, "").match(/[\p{L}\p{N}]+/gu) ?? [];
 }
-function nounPhrase(text: string): readonly string[] {
+function nounPhrase(text: string, keepPossessor = false): readonly string[] {
   let phrase = text.trim().split(CONTEXT_SUFFIX, 1)[0] ?? "";
-  while (DETERMINER.test(phrase)) phrase = phrase.replace(DETERMINER, "");
+  while (DETERMINER.test(phrase) && !(keepPossessor && POSSESSOR.test(phrase.toLowerCase().split(/\s/u, 1)[0]!))) {
+    phrase = phrase.replace(DETERMINER, "");
+  }
   return lexemes(phrase).slice(0, 16);
 }
 function verbPhrase(text: string, subject: string | undefined): string {
@@ -70,9 +75,9 @@ function compileQuestion(question: string, goal: FrozenGoal): Predicate | undefi
   const tail = verbPhrase(argumentsText, goal.target_subject);
   const [verb = "", ...afterVerb] = tail.split(/\s+/u);
   const verbTokens = lexemes(verb);
-  if (locationQuestion) return goal.target_subject !== undefined && /^(?:move|relocate|live|reside)$/u.test(verbTokens.join(" ")) &&
+  if (locationQuestion) return goal.target_subject !== undefined && LOCATION_RELATION.test(verbTokens.join(" ")) &&
     /^(?:to|in|at)?$/iu.test(lexemes(afterVerb.join(" ")).join(" "))
-    ? { relation: verbTokens, object: [], itemSlot: false, stateSlot: true } : undefined;
+    ? locationPredicate(verbTokens[0]!) : undefined;
   const particle = eventQuestion && /^(?:up|out|off|back|down)$/iu.test(afterVerb[0] ?? "") ? afterVerb.shift() : undefined;
   const relation = CITATION_VERB.test(verbTokens.join(" ")) ? [] : [...verbTokens, ...lexemes(particle ?? "")];
   const counted = count === null ? [] : nounPhrase(count[1]!);
@@ -80,7 +85,7 @@ function compileQuestion(question: string, goal: FrozenGoal): Predicate | undefi
     counted.length > 0 && counted.every((word) => /^(?:times?|occasions?|days?|weekdays?)$/u.test(word));
   const tailArguments = afterVerb.join(" ").replace(COUNT_QUANTIFIER, "");
   const [tailObject = "", companionText] = eventQuestion ? tailArguments.split(/\s+with\s+/iu, 2) : [tailArguments];
-  const [objectText = "", modifierText] = tailObject.split(/\s+(?=for\s+)/iu, 2);
+  const [objectText = "", modifierText] = /^for\s+/iu.test(tailObject) ? ["", tailObject] : tailObject.split(/\s+(?=for\s+)/iu, 2);
   const object = count !== null && !relationObject ? counted
     : count !== null || eventQuestion || polar ? nounPhrase(objectText)
     : nounPhrase((items?.[1] ?? "").split(/\s+and\s+(?=(?:page count|quantity|amount|value|name|status)\b)/iu, 1)[0]!);
@@ -88,7 +93,7 @@ function compileQuestion(question: string, goal: FrozenGoal): Predicate | undefi
   const itemSlot = count === null && items !== null && !eventQuestion && !polar && object.length === 1;
   if (object.length === 0 && relation.length === 0) return undefined;
   return { relation, object, modifier: modifierText === undefined ? undefined : nounPhrase(modifierText), itemSlot,
-    event: eventQuestion, companion: companionText === undefined ? undefined : nounPhrase(companionText),
+    event: eventQuestion, companion: companionText === undefined ? undefined : nounPhrase(companionText, true),
     currency: relation.length > 0 && /^(?:money|(?:us )?dollars?)$/u.test(counted.join(" ")) };
 }
 
@@ -97,6 +102,21 @@ export function compilePositiveRequirement(question: string | undefined, goal: F
   const predicate = question === undefined ? undefined : compileQuestion(question.slice(0, 2048), goal);
   const requiresPredicate = question !== undefined && (QUESTION_START.test(question.trim()) || /[?？]\s*$/u.test(question));
   return { predicate, requiresPredicate, subject: goal.target_subject, goals: goal.premise_goals };
+}
+
+function locationPredicate(relation: string): Predicate {
+  return { relation: [relation], object: [], itemSlot: false, stateSlot: true };
+}
+
+/** The host has already bound the state slot to this holder and relation at admission. */
+export function replayAttestedStateRequirement(obs: GroundedObservation, contract: TaskContract | undefined): Requirement | undefined {
+  const subject = contract?.target_subject;
+  const { holder, state_key: relation } = obs.bindings ?? {};
+  if (subject === undefined || holder === undefined || normalizeBindingValue(holder) !== normalizeBindingValue(subject) ||
+      relation === undefined || !LOCATION_RELATION.test(relation) || obs.state_value === undefined ||
+      obs.category_match === "unknown" || obs.category_match === "false" ||
+      (obs.realization_state !== "realized_historical" && obs.realization_state !== "realized_current")) return undefined;
+  return { predicate: locationPredicate(relation), requiresPredicate: true, subject, goals: contract?.premise_goals };
 }
 
 function variants(word: string): readonly string[] {
@@ -126,7 +146,16 @@ function affirmativeTokens(tokens: readonly string[]): readonly string[] {
 }
 function hasCompanion(tokens: readonly string[], companion: readonly string[]): boolean {
   return tokens.some((word, index) => word === "with" &&
-    phraseAt(tokens, companion, index + (DETERMINER.test(`${tokens[index + 1]} `) ? 2 : 1)));
+    phraseAt(tokens, companion, index + (!POSSESSOR.test(companion[0] ?? "") && DETERMINER.test(`${tokens[index + 1]} `) ? 2 : 1)));
+}
+function amountModifierMatches(tail: string, modifier: readonly string[] | undefined): boolean {
+  if (modifier === undefined) return true;
+  const words = affirmativeTokens(lexemes(tail));
+  const articles = /^(?:a|an|the)$/u;
+  const expected = modifier.filter((word) => !articles.test(word));
+  const witnessed = words.filter((word) => !articles.test(word));
+  return phraseAt(witnessed, expected, 0) ||
+    (expected.join(" ") === "for charity" && /^at charity (?:fundraiser|fundraising event)\b/u.test(witnessed.join(" ")));
 }
 function witnessesPredicate(tokens: readonly string[], { object, relation, modifier, itemSlot, companion }: Predicate, standalone: boolean): boolean {
   tokens = affirmativeTokens(tokens);
@@ -153,28 +182,33 @@ function stripSpeakerPrefix(text: string): string {
 const QUOTED = /["“”‘»«]|(?:^|\s)'(?=\p{L})/u;
 const PREDICATE_ADVERBS = /\b(?:actually|already|also|both|finally|just|recently|then)\b/gu;
 function eventFrame(text: string, predicate: Predicate, subject: string, speaker: string | undefined): boolean {
-  const tokens = affirmativeTokens(lexemes(stripSpeakerPrefix(text).toLowerCase().replace(PREDICATE_ADVERBS, "")));
+  const cleaned = stripSpeakerPrefix(text);
+  const tokens = affirmativeTokens(lexemes(cleaned.toLowerCase().replace(PREDICATE_ADVERBS, "")));
   const actor = lexemes(subject).join(" ");
   const firstPerson = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject);
   return tokens.some((_, index) => {
     if (!phraseAt(tokens, predicate.relation, index)) return false;
     const parts = tokens.slice(0, index).join(" ").split(" and ");
-    const ownAction = firstPerson && parts.some((part) => part === "i" || part === "");
+    const ellipsis = parts.length === 1 && parts[0] === "" && cleaned !== text.trim();
+    const ownAction = firstPerson && (parts.includes("i") || ellipsis);
     const actorIndex = ownAction ? parts.findIndex((part) => part === "i" || part === "") : parts.indexOf(actor);
     if (actorIndex < 0 || parts.length > 2) return false;
-    const coSubject = parts.length === 2 ? nounPhrase(parts[1 - actorIndex]!) : [];
     const possessives = (words: readonly string[], pattern: RegExp) => ownAction
       ? words.map((word) => pattern.test(word) ? "<speaker>" : word) : words;
     const { companion, modifier, object } = predicate;
-    if (companion !== undefined && coSubject.join(" ") !== companion.join(" ") &&
-        !hasCompanion(tokens.slice(index), companion)) return false;
     const expected = /^(?:his|her|their)$/u;
+    if (companion !== undefined) {
+      const coSubject = parts.length === 2 ? nounPhrase(parts[1 - actorIndex]!, POSSESSOR.test(companion[0] ?? "")) : [];
+      const alternatives = ownAction && expected.test(companion[0] ?? "")
+        ? [companion, ["my", ...companion.slice(1)], ["our", ...companion.slice(1)]] : [companion];
+      if (!alternatives.some((option) => coSubject.join(" ") === option.join(" ") || hasCompanion(tokens.slice(index), option))) return false;
+    }
     return witnessesPredicate(possessives(tokens.slice(index), /^(?:my|our)$/u), { ...predicate, companion: undefined, object: possessives(object, expected),
       modifier: modifier === undefined ? undefined : possessives(modifier, expected) }, false);
   });
 }
 
-function stateFrame(text: string, value: string, subject: string, relation: string, speaker: string | undefined) {
+function stateFrame(text: string, value: string, subject: string, relation: string, speaker: string | undefined, embedded: boolean) {
   const cleaned = stripSpeakerPrefix(text);
   const at = cleaned.indexOf(value);
   if (at < 0 || !/^(?:[.,!;\s]*$|\s+(?:last|yesterday|today|in \d{4})\b)/iu.test(cleaned.slice(at + value.length))) return;
@@ -186,8 +220,8 @@ function stateFrame(text: string, value: string, subject: string, relation: stri
   const speakerOwns = speaker !== undefined && normalizeBindingValue(speaker) === normalizeBindingValue(subject);
   const relative = prefix.lastIndexOf("who");
   const isActor = (at: number) => actor.every((word, offset) => prefix[at + offset] === word);
-  const start = isActor(0) ? actor.length : speakerOwns && prefix[0] === "i" ? 1
-    : relative >= actor.length && isActor(relative - actor.length) ? relative + 1 : undefined;
+  const relativeStart = relative >= actor.length && isActor(relative - actor.length) ? relative + 1 : undefined;
+  const start = embedded ? relativeStart : isActor(0) ? actor.length : speakerOwns && prefix[0] === "i" ? 1 : relativeStart;
   const matched = start === undefined ? undefined : verb.exec(prefix.slice(start).join(" "))?.[1];
   return matched === undefined ? undefined : matched === past ? "realized_historical" : "realized_current";
 }
@@ -257,30 +291,29 @@ export function verifyPositiveConstraint(
   const joinPremise = goals.length > 1 && relevant.some((goal) => goal.predicate !== undefined && (goal.join_vars?.length ?? 0) > 0);
   const category = question !== undefined && joinPremise ? { ...question, relation: [] } : question;
   const standalone = isNominalItem(stripSpeakerPrefix(mention.text)) && isNominalItem(stripSpeakerPrefix(governing));
-  const reopened = (category?.stateSlot || category?.event) && exposure !== undefined && bytes !== undefined && spanReopenedIn(mention, exposure, bytes);
+  const subject = requirement?.subject;
+  if (category?.stateSlot || (category?.event && subject !== undefined && goals.length === 0)) {
+    if (subject === undefined || exposure === undefined || bytes === undefined || !spanReopenedIn(mention, exposure, bytes) ||
+        (exposure.start_byte > 0 && exposure.text.startsWith(governing)) || QUOTED.test(governing)) return { status: "unknown" };
+    if (category.stateSlot) {
+      if (input.state_value === undefined || NONFACTUAL_STATE.test(governing) ||
+          (mode !== "asserted" && !/\bthink(?:s|ing)? about visiting\b/iu.test(governing))) return { status: "unknown" };
+      const relation = category.relation[0]!;
+      const realization = stateFrame(governing, input.state_value, subject, relation, speaker, mode !== "asserted");
+      return realization === undefined ? { status: "unknown" }
+        : { status: "true", witnessSpans: [mention], state: { holder: subject, state_key: relation, realization } };
+    }
+    return mode === "asserted" && category.relation.length > 0 && eventFrame(governing, category, subject, speaker)
+      ? { status: "true", witnessSpans: [mention], assertedEvent: true } : { status: "unknown" };
+  }
+  const amount = input.currencyWitness;
+  if (category?.currency && amount !== undefined && goals.length === 0) {
+    return mode === "asserted" && amount.clauseStart <= mention.abs_start && mention.abs_end <= amount.clauseEnd &&
+        matchesWord(category.relation[0]!, amount.relation.toLowerCase()) && amountModifierMatches(amount.tail, category.modifier)
+      ? { status: "true", witnessSpans: [mention] } : { status: "unknown" };
+  }
   for (const { text, spans } of witnessClauses(mention, input.supporting_spans, exposure, bytes)) {
     if (utteranceMode(text) === "question" || NEGATION.test(text)) continue;
-    if (category?.currency && input.currencyWitness !== undefined && goals.length === 0) {
-      if (mode === "asserted" && text.includes(input.currencyWitness.literal) &&
-          matchesWord(category.relation[0]!, input.currencyWitness.relation.toLowerCase())) return { status: "true", witnessSpans: spans };
-      continue;
-    }
-    const subject = requirement?.subject;
-    if (category?.stateSlot) {
-      const relation = category.relation[0]!;
-      if (reopened && subject !== undefined && input.state_value !== undefined && !QUOTED.test(governing) &&
-          (mode === "asserted" || /\bthink(?:s|ing)? about\b/iu.test(governing) && !/\bif\b/iu.test(governing))) {
-        const realization = stateFrame(text, input.state_value, subject, relation, speaker);
-        if (realization !== undefined) return { status: "true", witnessSpans: spans, state: { holder: subject, state_key: relation, realization } };
-      }
-      continue;
-    }
-    if (category?.event && subject !== undefined && goals.length === 0) {
-      if (reopened && mode === "asserted" && category.relation.length > 0 && !QUOTED.test(governing) && eventFrame(text, category, subject, speaker)) {
-        return { status: "true", witnessSpans: spans, assertedEvent: true };
-      }
-      continue;
-    }
     const tokens = lexemes(text);
     if ((category === undefined || witnessesPredicate(tokens, category, standalone)) &&
         (predicates.length === 0 || predicates.some((predicate) => witnessesPredicate(tokens, predicate, false)))) {

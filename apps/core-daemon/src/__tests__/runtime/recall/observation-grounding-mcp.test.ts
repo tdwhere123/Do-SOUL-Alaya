@@ -1,7 +1,7 @@
 import { afterAll, afterEach, expect, it, vi } from "vitest";
 import { capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
 import {
-  SoulRecallPassageResponseSchema, type CallerObservationProposal, type GroundedObservation, type IssuedSpanEntry
+  SoulOpenPointerResponseSchema, SoulRecallPassageResponseSchema, type CallerObservationProposal, type GroundedObservation, type IssuedSpanEntry
 } from "@do-soul/alaya-protocol";
 import { callToolJson, withMcpClient } from "./public-issued-spans-mcp.test-support.js";
 import { WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
@@ -17,6 +17,72 @@ afterEach(() => {
 afterAll(() => isolation.restore());
 
 const SOURCE_CLOCK = "2023-01-01T18:12:00.000Z";
+const frames = {
+  actor: "User: Mike: Sarah attended a dinner party yesterday.",
+  otherCompanion: "User: John: I went to a convention with her colleagues last month.",
+  myCompanion: "User: John: I went to a convention with my colleagues last month.",
+  hisCompanion: "User: John: I went to a convention with his colleagues last month.",
+  embeddedQuestion: "User: Sam: I'm thinking about whether Rachel moved to Boston.",
+  fiction: "User: Sam: I imagined a fictional Rachel who moved to Boston.",
+  city: "User: Sam: I'm thinking about visiting my friend Rachel who recently moved to a new apartment in the city.",
+  suburbs: "User: Sam: Rachel actually just moved back to the suburbs again."
+} as const;
+
+it.each(["pinned", "legacy"] as const)("replays %s full rows with the actor, possessor, and state frame attested by SQLite/MCP", async (form) => {
+  await withIndexedSources(Object.entries(frames).map(([id, text]) => ({
+    id, text, eventTime: id === "suburbs" ? "2023-05-01T18:12:00.000Z" : SOURCE_CLOCK, vector: [1, 0, 0]
+  })), async (fixture) => await withMcpClient(fixture, async (client) => {
+    async function row(id: keyof typeof frames, clipped?: string, state_value?: string): Promise<GroundedObservation> {
+      const { root_id, source_version, content_digest } = fixture.targets.find(({ source_id }) => source_id === id)!.target;
+      const offset = clipped === undefined ? 0 : frames[id].indexOf(clipped);
+      const { content } = SoulOpenPointerResponseSchema.parse(await callToolJson(client, "soul.open_pointer", {
+        source_target: { root_kind: "source_record", root_id, source_version, content_digest },
+        start_offset: form === "pinned" ? offset : 0, response_view: "full", include_issued_spans: true
+      }));
+      const exposed = content.issued_spans?.find(({ kind }) => kind === "exposure")!;
+      expect(exposed.text).toEqual(form === "pinned" ? clipped ?? frames[id] : frames[id]);
+      const mention_span = form === "pinned" ? exposed : {
+        ...exposed, span_id: `legacy-${id}`, text: clipped ?? frames[id], rel_start: offset, abs_start: offset
+      };
+      return { observation_id: id, workspace_id: WS, root_id, source_version, content_digest, state_value,
+        mention_span: { ...mention_span, workspace_id: WS, root_id, source_version, content_digest }, supporting_spans: [],
+        verbatim_text: mention_span.text, observation_kind: "instance_mention", compatibility_keys: [],
+        category_match: "unknown", subject_match: "true", realization_state: "realized_historical", temporal_reading: { kind: "undated" } };
+    }
+    async function submit(query: string, person: string, observations: GroundedObservation[], latest = false) {
+      const result = SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", {
+        ...capableRecallConsumerDeclaration(), query, response_view: "passage", include_issued_spans: true, max_results: 10,
+        task_evidence: { mode: "select", max_observation_steps: 0, observations, contract: {
+          objective: { kind: latest ? "latest" : "open_qa" }, subject_requirement: "attributed_match", target_subject: person
+        } }
+      })).task_delivery_receipt!;
+      expect(result.within_wire_budget).toBe(true);
+      return result.evidence_synthesis!;
+    }
+
+    const wrongActor = await submit("When did Mike attend a dinner party?", "Mike", [await row("actor", "attended a dinner party yesterday.")]);
+    expect(wrongActor.confirmed_components).toEqual([]);
+    const companions = await submit("When did John go to a convention with his colleagues?", "John",
+      [await row("otherCompanion"), await row("myCompanion"), await row("hisCompanion")]);
+    expect(companions.confirmed_components.flatMap(({ observation_ids }) => observation_ids).sort())
+      .toEqual(["hisCompanion", "myCompanion"]);
+
+    const question = "Where did Rachel move to?";
+    const negatives = await submit(question, "Rachel", [
+      await row("embeddedQuestion", "Rachel moved to Boston.", "Boston"), await row("fiction", undefined, "Boston")
+    ], true);
+    expect(negatives.confirmed_components).toEqual([]);
+    expect(negatives.intensive_state_resolutions.every(({ status }) => status !== "unique_observed")).toBe(true);
+
+    const moves = await submit(question, "Rachel", [
+      await row("city", undefined, "a new apartment in the city"), await row("suburbs", undefined, "the suburbs again")
+    ], true);
+    expect(moves.ordered_state_revisions.map(({ observation_id, qualification }) => [observation_id, qualification]))
+      .toEqual([["city", "true"], ["suburbs", "true"]]);
+    expect(moves.intensive_state_resolutions).toMatchObject([{ status: "unique_observed", value: "the suburbs again" }]);
+  }));
+}, 30_000);
+
 const sources = [
   ["filler", "For sure.\nNo problem.\nAssistant\nDune\nDo you read Dune?\nI read a thermometer.\nUser: For sure.\nThe thermometer broke.\nI read a book called Dune."],
   ["dinner", "I attended a cooking class.\nI attended a wonderful dinner party: the winter banquet.\nI never did any of the following: attend a dinner party.\nI'm planning on attending the dinner party.\nI attended a dinner party before I painted the studio yesterday.\nI attended a dinner party long ago and painted the studio yesterday.\nI decided against attending the dinner party.\nI was supposed to attend the dinner party.\nI attended a cooking class instead of a dinner party."],
