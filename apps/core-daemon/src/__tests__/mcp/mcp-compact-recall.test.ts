@@ -323,6 +323,9 @@ describe("MCP compact soul.recall -> soul.open_pointer boundary", () => {
             ...req,
             readers,
             budget: budgetOverride,
+            // Isolate proof retention from native wire scratch on the constrained call.
+            // The MCP handler still frames and validates the compact response.
+            ...(portCall === 2 ? { encode_page: index => index } : {}),
             delivery_budget: {
               max_total_tokens: 512,
               max_encoded_bytes: 8192
