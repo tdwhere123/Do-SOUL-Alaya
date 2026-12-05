@@ -1,6 +1,6 @@
 import { SourceSemanticResourceLedger, type GroundedObservationInput } from "@do-soul/alaya-protocol";
 import { describe, expect, it } from "vitest";
-import { admitGroundedObservation, issueHostSpanCatalog, requireHostSpan } from "../../../index.js";
+import { admitGroundedObservation, issueHostSpanCatalog, reduceTaskEvidence, requireHostSpan } from "../../../index.js";
 import { admitFullCallerObservation } from "../../../recall/observation/grounded-observation-admission.js";
 import { partitionObservations } from "../../../recall/observation/delivery-span-recovery.js";
 import { versionedPinKey } from "../../../recall/observation/physical-interval-coverage.js";
@@ -344,12 +344,15 @@ describe("governing event clauses", () => {
 });
 
 describe("caller category qualification", () => {
+  const exposureFor = (text: string) => makeExposure({ root_id: "category", text });
+
   function admit(text: string, question: string, canonicalKey?: string) {
-    const exposure = makeExposure({ root_id: "category", text });
+    const exposure = exposureFor(text);
     const catalog = catalogWithSubs(exposure, []);
     return admitGroundedObservation(catalog, {
       observation_id: "observation", root_id: exposure.root_id, source_version: exposure.source_version,
       content_digest: exposure.content_digest, mention_span_id: requireHostSpan(catalog, text).span_id,
+      task_revision: "rev-1",
       subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: { kind: "undated" }, canonical_key: canonicalKey
     }, { verify_proposal_operands: true, host_question: { text: question, contract: baseContract() } });
@@ -361,9 +364,18 @@ describe("caller category qualification", () => {
     expect(admit(text, "Which book did I read?", "沙丘")).toMatchObject({ status: "admitted", observation: { canonical_key: "沙丘" } });
   });
 
-  it("preserves realized attendance in the company of Miss Jones", () => {
-    expect(admit("I attended a dinner party with Miss Jones.", "How many dinner parties did I attend?"))
-      .toMatchObject({ status: "admitted", observation: { category_match: "true", realization_state: "realized_current" } });
+  it.each([
+    ["I attended a dinner party with Miss Jones.", "realized_current", 1],
+    ["A conflict with work forced me to miss the dinner party.", "planned_or_hypothetical", 0],
+    ["I always miss both dinner parties.", "planned_or_hypothetical", 0]
+  ])("grounds attendance realization and count for %s", (text, realization, count) => {
+    const result = admit(text, "How many dinner parties did I attend?");
+    expect(result).toMatchObject({ status: "admitted", observation: { realization_state: realization } });
+    if (result.status !== "admitted") throw new Error(result.detail);
+    const reduction = reduceTaskEvidence({
+      contract: baseContract(), observations: [result.observation], exposures: [exposureFor(text)]
+    });
+    expect(reduction.observed_count_bounds.min).toBe(count);
   });
 
   it("admits standalone titles with either apostrophe and still rejects a finite clause as a title", () => {

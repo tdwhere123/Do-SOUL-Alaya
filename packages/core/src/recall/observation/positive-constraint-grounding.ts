@@ -30,7 +30,8 @@ const FILLER = /^(?:yes|no|yeah|yep|yup|sure|okay|ok|fine|of course|for sure|no 
 const MODAL = /\b(?:will|would|might|could|should|if|hypothetically|consider(?:ing|s)?|plan(?:s|ning|ned)?\s+(?:to|on)|going\s+to|intend(?:s|ed|ing)?\s+to|hope(?:s|d)?\s+to|want(?:s|ed)?\s+to|scheduled\s+to|tomorrow|next\s+(?:week(?:end)?|month|year|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|['’]ll\b/iu;
 const NEGATION = /\b(?:not|never|no|without)\b|n['’]t\b/iu;
 const SHARED_PREDICATE_SCOPE = /\b(?:would|could|might|should|will|never|if|hypothetically|(?:do|does|did|has|have|had|is|are|was|were)\s+not)\b|n['’]t\b/iu;
-const NON_OCCURRENCE = /\b(?:(?:decid(?:e|es|ed|ing)\s+against|opt(?:s|ed|ing)?\s+out\s+of)|skip(?:s|ped|ping)?|miss(?:es|ed|ing|(?=\s+(?:an?|the|my|your|our|this|that)\b))|cancel(?:s|l?ed|l?ing)?|(?:supposed|meant|wanted|hoped|tried|failed|forgot)\s+to|almost)\b/iu;
+const MISS_HONORIFIC = /\bMiss(?=\s+\p{Lu}[\p{L}'’-])/gu;
+const NON_OCCURRENCE = /\b(?:(?:decid(?:e|es|ed|ing)\s+against|opt(?:s|ed|ing)?\s+out\s+of)|skip(?:s|ped|ping)?|miss(?:es|ed|ing)?|cancel(?:s|l?ed|l?ing)?|(?:supposed|meant|wanted|hoped|tried|failed|forgot)\s+to|almost)\b/iu;
 const ROLES = new Set(["user", "assistant", "system", "developer", "human", "speaker", "bot"]);
 const DESSERT_HEAD = /^(?:pudding|cake|cookie|brownie|sorbet|parfait|macaron|meringue|cheesecake|cupcake)s?$/u;
 const SWEET_PASTRY = /\b(?:apple|plum|pear|peach|cherry|lemon|lime|berry|blueberry|raspberry|strawberry|chocolate|custard|caramel|pecan)\s+(?:pie|tart)s?\b/u;
@@ -143,7 +144,7 @@ function utteranceMode(text: string): "asserted" | "question" | "planned" | "neg
   const cleaned = stripSpeakerPrefix(text);
   if (/[?？]\s*$/u.test(cleaned) || QUESTION_START.test(cleaned) && AUXILIARY.test(cleaned)) return "question";
   if (NEGATION.test(cleaned)) return "negated";
-  if (NON_OCCURRENCE.test(cleaned.split(/\s+with\s+/iu, 1)[0]!)) return "planned";
+  if (NON_OCCURRENCE.test(cleaned.replace(MISS_HONORIFIC, ""))) return "planned";
   return MODAL.test(cleaned) ? "planned" : "asserted";
 }
 
