@@ -1,8 +1,8 @@
 import { parsePinnedPublicSpanPin } from "@do-soul/alaya-core";
 import {
   BoundedIdSchema, CallerDifferenceEdgeProposalSchema, CallerEqualityEdgeProposalSchema,
-  CallerObservationProposalSchema, ObservationRealizationStateSchema, RecallLabelSchema,
-  SourceOpenTargetSchema, TemporalReadingInputSchema, canonicalJson,
+  CallerObservationProposalSchema, NonEmptyStringSchema, ObservationInstantStringSchema, ObservationMeasureSchema,
+  ObservationRealizationStateSchema, RecallLabelSchema, SourceOpenTargetSchema, TemporalReadingInputSchema, canonicalJson, ftsSurfaceTokens,
   type CallerObservationProposal, type CallerTaskContractInput, type PublicIssuedSpan, type SourceOpenTarget
 } from "@do-soul/alaya-protocol";
 import type { QaChatFn } from "./qa-chat.js";
@@ -25,6 +25,11 @@ const PROPOSAL_SYSTEM = [
 ].join("\n");
 
 type Address = { delivery_id: string; label: string } | { source_target: SourceOpenTarget };
+type OptionalFieldDiagnostic = Readonly<{
+  observationId: string;
+  reason: "invalid_state_value" | "invalid_canonical_key" | "unwitnessed_canonical_key" |
+    "invalid_measure" | "invalid_temporal_reading" | "invalid_effective_at" | "invalid_value_quote";
+}>;
 
 interface SpanRow {
   readonly span: PublicIssuedSpan;
@@ -118,10 +123,13 @@ function exactQuote(value: unknown, spans: readonly PublicIssuedSpan[]): string 
 
 function resolveTemporalProposal(raw: unknown, mention: SpanRow, time: CatalogRow | undefined) {
   const reading = asPublicRecord(raw);
-  if (reading?.kind !== "interval") return { reading: raw, downgraded: false };
-  if (time !== undefined && sameSlice(mention, time)) {
+  if (raw === undefined) return { reading: undefined, downgraded: false };
+  if (reading?.kind === "undated" && TemporalReadingInputSchema.safeParse(raw).success) {
+    return { reading: { kind: "undated" }, downgraded: false };
+  }
+  if (reading?.kind === "interval" && time !== undefined && sameSlice(mention, time)) {
     const quote = exactQuote(reading.caller_time_quote, [time.span]);
-    if (quote !== undefined && quote.trim() !== time.span.text.trim()) {
+    if (reading.caller_time_quote === undefined || quote !== undefined) {
       const interval = TemporalReadingInputSchema.safeParse({
         kind: "interval", start_iso: reading.start_iso, end_iso: reading.end_iso,
         time_span_id: time.span.span_id, caller_time_quote: quote
@@ -139,8 +147,38 @@ function explicitMatch(value: unknown): boolean {
 function proposalMeasure(raw: unknown): unknown {
   const measure = asPublicRecord(raw);
   if (measure === undefined) return raw;
-  const { value, unit, quantity_kind } = measure;
-  return { value, unit, kind: quantity_kind, basis: "explicit_quantity" };
+  const { value, unit, quantity_kind, kind } = measure;
+  return { value, unit, kind: quantity_kind ?? kind, basis: "explicit_quantity" };
+}
+
+function witnessedKey(text: string, key: string): boolean {
+  const tokens = (value: string) => ftsSurfaceTokens(value.normalize("NFKC").toLowerCase()).map(({ text }) => text);
+  const required = tokens(key);
+  const source = tokens(text);
+  return required.length > 0 && source.some((_, index) => required.every((token, offset) => source[index + offset] === token));
+}
+
+function optionalOperands(
+  row: Record<string, unknown>, mention: CatalogRow, supporting: readonly PublicIssuedSpan[],
+  observationId: string, diagnostics: OptionalFieldDiagnostic[]
+) {
+  const report = (reason: OptionalFieldDiagnostic["reason"]) => diagnostics.push({ observationId, reason });
+  const state = NonEmptyStringSchema.max(1024).optional().safeParse(row.state_value);
+  const key = BoundedIdSchema.optional().safeParse(row.canonical_key);
+  const groundedKey = key.data !== undefined && witnessedKey(mention.fragment.text, key.data) ? key.data : undefined;
+  const measure = ObservationMeasureSchema.optional().safeParse(proposalMeasure(row.measure === undefined ? row.quantity : row.measure));
+  const effectiveAt = ObservationInstantStringSchema.optional().safeParse(row.effective_at_iso);
+  const valueQuote = exactQuote(row.value_quote, [mention.span, ...supporting]);
+  if (!state.success) report("invalid_state_value");
+  if (!key.success) report("invalid_canonical_key");
+  else if (key.data !== undefined && groundedKey === undefined) report("unwitnessed_canonical_key");
+  if (!measure.success) report("invalid_measure");
+  if (!effectiveAt.success) report("invalid_effective_at");
+  if (row.value_quote !== undefined && valueQuote === undefined) report("invalid_value_quote");
+  return {
+    state_value: state.data, canonical_key: groundedKey, measure: measure.data,
+    effective_at_iso: effectiveAt.data, value_quote: valueQuote
+  };
 }
 
 function observationEndpoints(raw: unknown, ids: ReadonlyMap<number, string>, edgeId: string) {
@@ -160,6 +198,7 @@ export async function buildQaTaskProposals(input: Readonly<{
     `Question: ${input.question}\nCurrent date: ${input.questionDate}\nFrozen contract: ${JSON.stringify(input.contract)}\nSpan table:\n${table}`,
     { maxOutputTokens: 700 }));
   const proposals: CallerObservationProposal[] = [];
+  const optionalFieldDiagnostics: OptionalFieldDiagnostic[] = [];
   const observationIds = new Map<number, string>();
   let droppedInvalidRows = 0;
   let downgradedTemporalCount = 0;
@@ -187,17 +226,19 @@ export async function buildQaTaskProposals(input: Readonly<{
     const time = getRow(rows, row.time_row);
     if (row.time_row !== undefined && time === undefined) droppedInvalidRows += 1;
     const temporal = resolveTemporalProposal(row.temporal_reading, mention, time);
-    if (temporal.downgraded) downgradedTemporalCount += 1;
     const observationId = `obs-${index + 1}`;
+    if (temporal.downgraded || (row.time_row !== undefined && (time === undefined || !sameSlice(mention, time)))) {
+      downgradedTemporalCount += 1;
+      optionalFieldDiagnostics.push({ observationId, reason: "invalid_temporal_reading" });
+    }
     const proposal = CallerObservationProposalSchema.safeParse({
       ...mention.address, observation_id: observationId, task_revision: input.contract.task_revision,
       mention_span_id: mention.span.span_id, exposure_start_byte: mention.fragment.startByte, exposure_end_byte: mention.fragment.endByte,
       supporting_span_ids: [...new Set(supporting.map((span) => span.span_id))],
       caller_quote: row.caller_quote === mention.span.text ? exactQuote(row.caller_quote, [mention.span]) : undefined,
-      value_quote: exactQuote(row.value_quote, [mention.span, ...supporting]),
       subject_match: row.subject_match, category_match: row.category_match, realization_state: row.realization_state,
-      canonical_key: row.canonical_key, state_value: row.state_value, effective_at_iso: row.effective_at_iso,
-      temporal_reading: temporal.reading, bindings: row.bindings, goal_ids: row.goal_ids, measure: proposalMeasure(row.measure)
+      ...optionalOperands(row, mention, supporting, observationId, optionalFieldDiagnostics),
+      temporal_reading: temporal.reading, bindings: row.bindings, goal_ids: row.goal_ids
     });
     if (!proposal.success) {
       rejectedBeforeTransport += 1;
@@ -218,5 +259,5 @@ export async function buildQaTaskProposals(input: Readonly<{
   });
   rejectedBeforeTransport += observations.length - Math.min(MAX_PROPOSALS, observations.length) +
     eqRows.length - equality.length + diffRows.length - difference.length;
-  return { proposals, equality, difference, droppedInvalidRows, downgradedTemporalCount, rejectedBeforeTransport };
+  return { proposals, equality, difference, droppedInvalidRows, downgradedTemporalCount, rejectedBeforeTransport, optionalFieldDiagnostics };
 }

@@ -4,7 +4,7 @@ import { admitGroundedObservation, admitGroundedObservations, requireHostSpan } 
 import { catWith, makeExp } from "./task-selector-fixtures.js";
 
 describe("structural task evidence grounding", () => {
-  it("enforces pure structural/byte/algebraic invariants under verify_proposal_operands without prose date regexes", () => {
+  it("enforces pure structural/byte/algebraic invariants under verify_proposal_operands with recomputed civil-calendar operands", () => {
     const expSameDay = makeExp("r-op-1", "Purchased 2 laptops for 300 EUR (1e3 budget) and 416 and 341 EUR", "del-op1", "R01");
     const expDated = { ...expSameDay, recorded_at: "2023-05-20T05:26:00Z" };
     const cat1 = catWith(expDated, ["Purchased 2 laptops", "300 EUR (1e3 budget)", "416 and 341 EUR"]);
@@ -121,18 +121,16 @@ describe("structural task evidence grounding", () => {
 
     // 5. Temporal structural invariants:
     // - Point interval [t, t] preserves matching effective_at_iso and strips mismatched effective_at_iso;
-    // - Non-point intervals (full-day, intra-day 12:00..13:00, multi-day week) strip effective_at_iso against point-collapse;
-    // - Missing caller_time_quote, full-span self-quote, or numeric-splitting caller_time_quote ("May 3" in "May 30") downgrades to undated;
-    // - Split occurrence inside a shared time_span cannot claim sibling disjointness.
+    // A local complete day overrides a caller point or range. Linked quotes must own a complete anchor in the same clause.
     const expInterval = {
-      ...makeExp("r-op-int", "On May 30 Bob left; on May 3 Alice arrived; meeting 2023-05-19 at 12:00", "del-opint", "R03"),
+      ...makeExp("r-op-int", "On May 30, 2023 Bob left; on May 3, 2023 Alice arrived; meeting 2023-05-19 at 12:00", "del-opint", "R03"),
       recorded_at: "2023-05-20T05:26:00Z"
     };
     const fullText = expInterval.text;
-    const catInt = catWith(expInterval, [fullText, "On May 30 Bob left", "on May 3 Alice arrived", "meeting 2023-05-19 at 12:00"]);
+    const catInt = catWith(expInterval, [fullText, "On May 30, 2023 Bob left", "Bob left", "on May 3, 2023 Alice arrived", "meeting 2023-05-19 at 12:00"]);
     const fullSpanId = requireHostSpan(catInt, fullText).span_id;
-    const bobSpanId = requireHostSpan(catInt, "On May 30 Bob left").span_id;
-    const aliceSpanId = requireHostSpan(catInt, "on May 3 Alice arrived").span_id;
+    const bobSpanId = requireHostSpan(catInt, "Bob left").span_id;
+    const aliceSpanId = requireHostSpan(catInt, "on May 3, 2023 Alice arrived").span_id;
     const mtgSpanId = requireHostSpan(catInt, "meeting 2023-05-19 at 12:00").span_id;
 
     const pointInt = admitGroundedObservation(catInt, {
@@ -146,15 +144,17 @@ describe("structural task evidence grounding", () => {
       effective_at_iso: "2023-05-19T12:00:00Z"
     }, { verify_proposal_operands: true });
     if (pointInt.status === "admitted") {
-      expect(pointInt.observation.temporal_reading.kind).toBe("interval");
-      expect(pointInt.observation.effective_at_iso).toBe("2023-05-19T12:00:00Z");
+      expect(pointInt.observation.temporal_reading).toMatchObject({
+        kind: "interval", start_iso: "2023-05-03T00:00:00.000Z", end_iso: "2023-05-03T23:59:59.999Z"
+      });
+      expect(pointInt.observation.effective_at_iso).toBeUndefined();
     }
 
     for (const [id, tSpanId, startIso, endIso, effIso, quote, expectedKind] of [
       ["op-nonpoint-day", aliceSpanId, "2023-05-03T00:00:00Z", "2023-05-03T23:59:59Z", "2023-05-03T12:00:00Z", "May 3", "interval"],
       ["op-nonpoint-hour", mtgSpanId, "2023-05-19T12:00:00Z", "2023-05-19T13:00:00Z", "2023-05-19T12:30:00Z", "12:00", "interval"],
       ["op-nonpoint-week", aliceSpanId, "2023-05-01T00:00:00Z", "2023-05-07T23:59:59Z", "2023-05-03T00:00:00Z", "May 3", "interval"],
-      ["op-missing-quote", aliceSpanId, "2023-05-03T00:00:00Z", "2023-05-03T23:59:59Z", "2023-05-03T00:00:00Z", undefined, "undated"]
+      ["op-missing-quote", aliceSpanId, "2023-05-03T00:00:00Z", "2023-05-03T23:59:59Z", "2023-05-03T00:00:00Z", undefined, "interval"]
     ] as const) {
       const res = admitGroundedObservation(catInt, {
         observation_id: id, task_revision: "rev-op", root_id: expInterval.root_id,
@@ -179,7 +179,7 @@ describe("structural task evidence grounding", () => {
       mention_span_id: bobSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: {
         kind: "interval", start_iso: "2023-05-03T00:00:00Z", end_iso: "2023-05-03T23:59:59Z",
-        time_span_id: bobSpanId, caller_time_quote: "May 3"
+        time_span_id: requireHostSpan(catInt, "On May 30, 2023 Bob left").span_id, caller_time_quote: "May 3"
       }
     }, { verify_proposal_operands: true });
     if (splitMay30.status === "admitted") expect(splitMay30.observation.temporal_reading.kind).toBe("undated");
@@ -254,7 +254,7 @@ describe("structural task evidence grounding", () => {
       }
     }, { verify_proposal_operands: true });
     expect(validCjk.status).toBe("admitted");
-    if (validCjk.status === "admitted") expect(validCjk.observation.temporal_reading.kind).toBe("interval");
+    if (validCjk.status === "admitted") expect(validCjk.observation.temporal_reading.kind).toBe("undated");
 
     const wholeSeparateTimeSpan = admitGroundedObservation(catCjk, {
       observation_id: "op-whole-other-timespan", task_revision: "rev-op", root_id: expCjk.root_id,
@@ -271,7 +271,7 @@ describe("structural task evidence grounding", () => {
     const expRep = makeExp("r-op-rep", repeated, "del-oprep", "R10");
     const catRep = catWith(expRep, [repeated]);
     const repSpanId = requireHostSpan(catRep, repeated).span_id;
-    const tinyMeter = new SourceSemanticResourceLedger({ work_units: 20, memory_bytes: 65_536 });
+    const tinyMeter = new SourceSemanticResourceLedger({ work_units: 3, memory_bytes: 65_536 });
     expect(() =>
       admitGroundedObservation(catRep, {
         observation_id: "op-rep-meter", task_revision: "rev-op", root_id: expRep.root_id,
@@ -282,7 +282,7 @@ describe("structural task evidence grounding", () => {
           time_span_id: repSpanId, caller_time_quote: "aa"
         }
       }, { verify_proposal_operands: true, meter: tinyMeter })
-    ).toThrow(/quote (?:span scan|match hit)/);
+    ).toThrow(/calendar anchor scan/);
 
     const noOverlapBatchMeter = new SourceSemanticResourceLedger({ work_units: 100, memory_bytes: 65_536 });
     admitGroundedObservations(catCjk, [
@@ -306,7 +306,7 @@ describe("structural task evidence grounding", () => {
       mention_span_id: cjkSpanId, subject_match: "true", category_match: "true", realization_state: "realized_current",
       temporal_reading: { kind: "interval", start_iso: "2023-06-12T00:00:00Z", end_iso: "2023-06-12T23:59:59Z", time_span_id: cjkSpanId, caller_time_quote: "6月12日" }
     }, { verify_proposal_operands: true, meter: singleMeter });
-    // Even without overlapping siblings, batch interval locality debits sibling scan work (> single + 1 undated admission).
-    expect(noOverlapBatchMeter.spentWork).toBeGreaterThan(singleMeter.spentWork + 1);
+    // The extra undated proposal consumes its own bounded scan work.
+    expect(noOverlapBatchMeter.spentWork).toBeGreaterThan(singleMeter.spentWork);
   });
 });

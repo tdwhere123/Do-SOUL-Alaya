@@ -217,7 +217,9 @@ it("withholds incidental arithmetic when all relational premises are unwitnessed
     }
   });
   expect(reader.withheldReason).toBe("no_grounded_reduction");
-  expect(reduceForReader(openContract, [shells]).reduction).toMatchObject({ extensive_sums: [{ unit: "shells", total: 7 }] });
+  const openSum = reduceForReader(openContract, [shells]).reduction?.extensive_sums?.[0];
+  expect(openSum).toMatchObject({ unit: "shells", lower_bound: 7, upper_bound: 7, certified_complete: false });
+  expect(openSum).not.toHaveProperty("total");
 });
 
 it("renders a single intersection key backed by both holders' witnesses", () => {

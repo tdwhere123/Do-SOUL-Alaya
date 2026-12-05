@@ -6,7 +6,9 @@ import {
   mergePinnedByteRuns, observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { groundStateValue } from "./state-value-grounding.js";
+import { parsePinnedPublicSpanPin } from "./span-catalog.js";
 import { hasTaskGroundingEof } from "./task-grounding-eof.js";
+import { resolveObservationCalendar } from "./temporal-quote-grounding.js";
 
 export function indexFragmentsByPin(
   fragments: readonly DeliveredByteFragment[],
@@ -69,15 +71,32 @@ export function partitionObservations(
       return spanMatchesDeliveredBytes(span, byPin, obs.workspace_id ?? defaultWorkspaceId, meter, quote);
     });
     if (!ok) { droppedObsIds.push(obs.observation_id); continue; }
-    if (!callerProposed || obs.state_value === undefined) { recoverableObs.push(obs); continue; }
-    const stateValue = recoverStateDisplay(obs, byPin, defaultWorkspaceId, meter);
+    const settled = callerProposed ? reopenLegacyCalendar(obs, byPin, defaultWorkspaceId, meter) : obs;
+    if (!callerProposed || settled.state_value === undefined) { recoverableObs.push(settled); continue; }
+    const stateValue = recoverStateDisplay(settled, byPin, defaultWorkspaceId, meter);
     if (stateValue === undefined) droppedObsIds.push(obs.observation_id);
-    else if (stateValue === obs.state_value) recoverableObs.push(obs);
+    else if (stateValue === settled.state_value) recoverableObs.push(settled);
     else {
       meter.charge(0, 32 + stateValue.length * 2, "recovered state display");
-      recoverableObs.push({ ...obs, state_value: stateValue });
+      recoverableObs.push({ ...settled, state_value: stateValue });
     }
   }
+}
+
+function reopenLegacyCalendar(
+  obs: GroundedObservation, byPin: ReadonlyMap<string, readonly DeliveredByteFragment[]>,
+  defaultWorkspaceId: string, meter: SourceSemanticResourceLedger
+): GroundedObservation {
+  if (obs.temporal_reading.kind !== "interval" || parsePinnedPublicSpanPin(obs.mention_span.span_id) !== undefined ||
+      obs.temporal_reading.time_span.span_id === obs.mention_span.span_id) return obs;
+  const timeSpan = obs.temporal_reading.time_span, mention = obs.mention_span;
+  const fragments = byPin.get(versionedPinKey(obs, defaultWorkspaceId)) ?? [];
+  meter.charge(1 + fragments.length, 0, "legacy calendar exposure lookup");
+  const exposure = fragments.find(({ start_byte, end_byte }) =>
+    start_byte <= Math.min(mention.abs_start, timeSpan.abs_start) && end_byte >= Math.max(mention.abs_end, timeSpan.abs_end));
+  const temporal_reading = exposure === undefined ? { kind: "undated" as const }
+    : resolveObservationCalendar({ mention, timeSpan, exposure, meter });
+  return { ...obs, temporal_reading };
 }
 
 function recoverStateDisplay(

@@ -16,8 +16,8 @@ afterAll(() => isolation.restore());
 
 describe("task_evidence single semantic authority over live daemon MCP", () => {
   it("runs bridge_hints, honors max_delivery_bytes > 6000, and disqualifies subject_mismatch and shifted outside_temporal_window", async () => {
-    const turnMelanie = "User: Melanie: My necklace was a gift on June 10th.";
-    const turnCaroline = "User: Caroline: I went hiking on June 10th.";
+    const turnMelanie = "User: Melanie: My necklace was a gift on June 10, 2026.";
+    const turnCaroline = "User: Caroline: I went hiking on June 10, 2026.";
     const turnBridge = "User: Melanie: Also my blue bracelet came from the summer fair.";
     await withIndexedSources([
       { id: "turn-melanie", text: turnMelanie, vector: [1, 0, 0] },
@@ -26,7 +26,7 @@ describe("task_evidence single semantic authority over live daemon MCP", () => {
     ], async (fixture) => await withMcpClient(fixture, async (client) => {
       const baseArgs = {
         ...capableRecallConsumerDeclaration(),
-        query: "necklace June 10th",
+        query: "necklace June 10",
         response_view: "passage",
         max_results: 4
       };
@@ -40,8 +40,8 @@ describe("task_evidence single semantic authority over live daemon MCP", () => {
         if (span === undefined) throw new Error(`Missing issued span for ${snippet}`);
         return { label: item.label, span };
       };
-      const mel = findSpan("My necklace was a gift on June 10th.");
-      const car = findSpan("I went hiking on June 10th.");
+      const mel = findSpan("My necklace was a gift on June 10, 2026.");
+      const car = findSpan("I went hiking on June 10, 2026.");
 
       const page = SoulRecallPassageResponseSchema.parse(
         await callToolJson(client, "soul.recall", {
@@ -68,13 +68,13 @@ describe("task_evidence single semantic authority over live daemon MCP", () => {
                 label: mel.label,
                 mention_span_id: mel.span.span_id,
                 bindings: { holder: "melanie" },
-                // CLOCK is 2026-09-18; un-yeared "June 10th" proposed as 2027-06-10 shifts -1yr to 2026-06-10 -> outside 2025 window.
+                // The reopened year disagrees with the nomination and lies outside the 2025 window.
                 temporal_reading: {
                   kind: "interval",
                   start_iso: "2027-06-10T00:00:00.000Z",
                   end_iso: "2027-06-10T23:59:59.999Z",
                   time_span_id: mel.span.span_id,
-                  caller_time_quote: "June 10th"
+                  caller_time_quote: "June 10, 2026"
                 }
               },
               {
@@ -124,7 +124,7 @@ describe("task_evidence single semantic authority over live daemon MCP", () => {
                   start_iso: "2026-06-10T00:00:00.000Z",
                   end_iso: "2026-06-10T23:59:59.999Z",
                   time_span_id: mel.span.span_id,
-                  caller_time_quote: "June 10th"
+                  caller_time_quote: "June 10, 2026"
                 }
               }
             ]

@@ -17,6 +17,7 @@ import {
 import { inferDefaultWorkspaceId, verifiedDeliveredQuote, versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, premiseBindingConflict, readJoinDomainValue } from "./premise-bindings.js";
 import { attributeRelationalProof } from "./relational-proof-dependencies.js";
+import { deriveCalendarInterval } from "./relative-calendar-grounding.js";
 import { resolveSpanTurnAttribution } from "./span-catalog.js";
 import { groupExtensiveSums, parsePureCardinalState, selectNumericTerms } from "./task-measure-reduction.js";
 import { deriveOperandGaps } from "./task-operand-gaps.js";
@@ -296,10 +297,14 @@ function summarizeComponents(
     const straddlingOnly = evaluation.qualification === "true" && confirmed.length === 0;
     const qualification: "true" | "unknown" = evaluation.has_structural_conflict || evaluation.has_tentative_conflict || missingRequiredScopeOrOutput || straddlingOnly || evaluation.qualification !== "true"
       ? "unknown" : "true";
+    const fields = representativeFields(representative, speakerFor(representative), quoteFor(representative));
+    const interval = fields.resolved_interval;
+    const competingInterval = interval !== null && confirmed.some(({ temporal_reading: time }) => time.kind === "interval" &&
+      (compareObservationInstants(time.start_iso, interval.start_iso) !== 0 || compareObservationInstants(time.end_iso, interval.end_iso) !== 0));
     const summary: SynthesizedComponentSummary = {
       component_id: `C${index + 1}`, canonical_key: evaluation.canonical_key, qualification,
       observation_ids: viable.map((obs) => obs.observation_id), bindings: mergedBindings,
-      superseded: superseded.has(representative.observation_id), ...representativeFields(representative, speakerFor(representative), quoteFor(representative))
+      superseded: superseded.has(representative.observation_id), ...fields, resolved_interval: competingInterval ? null : interval
     };
     const confirmedBindings = viable.length === confirmed.length ? summary.bindings : mergeConsistentBindings(confirmed, canonicalize);
     components.push({ summary, representative, viable, confirmed, confirmed_bindings: confirmedBindings });
@@ -463,12 +468,15 @@ function selectRepresentative(
 
 function representativeFields(repObs: GroundedObservation, attribution: SpeakerAttribution, verifiedQuote: string) {
   const reading = repObs.temporal_reading, state = repObs.state_value?.trim();
+  const anchor = reading.kind === "interval" ? deriveCalendarInterval(reading.time_span, repObs.recorded_at) : undefined;
   return {
     representative_quote: verifiedQuote.slice(0, 200), ...attribution, state_values: state ? [state] : [],
     numeric_value: repObs.measure?.value ?? parsePureCardinalState(state),
     measure: repObs.measure ?? null, effective_iso: resolveEffectiveObservationInstant(repObs) ?? null, recorded_at: repObs.recorded_at ?? null,
     resolved_interval: reading.kind === "interval"
-      ? { start_iso: reading.start_iso, end_iso: reading.end_iso, verbatim_anchor: reading.time_span.text.slice(0, 120) } : null,
+      ? { start_iso: reading.start_iso, end_iso: reading.end_iso,
+          verbatim_anchor: anchor?.status === "resolved" && anchor.start_iso === reading.start_iso && anchor.end_iso === reading.end_iso
+            ? anchor.verbatim_anchor : reading.time_span.text.slice(0, 120) } : null,
     support_role: repObs.support_role ?? (repObs.realization_state === "planned_or_hypothetical" ? "scheduled" as const : undefined),
     referent_resolution: repObs.referent_resolution
   };

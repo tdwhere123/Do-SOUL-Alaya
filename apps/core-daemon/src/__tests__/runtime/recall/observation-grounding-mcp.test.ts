@@ -1,0 +1,169 @@
+import { afterAll, afterEach, expect, it, vi } from "vitest";
+import { capableRecallConsumerDeclaration } from "@do-soul/alaya-core";
+import {
+  SoulRecallPassageResponseSchema, type CallerObservationProposal, type GroundedObservation, type IssuedSpanEntry
+} from "@do-soul/alaya-protocol";
+import { callToolJson, withMcpClient } from "./public-issued-spans-mcp.test-support.js";
+import { WS, withIndexedSources } from "./source-semantic-index-acquisition.test-support.js";
+
+const isolation = await vi.hoisted(async () => {
+  const { installProviderFreeBoundary } = await import("../../../../../../scripts/test-support/provider-free/provider-free-boundary.js");
+  return installProviderFreeBoundary();
+});
+afterEach(() => {
+  expect(isolation.violations).toEqual([]);
+  vi.restoreAllMocks();
+});
+afterAll(() => isolation.restore());
+
+const SOURCE_CLOCK = "2023-01-01T18:12:00.000Z";
+const sources = [
+  ["filler", "For sure.\nNo problem.\nAssistant\nDune\nDo you read Dune?"],
+  ["dinner", "I attended a cooking class.\nI attended a dinner party: the winter banquet."],
+  ["degree", "I received a bachelor's degree.\nI received a master's degree."],
+  ["calendar", "Café: I took the photo at the beach last month.\nI will participate in the marathon tomorrow.\nI painted the studio."],
+  ["different-events", "I took a photo last month. I painted the studio."],
+  ["measures", "2.\n3.\n4.\n5.\nThe course takes 5 days.\nThe trip takes 3 days.\nThe fee was over $1,000."]
+] as const;
+
+it("grounds caller categories, calendars, and measures after SQLite reopening in both MCP submission forms", async () => {
+  await withIndexedSources(sources.map(([id, text]) => ({ id, text, eventTime: SOURCE_CLOCK, vector: [1, 0, 0] })),
+    async (fixture) => await withMcpClient(fixture, async (client) => {
+      const recall = async (query: string, task_evidence?: unknown) => SoulRecallPassageResponseSchema.parse(await callToolJson(client, "soul.recall", {
+        ...capableRecallConsumerDeclaration(), query, response_view: "passage", include_issued_spans: true, max_results: 10,
+        ...(task_evidence === undefined ? {} : { task_evidence })
+      }));
+      const discovery = await recall("Dune dinner party degree photo marathon fee course trip");
+      const find = (source: typeof sources[number][0], text: string) => {
+        const target = fixture.targets.find(({ source_id }) => source_id === source)!.target;
+        const item = discovery.items.find((row) => row.kind === "source_passage" &&
+          row.fragments.some(({ text }) => text.includes(sources.find(([id]) => source === id)![1])));
+        if (item?.kind !== "source_passage") throw new Error(`Missing passage for ${source}`);
+        const span = item.fragments.flatMap(({ issued_spans }) => issued_spans ?? []).find((span) => span.text.trim() === text);
+        if (span === undefined) throw new Error(`Missing issued span for ${text}`);
+        const { root_id, source_version, content_digest } = target;
+        return {
+          proposal: { delivery_id: discovery.delivery_id, label: item.label, mention_span_id: span.span_id },
+          entry: { ...span, workspace_id: WS, root_id, source_version, content_digest } satisfies IssuedSpanEntry
+        };
+      };
+      const submit = async (
+        mode: "abbreviated" | "full", query: string, rows: readonly {
+          id: string; mention: ReturnType<typeof find>; support?: ReturnType<typeof find>;
+          measure?: GroundedObservation["measure"]; key?: string; time?: ReturnType<typeof find>
+        }[],
+        contract: Record<string, unknown> = {}
+      ) => {
+        const proposedStart = "2040-12-01T00:00:00.000Z";
+        const proposedEnd = "2040-12-31T23:59:59.999Z";
+        const observations = rows.map(({ id, mention, support, measure, key, time }) => {
+          const common = {
+            observation_id: id, category_match: "true", subject_match: "true", realization_state: "realized_current",
+            ...(measure === undefined ? {} : { measure }), ...(key === undefined ? {} : { canonical_key: key })
+          } as const;
+          if (mode === "abbreviated") return {
+            ...common, ...mention.proposal, ...(support === undefined ? {} : { supporting_span_ids: [support.entry.span_id] }),
+            temporal_reading: time === undefined ? { kind: "undated" } : {
+              kind: "interval", start_iso: proposedStart, end_iso: proposedEnd, time_span_id: time.entry.span_id
+            }
+          } satisfies CallerObservationProposal;
+          const { workspace_id, root_id, source_version, content_digest, text } = mention.entry;
+          return {
+            ...common, workspace_id, root_id, source_version, content_digest, mention_span: mention.entry,
+            supporting_spans: support === undefined ? [] : [support.entry], verbatim_text: text,
+            observation_kind: "instance_mention", compatibility_keys: [],
+            temporal_reading: time === undefined ? { kind: "undated" } : {
+              kind: "interval", start_iso: proposedStart, end_iso: proposedEnd, time_span: time.entry
+            }
+          } satisfies GroundedObservation;
+        });
+        const page = await recall(query, {
+          mode: "select", max_observation_steps: 0, contract: { objective: { kind: "open_qa" }, ...contract },
+          [mode === "full" ? "observations" : "observation_proposals"]: observations
+        });
+        expect(page.task_delivery_receipt).toBeDefined();
+        return page.task_delivery_receipt!;
+      };
+      for (const form of ["abbreviated", "full"] as const) {
+        const item = await submit(form, "Which book did I read?", [
+          ...["For sure.", "No problem.", "Assistant", "Do you read Dune?"].map((text, i) => ({ id: `filler-${i}`, mention: find("filler", text) })),
+          { id: "book", mention: find("filler", "Dune") }
+        ]);
+        expect(item.evidence_synthesis?.confirmed_components.map(({ observation_ids }) => observation_ids)).toEqual([["book"]]);
+        expect(item.evidence_synthesis?.candidate_components.flatMap(({ observation_ids }) => observation_ids).sort())
+          .toEqual(["filler-0", "filler-1", "filler-2", "filler-3"]);
+        const dinner = await submit(form, "How many dinner parties did I attend?", [
+          { id: "wrong-event", mention: find("dinner", "I attended a cooking class."),
+            support: find("dinner", "I attended a dinner party: the winter banquet.") },
+          { id: "linked-event", mention: find("dinner", "the winter banquet"),
+            support: find("dinner", "I attended a dinner party: the winter banquet.") }
+        ], { objective: { kind: "exact_count" } });
+        expect(dinner.evidence_synthesis?.confirmed_components[0]?.observation_ids).toEqual(["linked-event"]);
+        expect(dinner.evidence_synthesis?.candidate_components[0]?.observation_ids).toEqual(["wrong-event"]);
+
+        const degree = await submit(form, "When did I receive my master's degree?", [
+          { id: "wrong-degree", mention: find("degree", "I received a bachelor's degree.") },
+          { id: "right-degree", mention: find("degree", "I received a master's degree.") }
+        ]);
+        expect(degree.evidence_synthesis?.confirmed_components[0]?.observation_ids).toEqual(["right-degree"]);
+        expect(degree.evidence_synthesis?.candidate_components[0]?.observation_ids).toEqual(["wrong-degree"]);
+
+        const photo = find("calendar", "Café: I took the photo at the beach last month.");
+        const calendar = await submit(form, "When did I take the photo?", [{ id: "photo", mention: photo }]);
+        expect(calendar.evidence_synthesis?.confirmed_components[0]).toMatchObject({
+          recorded_at: SOURCE_CLOCK, resolved_interval: {
+            start_iso: "2022-12-01T00:00:00.000Z", end_iso: "2022-12-31T23:59:59.999Z", verbatim_anchor: "last month"
+          }
+        });
+        const forgedBounds = await submit(form, "When did I take the photo?", [{ id: "photo", mention: photo, time: photo }]);
+        expect(forgedBounds.evidence_synthesis?.confirmed_components[0]?.resolved_interval)
+          .toEqual(calendar.evidence_synthesis?.confirmed_components[0]?.resolved_interval);
+        const stolen = await submit(form, "When did I paint the studio?", [{
+          id: "studio", mention: find("calendar", "I painted the studio."), time: photo
+        }]);
+        expect(stolen.evidence_synthesis?.confirmed_components[0]).toMatchObject({ resolved_interval: null });
+        const broad = await submit(form, "When did I paint the studio?", [{
+          id: "studio-broad", mention: find("different-events", "I took a photo last month. I painted the studio.")
+        }]);
+        expect(broad.evidence_synthesis?.confirmed_components[0]).toMatchObject({ resolved_interval: null });
+
+        const marathon = find("calendar", "I will participate in the marathon tomorrow.");
+        const scheduled = await submit(form, "When will I participate in the marathon?", [{ id: "future", mention: marathon }], {
+          allowed_realization_states: ["planned_or_hypothetical"]
+        });
+        expect(scheduled.evidence_synthesis?.confirmed_components[0]).toMatchObject({
+          support_role: "scheduled", resolved_interval: {
+            start_iso: "2023-01-02T00:00:00.000Z", end_iso: "2023-01-02T23:59:59.999Z", verbatim_anchor: "tomorrow"
+          }
+        });
+        const notRealized = await submit(form, "When will I participate in the marathon?", [{ id: "future", mention: marathon }]);
+        expect(notRealized.evidence_synthesis?.disqualified_mentions).toMatchObject([{ observation_id: "future", reason: "realization_mismatch" }]);
+
+        const measures = await submit(form, "course trip fee", [
+          ...["2.", "3.", "4.", "5."].map((text, i) => ({ id: `marker-${i}`, mention: find("measures", text) })),
+          { id: "course", mention: find("measures", "The course takes 5 days."), measure: { kind: "extensive", value: 5, unit: "days" } },
+          { id: "trip", mention: find("measures", "The trip takes 3 days."), measure: { kind: "extensive", value: 3, unit: "days" } },
+          { id: "floor", mention: find("measures", "The fee was over $1,000."), measure: { kind: "intensive", value: 1000, unit: "$" } },
+          { id: "invented", mention: find("measures", "The trip takes 3 days."), key: "fabricated" }
+        ]);
+        expect(measures.rejected_observation_proposals).toEqual(expect.arrayContaining([
+          ...[0, 1, 2, 3].map((i) => ({ observation_id: `marker-${i}`, reason: "count_numeral_without_referent" })),
+          { observation_id: "invented", reason: "quote_mismatch" }
+        ]));
+        const quantities = measures.evidence_synthesis?.confirmed_components;
+        expect(quantities).toEqual(expect.arrayContaining([
+          expect.objectContaining({ observation_ids: ["course"], measure: expect.objectContaining({ value: 5, unit: "days" }) }),
+          expect.objectContaining({ observation_ids: ["trip"], measure: expect.objectContaining({ value: 3, unit: "days" }) }),
+          expect.objectContaining({ observation_ids: ["floor"], measure: null, numeric_value: null, representative_quote: "The fee was over $1,000." })
+        ]));
+      }
+      const photo = find("calendar", "Café: I took the photo at the beach last month.");
+      const stale = await client.callTool({ name: "soul.recall", arguments: {
+        ...capableRecallConsumerDeclaration(), query: "When did I take the photo?", response_view: "passage",
+        task_evidence: { contract: { objective: { kind: "open_qa" } }, observation_proposals: [{
+          ...photo.proposal, mention_span_id: "sp_0000000000000000_S1", observation_id: "stale"
+        }] }
+      } });
+      expect(stale.structuredContent).toMatchObject({ ok: false, error: { code: "VALIDATION" } });
+    }));
+});

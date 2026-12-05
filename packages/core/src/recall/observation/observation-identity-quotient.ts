@@ -1,12 +1,28 @@
 import {
   canonicalJson, SourceSemanticResourceLedger, type AuthoritativeEvidenceSynthesis, type GroundedDifferenceEdge,
-  type GroundedEqualityEdge, type GroundedObservation, type ObservationIdentitySort
+  type GroundedEqualityEdge, type GroundedObservation, type ObservationIdentitySort, type TaskContract
 } from "@do-soul/alaya-protocol";
 import type { ThreeValuedTruth } from "./guard-model.js";
 import { normalizeBindingValue, readJoinDomainValue } from "./premise-bindings.js";
 
 type IdentityEntry = Readonly<{ observation: GroundedObservation; qualification: ThreeValuedTruth }>;
 type IdentityQuotient = NonNullable<AuthoritativeEvidenceSynthesis["identity_quotient"]>;
+
+const WEEKLY_DAY_COUNT = /\b(?:days?|weekdays?)\s+(?:a|per|each|every)\s+week\b/iu;
+
+export function isWeekdayRecurrence(contract: Pick<TaskContract, "identity_sort">): boolean {
+  return contract.identity_sort?.kind === "recurrence_slot" && contract.identity_sort.projection === "weekday";
+}
+
+export function inferWeekdayIdentitySort(contract: Pick<TaskContract, "identity_sort" | "objective" | "query_tokens">, queryText?: string) {
+  if (contract.identity_sort !== undefined || (contract.objective.kind !== "exact_count" && contract.objective.kind !== "at_least_k")) {
+    return undefined;
+  }
+  if (WEEKLY_DAY_COUNT.test(queryText ?? "") || WEEKLY_DAY_COUNT.test(contract.query_tokens?.join(" ") ?? "")) {
+    return { kind: "recurrence_slot", projection: "weekday" } as const;
+  }
+  return undefined;
+}
 
 /** Emits structural_exact edges from the selected identity_sort without fabricating edges for unbound mentions or equated aliases. */
 export function sortStructuralEdges(

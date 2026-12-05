@@ -29,14 +29,15 @@ import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { admitFullCallerObservation } from "./grounded-observation-admission.js";
 import { canIndependentlyQualify } from "./mention-component-contraction.js";
 import { reconcileObservationAdmission } from "./observation-admission-identity.js";
-import { sortedIdentityKey } from "./observation-identity-quotient.js";
+import { applySiblingCalendarLocality } from "./temporal-quote-grounding.js";
+import { inferWeekdayIdentitySort, isWeekdayRecurrence, sortedIdentityKey } from "./observation-identity-quotient.js";
 import {
   isObservationPhysicallyCovered,
   isSpanPhysicallyCovered,
   mergeVersionedPhysicalIntervals, versionedPinKey
 } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, readJoinDomainValue, resolveObservationGoalIds } from "./premise-bindings.js";
-import { inferWeekdayIdentitySort, isWeekdayRecurrence } from "./recurrence-weekday-operands.js";
+import { compilePositiveRequirement } from "./positive-constraint-grounding.js";
 import {
   buildExhaustedScopeCertificate,
   checkObservationReservation,
@@ -221,13 +222,17 @@ export function bindCallerTaskEvidence(
     ...(queryTokens.length > 0 ? { query_tokens: queryTokens } : {})
   };
   const attribution = {
+    requirement: compilePositiveRequirement(options?.queryText, contract),
+    temporal_requirement_kind: contract.temporal_requirement.kind,
+    objective_as_of_iso: contract.objective.as_of_iso,
     ...(contract.target_subject === undefined ? {} : { target_subject: contract.target_subject }),
     ...(contract.premise_goals === undefined ? {} : { premise_goals: contract.premise_goals }),
     ...(options?.hostExposures === undefined ? {} : { exposures: options.hostExposures })
   };
   const direct = (caller.observations ?? []).map((obs) =>
     admitFullCallerObservation(obs, contract.task_revision, contract.identity_sort, options?.meter, attribution));
-  const { observations: reconciledObs, rejections } = reconcileObservationAdmission([...direct, ...(options?.resolvedObservationAdmissions ?? [])], {
+  const admitted = applySiblingCalendarLocality([...direct, ...(options?.resolvedObservationAdmissions ?? [])], options?.meter);
+  const { observations: reconciledObs, rejections } = reconcileObservationAdmission(admitted, {
     meter: options?.meter, rejectDependencies: true
   });
   const goals = contract.premise_goals ?? [];

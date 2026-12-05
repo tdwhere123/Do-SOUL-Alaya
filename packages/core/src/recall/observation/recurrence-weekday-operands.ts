@@ -5,7 +5,7 @@ import type {
 import { fieldContractSha256 } from "../../shared/field-hash.js";
 import { RecallEnvelopeFraming } from "../runtime/recall-envelope-framing.js";
 import { admitGroundedObservations } from "./grounded-observation-admission.js";
-import { sortedIdentityKey } from "./observation-identity-quotient.js";
+import { isWeekdayRecurrence, sortedIdentityKey } from "./observation-identity-quotient.js";
 import { versionedPinKey } from "./physical-interval-coverage.js";
 import { normalizeBindingValue, parseWeekdayToken } from "./premise-bindings.js";
 import { issueHostSpanCatalog, resolveSpanTurnAttribution } from "./span-catalog.js";
@@ -13,7 +13,6 @@ import { directoryQueryTokens, isTaskDistinctionToken, tokenizeNeutral, tokensMo
 
 const WEEKDAY = /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday)(s?)\b/giu;
 const RECURRENCE = /\b(?:weekly|a week|per week|every week|each week|routine|schedule|regularly)\b/iu;
-const WEEKLY_DAY_COUNT = /\b(?:days?|weekdays?)\s+(?:a|per|each|every)\s+week\b/iu;
 const MONTH = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
 const DATED_WEEKDAY = new RegExp(String.raw`^\s*,?\s+(?:(?:${MONTH})\.?\s+\d{1,2}\b|\d{1,2}(?:st|nd|rd|th)?\s+(?:${MONTH})\b|\d{1,2}[/-]\d{1,2}\b)`, "iu");
 const NON_ACTIVITY = new Set("attend attends attending attended day days time times weekday weekdays weekend weekends week weeks weekly per each every often routine schedule regularly currently take takes go goes monday mondays tuesday tuesdays wednesday wednesdays thursday thursdays friday fridays saturday saturdays sunday sundays".split(" "));
@@ -26,20 +25,6 @@ const CLAUSE = new RegExp(String.raw`(?:[^.!?;\r\n]|(?<=\b(?:${MONTH}))\.(?=[^\S
 
 type RelativeSpan = Readonly<{ rel_start: number; rel_end: number }>;
 type WeekdayOccurrence = Readonly<{ key: string; weekday: string; mention: RelativeSpan; clause: RelativeSpan; quote: string }>;
-
-export function isWeekdayRecurrence(contract: Pick<TaskContract, "identity_sort">): boolean {
-  return contract.identity_sort?.kind === "recurrence_slot" && contract.identity_sort.projection === "weekday";
-}
-
-export function inferWeekdayIdentitySort(contract: Pick<TaskContract, "identity_sort" | "objective" | "query_tokens">, queryText?: string) {
-  if (contract.identity_sort !== undefined || (contract.objective.kind !== "exact_count" && contract.objective.kind !== "at_least_k")) {
-    return undefined;
-  }
-  if (WEEKLY_DAY_COUNT.test(queryText ?? "") || WEEKLY_DAY_COUNT.test(contract.query_tokens?.join(" ") ?? "")) {
-    return { kind: "recurrence_slot", projection: "weekday" } as const;
-  }
-  return undefined;
-}
 
 /** Produces conditional witnesses exclusively from the pinned bytes available on this page. */
 export function admitRecurrenceWeekdayOperands(

@@ -11,6 +11,7 @@ import {
   type ObservationAdmissionResult,
   type ObservationIdentitySort,
   type ObservationReadTarget,
+  type CallerTaskContractInput,
   type PremiseGoal,
   type SourceExposureDescriptor,
   type SourceSemanticResourceLedger
@@ -23,12 +24,14 @@ import {
   rangesContainNumericTarget
 } from "./numeric-quote-grounding.js";
 import { admissionObservationId, reconcileObservationAdmission } from "./observation-admission-identity.js";
+import { applySiblingCalendarLocality, resolveObservationCalendar } from "./temporal-quote-grounding.js";
 import { observationOperandSpans, observationSpanMatchesPin, readTargetMatchesObsPin } from "./physical-interval-coverage.js";
 import { isProposalIdentifierGroundedInExposure, reconcileObservationBindings } from "./premise-bindings.js";
+import { compilePositiveRequirement, groundObservationRealization, verifyPositiveConstraint } from "./positive-constraint-grounding.js";
+import { inferWeekdayIdentitySort } from "./observation-identity-quotient.js";
 import { computeExposureSlicePin, parsePinnedPublicSpanPin, verifyCatalogBoundToExposure } from "./span-catalog.js";
-import { groundStateValue } from "./state-value-grounding.js";
+import { groundObservationMeasure, groundStateValue, hasQualifiedQuantity } from "./state-value-grounding.js";
 import { findExposureForObservation, resolveGroundedSubjectMatch, resolveObservationTurnSpeaker } from "./subject-attribution.js";
-import { hasTemporalExpressionCue } from "./temporal-quote-grounding.js";
 
 export type ObservationAdmissionOptions = Readonly<{
   reject_bare_count_summary?: boolean;
@@ -39,8 +42,10 @@ export type ObservationAdmissionOptions = Readonly<{
   premise_goals?: readonly PremiseGoal[];
   temporal_requirement_kind?: "any" | "within_window";
   objective_as_of_iso?: string;
+  host_question?: Readonly<{ text?: string; contract: CallerTaskContractInput }>;
   meter?: SourceSemanticResourceLedger;
 }>;
+type PositiveRequirement = ReturnType<typeof compilePositiveRequirement>;
 
 /** Language-agnostic check for bare numeric strings lacking any alphabetic referent. */
 export function isBareCountNumeral(text: string): boolean {
@@ -57,7 +62,7 @@ export function admitGroundedObservation(
 ): ObservationAdmissionResult {
   const catalog = verifyCatalogBoundToExposure(catalogInput);
   const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  return admitObservationWithVerifiedCatalog(catalog, spanMap, candidateInput, options);
+  return admitObservationWithVerifiedCatalog(catalog, spanMap, candidateInput, options, compileAdmissionRequirement(options));
 }
 
 /** Admits a batch of candidate observations, verifying the HostSpanCatalog once per batch. */
@@ -68,15 +73,26 @@ export function admitGroundedObservations(
 ): Readonly<{ catalog: HostSpanCatalog; admitted: readonly GroundedObservation[]; results: readonly ObservationAdmissionResult[] }> {
   const catalog = verifyCatalogBoundToExposure(catalogInput);
   const spanMap = new Map(catalog.spans.map((span) => [span.span_id, span]));
-  const individual = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options));
+  const requirement = compileAdmissionRequirement(options);
+  const individual = candidates.map((candidate) => admitObservationWithVerifiedCatalog(catalog, spanMap, candidate, options, requirement));
   const { rejections } = reconcileObservationAdmission(individual, options);
-  const results = individual.map((result) => rejections.get(admissionObservationId(result)) ?? result);
-  applyDisjointSiblingTemporalLocality(results, candidates, options);
+  const reconciled = individual.map((result) => rejections.get(admissionObservationId(result)) ?? result);
+  const submitted = options?.verify_proposal_operands === true ? undefined : new Map(candidates.map((candidate) => [
+    candidate.observation_id, candidate.temporal_reading.kind === "interval" ? candidate.temporal_reading.caller_time_quote : undefined
+  ]));
+  const results = options?.allow_ungrounded_temporal_span === true ? reconciled : applySiblingCalendarLocality(reconciled, options?.meter, submitted);
   const { observations: admitted, rejections: finalRejections } = reconcileObservationAdmission(results, options);
   for (const [index, result] of results.entries()) {
     results[index] = finalRejections.get(admissionObservationId(result)) ?? result;
   }
   return { catalog, admitted, results };
+}
+
+function compileAdmissionRequirement(options?: ObservationAdmissionOptions): PositiveRequirement | undefined {
+  const context = options?.host_question;
+  if (context === undefined) return undefined;
+  const identity_sort = options?.identity_sort ?? context.contract.identity_sort ?? inferWeekdayIdentitySort(context.contract, context.text);
+  return compilePositiveRequirement(context.text, { ...context.contract, identity_sort });
 }
 
 /** Checks the full caller row before it can participate in binding or ID resolution. */
@@ -85,7 +101,9 @@ export function admitFullCallerObservation(
   taskRevision: string,
   identitySort?: ObservationIdentitySort,
   meter?: SourceSemanticResourceLedger,
-  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals"> & Readonly<{ exposures?: readonly SourceExposureDescriptor[] }>
+  attribution?: Pick<ObservationAdmissionOptions, "target_subject" | "premise_goals" | "temporal_requirement_kind" | "objective_as_of_iso"> & Readonly<{
+    exposures?: readonly SourceExposureDescriptor[]; requirement?: PositiveRequirement
+  }>
 ): ObservationAdmissionResult {
   meter?.charge(1, 256, "full caller observation admission");
   const id = obs.observation_id;
@@ -96,14 +114,28 @@ export function admitFullCallerObservation(
     return reject(id, "quote_mismatch", "verbatim_text must match the mention span");
   }
   const spans = [obs.mention_span, ...obs.supporting_spans];
-  const hostExposure = findExposureForObservation(obs, attribution?.exposures);
+  const hostExposure = enclosingStateExposure(obs, obs.mention_span, attribution?.exposures) ?? undefined;
+  if (hostExposure !== undefined && obs.recorded_at !== undefined && obs.recorded_at !== hostExposure.recorded_at) {
+    return reject(id, "exposure_metadata_mismatch", "caller recorded_at contradicts exposure recorded_at");
+  }
   const groundingFailure = validateMentionKind(id, obs.observation_kind, obs.mention_span.text)
     ?? verifyExplicitNumericMeasure(obs, spans, { verify_proposal_operands: true, meter });
   if (groundingFailure !== null) return groundingFailure;
-  const stateValue = resolveProposalStateValue(obs, spans, (span) => enclosingStateExposure(obs, span, attribution?.exposures), meter);
+  const exposureFor = (span: IssuedSpanEntry) => enclosingStateExposure(obs, span, attribution?.exposures);
+  const operands = resolveQuantityOperands(obs, spans, exposureFor, meter);
+  const stateValue = resolveProposalStateValue(operands, spans, exposureFor, meter);
   if (typeof stateValue === "object") return stateValue;
   const binding = reconcileObservationBindings(obs, identitySort);
   if ("reason" in binding) return reject(id, binding.reason, binding.detail);
+  if (hostExposure !== undefined && obs.canonical_key !== undefined &&
+      !isProposalIdentifierGroundedInExposure(hostExposure.text, obs.canonical_key, undefined)) {
+    return reject(id, "quote_mismatch", "proposed canonical_key has no lexical grounding in exposure text");
+  }
+  const temporalReading = resolveObservationCalendar({
+    mention: obs.mention_span, timeSpan: obs.temporal_reading.kind === "interval" ? obs.temporal_reading.time_span : undefined,
+    exposure: hostExposure, identitySort, temporalKind: attribution?.temporal_requirement_kind, asOf: attribution?.objective_as_of_iso, meter
+  });
+  const qualification = groundCallerQualification(obs, attribution?.requirement, hostExposure, meter);
   const subjectMatch = attribution !== undefined && obs.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: obs.subject_match,
@@ -114,15 +146,22 @@ export function admitFullCallerObservation(
         goal_ids: obs.goal_ids,
         referent_resolution: obs.referent_resolution,
         support_role: obs.support_role,
-        temporal_reading: obs.temporal_reading,
+        temporal_reading: temporalReading,
         ...(attribution.target_subject === undefined ? {} : { target_subject: attribution.target_subject }),
         ...(attribution.premise_goals === undefined ? {} : { premise_goals: attribution.premise_goals })
       })
     : obs.subject_match;
+  const { effective_at_iso: proposedEffective, state_value: _state, measure: _measure, realization_guard: _guard, ...rest } = obs;
+  const recordedAt = hostExposure?.recorded_at ?? obs.recorded_at;
+  const effectiveAtIso = hostExposure === undefined && attribution?.requirement === undefined ? proposedEffective
+    : resolveEffectiveAtIso(proposedEffective, temporalReading, { verify_proposal_operands: true });
   return {
     status: "admitted",
     observation: {
-      ...obs,
+      ...rest, ...qualification, temporal_reading: temporalReading,
+      ...(recordedAt === undefined ? {} : { recorded_at: recordedAt }),
+      ...(operands.measure === undefined ? {} : { measure: operands.measure }),
+      ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
       ...(stateValue === undefined ? {} : { state_value: stateValue }),
       ...(binding.bindings === undefined ? {} : { bindings: binding.bindings }),
       subject_match: subjectMatch,
@@ -135,7 +174,8 @@ function admitObservationWithVerifiedCatalog(
   catalog: HostSpanCatalog,
   spanMap: ReadonlyMap<string, IssuedSpanEntry>,
   candidateInput: GroundedObservationInput,
-  options?: ObservationAdmissionOptions
+  options?: ObservationAdmissionOptions,
+  requirement?: PositiveRequirement
 ): ObservationAdmissionResult {
   const candidate = GroundedObservationInputSchema.parse(candidateInput);
   options?.meter?.charge(1, 256, "grounded observation admission");
@@ -146,14 +186,15 @@ function admitObservationWithVerifiedCatalog(
   const mentionSpan = spanMap.get(candidate.mention_span_id)!;
   const supporting = resolveSupportingSpans(candidate, spanMap);
   if ("reason" in supporting) return supporting;
-  const temporal = resolveTemporalReading(candidate, spanMap, options, exposure);
+  const temporal = resolveTemporalReading(candidate, mentionSpan, spanMap, options, exposure);
   if ("reason" in temporal) return temporal;
   const spans = [mentionSpan, ...supporting.spans];
   const verifyOperands = options?.verify_proposal_operands === true ||
     (candidate.state_value !== undefined && candidate.measure !== undefined);
   const operandFailure = verifyExplicitNumericMeasure(candidate, spans, verifyOperands ? { ...options, verify_proposal_operands: true } : options);
   if (operandFailure !== null) return operandFailure;
-  const stateValue = verifyOperands ? resolveProposalStateValue(candidate, spans, () => exposure, options?.meter) : candidate.state_value;
+  const operands = verifyOperands ? resolveQuantityOperands(candidate, spans, () => exposure, options?.meter) : candidate;
+  const stateValue = verifyOperands ? resolveProposalStateValue(operands, spans, () => exposure, options?.meter) : operands.state_value;
   if (typeof stateValue === "object") return stateValue;
   const bindingResult = reconcileObservationBindings(candidate, options?.identity_sort);
   if ("reason" in bindingResult) return reject(candidate.observation_id, bindingResult.reason, bindingResult.detail);
@@ -161,6 +202,10 @@ function admitObservationWithVerifiedCatalog(
     return reject(candidate.observation_id, "quote_mismatch", "proposed entity or canonical_key identifier has no lexical grounding in exposure text");
   }
   const effectiveAtIso = resolveEffectiveAtIso(candidate.effective_at_iso, temporal.reading, options);
+  const qualification = options?.verify_proposal_operands === true
+    ? groundCallerQualification({ ...candidate, mention_span: mentionSpan, supporting_spans: supporting.spans }, requirement, exposure, options.meter)
+    : { category_match: candidate.category_match, realization_state: candidate.realization_state,
+        ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }) };
   const subjectMatch = options?.verify_proposal_operands === true && candidate.subject_match === "true"
     ? resolveGroundedSubjectMatch({
         subject_match: candidate.subject_match,
@@ -183,15 +228,14 @@ function admitObservationWithVerifiedCatalog(
     mention_span: mentionSpan, supporting_spans: supporting.spans, verbatim_text: mentionSpan.text,
     observation_kind: candidate.observation_kind ?? "instance_mention",
     compatibility_keys: candidate.compatibility_keys ?? [],
-    subject_match: subjectMatch, category_match: candidate.category_match, realization_state: candidate.realization_state,
+    subject_match: subjectMatch, ...qualification,
     temporal_reading: temporal.reading, read_target: expectedReadTarget(exposure),
     ...(candidate.task_revision === undefined ? {} : { task_revision: candidate.task_revision }),
     ...(candidate.canonical_key === undefined ? {} : { canonical_key: candidate.canonical_key }),
-    ...(candidate.realization_guard === undefined ? {} : { realization_guard: candidate.realization_guard }),
     ...(stateValue === undefined ? {} : { state_value: stateValue }),
     ...(bindingResult.bindings === undefined ? {} : { bindings: bindingResult.bindings }),
     ...(candidate.goal_ids === undefined ? {} : { goal_ids: candidate.goal_ids }),
-    ...(candidate.measure === undefined ? {} : { measure: candidate.measure }),
+    ...(operands.measure === undefined ? {} : { measure: operands.measure }),
     ...(candidate.support_role === undefined ? {} : { support_role: candidate.support_role }),
     ...(candidate.referent_resolution === undefined ? {} : { referent_resolution: candidate.referent_resolution }),
     ...(effectiveAtIso === undefined ? {} : { effective_at_iso: effectiveAtIso }),
@@ -316,6 +360,33 @@ function resolveProposalStateValue(
     ?? reject(candidate.observation_id, "quote_mismatch", "state_value and its measure must be grounded in the cited spans");
 }
 
+function resolveQuantityOperands(
+  candidate: Pick<GroundedObservationInput, "observation_id" | "measure" | "value_quote" | "state_value">,
+  spans: readonly IssuedSpanEntry[],
+  exposureFor: (span: IssuedSpanEntry) => SourceExposureDescriptor | null | undefined,
+  meter?: SourceSemanticResourceLedger
+): typeof candidate {
+  if (candidate.measure === undefined) return candidate;
+  const byExposure = new Map<SourceExposureDescriptor, IssuedSpanEntry[]>();
+  for (const span of spans) {
+    const source = exposureFor(span);
+    if (source == null) continue;
+    const group = byExposure.get(source) ?? [];
+    group.push(span);
+    byExposure.set(source, group);
+  }
+  if (byExposure.size === 0) return candidate;
+  const statuses = [...byExposure].map(([source, spans]) =>
+    groundObservationMeasure(candidate.measure!, candidate.value_quote, { source, spans }, meter));
+  if (statuses.includes("bounded")) {
+    const { measure: _measure, state_value: state, ...rest } = candidate;
+    const preserve = state !== undefined &&
+      (extractCompleteNumericTokens(state, meter).length === 0 || hasQualifiedQuantity(state, meter));
+    return preserve ? { ...rest, state_value: state } : rest;
+  }
+  return candidate;
+}
+
 /**
  * Preserves physical `recorded_at` authority on `undated` proposals and prevents point `effective_at_iso`
  * from collapsing any non-point `[start_iso, end_iso]` interval (`start_iso < end_iso`).
@@ -333,92 +404,38 @@ function resolveEffectiveAtIso(
 }
 
 function resolveTemporalReading(
-  candidate: GroundedObservationInput,
-  spanMap: ReadonlyMap<string, IssuedSpanEntry>,
-  options?: ObservationAdmissionOptions,
-  exposure?: SourceExposureDescriptor
+  candidate: GroundedObservationInput, mention: IssuedSpanEntry, spanMap: ReadonlyMap<string, IssuedSpanEntry>,
+  options: ObservationAdmissionOptions | undefined, exposure: SourceExposureDescriptor
 ): Readonly<{ reading: GroundedObservation["temporal_reading"] }> | (ObservationAdmissionResult & { status: "rejected" }) {
-  if (candidate.temporal_reading.kind === "undated") return { reading: { kind: "undated" } };
-  const timeSpan = spanMap.get(candidate.temporal_reading.time_span_id);
-  if (timeSpan === undefined) return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${candidate.temporal_reading.time_span_id} not in catalog`);
-  if (options?.allow_ungrounded_temporal_span !== true) {
-    const quote = candidate.temporal_reading.caller_time_quote;
-    if (options?.verify_proposal_operands === true && quote === undefined) return { reading: { kind: "undated" } };
-    if (quote !== undefined) {
-      const ranges = findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter);
-      if (ranges.length === 0 || quote.trim() === timeSpan.text.trim()) return { reading: { kind: "undated" } };
-      if (options?.verify_proposal_operands === true && !hasTemporalExpressionCue(quote)) return { reading: { kind: "undated" } };
-    }
+  const proposed = candidate.temporal_reading;
+  const timeSpan = proposed.kind === "interval" ? spanMap.get(proposed.time_span_id) : undefined;
+  if (proposed.kind === "interval" && timeSpan === undefined) {
+    return reject(candidate.observation_id, "unknown_supporting_span", `time_span_id ${proposed.time_span_id} not in catalog`);
   }
-  if (options?.verify_proposal_operands === true && options.identity_sort?.kind === "recurrence_slot" &&
-      options.identity_sort.projection === "weekday" && options.temporal_requirement_kind === "any" &&
-      options.objective_as_of_iso === undefined) {
-    return { reading: { kind: "undated" } };
-  }
-  const startIso = candidate.temporal_reading.start_iso;
-  const endIso = candidate.temporal_reading.end_iso;
-  if (options?.verify_proposal_operands === true && exposure?.recorded_at !== undefined &&
-      (candidate.realization_state === "realized_current" || candidate.realization_state === "realized_historical")) {
-    const recMs = Date.parse(exposure.recorded_at), startMs = Date.parse(startIso);
-    if (Number.isFinite(recMs) && Number.isFinite(startMs) && startMs > recMs + 86_400_000 &&
-        !/\b\d{4}\b/u.test(candidate.temporal_reading.caller_time_quote ?? "")) {
+  if (options?.verify_proposal_operands !== true && proposed.kind === "interval") {
+    // Host-produced inputs can already carry typed intervals. MCP proposals always use calendar verification.
+    if (options?.allow_ungrounded_temporal_span !== true && proposed.caller_time_quote !== undefined &&
+        !findUnsplitQuoteCodeRanges(timeSpan!, proposed.caller_time_quote, options?.meter).length) {
       return { reading: { kind: "undated" } };
     }
+    return { reading: { kind: "interval", start_iso: proposed.start_iso, end_iso: proposed.end_iso, time_span: timeSpan! } };
   }
-  return { reading: { kind: "interval", start_iso: startIso, end_iso: endIso, time_span: timeSpan } };
+  const context = options?.host_question;
+  const identitySort = options?.identity_sort ?? (context === undefined ? undefined : inferWeekdayIdentitySort(context.contract, context.text));
+  return { reading: resolveObservationCalendar({
+    mention, timeSpan, quote: proposed.kind === "interval" ? proposed.caller_time_quote : undefined, exposure, identitySort,
+    temporalKind: options?.temporal_requirement_kind, asOf: options?.objective_as_of_iso, meter: options?.meter
+  }) };
 }
 
-function applyDisjointSiblingTemporalLocality(
-  results: ObservationAdmissionResult[],
-  candidates: readonly GroundedObservationInput[],
-  options?: ObservationAdmissionOptions
-): void {
-  if (options?.allow_ungrounded_temporal_span === true) return;
-  const admittedIdx: number[] = [];
-  for (let i = 0; i < results.length; i += 1) if (results[i]!.status === "admitted") admittedIdx.push(i);
-  if (admittedIdx.length < 2) return;
-  const overlaps = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
-    Math.max(a.rel_start, b.rel_start) < Math.min(a.rel_end, b.rel_end);
-  const disjoint = (a: IssuedSpanEntry, b: IssuedSpanEntry): boolean =>
-    Math.max(a.rel_start, b.rel_start) >= Math.min(a.rel_end, b.rel_end);
-  for (const idx of admittedIdx) {
-    const result = results[idx]!;
-    if (result.status !== "admitted") continue;
-    const obs = result.observation;
-    if (obs.temporal_reading.kind !== "interval") continue;
-    options?.meter?.charge(admittedIdx.length - 1, 0, "sibling locality scan");
-    const timeSpan = obs.temporal_reading.time_span;
-    const mention = obs.mention_span;
-    const overlappingSiblings: GroundedObservation[] = [];
-    for (const otherIdx of admittedIdx) {
-      if (otherIdx === idx) continue;
-      const other = results[otherIdx]!;
-      if (other.status === "admitted" && disjoint(mention, other.observation.mention_span) && overlaps(timeSpan, other.observation.mention_span)) {
-        overlappingSiblings.push(other.observation);
-      }
-    }
-    if (overlappingSiblings.length === 0) continue;
-    const cand = candidates[idx];
-    const quote = cand !== undefined && cand.temporal_reading.kind === "interval" ? cand.temporal_reading.caller_time_quote : undefined;
-    const downgrade = quote === undefined
-      ? overlappingSiblings.some(
-          (sib) => timeSpan.span_id === sib.mention_span.span_id ||
-            (timeSpan.rel_start === sib.mention_span.rel_start && timeSpan.rel_end === sib.mention_span.rel_end)
-        )
-      : !findUnsplitQuoteCodeRanges(timeSpan, quote, options?.meter).some((occ) => {
-          options?.meter?.charge(overlappingSiblings.length, 0, "sibling locality check");
-          return overlappingSiblings.every((sib) => Math.max(occ.relStart, sib.mention_span.rel_start) >= Math.min(occ.relEnd, sib.mention_span.rel_end));
-        });
-    if (!downgrade) continue;
-    const resolvedEffective = resolveEffectiveAtIso(obs.effective_at_iso, { kind: "undated" }, options);
-    const { effective_at_iso: _dropped, ...obsRest } = obs;
-    const undated = GroundedObservationSchema.parse({
-      ...obsRest,
-      ...(resolvedEffective === undefined ? {} : { effective_at_iso: resolvedEffective }),
-      temporal_reading: { kind: "undated" }
-    });
-    results[idx] = { status: "admitted", observation: undated };
-  }
+function groundCallerQualification(
+  candidate: Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard" |
+    "mention_span" | "supporting_spans" | "goal_ids">,
+  requirement: PositiveRequirement | undefined, exposure: SourceExposureDescriptor | undefined, meter?: SourceSemanticResourceLedger
+): Pick<GroundedObservation, "category_match" | "realization_state" | "realization_guard"> {
+  const categoryMatch = candidate.category_match === "false" || candidate.category_match === "unknown" ? candidate.category_match
+    : verifyPositiveConstraint(candidate, requirement, exposure, meter).status === "true" ? candidate.category_match : "unknown";
+  return { category_match: categoryMatch, ...groundObservationRealization(candidate, candidate.mention_span, exposure) };
 }
 
 function expectedReadTarget(exposure: SourceExposureDescriptor): ObservationReadTarget {

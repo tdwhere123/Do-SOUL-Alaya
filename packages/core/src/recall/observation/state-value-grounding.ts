@@ -127,27 +127,55 @@ function findLiteralDisplay(value: string, evidence: StateEvidence, meter?: Sour
   return undefined;
 }
 
-function hasGroundedMeasure(
+type MeasureGrounding = "exact" | "bounded" | "ungrounded";
+const QUANTITY_QUALIFIER = /(?:\b(?:over|under|about|approximately|around|roughly|nearly|almost|at (?:least|most)|(?:more|less|fewer) than|up to|between|minimum of|maximum of)\s*|[<>≤≥~≈]\s*)$/iu;
+const QUANTITY_RANGE_END = /^\s*(?:\+|(?:to|or)\s+\d|[-–—]\s*\d|or\s+(?:more|less|fewer)\b)/iu;
+
+function isQualifiedQuantity(text: string, start: number, end: number): boolean {
+  const before = text.slice(Math.max(0, start - 40), start).replace(/(?:\p{Sc}+|\b[A-Z]{3})\s*$/u, "");
+  const after = text.slice(end, end + 40);
+  return QUANTITY_QUALIFIER.test(before) || QUANTITY_RANGE_END.test(after) ||
+    /\d\s*(?:to|or|[-–—])\s*$/iu.test(before);
+}
+
+export function hasQualifiedQuantity(text: string, meter?: SourceSemanticResourceLedger): boolean {
+  return extractCompleteNumericTokens(text, meter).some(({ start, end }) => isQualifiedQuantity(text, start, end));
+}
+
+function measureGrounding(
   measure: ObservationMeasure, unit: string, decimal: string, position: Scalar["position"] | undefined,
   valueQuote: string | undefined, evidence: StateEvidence, meter?: SourceSemanticResourceLedger
-): boolean {
+): MeasureGrounding {
   const { source, spans } = evidence;
   const { text, interval, citedInterval } = normalizeSource(evidence, false, meter);
   const quotes = valueQuote === undefined ? undefined
     : findUnsplitQuoteCodeRanges({ text: source.text, rel_start: source.start_byte }, valueQuote, meter)
         .filter(({ relStart, relEnd }) => spans.some(({ abs_start, abs_end }) => abs_start <= relStart && relEnd <= abs_end));
   const positions = position === undefined ? ["suffix", "prefix"] as const : [position];
-  return extractCompleteNumericTokens(text, meter).some(({ start, end, value: numericValue }) => {
-    if (numericValue !== measure.value || canonicalDecimalLiteral(text.slice(start, end)) !== decimal) return false;
+  let result: MeasureGrounding = "ungrounded";
+  for (const { start, end, value: numericValue } of extractCompleteNumericTokens(text, meter)) {
+    if (numericValue !== measure.value || canonicalDecimalLiteral(text.slice(start, end)) !== decimal) continue;
     const token = interval(start, end);
     if (token === undefined || (quotes !== undefined && !quotes.some(({ relStart, relEnd }) => relStart <= token.start && token.end <= relEnd))) {
-      return false;
+      continue;
     }
-    return positions.some((position) => {
+    if (citedInterval(start, end) !== undefined && isQualifiedQuantity(text, start, end)) return "bounded";
+    for (const position of positions) {
       const range = sourceScalarRange(text, start, end, unit, position);
-      return range !== undefined && citedInterval(...range) !== undefined && hasLiteralBoundaries(text, ...range, source, true);
-    });
-  });
+      if (range === undefined || citedInterval(...range) === undefined || !hasLiteralBoundaries(text, ...range, source, true)) continue;
+      if (isQualifiedQuantity(text, ...range)) return "bounded";
+      result = "exact";
+    }
+  }
+  return result;
+}
+
+export function groundObservationMeasure(
+  measure: ObservationMeasure, valueQuote: string | undefined, evidence: StateEvidence, meter?: SourceSemanticResourceLedger
+): MeasureGrounding {
+  const unit = normalizeUnit(measure.unit);
+  if (!unit) return "ungrounded";
+  return measureGrounding(measure, unit, canonicalDecimalLiteral(String(measure.value)), undefined, valueQuote, evidence, meter);
 }
 
 /** Returns the display spelling after checking complete source tokens within cited spans. */
@@ -165,7 +193,7 @@ export function groundStateValue(
     const decimal = canonicalDecimalLiteral(String(measure.value));
     if (!unit || (scalar !== undefined && (scalar.decimal !== decimal || (scalar.unit && scalar.unit !== unit)))) return undefined;
     const position = scalar?.unit ? scalar.position : undefined;
-    if (!evidence.some((item) => hasGroundedMeasure(measure, unit, decimal, position, valueQuote, item, meter))) return undefined;
+    if (!evidence.some((item) => measureGrounding(measure, unit, decimal, position, valueQuote, item, meter) === "exact")) return undefined;
   }
   for (const item of evidence) {
     const display = findLiteralDisplay(value, item, meter);

@@ -41,20 +41,24 @@ describe("caller event time admission", () => {
   });
 
   it.each([
-    ["February 14", "2023-02-14"],
-    ["last Saturday", "2023-06-10"],
-    ["2023-05-20", "2023-05-20"],
-    ["in December", "2022-12-01"],
-    ["two weeks ago", "2023-06-01"],
-    ["2023年5月20日", "2023-05-20"],
-    ["2023", "2023-01-01"],
-    ["１２：３０", "2023-06-15"]
-  ])("keeps a byte-backed interval with temporal cue %s", (quote, date) => {
-    const start = `${date}T12:30:00.000Z`;
-    expect(admitTemporalProposal(`The event took place ${quote}.`, quote, start)).toMatchObject({
+    ["February 14, 2023", "2023-02-14", "2023-02-14"],
+    ["last Saturday", "2023-06-10", "2023-06-10"],
+    ["2023-05-20", "2023-05-20", "2023-05-20"],
+    ["December 2022", "2022-12-01", "2022-12-31"],
+    ["two weeks ago", "2023-06-01", "2023-06-01"],
+    ["2023年5月20日", "2023-05-20", "2023-05-20"],
+    ["2023", "2023-01-01", "2023-12-31"]
+  ])("recomputes the civil interval for %s despite different nominated bounds", (quote, start, end) => {
+    expect(admitTemporalProposal(`The event took place ${quote}.`, quote, "2040-01-01T12:30:00.000Z")).toMatchObject({
       status: "admitted", observation: {
-        recorded_at: recordedAt, temporal_reading: { kind: "interval", start_iso: start, end_iso: start }
+        recorded_at: recordedAt, temporal_reading: { kind: "interval", start_iso: `${start}T00:00:00.000Z`, end_iso: `${end}T23:59:59.999Z` }
       }
+    });
+  });
+
+  it.each(["February 14", "in December", "１２：３０"])("does not use caller bounds to complete %s", (quote) => {
+    expect(admitTemporalProposal(`The event took place ${quote}.`, quote)).toMatchObject({
+      status: "admitted", observation: { temporal_reading: { kind: "undated" } }
     });
   });
 });

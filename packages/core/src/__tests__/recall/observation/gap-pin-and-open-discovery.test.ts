@@ -140,13 +140,14 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
     expect(scoreFor("enumerate", [o1, o2, o3])).toEqual([]);
   });
 
-  it("downgrades un-yeared future realized intervals to undated without shifting -1 year and keeps weekday dates when objective_as_of_iso is set", () => {
-    const text = "User: Event on June 10th and last Monday and also June 10, 2023 planned trip.";
+  it("does not supply a missing year and keeps an explicit weekday date when an as-of is set", () => {
+    const text = "User: Event on June 10th. Last Monday we worked. On June 10, 2023 we left.";
     const exp = { ...makeExp("bound-rec", text), recorded_at: "2023-04-15T05:17:00.000Z" };
-    const cat = catWith(exp, ["Event on June 10th", "June 10th", "last Monday", "June 10, 2023", "planned trip"]);
+    const cat = catWith(exp, ["Event on June 10th", "June 10th", "Last Monday", "June 10, 2023", "On June 10, 2023 we left."]);
     const mentionId = requireHostSpan(cat, "Event on June 10th").span_id;
     const noYearSpan = requireHostSpan(cat, "Event on June 10th").span_id;
     const fullSpan = cat.spans.find((s) => s.text === text)!.span_id;
+    const datedSpan = requireHostSpan(cat, "On June 10, 2023 we left.").span_id;
     const base = {
       task_revision: "rev-plan", root_id: exp.root_id, source_version: exp.source_version,
       content_digest: exp.content_digest, mention_span_id: mentionId, subject_match: "true" as const, category_match: "true" as const
@@ -160,18 +161,18 @@ describe("gap pin workspace fallback and open-scope class-grounded discovery", (
       { ...base, observation_id: "relative-no-year", realization_state: "realized_historical", temporal_reading: mkInterval("last Monday", fullSpan, 2023) },
       { ...base, observation_id: "far-future-no-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10th", noYearSpan, 2025) },
       { ...base, observation_id: "planned-no-year", realization_state: "planned_or_hypothetical", temporal_reading: mkInterval("June 10th", noYearSpan, 2023) },
-      { ...base, observation_id: "realized-with-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10, 2023", fullSpan, 2023) }
+      { ...base, mention_span_id: datedSpan, observation_id: "realized-with-year", realization_state: "realized_current", temporal_reading: mkInterval("June 10, 2023", datedSpan, 2023) }
     ], { verify_proposal_operands: true });
     const byId = new Map(admitted.map((o) => [o.observation_id, o.temporal_reading]));
     expect(byId.get("realized-no-year")).toEqual({ kind: "undated" });
     expect(byId.get("relative-no-year")).toEqual({ kind: "undated" });
     expect(byId.get("far-future-no-year")).toEqual({ kind: "undated" });
-    expect(byId.get("planned-no-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
+    expect(byId.get("planned-no-year")).toEqual({ kind: "undated" });
     expect(byId.get("realized-with-year")).toMatchObject({ kind: "interval", start_iso: "2023-06-10T00:00:00.000Z" });
 
     const weekdayWithAsOf = admitGroundedObservations(cat, [{
-      ...base, observation_id: "weekday-as-of", realization_state: "realized_current",
-      temporal_reading: mkInterval("June 10, 2023", fullSpan, 2023)
+      ...base, mention_span_id: datedSpan, observation_id: "weekday-as-of", realization_state: "realized_current",
+      temporal_reading: mkInterval("June 10, 2023", datedSpan, 2023)
     }], {
       verify_proposal_operands: true,
       identity_sort: { kind: "recurrence_slot", projection: "weekday" },

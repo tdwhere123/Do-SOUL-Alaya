@@ -266,6 +266,7 @@ export async function resolveDaemonCallerTaskEvidence(input: Readonly<{
       const candidates = group.items.map(({ proposal }) => toObservationInput(group.catalog, proposal, caller.contract.task_revision));
       const batch = admitGroundedObservations(group.catalog, candidates, {
         meter,
+        host_question: { text: bindOptions.queryText, contract: caller.contract },
         verify_proposal_operands: true,
         ...(caller.contract.identity_sort === undefined ? {} : { identity_sort: caller.contract.identity_sort }),
         ...(caller.contract.target_subject === undefined ? {} : { target_subject: caller.contract.target_subject }),

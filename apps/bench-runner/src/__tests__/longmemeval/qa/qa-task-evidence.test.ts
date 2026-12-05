@@ -469,7 +469,7 @@ it("withholds candidate-only open reductions and renders confirmed evidence with
       }]
     }
   }, navigation, navigation);
-  expect(withStates.verifiedReductionBlock).toContain(`"ordered_state_revisions":[{"effective_iso":"${clock}","qualification":"unknown"`);
+  expect(withStates.verifiedReductionBlock).toContain(`"effective_iso":"${clock}","time_basis":"utterance_recording_time","qualification":"unknown"`);
   const rendered = JSON.parse(withStates.verifiedReductionBlock!.split("\n")[1]!);
   expect(rendered.intensive_state_resolutions).toEqual([{
     state_key: "default_state", status: "ambiguous",
