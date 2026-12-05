@@ -585,6 +585,9 @@ describe("preproduce-manifest CLI", () => {
       ]
     }));
 
+    // NTFS ignores Unix directory modes, so 0o500 cannot inject a publication failure.
+    if (process.platform === "win32") return;
+
     chmodSync(roDir, 0o500);
     try {
       const retryRes = await runWithCapturedStderr(["--manifest", manifestInV2, "--out-dir", outDir, "--manifest-out", manifestV1Out]);
