@@ -3,3 +3,7 @@ module
 public import AlayaFormal.Epistemic.GaloisBelnap
 public import AlayaFormal.Epistemic.PolicySufficiency
 public import AlayaFormal.Epistemic.ChromaticInterval
+public import AlayaFormal.SharedCost.DualAndPhaseTransition
+public import AlayaFormal.SharedCost.RepresentativeBounds
+public import AlayaFormal.SharedCost.ParameterizedCone
+public import AlayaFormal.SharedCost.CircuitExtraction
