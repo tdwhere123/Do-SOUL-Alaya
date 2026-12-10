@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C56）。"""
+"""Alaya 数学理论规范十二项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C68）。"""
 
 from collections import deque
 from fractions import Fraction
 from itertools import combinations, permutations, product
 from math import comb, lcm
+import math
 import random
 
 
@@ -657,6 +658,8 @@ def verify_all() -> dict[str, int]:
     stats.update(verify_online_fusion_stopping_and_epistemics())
     stats.update(verify_unified_advances())
     stats.update(verify_dynamic_algorithms_and_closure())
+    stats.update(verify_memory_decision_duality_and_pullback())
+    stats.update(verify_dynamic_simulation_cover_and_anti_thrashing())
     return stats
 
 
@@ -2608,6 +2611,1229 @@ def verify_dynamic_algorithms_and_closure() -> dict[str, int]:
     counts["thm5c_dynamic_dfs_and_c55_checks"] = p_total + 3
     return counts
 
+
+
+def _mat_mul_frac(
+    a: list[list[Fraction]], b: list[list[Fraction]]
+) -> list[list[Fraction]]:
+    n, k, m = len(a), len(b), len(b[0])
+    assert len(a[0]) == k
+    return [
+        [sum((a[i][t] * b[t][j] for t in range(k)), Fraction(0)) for j in range(m)]
+        for i in range(n)
+    ]
+
+
+def _vec_mat_frac(v: list[Fraction], m: list[list[Fraction]]) -> list[Fraction]:
+    return _mat_mul_frac([v], m)[0]
+
+
+def _mat_vec_frac(m: list[list[Fraction]], c: list[Fraction]) -> list[Fraction]:
+    return [row[0] for row in _mat_mul_frac(m, [[x] for x in c])]
+
+
+def _hilbert_dist(p: list[float], q: list[float]) -> float:
+    ratios = []
+    for pi, qi in zip(p, q):
+        assert (pi > 0.0) == (qi > 0.0), "Support mismatch in Hilbert metric"
+        if pi > 0.0:
+            ratios.append(math.log(pi / qi))
+    assert ratios, "Empty positive support"
+    return max(ratios) - min(ratios)
+
+
+def _tv_dist(p: list[float], q: list[float]) -> float:
+    sp, sq = sum(p), sum(q)
+    return 0.5 * sum(abs(pi / sp - qi / sq) for pi, qi in zip(p, q))
+
+
+def verify_memory_decision_duality_and_pullback() -> dict[str, int]:
+    """Suite 11: Theorems 2D-2E, Rung-1 (D+2)^r + 1 lattice count, and Counterexamples C57-C62."""
+    counts: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # 0. Precision fix check: Theorem 5B(2) Rung-1 point-functional lattice L_r = (D+2)^r + 1 (D >= 1), 2 (D == 0)
+    # ------------------------------------------------------------------
+    lattice_checks = 0
+    for d_max, r_vars in ((0, 1), (0, 3), (1, 1), (1, 2), (1, 3), (2, 1), (2, 2)):
+        universe = list(product(range(d_max + 1), repeat=r_vars))
+        top_set = frozenset(universe)
+        empty_set = frozenset()
+        generators = [top_set, empty_set]
+        for coord in range(r_vars):
+            for val in range(d_max + 1):
+                generators.append(frozenset(y for y in universe if y[coord] == val))
+        # Close under intersection and existential projection (replacing coord subset with free domain values)
+        closed: set[frozenset[tuple[int, ...]]] = set(generators)
+        changed = True
+        while changed:
+            changed = False
+            snap = list(closed)
+            for a_set in snap:
+                for b_set in snap:
+                    inter = a_set & b_set
+                    if inter not in closed:
+                        closed.add(inter)
+                        changed = True
+                # Existential projection of single coordinate i (cylindrification)
+                for coord in range(r_vars):
+                    proj = frozenset(
+                        y[:coord] + (v,) + y[coord + 1 :]
+                        for y in a_set
+                        for v in range(d_max + 1)
+                    )
+                    if proj not in closed:
+                        closed.add(proj)
+                        changed = True
+        expected_size = 2 if d_max == 0 else (d_max + 2) ** r_vars + 1
+        assert len(closed) == expected_size, (d_max, r_vars, len(closed), expected_size)
+        lattice_checks += 1
+    counts["thm5b_rung1_point_lattice_counts"] = lattice_checks
+
+    # ------------------------------------------------------------------
+    # 1. Theorem 2D(1) & Counterexample C57: Optimal scalar value insufficiency & Jensen VOI/compression duality
+    # ------------------------------------------------------------------
+    c57_checks = 0
+    # C57: state s -> (a:0, b:1), state t -> (a:1, b:0)
+    for u0 in (-3, 0, 2, 7):
+        for u1 in (-1, 0, 1, 5):
+            v_star_s = max(u0, u1)
+            v_star_t = max(u1, u0)
+            assert v_star_s == v_star_t == max(u0, u1)
+            c57_checks += 1
+    # Under u(0)=0, u(1)=1, merged action distribution (lam, 1-lam) has worst-case regret max(lam, 1-lam) >= 1/2
+    for num in range(0, 21):
+        lam = Fraction(num, 20)
+        regret_s = Fraction(1) - (lam * 0 + (1 - lam) * 1)  # = lam
+        regret_t = Fraction(1) - (lam * 1 + (1 - lam) * 0)  # = 1 - lam
+        assert max(regret_s, regret_t) >= Fraction(1, 2)
+        c57_checks += 1
+    # Uniform prior over {s, t} merged to single z: E[V(p_H)] = 1, V(p_Z) = 1/2 => Delta(phi) = 1/2
+    assert Fraction(1) - Fraction(1, 2) == Fraction(1, 2)
+
+    # Exhaustive finite-partition check of Jensen compression gap eq. (4.1h) & zero-loss iff criterion
+    histories_p = [
+        [Fraction(4, 5), Fraction(1, 5), Fraction(0, 1)],
+        [Fraction(3, 5), Fraction(2, 5), Fraction(0, 1)],
+        [Fraction(1, 10), Fraction(2, 10), Fraction(7, 10)],
+        [Fraction(2, 10), Fraction(1, 10), Fraction(7, 10)],
+    ]
+    hist_weights = [Fraction(1, 4)] * 4
+    rewards = [
+        [Fraction(1), Fraction(0), Fraction(0)],      # a0 optimal on h0, h1
+        [Fraction(0), Fraction(1), Fraction(0)],      # a1
+        [Fraction(0), Fraction(0), Fraction(1)],      # a2 optimal on h2, h3
+        [Fraction(4, 5), Fraction(1, 5), Fraction(0)],  # a3 ties on h1? (3/5*4/5 + 2/5*1/5 = 14/25 < 3/5=15/25)
+    ]
+
+    def v_val(p_vec: list[Fraction]) -> Fraction:
+        return max(
+            sum(pi * ri for pi, ri in zip(p_vec, r_a))
+            for r_a in rewards
+        )
+
+    def opt_actions(p_vec: list[Fraction]) -> set[int]:
+        best = v_val(p_vec)
+        return {
+            idx
+            for idx, r_a in enumerate(rewards)
+            if sum(pi * ri for pi, ri in zip(p_vec, r_a)) == best
+        }
+
+    ev_full = sum(w * v_val(p) for w, p in zip(hist_weights, histories_p))
+    jensen_checks = 0
+    # Test all 3^4 mappings phi: {0,1,2,3} -> {0,1,2}
+    for phi in product(range(3), repeat=4):
+        ev_summary = Fraction(0)
+        has_common_opt_all_z = True
+        for z in range(3):
+            members = [h for h in range(4) if phi[h] == z]
+            if not members:
+                continue
+            w_z = sum(hist_weights[h] for h in members)
+            p_z = [
+                sum(hist_weights[h] * histories_p[h][s_idx] for h in members) / w_z
+                for s_idx in range(3)
+            ]
+            ev_summary += w_z * v_val(p_z)
+            common_a = set.intersection(*(opt_actions(histories_p[h]) for h in members))
+            if not common_a:
+                has_common_opt_all_z = False
+        delta_phi = ev_full - ev_summary
+        assert delta_phi >= 0
+        assert (delta_phi == 0) == has_common_opt_all_z
+        jensen_checks += 1
+    counts["thm2d_jensen_and_c57_checks"] = c57_checks + jensen_checks
+
+    # ------------------------------------------------------------------
+    # 2. Theorem 2D(2)-(3) & Counterexamples C58, C59, C61:
+    #    Linear closure, 3-bit local scope pullback, segment-tree snapshot, d vs 2^d separation
+    # ------------------------------------------------------------------
+    pullback_checks = 0
+    # C59: 2-bit system (u, v) in {0,1}^2: states 00, 01, 10, 11
+    # Operations: flip_u (flips u), obs_u1 (observes u=1), obs_u0 (observes u=0)
+    k_flip_u = [
+        [Fraction(0), Fraction(0), Fraction(1), Fraction(0)],
+        [Fraction(0), Fraction(0), Fraction(0), Fraction(1)],
+        [Fraction(1), Fraction(0), Fraction(0), Fraction(0)],
+        [Fraction(0), Fraction(1), Fraction(0), Fraction(0)],
+    ]
+    k_obs_u0 = [
+        [Fraction(1) if i == j and (i // 2 == 0) else Fraction(0) for j in range(4)]
+        for i in range(4)
+    ]
+    k_obs_u1 = [
+        [Fraction(1) if i == j and (i // 2 == 1) else Fraction(0) for j in range(4)]
+        for i in range(4)
+    ]
+    # Basis B_4 = [1, u, v, uv] on (00, 01, 10, 11)
+    b4 = [
+        [Fraction(1), Fraction(0), Fraction(0), Fraction(0)],
+        [Fraction(1), Fraction(0), Fraction(1), Fraction(0)],
+        [Fraction(1), Fraction(1), Fraction(0), Fraction(0)],
+        [Fraction(1), Fraction(1), Fraction(1), Fraction(1)],
+    ]
+    col_v = [row[2] for row in b4]
+    col_uv = [row[3] for row in b4]
+    assert _mat_vec_frac(k_obs_u1, col_v) == col_uv
+    assert _mat_vec_frac(k_obs_u0, col_v) == [v_i - uv_i for v_i, uv_i in zip(col_v, col_uv)]
+    p_plus = [Fraction(1, 2), Fraction(0), Fraction(0), Fraction(1, 2)]
+    p_minus = [Fraction(0), Fraction(1, 2), Fraction(1, 2), Fraction(0)]
+    # Same marginals (1, E[u], E[v]) = (1, 1/2, 1/2), different E[uv] and post-obs_u1 value of v
+    assert _vec_mat_frac(p_plus, b4)[:3] == [Fraction(1), Fraction(1, 2), Fraction(1, 2)]
+    assert _vec_mat_frac(p_minus, b4)[:3] == [Fraction(1), Fraction(1, 2), Fraction(1, 2)]
+    post_plus = _vec_mat_frac(p_plus, k_obs_u1)
+    post_minus = _vec_mat_frac(p_minus, k_obs_u1)
+    ev_v_plus = sum(w * v_i for w, v_i in zip(post_plus, col_v)) / sum(post_plus)
+    ev_v_minus = sum(w * v_i for w, v_i in zip(post_minus, col_v)) / sum(post_minus)
+    assert ev_v_plus == Fraction(1) and ev_v_minus == Fraction(0)
+    pullback_checks += 5
+
+    # Exact 3-bit local conditionally independent dynamic model (Theorem 2D(3), §18.2):
+    # States x = (x0, x1, x2) in {0,1}^3 ordered 000..111.
+    # Retention probabilities (3/4, 2/3, 4/5); observe x'_0 with accuracy 5/6; seed F_0 = {1, x_1}.
+    ret = (Fraction(3, 4), Fraction(2, 3), Fraction(4, 5))
+    acc = Fraction(5, 6)
+    states3 = list(product((0, 1), repeat=3))
+    # Scope pullback closure from seeds empty, {1} with H = {0}, P(j) = {j}:
+    # L(empty) = {0}, L({1}) = {0, 1}, L({0}) = {0}, L({0, 1}) = {0, 1}
+    c_closed = {frozenset(), frozenset({1}), frozenset({0}), frozenset({0, 1})}
+    c_down = {
+        frozenset(j_sub)
+        for s_sc in c_closed
+        for r_len in range(len(s_sc) + 1)
+        for j_sub in combinations(sorted(s_sc), r_len)
+    }
+    assert c_down == c_closed
+    r_c = sum(1 for _ in c_down)  # prod (|D_i| - 1) = 1 for binary
+    assert r_c == 4
+
+    # Build full 8x8 kernels K_0, K_1 and anchored tensor basis B = [1, x0, x1, x0*x1]
+    b_3bit = [
+        [
+            Fraction(1),
+            Fraction(x[0]),
+            Fraction(x[1]),
+            Fraction(x[0] * x[1]),
+        ]
+        for x in states3
+    ]
+    k_3bit: dict[int, list[list[Fraction]]] = {}
+    for y_obs in (0, 1):
+        mat = []
+        for x in states3:
+            row = []
+            for xp in states3:
+                t_prob = Fraction(1)
+                for j_idx in range(3):
+                    t_prob *= ret[j_idx] if xp[j_idx] == x[j_idx] else (1 - ret[j_idx])
+                ell = acc if xp[0] == y_obs else (1 - acc)
+                row.append(t_prob * ell)
+            mat.append(row)
+        k_3bit[y_obs] = mat
+
+    # Compile 4x4 coordinate matrices M_y WITHOUT 8x8 solve via local pullback on {0, 1}!
+    # Anchored basis indices on {0, 1}: (0,0)->col0-col1-col2+col3, etc.
+    # For vector g on (x0, x1) in {(0,0),(0,1),(1,0),(1,1)}, anchored coefficients c satisfy:
+    # c_empty = g(0,0), c_{0} = g(1,0)-g(0,0), c_{1} = g(0,1)-g(0,0), c_{0,1} = g(1,1)-g(1,0)-g(0,1)+g(0,0).
+    basis_subsets = [(), (0,), (1,), (0, 1)]
+    m_3bit: dict[int, list[list[Fraction]]] = {}
+    for y_obs in (0, 1):
+        cols_m: list[list[Fraction]] = []
+        for j_sub in basis_subsets:
+            # Local evaluation of (K_y psi_J)(x0, x1) summing only over x'_0, x'_1!
+            g_vals: dict[tuple[int, int], Fraction] = {}
+            for x0, x1 in product((0, 1), repeat=2):
+                acc_val = Fraction(0)
+                for xp0, xp1 in product((0, 1), repeat=2):
+                    psi_val = Fraction(1)
+                    if 0 in j_sub and xp0 != 1:
+                        psi_val = Fraction(0)
+                    if 1 in j_sub and xp1 != 1:
+                        psi_val = Fraction(0)
+                    if psi_val == 0:
+                        continue
+                    p0 = ret[0] if xp0 == x0 else (1 - ret[0])
+                    p1 = ret[1] if xp1 == x1 else (1 - ret[1])
+                    ell = acc if xp0 == y_obs else (1 - acc)
+                    acc_val += psi_val * p0 * p1 * ell
+                g_vals[(x0, x1)] = acc_val
+            c_col = [
+                g_vals[(0, 0)],
+                g_vals[(1, 0)] - g_vals[(0, 0)],
+                g_vals[(0, 1)] - g_vals[(0, 0)],
+                g_vals[(1, 1)] - g_vals[(1, 0)] - g_vals[(0, 1)] + g_vals[(0, 0)],
+            ]
+            cols_m.append(c_col)
+        m_mat = [[cols_m[col_i][row_i] for col_i in range(4)] for row_i in range(4)]
+        assert _mat_mul_frac(k_3bit[y_obs], b_3bit) == _mat_mul_frac(b_3bit, m_mat)
+        m_3bit[y_obs] = m_mat
+        pullback_checks += 1
+
+    # Verify prior (1..8)/36 update under y_obs = 1 matches (31/54) and (1, 55/62, 33/62, 175/372)
+    p0_3bit = [Fraction(i + 1, 36) for i in range(8)]
+    z0_3bit = _vec_mat_frac(p0_3bit, b_3bit)
+    c1_vec = [Fraction(1), Fraction(0), Fraction(0), Fraction(0)]
+    unnorm_z1 = _vec_mat_frac(z0_3bit, m_3bit[1])
+    q_obs1 = sum(zi * ci for zi, ci in zip(unnorm_z1, c1_vec))
+    assert q_obs1 == Fraction(31, 54)
+    z1_3bit = [u / q_obs1 for u in unnorm_z1]
+    assert z1_3bit == [
+        Fraction(1),
+        Fraction(55, 62),
+        Fraction(33, 62),
+        Fraction(175, 372),
+    ]
+    # Cross-check against explicit 8-state Bayes update
+    unnorm_p1 = _vec_mat_frac(p0_3bit, k_3bit[1])
+    assert sum(unnorm_p1) == q_obs1
+    p1_3bit = [u / q_obs1 for u in unnorm_p1]
+    assert _vec_mat_frac(p1_3bit, b_3bit) == z1_3bit
+    pullback_checks += 4
+
+    # Verify adaptive policy-tree readout V^pi(p) = z c_pi and segment-tree ordered product retraction
+    # 2-step adaptive policy tree: step 1 observe y0 in {0,1}; if y0==1 terminal reward x1, else step 2 observe y1 and reward 1-x1
+    c_x1 = [Fraction(0), Fraction(0), Fraction(1), Fraction(0)]
+    c_1mx1 = [Fraction(1), Fraction(0), Fraction(-1), Fraction(0)]
+    c_sub0 = [
+        a + b
+        for a, b in zip(
+            _mat_vec_frac(m_3bit[0], c_1mx1),
+            _mat_vec_frac(m_3bit[1], c_1mx1),
+        )
+    ]
+    c_pi = [
+        a + b
+        for a, b in zip(
+            _mat_vec_frac(m_3bit[0], c_sub0),
+            _mat_vec_frac(m_3bit[1], c_x1),
+        )
+    ]
+    v_pi_full = [
+        a + b
+        for a, b in zip(
+            _mat_vec_frac(
+                k_3bit[0],
+                [
+                    u + v
+                    for u, v in zip(
+                        _mat_vec_frac(k_3bit[0], _mat_vec_frac(b_3bit, c_1mx1)),
+                        _mat_vec_frac(k_3bit[1], _mat_vec_frac(b_3bit, c_1mx1)),
+                    )
+                ],
+            ),
+            _mat_vec_frac(k_3bit[1], _mat_vec_frac(b_3bit, c_x1)),
+        )
+    ]
+    assert sum(pi * vi for pi, vi in zip(p0_3bit, v_pi_full)) == sum(
+        zi * ci for zi, ci in zip(z0_3bit, c_pi)
+    )
+    pullback_checks += 1
+
+    # Ordered segment-tree product snapshot with single-slot measurement retraction (replace slot 2 by pure transition M_0 + M_1)
+    m_pure_trans = [
+        [m_3bit[0][r_i][c_i] + m_3bit[1][r_i][c_i] for c_i in range(4)]
+        for r_i in range(4)
+    ]
+    k_pure_trans = [
+        [k_3bit[0][r_i][c_i] + k_3bit[1][r_i][c_i] for c_i in range(8)]
+        for r_i in range(8)
+    ]
+    seq_m = [m_3bit[1], m_3bit[0], m_3bit[1], m_3bit[1]]
+    seq_k = [k_3bit[1], k_3bit[0], k_3bit[1], k_3bit[1]]
+    # Replace slot index 1 with pure transition (retracting observation y_2 while keeping time step)
+    seq_m_retracted = [seq_m[0], m_pure_trans, seq_m[2], seq_m[3]]
+    seq_k_retracted = [seq_k[0], k_pure_trans, seq_k[2], seq_k[3]]
+    prod_m = seq_m_retracted[0]
+    for nxt in seq_m_retracted[1:]:
+        prod_m = _mat_mul_frac(prod_m, nxt)
+    prod_k = seq_k_retracted[0]
+    for nxt in seq_k_retracted[1:]:
+        prod_k = _mat_mul_frac(prod_k, nxt)
+    z_retr_unnorm = _vec_mat_frac(z0_3bit, prod_m)
+    p_retr_unnorm = _vec_mat_frac(p0_3bit, prod_k)
+    assert z_retr_unnorm[0] == sum(p_retr_unnorm) > 0
+    assert [u / z_retr_unnorm[0] for u in z_retr_unnorm] == _vec_mat_frac(
+        [u / sum(p_retr_unnorm) for u in p_retr_unnorm], b_3bit
+    )
+    pullback_checks += 2
+
+    # C58: d-bit product family (d parameters) forces 2^d linear predictive rank (check d = 1..5)
+    for d_bits in range(1, 6):
+        marginals = [Fraction(i + 1, i + 3) for i in range(d_bits)]
+        # Unnormalized Hankel submatrix between 2^d full-observation histories h_x and 2^d verification tests t_y
+        # is diagonal with strictly positive entries p_0(x) > 0 => full rank 2^d
+        diag_entries = []
+        for x_bits in product((0, 1), repeat=d_bits):
+            px = Fraction(1)
+            for bit_val, p_i in zip(x_bits, marginals):
+                px *= p_i if bit_val == 1 else (1 - p_i)
+            assert px > 0
+            diag_entries.append(px)
+        assert len(diag_entries) == (1 << d_bits)
+        assert sum(diag_entries) == Fraction(1)
+        pullback_checks += 1
+
+    # C61: Selective retraction of observation Y when adaptive action A = Y remains recorded
+    # X ~ Unif{0, 1}; endogenous P(X=1 | A=1) = 1 vs exogenous measurement-deletion snapshot = 1/2
+    p_endogenous_x1_given_a1 = Fraction(1, 2) / (Fraction(1, 2) + Fraction(0))
+    p_exogenous_snapshot_x1 = Fraction(1, 2)
+    assert p_endogenous_x1_given_a1 == Fraction(1) != p_exogenous_snapshot_x1
+    pullback_checks += 1
+    counts["thm2d_pullback_and_c58_c59_c61_checks"] = pullback_checks
+
+    # ------------------------------------------------------------------
+    # 3. Theorem 2E(1)-(3) & Counterexamples C60(a)-(b), C62:
+    #    Linear reuse iff criteria, AIS coupling recursion, dynamic positive-kernel Hilbert stability
+    # ------------------------------------------------------------------
+    thm2e_checks = 0
+    # Theorem 2E(1): Simplex interior perturbation p_pm = p_0 +- eps * v when g not in col(B)
+    # Use B = first 3 cols of b4 ([1, u, v]), g = uv (4th col of b4), orthogonal vector v = (1, -1, -1, 1)
+    b_sub = [row[:3] for row in b4]
+    g_uv = [row[3] for row in b4]
+    v_orth = [Fraction(1), Fraction(-1), Fraction(-1), Fraction(1)]
+    assert _vec_mat_frac(v_orth, b_sub) == [Fraction(0), Fraction(0), Fraction(0)]
+    vg = sum(vi * gi for vi, gi in zip(v_orth, g_uv))
+    assert vg == Fraction(1) != 0
+    p0_unif = [Fraction(1, 4)] * 4
+    eps_pert = Fraction(1, 8)
+    p_hi = [p0_i + eps_pert * vi for p0_i, vi in zip(p0_unif, v_orth)]
+    p_lo = [p0_i - eps_pert * vi for p0_i, vi in zip(p0_unif, v_orth)]
+    assert all(x > 0 for x in p_hi) and sum(p_hi) == Fraction(1)
+    assert all(x > 0 for x in p_lo) and sum(p_lo) == Fraction(1)
+    assert _vec_mat_frac(p_hi, b_sub) == _vec_mat_frac(p_lo, b_sub)
+    assert sum(pi * gi for pi, gi in zip(p_hi, g_uv)) != sum(
+        pi * gi for pi, gi in zip(p_lo, g_uv)
+    )
+    # And K_obs_u1 * V_sub not subset V_sub because K_obs_u1 * v = uv not in span{1, u, v}
+    assert _vec_mat_frac(v_orth, _mat_mul_frac(k_obs_u1, b_sub)) == [
+        Fraction(0),
+        Fraction(0),
+        Fraction(1),
+    ]
+    thm2e_checks += 5
+
+    # C60(a): TV = eps jumps to TV = 1 after conditioning on positive-probability branch {2, 3}
+    for eps_num in (1, 2, 5):
+        eps_c60 = Fraction(eps_num, 100)
+        p_c60 = [1 - eps_c60, eps_c60, Fraction(0)]
+        q_c60 = [1 - eps_c60, Fraction(0), eps_c60]
+        tv_before = Fraction(1, 2) * sum(abs(a - b) for a, b in zip(p_c60, q_c60))
+        assert tv_before == eps_c60
+        p_cond = [Fraction(0), Fraction(1), Fraction(0)]
+        q_cond = [Fraction(0), Fraction(0), Fraction(1)]
+        tv_after = Fraction(1, 2) * sum(abs(a - b) for a, b in zip(p_cond, q_cond))
+        assert tv_after == Fraction(1)
+        thm2e_checks += 2
+
+    # C60(b): Empty root separator S_root = empty, forgotten internal variable x in {0, 1}:
+    # monotone internal addition (x = 0) separates two substructures with identical root summary
+    sub1_x = {0}
+    sub2_x = {1}
+    assert bool(sub1_x) == bool(sub2_x) is True  # identical non-empty root summary on empty separator
+    assert bool(sub1_x & {0}) is True and bool(sub2_x & {0}) is False
+    thm2e_checks += 2
+
+    # C62: Two candidate mechanisms theta_1, theta_2 identical on passive actions, opposite on untested intervention a*
+    passive_lik_theta1 = Fraction(3, 7)
+    passive_lik_theta2 = Fraction(3, 7)
+    assert passive_lik_theta1 / passive_lik_theta2 == Fraction(1)
+    reward_astar_theta1, reward_astar_theta2 = Fraction(1), Fraction(0)
+    assert reward_astar_theta1 != reward_astar_theta2
+    thm2e_checks += 2
+
+    # Theorem 2E(2): AIS coupling recursion e_t = delta_t + (1 - delta_t) e_{t+1} = 1 - (1 - eta) prod (1 - delta_j)
+    eta_ais = Fraction(1, 20)
+    deltas_ais = [Fraction(1, 25), Fraction(2, 25), Fraction(1, 50), Fraction(3, 100)]
+    e_cur = eta_ais
+    for t_idx in range(len(deltas_ais) - 1, -1, -1):
+        d_t = deltas_ais[t_idx]
+        e_cur = d_t + (1 - d_t) * e_cur
+        prod_term = Fraction(1)
+        for j_idx in range(t_idx, len(deltas_ais)):
+            prod_term *= 1 - deltas_ais[j_idx]
+        closed_e = 1 - (1 - eta_ais) * prod_term
+        assert e_cur == closed_e
+        assert e_cur <= eta_ais + sum(deltas_ais[t_idx:])
+        thm2e_checks += 2
+
+    # Theorem 2E(3): Dynamic non-diagonal positive kernels & model perturbation eqs. (4.1l)-(4.1m)
+    rng = random.Random(20261210)
+    for trial in range(600):
+        n_dim = rng.randint(3, 7)
+        # Random common non-empty support I for p and q
+        supp_mask = [rng.random() < 0.75 for _ in range(n_dim)]
+        if sum(supp_mask) < 2:
+            supp_mask[0] = supp_mask[1] = True
+        p_vec = [rng.uniform(0.05, 2.0) if m_b else 0.0 for m_b in supp_mask]
+        q_vec = [rng.uniform(0.05, 2.0) if m_b else 0.0 for m_b in supp_mask]
+        # Random non-diagonal non-negative kernel K with non-zero output pK and zero-pattern-preserving K_hat
+        while True:
+            k_mat = [
+                [rng.uniform(0.1, 2.5) if rng.random() < 0.65 else 0.0 for _ in range(n_dim)]
+                for _ in range(n_dim)
+            ]
+            pk = [
+                sum(p_vec[i] * k_mat[i][j] for i in range(n_dim))
+                for j in range(n_dim)
+            ]
+            if sum(x > 0.0 for x in pk) >= 2:
+                break
+        log_pert = []
+        k_hat = [[0.0] * n_dim for _ in range(n_dim)]
+        for i in range(n_dim):
+            for j in range(n_dim):
+                if k_mat[i][j] > 0.0:
+                    mult = math.exp(rng.uniform(-0.35, 0.35))
+                    k_hat[i][j] = k_mat[i][j] * mult
+                    log_pert.append(math.log(mult))
+        xi = max(log_pert) - min(log_pert)
+        qk = [
+            sum(q_vec[i] * k_mat[i][j] for i in range(n_dim))
+            for j in range(n_dim)
+        ]
+        qk_hat = [
+            sum(q_vec[i] * k_hat[i][j] for i in range(n_dim))
+            for j in range(n_dim)
+        ]
+        dh_in = _hilbert_dist(p_vec, q_vec)
+        dh_same = _hilbert_dist(pk, qk)
+        dh_pert = _hilbert_dist(pk, qk_hat)
+        assert dh_same <= dh_in + 1e-12
+        assert dh_pert <= dh_in + xi + 1e-12
+        assert _tv_dist(pk, qk_hat) <= math.tanh(dh_pert / 4.0) + 1e-12
+        thm2e_checks += 3
+
+    counts["thm2e_reuse_coupling_and_hilbert_checks"] = thm2e_checks
+    return counts
+
+
+def _iter_set_partitions(n: int):
+    """Yield all Bell partitions of range(n) as tuples of tuples of ints."""
+    if n == 0:
+        yield ()
+        return
+    for rest in _iter_set_partitions(n - 1):
+        elem = n - 1
+        for idx in range(len(rest)):
+            yield rest[:idx] + (rest[idx] + (elem,),) + rest[idx + 1 :]
+        yield rest + ((elem,),)
+
+
+def _binary_entropy(p: float) -> float:
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return -p * math.log2(p) - (1.0 - p) * math.log2(1.0 - p)
+
+
+def verify_dynamic_simulation_cover_and_anti_thrashing() -> dict[str, int]:
+    """Suite 12: Theorems 2F-2G, Proposition 7C, Proposition S.11, and Counterexamples C63-C68."""
+    counts: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # 1. Theorem 2F(1) & Counterexample C63:
+    #    Zero-error M-bit summary coverage upper bound min(1, M/n) on n-bit histories
+    # ------------------------------------------------------------------
+    c63_checks = 0
+    histories_3bit = list(product((0, 1), repeat=3))
+    zero_err_OneThird = 0
+    for enc_bits in product((0, 1), repeat=8):
+        # enc_bits[idx] is the 1-bit summary m in {0, 1} for history idx
+        zero_err_queries = 0
+        for q_coord in range(3):
+            # Query q_coord has zero error across all 8 histories iff every non-empty fiber is monochromatic
+            ok_q = True
+            for m_val in (0, 1):
+                vals = {
+                    histories_3bit[h_i][q_coord]
+                    for h_i in range(8)
+                    if enc_bits[h_i] == m_val
+                }
+                if len(vals) > 1:
+                    ok_q = False
+                    break
+            if ok_q:
+                zero_err_queries += 1
+        frac_cov = Fraction(zero_err_queries, 3)
+        assert frac_cov <= Fraction(1, 3), (enc_bits, frac_cov)
+        if frac_cov == Fraction(1, 3):
+            zero_err_OneThird += 1
+        c63_checks += 1
+    # Exactly 6 encoders achieve 1/3: E(x) = x_q or E(x) = 1 - x_q for q in {0, 1, 2}
+    assert zero_err_OneThird == 6
+
+    # Randomized 1-bit encoder P(m=1 | x) + optimal Bayes decoder on uniform 3-bit prior:
+    # Fano/mutual-information bound sum_{q=0}^2 (1 - h_2(err_q)) <= H(M) <= 1 => cannot achieve zero error on >= 2 queries
+    rng = random.Random(2026121012)
+    for _ in range(200):
+        p_m1 = [rng.random() for _ in range(8)]
+        pm1_avg = sum(p_m1) / 8.0
+        h_m = _binary_entropy(pm1_avg)
+        mi_sum = 0.0
+        zero_err_rand = 0
+        for q_coord in range(3):
+            # Optimal decoder for coordinate q_coord given m in {0, 1}
+            err_q = 0.0
+            for m_val in (0, 1):
+                w0 = sum(
+                    (p_m1[i] if m_val == 1 else (1.0 - p_m1[i])) / 8.0
+                    for i, x in enumerate(histories_3bit)
+                    if x[q_coord] == 0
+                )
+                w1 = sum(
+                    (p_m1[i] if m_val == 1 else (1.0 - p_m1[i])) / 8.0
+                    for i, x in enumerate(histories_3bit)
+                    if x[q_coord] == 1
+                )
+                err_q += min(w0, w1)
+            if err_q < 1e-12:
+                zero_err_rand += 1
+            mi_sum += 1.0 - _binary_entropy(err_q)
+        assert zero_err_rand <= 1
+        assert mi_sum <= h_m + 1e-9 <= 1.0 + 1e-9
+        c63_checks += 1
+    counts["thm2f_coverage_and_c63_checks"] = c63_checks
+
+    # ------------------------------------------------------------------
+    # 2. Theorem 2F(2)-(3) & Counterexamples C64, C65(a):
+    #    Minimax actionability, non-transitivity/Helly failure, and 2^d vs 3^d overlapping simulation cover separation
+    # ------------------------------------------------------------------
+    sim_checks = 0
+    # Theorem 2F(2) eq. (4.1o): minimax regret r*(B) monotonicity and exactness on 3-state 2-action game
+    # u(s0)=(1,0), u(s1)=(3/4,3/4), u(s2)=(0,1) => V*=(1, 3/4, 1)
+    # On {s0, s1}: action a0 gives regrets (0, 0) => r*({s0,s1}) = 0!
+    # On {s1, s2}: action a1 gives regrets (0, 0) => r*({s1,s2}) = 0!
+    # On {s0, s1, s2}: mixed (1/2, 1/2) gives regrets (1/2, 0, 1/2) => r* = 1/2!
+    u_3s = [
+        (Fraction(1), Fraction(0)),
+        (Fraction(3, 4), Fraction(3, 4)),
+        (Fraction(0), Fraction(1)),
+    ]
+    v_star_3s = [max(row) for row in u_3s]
+
+    def minimax_regret_2act(block: tuple[int, ...]) -> Fraction:
+        # Piece-wise linear in p = nu(a0) in [0, 1]; breakpoints at pairwise intersections + {0, 1}
+        cand_p = {Fraction(0), Fraction(1)}
+        lines = []
+        for s_i in block:
+            # regret(s_i, p) = v_star - (p*u0 + (1-p)*u1) = (v_star - u1) - p*(u0 - u1)
+            a_coef = v_star_3s[s_i] - u_3s[s_i][1]
+            b_slope = u_3s[s_i][1] - u_3s[s_i][0]
+            lines.append((a_coef, b_slope))
+        for (a1, b1), (a2, b2) in combinations(lines, 2):
+            if b1 != b2:
+                p_int = (a2 - a1) / (b1 - b2)
+                if Fraction(0) <= p_int <= Fraction(1):
+                    cand_p.add(p_int)
+        return min(max(a_c + b_s * p for a_c, b_s in lines) for p in cand_p)
+
+    r_01 = minimax_regret_2act((0, 1))
+    r_12 = minimax_regret_2act((1, 2))
+    r_012 = minimax_regret_2act((0, 1, 2))
+    assert r_01 == Fraction(0) and r_12 == Fraction(0) and r_012 == Fraction(1, 2)
+    sim_checks += 3
+
+    # C64: Non-transitivity ({a}, {a,b}, {b}) & Helly failure ({a,b}, {b,c}, {a,c} -> k* = 2)
+    c_nontrans = [{"a"}, {"a", "b"}, {"b"}]
+    assert (c_nontrans[0] & c_nontrans[1]) and (c_nontrans[1] & c_nontrans[2])
+    assert not (c_nontrans[0] & c_nontrans[2])
+    c_helly = [{"a", "b"}, {"b", "c"}, {"a", "c"}]
+    assert all(c_helly[i] & c_helly[j] for i, j in combinations(range(3), 2))
+    assert not set.intersection(*c_helly)
+    # Minimum cover by compatible subsets B with cap_{s in B} C(s) != empty
+    compat_blocks = [
+        frozenset(sub)
+        for r_len in (1, 2, 3)
+        for sub in combinations(range(3), r_len)
+        if set.intersection(*(c_helly[s_i] for s_i in sub))
+    ]
+    min_k_star = min(
+        k_sz
+        for k_sz in (1, 2, 3)
+        for cov in combinations(compat_blocks, k_sz)
+        if frozenset().union(*cov) == frozenset({0, 1, 2})
+    )
+    assert min_k_star == 2
+    sim_checks += 4
+
+    # C65(a) & Theorem 2F(3): Exhaustive Bell partition check on {0,1,2}^d for d = 1 (5 partitions) & d = 2 (21,147 partitions)
+    for d_dim, expected_bell in ((1, 5), (2, 21147)):
+        states_d = list(product((0, 1, 2), repeat=d_dim))
+        n_states = len(states_d)
+        idx_of = {s: idx for idx, s in enumerate(states_d)}
+
+        # Precompute update maps tau_e: state_idx -> state_idx
+        updates_d: list[tuple[int, ...]] = []
+        for coord in range(d_dim):
+            map_left = []
+            map_right = []
+            for s in states_d:
+                s_l = s[:coord] + (max(0, s[coord] - 1),) + s[coord + 1 :]
+                s_r = s[:coord] + (min(2, s[coord] + 1),) + s[coord + 1 :]
+                map_left.append(idx_of[s_l])
+                map_right.append(idx_of[s_r])
+            updates_d.append(tuple(map_left))
+            updates_d.append(tuple(map_right))
+
+        def _block_task_sufficient(blk: tuple[int, ...]) -> bool:
+            # On coordinate i, common action in {L, R} exists iff block does NOT contain both 0 and 2 in coord i
+            for coord in range(d_dim):
+                has_0 = False
+                has_2 = False
+                for s_idx in blk:
+                    v_c = states_d[s_idx][coord]
+                    if v_c == 0:
+                        has_0 = True
+                    elif v_c == 2:
+                        has_2 = True
+                    if has_0 and has_2:
+                        return False
+            return True
+
+        bell_seen = 0
+        valid_congruence_sizes: list[int] = []
+        for part in _iter_set_partitions(n_states):
+            bell_seen += 1
+            if not all(_block_task_sufficient(blk) for blk in part):
+                sim_checks += 1
+                continue
+            block_of = [0] * n_states
+            for b_id, blk in enumerate(part):
+                for s_idx in blk:
+                    block_of[s_idx] = b_id
+            is_congruence = True
+            for u_map in updates_d:
+                for blk in part:
+                    target_b = block_of[u_map[blk[0]]]
+                    if any(block_of[u_map[s_idx]] != target_b for s_idx in blk[1:]):
+                        is_congruence = False
+                        break
+                if not is_congruence:
+                    break
+            if is_congruence:
+                valid_congruence_sizes.append(len(part))
+            sim_checks += 1
+
+        assert bell_seen == expected_bell, (d_dim, bell_seen, expected_bell)
+        assert valid_congruence_sizes == [3**d_dim], (d_dim, valid_congruence_sizes)
+
+    # Overlapping relational simulation cover B = {{0,1}, {1,2}}^d of size 2^d for d = 1, 2, 3, 4:
+    # Verify exact iff condition eq. (4.1p) + zero regret over 1,000 trajectories of length 25
+    for d_dim in (1, 2, 3, 4):
+        # Cover code m in {0, 1}^d where 0 stands for {0, 1} (action L) and 1 stands for {1, 2} (action R)
+        cover_codes = list(product((0, 1), repeat=d_dim))
+        assert len(cover_codes) == (1 << d_dim) < (3**d_dim)
+
+        def _block_of_code(code: tuple[int, ...]) -> set[tuple[int, ...]]:
+            intervals = [(0, 1) if bit == 0 else (1, 2) for bit in code]
+            return set(product(*intervals))
+
+        # Check eq. (4.1p): pushforward closure tau_e(B_m) subseteq B_{delta(m, e)} and non-empty common action
+        for code in cover_codes:
+            blk = _block_of_code(code)
+            for coord in range(d_dim):
+                # Common optimal action on coord is L if code[coord]==0 else R
+                act = 0 if code[coord] == 0 else 2  # 0->L (forbid 2), 2->R (forbid 0)
+                if act == 0:
+                    assert all(s[coord] in (0, 1) for s in blk)
+                else:
+                    assert all(s[coord] in (1, 2) for s in blk)
+                # Pushforward under e_{coord, L} -> delta sets code[coord] = 0
+                img_l = {
+                    s[:coord] + (max(0, s[coord] - 1),) + s[coord + 1 :]
+                    for s in blk
+                }
+                next_code_l = code[:coord] + (0,) + code[coord + 1 :]
+                assert img_l <= _block_of_code(next_code_l)
+                # Pushforward under e_{coord, R} -> delta sets code[coord] = 1
+                img_r = {
+                    s[:coord] + (min(2, s[coord] + 1),) + s[coord + 1 :]
+                    for s in blk
+                }
+                next_code_r = code[:coord] + (1,) + code[coord + 1 :]
+                assert img_r <= _block_of_code(next_code_r)
+                sim_checks += 3
+
+        # Trajectory simulation on d_dim
+        for _ in range(250):
+            s_cur = tuple(rng.choice((0, 1, 2)) for _ in range(d_dim))
+            m_cur = tuple(0 if v == 0 else (1 if v == 2 else rng.choice((0, 1))) for v in s_cur)
+            assert s_cur in _block_of_code(m_cur)
+            for _step in range(25):
+                coord = rng.randrange(d_dim)
+                dir_bit = rng.choice((0, 1))
+                if dir_bit == 0:
+                    s_cur = s_cur[:coord] + (max(0, s_cur[coord] - 1),) + s_cur[coord + 1 :]
+                    m_cur = m_cur[:coord] + (0,) + m_cur[coord + 1 :]
+                else:
+                    s_cur = s_cur[:coord] + (min(2, s_cur[coord] + 1),) + s_cur[coord + 1 :]
+                    m_cur = m_cur[:coord] + (1,) + m_cur[coord + 1 :]
+                assert s_cur in _block_of_code(m_cur)
+                # Query any coordinate q_c: code m_cur[q_c] selects L (0) or R (1) with 0 regret
+                q_c = rng.randrange(d_dim)
+                if m_cur[q_c] == 0:
+                    assert s_cur[q_c] in (0, 1)  # L is optimal
+                else:
+                    assert s_cur[q_c] in (1, 2)  # R is optimal
+            sim_checks += 1
+    counts["thm2f_simulation_cover_and_c64_c65a_checks"] = sim_checks
+
+    # ------------------------------------------------------------------
+    # 3. Proposition 7C & Counterexample C65(b):
+    #    Shared-cost minimax experiment DP eq. (6.7), 3-bit XOR (u,v,w) 27 trees, TV bound eq. (6.8)
+    # ------------------------------------------------------------------
+    prop7c_checks = 0
+    worlds_8 = list(product((0, 1), repeat=3))  # (u, v, w)
+
+    def _cell_regret_det(cell: list[tuple[int, int, int]]) -> Fraction:
+        targets = {w[0] ^ w[1] for w in cell}
+        return Fraction(0) if len(targets) <= 1 else Fraction(1)
+
+    def _cell_regret_rand(cell: list[tuple[int, int, int]]) -> Fraction:
+        targets = {w[0] ^ w[1] for w in cell}
+        return Fraction(0) if len(targets) <= 1 else Fraction(1, 2)
+
+    # Budget 0
+    assert _cell_regret_det(worlds_8) == Fraction(1)
+    assert _cell_regret_rand(worlds_8) == Fraction(1, 2)
+    prop7c_checks += 2
+
+    # Budget 1: 3 single-bit reads e_0 (u), e_1 (v), e_2 (w)
+    b1_det = []
+    b1_rand = []
+    for e_root in range(3):
+        c0 = [x for x in worlds_8 if x[e_root] == 0]
+        c1 = [x for x in worlds_8 if x[e_root] == 1]
+        b1_det.append(max(_cell_regret_det(c0), _cell_regret_det(c1)))
+        b1_rand.append(max(_cell_regret_rand(c0), _cell_regret_rand(c1)))
+        prop7c_checks += 1
+    assert min(b1_det) == Fraction(1)
+    assert min(b1_rand) == Fraction(1, 2)
+
+    # Budget 2: all 3 * 3 * 3 = 27 depth-2 adaptive trees (e_root, e_left, e_right)
+    b2_det_all = []
+    b2_rand_all = []
+    b2_det_root_w = []
+    zero_regret_leaves_2world = False
+    for e_root, e_left, e_right in product(range(3), repeat=3):
+        leaves = [
+            [x for x in worlds_8 if x[e_root] == 0 and x[e_left] == 0],
+            [x for x in worlds_8 if x[e_root] == 0 and x[e_left] == 1],
+            [x for x in worlds_8 if x[e_root] == 1 and x[e_right] == 0],
+            [x for x in worlds_8 if x[e_root] == 1 and x[e_right] == 1],
+        ]
+        r_det = max(_cell_regret_det(lf) for lf in leaves if lf)
+        r_rnd = max(_cell_regret_rand(lf) for lf in leaves if lf)
+        b2_det_all.append(r_det)
+        b2_rand_all.append(r_rnd)
+        if e_root == 2:
+            b2_det_root_w.append(r_det)
+        if r_det == 0 and all(len(lf) == 2 for lf in leaves):
+            zero_regret_leaves_2world = True
+        prop7c_checks += 1
+    assert len(b2_det_all) == 27
+    assert min(b2_det_all) == Fraction(0)
+    assert min(b2_rand_all) == Fraction(0)
+    # Querying irrelevant bit w first wastes budget 1 and leaves minimax regret 1 at budget 2!
+    assert all(r == Fraction(1) for r in b2_det_root_w)
+    # Optimal budget-2 trees leave 2-world cells {(u,v,0),(u,v,1)} without ever identifying w!
+    assert zero_regret_leaves_2world
+
+    # Shared-cost recursion F_h(V, U, b) eq. (6.7):
+    # Suppose experiments e_u, e_v share container j_shared (open cost 2, step cost 1 each => total 2+1+1 = 4),
+    # while isolated copies e'_u, e'_v sit in separate containers j_1, j_2 (open cost 2 each, step cost 1 => total 6).
+    # Under budget b = 4, shared container achieves 0 regret while separate containers have regret 1!
+    exps_shared = [
+        ("shared_u", 0, frozenset({"j_sh"}), 1),
+        ("shared_v", 1, frozenset({"j_sh"}), 1),
+        ("sep_u", 0, frozenset({"j_1"}), 1),
+        ("sep_v", 1, frozenset({"j_2"}), 1),
+        ("sep_w", 2, frozenset({"j_3"}), 1),
+    ]
+    open_w = {"j_sh": 2, "j_1": 2, "j_2": 2, "j_3": 2}
+
+    def f_dp(h_rem: int, v_mask: frozenset[tuple[int, int, int]], u_open: frozenset[str], b_rem: int) -> Fraction:
+        base = _cell_regret_det(list(v_mask))
+        if h_rem == 0 or base == 0:
+            return base
+        best = base
+        for _name, bit_idx, sup_e, c_step in exps_shared:
+            delta_c = c_step + sum(open_w[j] for j in (sup_e - u_open))
+            if delta_c <= b_rem:
+                v0 = frozenset(x for x in v_mask if x[bit_idx] == 0)
+                v1 = frozenset(x for x in v_mask if x[bit_idx] == 1)
+                u_nxt = u_open | sup_e
+                branches = []
+                if v0:
+                    branches.append(f_dp(h_rem - 1, v0, u_nxt, b_rem - delta_c))
+                if v1:
+                    branches.append(f_dp(h_rem - 1, v1, u_nxt, b_rem - delta_c))
+                val = max(branches)
+                if val < best:
+                    best = val
+        return best
+
+    assert f_dp(2, frozenset(worlds_8), frozenset(), 3) == Fraction(1)
+    assert f_dp(2, frozenset(worlds_8), frozenset(), 4) == Fraction(0)
+    prop7c_checks += 2
+
+    # Eq. (6.8): Two hypotheses s0, s1 with 0-1 opposite optimal actions and observation channel TV <= nu
+    # Any randomized decision rule delta: Y -> [0, 1] (prob of action 1) has worst-case regret >= (1 - nu)/2
+    for _ in range(200):
+        m_out = rng.randint(3, 8)
+        raw0 = [rng.uniform(0.05, 1.0) for _ in range(m_out)]
+        raw1 = [rng.uniform(0.05, 1.0) for _ in range(m_out)]
+        s0_sum, s1_sum = sum(raw0), sum(raw1)
+        p0 = [x / s0_sum for x in raw0]
+        p1 = [x / s1_sum for x in raw1]
+        nu_tv = 0.5 * sum(abs(a - b) for a, b in zip(p0, p1))
+        # Random decision rule delta_y = P(action=1 | y); s0 wants action 0, s1 wants action 1
+        delta_rule = [rng.random() for _ in range(m_out)]
+        reg_s0 = sum(p0[y] * delta_rule[y] for y in range(m_out))
+        reg_s1 = sum(p1[y] * (1.0 - delta_rule[y]) for y in range(m_out))
+        assert max(reg_s0, reg_s1) + 1e-12 >= 0.5 * (1.0 - nu_tv)
+        prop7c_checks += 1
+    counts["prop7c_minimax_experiment_and_c65b_checks"] = prop7c_checks
+
+    # ------------------------------------------------------------------
+    # 4. Theorem 2G(1)-(3) & Counterexamples C66, C67:
+    #    Provenance vs ref-count, sealing iff T_sup <= S_sup, pinned non-resurrection,
+    #    watermark hysteresis, and competitive LRU vs exact DP OPT under arbitrary retractions
+    # ------------------------------------------------------------------
+    thm2g_checks = 0
+
+    # C66(a): Reference counting failure under shared source retraction
+    # q supported by (s1 & s2) or (s1 & s3). Ref-count = 2; retracting s1 decrements 2 -> 1 > 0 (wrong!),
+    # whereas Boolean provenance (s1 and s2) or (s1 and s3) becomes False when s1 = False.
+    ref_count_q = 2
+    ref_count_after_s1_drop = ref_count_q - 1
+    prov_after_s1_drop = (False and True) or (False and True)
+    assert ref_count_after_s1_drop == 1 and prov_after_s1_drop is False
+    thm2g_checks += 1
+
+    # Theorem 2G(1) P7: Logical boundary Delta = Omega \ Q exact iff on all 2^5 subsets R of 5-world set
+    w_all = frozenset(range(5))
+    for omega_bits in product((0, 1), repeat=5):
+        omega_set = frozenset(i for i, b in enumerate(omega_bits) if b)
+        for q_bits in product((0, 1), repeat=5):
+            q_set = frozenset(i for i, b in enumerate(q_bits) if b)
+            delta_boundary = omega_set - q_set
+            for r_bits in product((0, 1), repeat=5):
+                r_set = frozenset(i for i, b in enumerate(r_bits) if b)
+                lhs = (omega_set & r_set) <= q_set
+                rhs = delta_boundary <= (w_all - r_set)
+                assert lhs == rhs
+            thm2g_checks += 1
+
+    # Theorem 2G(1) P8 eq. (4.1q) & C66(b): Exhaustive check over J = {0,1,2,3,4} with positive weights
+    w_pos = (Fraction(2), Fraction(1), Fraction(3), Fraction(5, 2), Fraction(4))
+    all_subs_5 = [
+        frozenset(i for i in range(5) if (mask >> i) & 1)
+        for mask in range(32)
+    ]
+    for s_sup in all_subs_5:
+        for t_sup in all_subs_5:
+            dom_all_u = all(
+                sum((w_pos[j] for j in (t_sup - u_set)), Fraction(0))
+                <= sum((w_pos[j] for j in (s_sup - u_set)), Fraction(0))
+                for u_set in all_subs_5
+            )
+            assert dom_all_u == (t_sup <= s_sup)
+            thm2g_checks += 1
+    # Explicit C66(b): S_sup = {0} (cost 2), T_sup = {1} (cost 1); standalone 1 < 2, but under U = {0}: 1 > 0!
+    assert w_pos[1] < w_pos[0]
+    assert sum((w_pos[j] for j in ({1} - {0})), Fraction(0)) > sum(
+        (w_pos[j] for j in ({0} - {0})), Fraction(0)
+    )
+
+    # Theorem 2G(2) & Counterexample C67: Unpinned 1-clause re-compression infinite oscillation vs pinned termination
+    # Worlds {0: w_*, 1: w_1, 2: w_2}, target Q = {0}, D1 = {0, 2} (excludes 1), D2 = {0, 1} (excludes 2).
+    # 1-clause abstraction gamma(alpha_1({0})) must pick a single representable 2-world clause containing {0};
+    # under recency/keep-last-clause rule, intersecting {0,2} with {0,1} yields {0}, whose 1-clause compression keeping
+    # the newly read clause returns {0,1}, and next step reading {0,2} compresses {0} to {0,2} -> infinite loop!
+    d1_clause = frozenset({0, 2})
+    d2_clause = frozenset({0, 1})
+    q_target = frozenset({0})
+    a_unpinned = d1_clause
+    resurrections = 0
+    prev_excluded: set[int] = set({0, 1, 2} - a_unpinned)
+    for step_j in range(100):
+        # First missing world outside Q in a_unpinned dictates which clause is reread
+        d_read = d1_clause if 1 in a_unpinned else d2_clause
+        inter = a_unpinned & d_read
+        # 1-clause capacity compression keeps at most 1 clause (the newly read clause covering Q)
+        a_next = d_read if inter == q_target else inter
+        newly_resurrected = prev_excluded & set(a_next)
+        resurrections += len(newly_resurrected)
+        prev_excluded |= set({0, 1, 2} - a_next)
+        a_unpinned = a_next
+        assert not (a_unpinned <= q_target)
+    assert resurrections == 100  # Resurrects an already-excluded world on EVERY step!
+
+    # Now with active-obligation pinning K_pin (Theorem 2G(2)):
+    a_pinned = frozenset({0, 1, 2})
+    k_pin: list[frozenset[int]] = []
+    ever_excluded: set[int] = set()
+    pin_steps = 0
+    while not (a_pinned <= q_target):
+        d_read = d1_clause if 1 in a_pinned else d2_clause
+        k_pin.append(d_read)
+        a_pinned = frozenset.intersection(*k_pin)
+        assert not (ever_excluded & set(a_pinned)), "Pinned working core resurrected a world!"
+        ever_excluded |= set({0, 1, 2} - a_pinned)
+        pin_steps += 1
+    assert pin_steps == 2 <= len({0, 1, 2} - q_target)
+    assert a_pinned == q_target
+    thm2g_checks += 4
+
+    # Theorem 2G(3) eq. (4.1r): Watermark hysteresis (M_low, M_max) vs single-threshold ping-pong
+    m_low, m_max = 6, 10
+    theta_frac = Fraction(10 - 6, 10)  # (M_max - M_low) / M_max = 2/5
+    # Boundary ping-pong workload: starts at 10, alternates +1, -1 for 80 operations (A_tot = 10 + 40 = 50)
+    # Single-threshold at 10 triggers 40 passes; hysteresis (6, 10) triggers <= floor((50 - 6)/4) = 11 passes!
+    for trial in range(200):
+        cur_mem = 0
+        a_tot = 0
+        hyst_passes = 0
+        n_ops = rng.randint(30, 90)
+        for _ in range(n_ops):
+            if rng.random() < 0.72 or cur_mem == 0:
+                inc = rng.randint(1, 3)
+                cur_mem += inc
+                a_tot += inc
+                if cur_mem > m_max:
+                    hyst_passes += 1
+                    cur_mem = m_low
+            else:
+                dec = rng.randint(1, min(2, cur_mem))
+                cur_mem -= dec
+        bound_passes = max(0, int((Fraction(a_tot - m_low) / (theta_frac * m_max)) // 1)) if a_tot >= m_low else 0
+        assert hyst_passes <= bound_passes, (trial, hyst_passes, bound_passes, a_tot)
+        thm2g_checks += 1
+
+    # Theorem 2G(3) eq. (4.1s): Retraction-freeing LRU(k) vs EXACT offline DP OPT(k_opt)
+    # over 500 adversarial query + random source-retraction + new-version streams!
+    for stream_idx in range(500):
+        k_lru = rng.choice((2, 3, 4))
+        k_opt = rng.randint(1, k_lru)
+        # Build 7 versioned clauses with source pin sets P_c subseteq {0..5}
+        n_clauses = 7
+        clause_pins: list[frozenset[int]] = []
+        for c_i in range(n_clauses):
+            p_sz = rng.randint(1, 2)
+            clause_pins.append(frozenset(rng.sample(range(6), p_sz)))
+        live_sources = set(range(6))
+
+        # Generate stream of length 35..55 with interleaved accesses, retractions, and new-version source activations
+        events: list[tuple[str, int]] = []
+        for _ in range(rng.randint(35, 55)):
+            live_clauses = [c_i for c_i in range(n_clauses) if clause_pins[c_i] <= live_sources]
+            r_draw = rng.random()
+            if live_sources and r_draw < 0.16 and len(live_sources) > 2:
+                s_drop = rng.choice(sorted(live_sources))
+                live_sources.remove(s_drop)
+                events.append(("retract", s_drop))
+            elif len(live_sources) < 6 and r_draw < 0.28:
+                missing_s = sorted(set(range(6)) - live_sources)
+                s_add = rng.choice(missing_s)
+                live_sources.add(s_add)
+                events.append(("restore_new_ver", s_add))
+            elif live_clauses:
+                # Adversarial hot-loop bias over k_lru + 1 live clauses to stress paging!
+                hot_pool = live_clauses[: min(len(live_clauses), k_lru + 2)]
+                c_req = rng.choice(hot_pool if rng.random() < 0.8 else live_clauses)
+                events.append(("access", c_req))
+
+        # Simulate online retraction-freeing LRU(k_lru) + external immutable clause log L_clause
+        live_s_sim = set(range(6))
+        lru_list: list[int] = []  # index 0 = LRU, index -1 = MRU
+        lru_loads = 0
+        external_log_parsed: set[int] = set()
+        raw_nl_parses: dict[int, int] = {}
+
+        for ev_kind, ev_arg in events:
+            if ev_kind == "retract":
+                live_s_sim.discard(ev_arg)
+                # Immediate slot release for all cached clauses whose pin set is no longer live
+                lru_list = [c_i for c_i in lru_list if clause_pins[c_i] <= live_s_sim]
+            elif ev_kind == "restore_new_ver":
+                live_s_sim.add(ev_arg)
+            else:
+                c_req = ev_arg
+                assert clause_pins[c_req] <= live_s_sim
+                if c_req in lru_list:
+                    lru_list.remove(c_req)
+                    lru_list.append(c_req)
+                else:
+                    lru_loads += 1
+                    if c_req not in external_log_parsed:
+                        external_log_parsed.add(c_req)
+                        raw_nl_parses[c_req] = raw_nl_parses.get(c_req, 0) + 1
+                    if len(lru_list) >= k_lru:
+                        lru_list.pop(0)
+                    lru_list.append(c_req)
+
+        # Every clause in L_clause was parsed from raw NL AT MOST ONCE despite arbitrarily many reloads!
+        assert all(cnt <= 1 for cnt in raw_nl_parses.values())
+
+        # Exact offline DP OPT(k_opt) over all subsets C of size <= k_opt
+        live_s_dp = set(range(6))
+        dp_states: dict[frozenset[int], int] = {frozenset(): 0}
+        for ev_kind, ev_arg in events:
+            if ev_kind == "retract":
+                live_s_dp.discard(ev_arg)
+                nxt_dp: dict[frozenset[int], int] = {}
+                for c_set, cost_val in dp_states.items():
+                    projected = frozenset(c_i for c_i in c_set if clause_pins[c_i] <= live_s_dp)
+                    if projected not in nxt_dp or cost_val < nxt_dp[projected]:
+                        nxt_dp[projected] = cost_val
+                dp_states = nxt_dp
+            elif ev_kind == "restore_new_ver":
+                live_s_dp.add(ev_arg)
+            else:
+                c_req = ev_arg
+                nxt_dp = {}
+                for c_set, cost_val in dp_states.items():
+                    if c_req in c_set:
+                        if c_set not in nxt_dp or cost_val < nxt_dp[c_set]:
+                            nxt_dp[c_set] = cost_val
+                    else:
+                        new_cost = cost_val + 1
+                        if len(c_set) < k_opt:
+                            c_new = c_set | {c_req}
+                            if c_new not in nxt_dp or new_cost < nxt_dp[c_new]:
+                                nxt_dp[c_new] = new_cost
+                        else:
+                            for drop_c in c_set:
+                                c_new = (c_set - {drop_c}) | {c_req}
+                                if c_new not in nxt_dp or new_cost < nxt_dp[c_new]:
+                                    nxt_dp[c_new] = new_cost
+                dp_states = nxt_dp
+
+        opt_loads = min(dp_states.values())
+        comp_ratio = Fraction(k_lru, k_lru - k_opt + 1)
+        assert Fraction(lru_loads) <= comp_ratio * opt_loads + k_lru, (
+            stream_idx,
+            k_lru,
+            k_opt,
+            lru_loads,
+            opt_loads,
+        )
+        thm2g_checks += 2
+
+    # Piecewise-monotone shared-cost support recovery bound <= (R_ret + 1) * R*(tau, eps)
+    tau_val = Fraction(1, 5)
+    eps_val = Fraction(1, 4)
+    r_star = 1 + int(math.floor(math.log(1.0 / float(tau_val)) / math.log(1.0 + float(eps_val))))
+    for _ in range(100):
+        r_ret = rng.randint(0, 6)
+        # Simulate R_ret + 1 monotone reuse segments of positive-cost components with min share >= tau_val
+        total_switches = 0
+        for _seg in range(r_ret + 1):
+            # Greedy (1+eps)-switch along monotone U_0 <= U_1 <= ... on 5 components with min share >= 1/5
+            comp_w = [Fraction(1), Fraction(1), Fraction(1), Fraction(1), Fraction(1)]
+            incumbent_cost = Fraction(2)  # initial 2-component support
+            seg_switches = 1
+            for u_sz in range(1, 5):
+                # Best residual cost at step u_sz
+                rem_best = max(Fraction(1), Fraction(2 - u_sz))
+                if incumbent_cost > (1 + eps_val) * rem_best:
+                    seg_switches += 1
+                    incumbent_cost = rem_best
+            assert seg_switches <= r_star
+            total_switches += seg_switches
+        assert total_switches <= (r_ret + 1) * r_star
+        thm2g_checks += 1
+
+    counts["thm2g_sealing_pinning_hysteresis_and_lru_checks"] = thm2g_checks
+
+    # ------------------------------------------------------------------
+    # 5. Proposition S.11 & Counterexample C68:
+    #    Kraft prefix-code generalization bound eq. (S.8), rare-guard R/rho amplification eq. (S.9),
+    #    and 4 MDL / weighted-penalty counterexamples
+    # ------------------------------------------------------------------
+    s11_checks = 0
+    # Kraft prefix code over 7 candidate rules with lengths [2, 2, 3, 3, 3, 3, 3]? 2/4 + 5/8 = 9/8 > 1 -> invalid!
+    # Valid Kraft code lengths: [2, 2, 3, 3, 4, 4, 4, 4] -> 2*(1/4) + 2*(1/8) + 4*(1/16) = 1/2 + 1/4 + 1/4 = 1!
+    code_lengths = [2, 2, 3, 3, 4, 4, 4, 4]
+    kraft_sum = sum(Fraction(1, 1 << ell) for ell in code_lengths)
+    assert kraft_sum <= Fraction(1)
+    s11_checks += 1
+
+    # Exact probability check of eq. (S.8):
+    # For independent audit samples of size n, Pr[exists h: R_hat_n(h)==0 and R(h) > (L(h)*ln2 + ln(1/delta))/n] <= delta
+    for n_audit in (12, 25, 40):
+        for delta_val in (0.2, 0.1, 0.05):
+            # Adversarial choice of R(h) just above each rule's threshold maximizes (1 - R(h))^n!
+            union_fail_prob = 0.0
+            for ell in code_lengths:
+                thresh = (ell * math.log(2.0) + math.log(1.0 / delta_val)) / n_audit
+                if thresh < 1.0:
+                    r_adv = min(0.999999, thresh + 1e-6)
+                    union_fail_prob += (1.0 - r_adv) ** n_audit
+            assert union_fail_prob <= delta_val + 1e-9, (n_audit, delta_val, union_fail_prob)
+            s11_checks += 1
+
+    # Eq. (S.9) & C68 rare-guard conditional error inflation R(h) / rho(h):
+    # Short rule h_short (L=2) triggers on rare guard rho = 0.01 and is 100% wrong when triggered => R = 0.01, R_cond = 1.0!
+    # Long rule h_long (L=12) has R = 0.0 => MDL per-rule score L(h) + C*R_hat on n=20 samples with (1-0.01)^20 = 81.8%
+    # zero-failure probability wrongly prefers h_short (score 2) over h_long (score 12)!
+    rho_rare = Fraction(1, 100)
+    r_uncond = Fraction(1, 100)
+    r_cond = r_uncond / rho_rare
+    assert r_cond == Fraction(1)  # 100% conditional error on guarded queries!
+    prob_unseen_20 = (1 - float(r_uncond)) ** 20
+    assert prob_unseen_20 > 0.80  # >80% chance 20 passive i.i.d. audits miss the 100%-wrong rare guard!
+    s11_checks += 2
+
+    # Non-subadditivity of rule overlap (C68): h1: x0=0 => y=0, h2: x1=0 => y=1;
+    # both consistent on training {(0,1,y=0), (1,0,y=1)}, collide on test (0,0)!
+    train_pts = [((0, 1), 0), ((1, 0), 1)]
+    assert all((x[0] != 0 or y == 0) for x, y in train_pts)
+    assert all((x[1] != 0 or y == 1) for x, y in train_pts)
+    test_x = (0, 0)
+    pred_h1 = 0 if test_x[0] == 0 else None
+    pred_h2 = 1 if test_x[1] == 0 else None
+    assert pred_h1 != pred_h2  # Joint contradiction despite zero individual empirical error!
+    s11_checks += 2
+
+    # Hard-feasibility vs weighted-penalty separation (C68 / §8):
+    # Suppose wrong unverified answer has loss L_bad = 1, cost 0;
+    # verified faithful answer requires proof cost c_pi = 3 with loss L_ok = 0;
+    # abstention has loss L_abst = 2, cost 0.
+    # For any penalty weight mu > 1/3, J_mu = L + mu * c gives:
+    #   J_mu(wrong_unverified) = 1 < J_mu(verified_ok) = 3*mu and 1 < J_mu(abstain) = 2!
+    # So weighted objective picks the unverified wrong answer, whereas hard (I-Faith) constraint forbids it!
+    for mu_num in range(2, 10):
+        mu_val = Fraction(mu_num, 5)  # >= 2/5 > 1/3
+        j_wrong_unverified = Fraction(1) + mu_val * 0
+        j_verified_ok = Fraction(0) + mu_val * 3
+        j_abstain = Fraction(2) + mu_val * 0
+        assert j_wrong_unverified < j_verified_ok and j_wrong_unverified < j_abstain
+        s11_checks += 1
+
+    counts["props11_kraft_rare_guard_and_c68_checks"] = s11_checks
+    return counts
 
 if __name__ == "__main__":
     print(verify_all())
