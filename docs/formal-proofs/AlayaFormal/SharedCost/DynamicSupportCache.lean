@@ -1530,6 +1530,136 @@ theorem thm4C_3_hard_budget_violation_gap_bound {U : Type*} [DecidableEq U]
     have hfl : R - 1 ≤ ⌊r 0 / Δ_gap⌋₊ := Nat.le_floor hdiv_le
     omega
 
+/-- Theorem 4C(3)(ii) Unified Joint-Gating Effective Gap Bound (Vol. I line 517 & Vol. III line 580):
+When each recovery `t_{k+1}` (`k + 1 < R`) is triggered EITHER by relative distortion
+`(1 + ε) C_τ(A_{t_{k+1}}, V_{t_{k+1}}) < C_τ(A_{t_k}, V_{t_{k+1}})` OR by hard-budget violation
+with gap `Δ_gap ≤ C_τ(A_{t_k}, V_{t_{k+1}}) - C_τ(A_{t_{k+1}}, V_{t_{k+1}})`, and every positive
+residual satisfies `μ ≤ r_k` (`0 < μ`), the unified effective gap
+`underlineDelta = min Δ_gap (min (max μ (ε * τ * (r_0 + v_0))) (ε * (τ * (r_0 + v_0) + (1 - τ) * μ)))`
+bounds every step drop `underlineDelta ≤ r_k - r_{k+1}` across ALL `ε > 0, τ ∈ [0, 1]`, yielding
+`R ≤ 1 + ⌊r_0 / underlineDelta⌋₊` whenever `0 < underlineDelta` (in particular whenever `0 < r_0`
+with `τ < 1` or `0 < τ * (r_0 + v_0)`). -/
+theorem thm4C_3_unified_effective_gap_bound {U : Type*} [DecidableEq U]
+    {w : U → ℝ} (hw : ∀ u, 0 ≤ w u) {τ ε Δ_gap μ : ℝ}
+    (hτ0 : 0 ≤ τ) (hτ1 : τ ≤ 1) (hε : 0 < ε) (hΔ : 0 < Δ_gap) (hμ : 0 < μ)
+    {ℱ : Finset (Finset U)} {T R : ℕ} {V : ℕ → Finset U}
+    (hV_mono : ∀ s₁ s₂, s₁ ≤ s₂ → s₂ ≤ T → V s₁ ⊆ V s₂)
+    {t : ℕ → ℕ} {A_rec : ℕ → Finset U}
+    (hR1 : 1 ≤ R)
+    (ht_strict : ∀ k, k + 1 < R → t k < t (k + 1))
+    (ht_le : ∀ k, k < R → t k ≤ T)
+    (hmin : ∀ k, k < R → IsParamMinimizer w τ ℱ (V (t k)) (A_rec k))
+    (hpos_floor : ∀ k, k < R → 0 < setCost w (A_rec k \ V (t k)) →
+      μ ≤ setCost w (A_rec k \ V (t k)))
+    (hjoint : ∀ k, k + 1 < R →
+      (1 + ε) * paramCost w τ (A_rec (k + 1)) (V (t (k + 1))) <
+        paramCost w τ (A_rec k) (V (t (k + 1))) ∨
+      Δ_gap ≤ paramCost w τ (A_rec k) (V (t (k + 1))) -
+        paramCost w τ (A_rec (k + 1)) (V (t (k + 1)))) :
+    let r : ℕ → ℝ := fun k ↦ setCost w (A_rec k \ V (t k))
+    let v : ℕ → ℝ := fun k ↦ setCost w (V (t k))
+    let underlineDelta : ℝ :=
+      min Δ_gap (min (max μ (ε * τ * (r 0 + v 0))) (ε * (τ * (r 0 + v 0) + (1 - τ) * μ)))
+    (∀ k, k + 1 < R → underlineDelta ≤ r k - r (k + 1)) ∧
+    ((0 < τ * (r 0 + v 0) ∨ τ < 1) → 0 < underlineDelta) ∧
+    (0 < underlineDelta → R ≤ 1 + ⌊r 0 / underlineDelta⌋₊) := by
+  intro r v underlineDelta
+  have hstep : ∀ k, k + 1 < R → underlineDelta ≤ r k - r (k + 1) := by
+    intro k hk
+    have htk1_le_T : t (k + 1) ≤ T := ht_le (k + 1) hk
+    have hV_sub : V (t k) ⊆ V (t (k + 1)) :=
+      hV_mono (t k) (t (k + 1)) (ht_strict k hk).le htk1_le_T
+    have hcache_le : setCost w (A_rec k \ V (t (k + 1))) ≤ r k :=
+      setCost_mono hw (Finset.sdiff_subset_sdiff Finset.Subset.rfl hV_sub)
+    rcases hjoint k hk with hrel | hbud
+    · have hcost_cache : paramCost w τ (A_rec k) (V (t (k + 1))) ≤ r k + τ * v (k + 1) := by
+        unfold paramCost; dsimp [r, v]; linarith
+      have hcost_next : paramCost w τ (A_rec (k + 1)) (V (t (k + 1))) = r (k + 1) + τ * v (k + 1) := by
+        unfold paramCost; dsimp [r, v]
+      have hineq1 : (1 + ε) * r (k + 1) + ε * τ * v (k + 1) < r k := by
+        rw [hcost_next] at hrel; linarith
+      have hmin0 := (eq4_6_instantaneous_minimizer_invariance w τ ℱ (V (t 0)) (A_rec 0)).2.1.mp
+        (hmin 0 hR1)
+      have hr0_le : r 0 ≤ setCost w (A_rec (k + 1) \ V (t 0)) :=
+        hmin0.2 (A_rec (k + 1)) (hmin (k + 1) hk).1
+      have hV_0_k1 : V (t 0) ⊆ V (t (k + 1)) :=
+        hV_mono (t 0) (t (k + 1)) (recovery_time_mono ht_strict (Nat.zero_le _) hk) htk1_le_T
+      have hcover : A_rec (k + 1) \ V (t 0) ⊆
+          (A_rec (k + 1) \ V (t (k + 1))) ∪ (V (t (k + 1)) \ V (t 0)) := by
+        intro u hu
+        rw [Finset.mem_sdiff] at hu
+        by_cases huv : u ∈ V (t (k + 1))
+        · exact Finset.mem_union_right _ (Finset.mem_sdiff.mpr ⟨huv, hu.2⟩)
+        · exact Finset.mem_union_left _ (Finset.mem_sdiff.mpr ⟨hu.1, huv⟩)
+      have hv_diff : setCost w (V (t (k + 1)) \ V (t 0)) ≤ v (k + 1) - v 0 := by
+        have hun := setCost_sdiff_add_inter w (V (t (k + 1))) (V (t 0))
+        rw [Finset.inter_eq_right.mpr hV_0_k1] at hun
+        dsimp [v]; linarith
+      have hcov_cost : setCost w (A_rec (k + 1) \ V (t 0)) ≤ r (k + 1) + (v (k + 1) - v 0) := by
+        have h1 := setCost_mono hw hcover
+        have h2 := setCost_union_add_inter w (A_rec (k + 1) \ V (t (k + 1))) (V (t (k + 1)) \ V (t 0))
+        have h3 : 0 ≤ setCost w ((A_rec (k + 1) \ V (t (k + 1))) ∩ (V (t (k + 1)) \ V (t 0))) :=
+          setCost_nonneg hw _
+        dsimp [r] at *; linarith
+      have hv_lb : r 0 + v 0 - r (k + 1) ≤ v (k + 1) := by linarith
+      have hmul_lb : ε * τ * (r 0 + v 0 - r (k + 1)) ≤ ε * τ * v (k + 1) :=
+        mul_le_mul_of_nonneg_left hv_lb (mul_nonneg hε.le hτ0)
+      have hdrop_lb : ε * (1 - τ) * r (k + 1) + ε * τ * (r 0 + v 0) < r k - r (k + 1) := by linarith
+      have hrk1_nn : 0 ≤ r (k + 1) := setCost_nonneg hw _
+      have hvk1_nn : 0 ≤ v (k + 1) := setCost_nonneg hw _
+      have hr0_nn : 0 ≤ r 0 := setCost_nonneg hw _
+      have hv0_nn : 0 ≤ v 0 := setCost_nonneg hw _
+      have hrk_pos : 0 < r k := by
+        have : 0 ≤ (1 + ε) * r (k + 1) + ε * τ * v (k + 1) :=
+          add_nonneg (mul_nonneg (by linarith) hrk1_nn) (mul_nonneg (mul_nonneg hε.le hτ0) hvk1_nn)
+        linarith
+      have hrk_ge_mu : μ ≤ r k := hpos_floor k (by omega) hrk_pos
+      by_cases hrk1_zero : r (k + 1) ≤ 0
+      · have hrk1_eq0 : r (k + 1) = 0 := le_antisymm hrk1_zero hrk1_nn
+        have hmax_le : max μ (ε * τ * (r 0 + v 0)) ≤ r k - r (k + 1) := by
+          rw [hrk1_eq0] at hdrop_lb ⊢
+          exact max_le (by linarith) (by linarith)
+        have hmin2 : underlineDelta ≤ max μ (ε * τ * (r 0 + v 0)) :=
+          le_trans (min_le_right _ _) (min_le_left _ _)
+        linarith
+      · have hrk1_pos : 0 < r (k + 1) := not_le.mp hrk1_zero
+        have hrk1_ge_mu : μ ≤ r (k + 1) := hpos_floor (k + 1) hk hrk1_pos
+        have h1mτ : 0 ≤ ε * (1 - τ) := mul_nonneg hε.le (by linarith)
+        have hterm : ε * (1 - τ) * μ ≤ ε * (1 - τ) * r (k + 1) :=
+          mul_le_mul_of_nonneg_left hrk1_ge_mu h1mτ
+        have hmin3 : underlineDelta ≤ ε * (τ * (r 0 + v 0) + (1 - τ) * μ) :=
+          le_trans (min_le_right _ _) (min_le_right _ _)
+        linarith
+    · unfold paramCost at hbud
+      have hgap_le : Δ_gap ≤ r k - r (k + 1) := by dsimp [r] at hcache_le ⊢; linarith
+      exact le_trans (min_le_left _ _) hgap_le
+  have hunder_pos_of : (0 < τ * (r 0 + v 0) ∨ τ < 1) → 0 < underlineDelta := by
+    intro hcond
+    have hmax_pos : 0 < max μ (ε * τ * (r 0 + v 0)) := lt_max_of_lt_left hμ
+    have hr0v0_nn : 0 ≤ τ * (r 0 + v 0) :=
+      mul_nonneg hτ0 (add_nonneg (setCost_nonneg hw _) (setCost_nonneg hw _))
+    have h1mτ_nn : 0 ≤ (1 - τ) * μ := mul_nonneg (by linarith) hμ.le
+    have hlin_pos : 0 < ε * (τ * (r 0 + v 0) + (1 - τ) * μ) := by
+      apply mul_pos hε
+      rcases hcond with h1 | h2
+      · linarith
+      · have : 0 < (1 - τ) * μ := mul_pos (by linarith) hμ
+        linarith
+    exact lt_min hΔ (lt_min hmax_pos hlin_pos)
+  refine ⟨hstep, hunder_pos_of, fun hunder_pos ↦ ?_⟩
+  by_cases hR1_le : R ≤ 1
+  · omega
+  · have hsum_le :
+        ∑ _k ∈ Finset.range (R - 1), underlineDelta ≤
+          ∑ k ∈ Finset.range (R - 1), (r k - r (k + 1)) :=
+      Finset.sum_le_sum fun k hk ↦ hstep k (by rw [Finset.mem_range] at hk; omega)
+    rw [Finset.sum_const, Finset.card_range, nsmul_eq_mul, sum_range_sub] at hsum_le
+    have hr_last_nn : 0 ≤ r (R - 1) := setCost_nonneg hw _
+    have hprod_le : ((R - 1 : ℕ) : ℝ) * underlineDelta ≤ r 0 := by linarith
+    have hdiv_le : ((R - 1 : ℕ) : ℝ) ≤ r 0 / underlineDelta := (le_div_iff₀ hunder_pos).mpr hprod_le
+    have hfl : R - 1 ≤ ⌊r 0 / underlineDelta⌋₊ := Nat.le_floor hdiv_le
+    omega
+
 /-- Counterexample C56 (Vol. I Theorem 4C(3)(ii) & Vol. IV §3 C56):
 For every `m ≥ 1`, at `τ = 1` with `w(s_i) = m + 1`, `w(p_k) = (m - k) * m`, and static integer
 budget `B_t ≡ m (m + 1)` on `Fin (2 * m + 1)`:

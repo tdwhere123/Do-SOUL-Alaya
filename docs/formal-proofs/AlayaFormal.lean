@@ -3,6 +3,7 @@ module
 public import AlayaFormal.Epistemic.GaloisBelnap
 public import AlayaFormal.Epistemic.PolicySufficiency
 public import AlayaFormal.Epistemic.ChromaticInterval
+public import AlayaFormal.Epistemic.GuardedRuleGeneralization
 public import AlayaFormal.SharedCost.DualAndPhaseTransition
 public import AlayaFormal.SharedCost.RepresentativeBounds
 public import AlayaFormal.SharedCost.ParameterizedCone
@@ -11,5 +12,9 @@ public import AlayaFormal.SharedCost.DynamicSupportCache
 public import AlayaFormal.OnlineState.LeftQuotient
 public import AlayaFormal.OnlineState.HilbertQuantization
 public import AlayaFormal.OnlineState.DynamicFactorBelief
+public import AlayaFormal.OnlineState.LinearPullbackClosure
+public import AlayaFormal.OnlineState.MemoryDecisionPullback
+public import AlayaFormal.OnlineState.SimulationCoverAndRecovery
 public import AlayaFormal.Sequential.PersistentCostBridge
 public import AlayaFormal.Sequential.TreeBindingApprox
+public import AlayaFormal.Sequential.MinimaxExperimentTree

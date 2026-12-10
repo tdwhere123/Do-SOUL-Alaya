@@ -4,6 +4,8 @@ dist/
 build/
 .lake/
 .colab-artifacts/
+__pycache__/
+*.pyc
 coverage/
 *.tsbuildinfo
 .turbo/
