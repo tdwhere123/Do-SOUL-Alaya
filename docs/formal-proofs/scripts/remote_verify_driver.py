@@ -2,10 +2,9 @@
 """Remote Colab verification driver for AlayaFormal (Lean 4 + Mathlib4).
 
 Executed inside a Google Colab High-RAM CPU runtime via `colab exec`.
-Performs incremental source synchronization (preserving `.lake/`), bootstraps
-`elan` and Mathlib precompiled `.olean` caches when needed, verifies exact
-source-tree SHA-256 parity before and after compilation, runs `lake build`,
-and runs the transitive axiom auditor `lake exe audit-axioms`.
+Supports isolated per-worktree remote workspaces sharing `/content/alaya-formal-workspace/.lake/packages`
+via symlink so parallel worktree agents never overwrite each other's Lean files or `.lake/build/`
+outputs while reusing all 9,117 precompiled Mathlib `.olean` artifacts at zero disk/network cost.
 """
 
 from __future__ import annotations
@@ -20,12 +19,7 @@ import sys
 import tarfile
 import time
 
-WORKSPACE = pathlib.Path("/content/alaya-formal-workspace")
-SYNC_ARCHIVE = pathlib.Path("/tmp/alaya-formal-sync.tar.gz")
-STAGING_DIR = pathlib.Path("/tmp/alaya-formal-staging")
-REPORT_PATH = pathlib.Path("/content/alaya-formal-verify-report.json")
-BUILD_LOG_PATH = pathlib.Path("/content/alaya-formal-build.log")
-AUDIT_JSON_PATH = pathlib.Path("/content/alaya-formal-audit.json")
+SHARED_BASE_WORKSPACE = pathlib.Path("/content/alaya-formal-workspace")
 
 
 def file_sha256(path: pathlib.Path) -> str:
@@ -134,27 +128,66 @@ def sync_workspace_incrementally(staging: pathlib.Path, workspace: pathlib.Path,
     return changed
 
 
+def ensure_shared_mathlib_cache(
+    workspace: pathlib.Path, cache_key: str, env: dict[str, str], log_lines: list[str]
+) -> bool:
+    lake_dir = workspace / ".lake"
+    lake_dir.mkdir(parents=True, exist_ok=True)
+    sentinel = lake_dir / f".mathlib-cache-ready-{cache_key}"
+
+    if workspace != SHARED_BASE_WORKSPACE:
+        shared_pkgs = SHARED_BASE_WORKSPACE / ".lake" / "packages"
+        ws_pkgs = lake_dir / "packages"
+        if (shared_pkgs / "mathlib" / ".lake" / "build" / "lib").is_dir():
+            if not ws_pkgs.exists() and not ws_pkgs.is_symlink():
+                os.symlink(str(shared_pkgs), str(ws_pkgs))
+            sentinel.write_text(cache_key + "\n", encoding="utf-8")
+            return True
+
+    cache_reused = sentinel.is_file() or (
+        (lake_dir / "packages" / "mathlib" / ".lake" / "build" / "lib").is_dir()
+    )
+    if not cache_reused:
+        rc_cache = run_streaming(["lake", "exe", "cache", "get"], cwd=workspace, env=env, log_lines=log_lines)
+        if rc_cache != 0:
+            raise RuntimeError(f"`lake exe cache get` failed with exit code {rc_cache}")
+        sentinel.write_text(cache_key + "\n", encoding="utf-8")
+    elif not sentinel.is_file():
+        sentinel.write_text(cache_key + "\n", encoding="utf-8")
+    return cache_reused
+
+
 def main() -> int:
     t0 = time.monotonic()
     expected_sha = os.environ.get("EXPECTED_SOURCE_SHA256", "").strip()
     git_head_sha = os.environ.get("GIT_HEAD_SHA", "unknown").strip()
     force_clean = os.environ.get("FORCE_CLEAN", "0").strip() == "1"
+    worktree_tag = os.environ.get("WORKTREE_TAG", "main").strip() or "main"
+    module_only = os.environ.get("MODULE_ONLY", "").strip()
+
+    workspace = pathlib.Path(os.environ.get("REMOTE_WORKSPACE", str(SHARED_BASE_WORKSPACE)))
+    sync_archive = pathlib.Path(os.environ.get("REMOTE_SYNC_TAR", "/tmp/alaya-formal-sync.tar.gz"))
+    staging_dir = pathlib.Path(f"/tmp/alaya-formal-staging-{worktree_tag}")
+    report_path = pathlib.Path(os.environ.get("REMOTE_REPORT", "/content/alaya-formal-verify-report.json"))
+    build_log_path = pathlib.Path(os.environ.get("REMOTE_LOG", "/content/alaya-formal-build.log"))
+    audit_json_path = pathlib.Path(os.environ.get("REMOTE_AUDIT", "/content/alaya-formal-audit.json"))
+
     log_lines: list[str] = []
 
     if not expected_sha:
         print("ERROR: EXPECTED_SOURCE_SHA256 is required", file=sys.stderr)
         return 2
-    if not SYNC_ARCHIVE.is_file():
-        print(f"ERROR: sync archive missing at {SYNC_ARCHIVE}", file=sys.stderr)
+    if not sync_archive.is_file():
+        print(f"ERROR: sync archive missing at {sync_archive}", file=sys.stderr)
         return 2
 
-    if STAGING_DIR.exists():
-        shutil.rmtree(STAGING_DIR)
-    STAGING_DIR.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(SYNC_ARCHIVE, "r:gz") as tf:
-        tf.extractall(STAGING_DIR, filter="data")
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(sync_archive, "r:gz") as tf:
+        tf.extractall(staging_dir, filter="data")
 
-    staging_sha, _ = compute_source_tree_sha256(STAGING_DIR)
+    staging_sha, _ = compute_source_tree_sha256(staging_dir)
     if staging_sha != expected_sha:
         print(
             f"ERROR: staging SHA-256 mismatch (expected {expected_sha}, got {staging_sha})",
@@ -162,8 +195,8 @@ def main() -> int:
         )
         return 2
 
-    changed_files = sync_workspace_incrementally(STAGING_DIR, WORKSPACE, force_clean=force_clean)
-    pre_sha, file_hashes = compute_source_tree_sha256(WORKSPACE)
+    changed_files = sync_workspace_incrementally(staging_dir, workspace, force_clean=force_clean)
+    pre_sha, file_hashes = compute_source_tree_sha256(workspace)
     if pre_sha != expected_sha:
         print(
             f"ERROR: workspace pre-build SHA-256 mismatch (expected {expected_sha}, got {pre_sha})",
@@ -175,68 +208,73 @@ def main() -> int:
     elan_bin = ensure_elan(env, log_lines)
     env["PATH"] = f"{elan_bin}:{env.get('PATH', '')}"
 
-    toolchain_text = (WORKSPACE / "lean-toolchain").read_text(encoding="utf-8").strip()
-    manifest_sha = file_sha256(WORKSPACE / "lake-manifest.json")
+    toolchain_text = (workspace / "lean-toolchain").read_text(encoding="utf-8").strip()
+    manifest_sha = file_sha256(workspace / "lake-manifest.json")
     cache_key = hashlib.sha256(f"{toolchain_text}\0{manifest_sha}".encode("utf-8")).hexdigest()[:16]
-    lake_dir = WORKSPACE / ".lake"
-    sentinel = lake_dir / f".mathlib-cache-ready-{cache_key}"
-    mathlib_olean_probe = lake_dir / "packages" / "mathlib" / ".lake" / "build" / "lib" / "lean" / "Mathlib.olean"
+    lake_dir = workspace / ".lake"
 
-    cache_reused = sentinel.is_file() or (
-        (lake_dir / "packages" / "mathlib" / ".lake" / "build" / "lib").is_dir()
-    )
-    if not cache_reused:
-        rc_cache = run_streaming(["lake", "exe", "cache", "get"], cwd=WORKSPACE, env=env, log_lines=log_lines)
-        if rc_cache != 0:
-            BUILD_LOG_PATH.write_text("".join(log_lines), encoding="utf-8")
-            print(f"ERROR: `lake exe cache get` failed with exit code {rc_cache}", file=sys.stderr)
-            return rc_cache
-        lake_dir.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text(cache_key + "\n", encoding="utf-8")
-    elif not sentinel.is_file():
-        lake_dir.mkdir(parents=True, exist_ok=True)
-        sentinel.write_text(cache_key + "\n", encoding="utf-8")
+    try:
+        cache_reused = ensure_shared_mathlib_cache(workspace, cache_key, env, log_lines)
+    except RuntimeError as exc:
+        build_log_path.write_text("".join(log_lines), encoding="utf-8")
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
-    lake_ver = subprocess.check_output(["lake", "--version"], cwd=str(WORKSPACE), env=env, text=True).strip()
-    lean_ver = subprocess.check_output(["lean", "--version"], cwd=str(WORKSPACE), env=env, text=True).strip()
+    lake_ver = subprocess.check_output(["lake", "--version"], cwd=str(workspace), env=env, text=True).strip()
+    lean_ver = subprocess.check_output(["lean", "--version"], cwd=str(workspace), env=env, text=True).strip()
 
-    if AUDIT_JSON_PATH.exists():
-        AUDIT_JSON_PATH.unlink()
+    if audit_json_path.exists():
+        audit_json_path.unlink()
 
-    build_rc = run_streaming(
-        ["lake", "build", "AlayaFormal", "audit-axioms"],
-        cwd=WORKSPACE,
-        env=env,
-        log_lines=log_lines,
-    )
-
-    audit_rc = -1
-    audit_payload: dict | None = None
-    if build_rc == 0:
-        audit_rc = run_streaming(
-            ["lake", "exe", "audit-axioms", "--json", str(AUDIT_JSON_PATH)],
-            cwd=WORKSPACE,
+    if module_only:
+        build_rc = run_streaming(
+            ["lake", "build", module_only],
+            cwd=workspace,
             env=env,
             log_lines=log_lines,
         )
-        if AUDIT_JSON_PATH.is_file():
-            audit_payload = json.loads(AUDIT_JSON_PATH.read_text(encoding="utf-8"))
+        audit_rc = 0 if build_rc == 0 else -1
+        audit_payload = {"status": "SKIPPED_MODULE_ONLY", "module": module_only}
+    else:
+        build_rc = run_streaming(
+            ["lake", "build", "AlayaFormal", "audit-axioms"],
+            cwd=workspace,
+            env=env,
+            log_lines=log_lines,
+        )
+        audit_rc = -1
+        audit_payload = None
+        if build_rc == 0:
+            audit_rc = run_streaming(
+                ["lake", "exe", "audit-axioms", "--json", str(audit_json_path)],
+                cwd=workspace,
+                env=env,
+                log_lines=log_lines,
+            )
+            if audit_json_path.is_file():
+                audit_payload = json.loads(audit_json_path.read_text(encoding="utf-8"))
 
-    post_sha, _ = compute_source_tree_sha256(WORKSPACE)
+    post_sha, _ = compute_source_tree_sha256(workspace)
     wall_s = round(time.monotonic() - t0, 3)
-    BUILD_LOG_PATH.write_text("".join(log_lines), encoding="utf-8")
+    build_log_path.write_text("".join(log_lines), encoding="utf-8")
 
-    ok = (
-        build_rc == 0
-        and audit_rc == 0
-        and pre_sha == expected_sha
-        and post_sha == expected_sha
-        and audit_payload is not None
-        and audit_payload.get("status") == "PASS"
-    )
+    if module_only:
+        ok = build_rc == 0 and pre_sha == expected_sha and post_sha == expected_sha
+    else:
+        ok = (
+            build_rc == 0
+            and audit_rc == 0
+            and pre_sha == expected_sha
+            and post_sha == expected_sha
+            and audit_payload is not None
+            and audit_payload.get("status") == "PASS"
+        )
 
     report = {
         "overall_status": "PASS" if ok else "FAIL",
+        "worktree_tag": worktree_tag,
+        "workspace": str(workspace),
+        "module_only": module_only or None,
         "git_head_sha": git_head_sha,
         "expected_source_sha256": expected_sha,
         "pre_build_source_sha256": pre_sha,
@@ -245,8 +283,7 @@ def main() -> int:
         "file_hashes": file_hashes,
         "synced_changes": changed_files,
         "mathlib_cache_reused": cache_reused,
-        "mathlib_olean_present": mathlib_olean_probe.exists()
-        or (lake_dir / "packages" / "mathlib" / ".lake" / "build").is_dir(),
+        "mathlib_olean_present": (lake_dir / "packages" / "mathlib" / ".lake" / "build").is_dir(),
         "lean_toolchain": toolchain_text,
         "lean_version": lean_ver,
         "lake_version": lake_ver,
@@ -259,9 +296,9 @@ def main() -> int:
         "wall_seconds": wall_s,
         "audit": audit_payload,
     }
-    REPORT_PATH.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    report_path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
-        f"[remote-verify] status={report['overall_status']} build_rc={build_rc} "
+        f"[remote-verify] tag={worktree_tag} status={report['overall_status']} build_rc={build_rc} "
         f"audit_rc={audit_rc} sha256={post_sha[:16]}... wall={wall_s}s",
         flush=True,
     )

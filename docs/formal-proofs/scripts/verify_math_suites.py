@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范九项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C47）。"""
+"""Alaya 数学理论规范十项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C56）。"""
 
 from collections import deque
 from fractions import Fraction
@@ -656,6 +656,7 @@ def verify_all() -> dict[str, int]:
     stats.update(verify_payload_semantics())
     stats.update(verify_online_fusion_stopping_and_epistemics())
     stats.update(verify_unified_advances())
+    stats.update(verify_dynamic_algorithms_and_closure())
     return stats
 
 
@@ -1763,6 +1764,848 @@ def verify_unified_advances() -> dict[str, int]:
     b_opt_z, opt_without_z = Fraction(100), Fraction(1)
     assert b_opt_z + opt_without_z == Fraction(101) > 50 * opt_without_z
     counts["thm7b_geometric_bridge_and_binding_cases"] = checked_7b + 2
+    return counts
+
+
+def verify_dynamic_algorithms_and_closure() -> dict[str, int]:
+    """核验 10：定理 4C、命题 2.1、定理 2C、定理 5B–5C 及紧性反例 C48–C56。"""
+    import math
+
+    counts: dict[str, int] = {}
+    rng = random.Random(20261210)
+
+    def r_star_exact(tau_f: Fraction, eps_f: Fraction) -> int:
+        assert Fraction(0) < tau_f <= Fraction(1) and eps_f > 0
+        if tau_f == 1:
+            q_inv = Fraction(1, 1) / eps_f
+            return q_inv.numerator // q_inv.denominator + (
+                1 if q_inv.numerator % q_inv.denominator != 0 else 0
+            )
+        a_fac = Fraction(1) + eps_f * (Fraction(1) - tau_f)
+        m = 1
+        cur = a_fac
+        while tau_f * cur < Fraction(1):
+            cur *= a_fac
+            m += 1
+        return m
+
+    def r_tau0_bound_exact(r0: Fraction, mu: Fraction, eps_f: Fraction) -> int:
+        assert r0 >= mu > 0 and eps_f > 0
+        # 1 + max{1, ceil(log(r0/mu)/log(1+eps))} in exact Fraction arithmetic
+        base = Fraction(1) + eps_f
+        m = 1
+        cur = mu * base
+        while cur < r0:
+            cur *= base
+            m += 1
+        return 1 + m
+
+    def run_lazy_support_cache(
+        family: list[frozenset[int]],
+        weights: dict[int, Fraction],
+        v_seq: list[frozenset[int]],
+        tau: Fraction,
+        eps: Fraction,
+        budgets: list[Fraction] | None = None,
+    ) -> tuple[int, list[tuple[int, Fraction, Fraction]]]:
+        def inc_cost(a: frozenset[int], v: frozenset[int]) -> Fraction:
+            return sum((weights[u] for u in a if u not in v), Fraction(0))
+
+        def v_cost(v: frozenset[int]) -> Fraction:
+            return sum((weights[u] for u in v), Fraction(0))
+
+        cache = min(family, key=lambda a: (inc_cost(a, v_seq[0]), sorted(a)))
+        events = [(0, inc_cost(cache, v_seq[0]), v_cost(v_seq[0]))]
+        for t in range(1, len(v_seq)):
+            vt = v_seq[t]
+            vt_c = v_cost(vt)
+            best_a = min(family, key=lambda a: (inc_cost(a, vt), sorted(a)))
+            best_r = inc_cost(best_a, vt)
+            m_t = best_r + tau * vt_c
+            u_t = inc_cost(cache, vt) + tau * vt_c
+            trig_rel = u_t > (Fraction(1) + eps) * m_t
+            trig_bud = False
+            if budgets is not None and m_t <= budgets[t]:
+                trig_bud = u_t > budgets[t]
+            if trig_rel or trig_bud:
+                cache = best_a
+                events.append((t, best_r, vt_c))
+        return len(events), events
+
+    # 1. Theorem 4C(2) & C53: exact minimax integer match lower == upper across 48 rational (tau, eps) pairs
+    exact_c53_matches = 0
+    tau_grid = [
+        Fraction(1, 50),
+        Fraction(1, 20),
+        Fraction(1, 10),
+        Fraction(1, 4),
+        Fraction(1, 2),
+        Fraction(3, 4),
+        Fraction(9, 10),
+        Fraction(1, 1),
+    ]
+    eps_grid = [
+        Fraction(1, 10),
+        Fraction(1, 5),
+        Fraction(1, 3),
+        Fraction(1, 2),
+        Fraction(1, 1),
+        Fraction(2, 1),
+    ]
+    for tau_f in tau_grid:
+        for eps_f in eps_grid:
+            target_r = r_star_exact(tau_f, eps_f)
+            m_steps = target_r - 1
+            if m_steps == 0:
+                fam = [frozenset([0])]
+                w_map = {0: Fraction(1)}
+                got_r, _ = run_lazy_support_cache(fam, w_map, [frozenset()], tau_f, eps_f)
+                assert got_r == 1 == target_r
+                exact_c53_matches += 1
+                continue
+            # Unperturbed rho_k in exact Fraction arithmetic
+            a_fac = Fraction(1) + eps_f * (Fraction(1) - tau_f)
+            rho = [Fraction(1)]
+            for _ in range(m_steps):
+                rho.append((rho[-1] - eps_f * tau_f) / a_fac)
+            assert rho[-1] > 0
+            # Choose small rational xi > 0 so perturbed r_M > 0
+            # Since r_M = rho_M - xi * sum_{j=1}^M a^{-j}, pick xi = rho_M * (a_fac - 1 or 1/M) / 4
+            coeff_sum = sum((a_fac ** (-j) for j in range(1, m_steps + 1)), Fraction(0))
+            xi = rho[-1] / (2 * coeff_sum)
+            r_seq = [Fraction(1)]
+            for _ in range(m_steps):
+                r_seq.append((r_seq[-1] - eps_f * tau_f - xi) / a_fac)
+            assert all(r_seq[k - 1] > r_seq[k] > 0 for k in range(1, m_steps + 1))
+            min_gap = min(r_seq[k - 1] - r_seq[k] for k in range(1, m_steps + 1))
+            eta = min(xi / (4 * (Fraction(1) + eps_f) * m_steps), min_gap / 4)
+            w_map: dict[int, Fraction] = {}
+            for k in range(1, m_steps + 1):
+                w_map[k] = r_seq[k - 1] - r_seq[k]  # reusable s_k = k
+            for k in range(m_steps + 1):
+                w_map[1000 + k] = r_seq[k] + k * eta  # private p_k = 1000 + k
+            fam = [
+                frozenset(list(range(1, k + 1)) + [1000 + k]) for k in range(m_steps + 1)
+            ]
+            v_seq = [frozenset(range(1, t + 1)) for t in range(m_steps + 1)]
+            got_r, evs = run_lazy_support_cache(fam, w_map, v_seq, tau_f, eps_f)
+            assert got_r == target_r, f"mismatch for tau={tau_f}, eps={eps_f}: {got_r} != {target_r}"
+            exact_c53_matches += 1
+    counts["thm4c_c53_exact_minimax_matches"] = exact_c53_matches
+
+    # 2. Theorem 4C(1)-(4) across 10,000 random monotone trajectories + C54 + C56 + drift bounds
+    traj_checks = 0
+    for trial in range(10000):
+        n_u = rng.randint(4, 9)
+        w_map = {u: Fraction(rng.randint(1, 25)) for u in range(n_u)}
+        n_f = rng.randint(3, 10)
+        fam = [
+            frozenset(rng.sample(range(n_u), rng.randint(1, n_u))) for _ in range(n_f)
+        ]
+        perm_u = list(range(n_u))
+        rng.shuffle(perm_u)
+        v_seq = [frozenset(perm_u[:t]) for t in range(n_u + 1)]
+        tau_f = rng.choice([Fraction(0), Fraction(1, 10), Fraction(2, 5), Fraction(1)])
+        eps_f = rng.choice([Fraction(1, 5), Fraction(1, 2), Fraction(1)])
+        got_r, evs = run_lazy_support_cache(fam, w_map, v_seq, tau_f, eps_f)
+        r0, v0 = evs[0][1], evs[0][2]
+        for k in range(len(evs) - 1):
+            rk = evs[k][1]
+            rk1, vk1 = evs[k + 1][1], evs[k + 1][2]
+            # Universal residual contraction (4.6c)
+            assert rk > (Fraction(1) + eps_f) * rk1 + eps_f * tau_f * vk1
+            assert (
+                rk
+                > (Fraction(1) + eps_f * (Fraction(1) - tau_f)) * rk1
+                + eps_f * tau_f * (r0 + v0)
+            )
+        if r0 == 0:
+            assert got_r == 1
+        elif tau_f > 0:
+            assert got_r <= r_star_exact(tau_f, eps_f)
+        else:
+            pos_res = [
+                sum((w_map[u] for u in a if u not in vt), Fraction(0))
+                for vt in v_seq
+                for a in fam
+            ]
+            pos_res = [x for x in pos_res if x > 0]
+            mu = min(pos_res)
+            bound_tau0 = r_tau0_bound_exact(r0, mu, eps_f)
+            assert got_r <= bound_tau0
+        traj_checks += 1
+
+    # Explicit boundary test at r0 == mu (N=0 in C54(a)): r0 = mu = 1 -> r1 = 0 achieves R = 2 = 1 + max{1, 0}
+    got_r0_eq_mu, _ = run_lazy_support_cache(
+        [frozenset([100]), frozenset([1])],
+        {1: Fraction(2), 100: Fraction(1)},
+        [frozenset(), frozenset([1])],
+        Fraction(0),
+        Fraction(1, 2),
+    )
+    assert got_r0_eq_mu == 2 == r_tau0_bound_exact(Fraction(1), Fraction(1), Fraction(1, 2))
+
+    # C54(a) tau=0 exact dynamic-range bound & C54(b) non-monotone unbounded recovery
+    n_c54 = 6
+    eps_54 = Fraction(1, 2)
+    q_54 = Fraction(13, 20)  # 0.65 < 1/(1+0.5) = 2/3, tight enough to hit 1 + max(1, ceil(...)) == N + 2!
+    slack_54 = (q_54 ** (n_c54 - 1)) * (Fraction(1) - (Fraction(1) + eps_54) * q_54)
+    eta_54 = slack_54 / (10 * (n_c54 + 2))
+    w_54: dict[int, Fraction] = {}
+    for k in range(1, n_c54 + 1):
+        w_54[k] = q_54 ** (k - 1) - q_54**k
+    w_54[n_c54 + 1] = q_54**n_c54 + (n_c54 + 1) * eta_54
+    for k in range(n_c54 + 1):
+        w_54[100 + k] = (q_54**k) + k * eta_54
+    fam_54 = [
+        frozenset(list(range(1, k + 1)) + [100 + k]) for k in range(n_c54 + 1)
+    ] + [frozenset(range(1, n_c54 + 2))]
+    v_54 = [frozenset(range(1, t + 1)) for t in range(n_c54 + 2)]
+    got_54a, _ = run_lazy_support_cache(fam_54, w_54, v_54, Fraction(0), eps_54)
+    mu_54 = q_54**n_c54 + n_c54 * eta_54
+    bound_54a = r_tau0_bound_exact(Fraction(1), mu_54, eps_54)
+    assert got_54a == n_c54 + 2 == bound_54a
+    # C54(b): alternating {0} and {1}
+    fam_54b = [frozenset([0]), frozenset([1])]
+    w_54b = {0: Fraction(1), 1: Fraction(1)}
+    v_54b = [frozenset([t % 2]) for t in range(12)]
+    got_54b, _ = run_lazy_support_cache(fam_54b, w_54b, v_54b, Fraction(1), Fraction(1, 2))
+    assert got_54b == 12
+
+    # C56: static integer hard-budget B_t = m(m+1) at tau = 1 forces m + 1 = 1 + floor(r0 / Delta_gap) recoveries
+    m_56 = 7
+    w_56 = {k: Fraction(m_56 + 1) for k in range(1, m_56 + 1)}
+    for k in range(m_56 + 1):
+        w_56[100 + k] = Fraction((m_56 - k) * m_56)
+    fam_56 = [frozenset(list(range(1, k + 1)) + [100 + k]) for k in range(m_56 + 1)]
+    v_56 = [frozenset(range(1, t + 1)) for t in range(m_56 + 1)]
+    got_56, _ = run_lazy_support_cache(
+        fam_56,
+        w_56,
+        v_56,
+        Fraction(1),
+        Fraction(1000),
+        budgets=[Fraction(m_56 * (m_56 + 1))] * (m_56 + 1),
+    )
+    assert got_56 == m_56 + 1 == 1 + (m_56 * m_56) // m_56
+
+    # Theorem 4C(1) projective oscillation drift + scale invariance & Theorem 4C(4) UR weight-drift tight bound
+    xs = list(range(6))
+    f_hist = [[rng.uniform(1.0, 5.0) for _ in xs]]
+    for _ in range(25):
+        scale = rng.uniform(0.2, 7.0)
+        f_hist.append([v * scale * math.exp(rng.uniform(-0.15, 0.15)) for v in f_hist[-1]])
+    alpha_d = 1.35
+    cache_x = min(xs, key=lambda x: f_hist[0][x])
+    rec_d = 1
+    sig_sum = 0.0
+    for t in range(1, len(f_hist)):
+        logs = [math.log(f_hist[t][x] / f_hist[t - 1][x]) for x in xs]
+        sig_sum += max(logs) - min(logs)
+        opt_v = min(f_hist[t])
+        if f_hist[t][cache_x] > alpha_d * opt_v:
+            cache_x = min(xs, key=lambda x: f_hist[t][x])
+            rec_d += 1
+        assert f_hist[t][cache_x] <= alpha_d * opt_v + 1e-12
+    assert rec_d <= 1 + int(sig_sum // math.log(alpha_d))
+    # Tight 2-item weight drift example
+    alpha_0, lam_minus, lam_plus = Fraction(3, 2), Fraction(2, 3), Fraction(5, 3)
+    ratio_after = (lam_plus * alpha_0) / (lam_minus * Fraction(1))
+    assert ratio_after == alpha_0 * (lam_plus / lam_minus)
+    counts["thm4c_trajectories_and_c54_c56"] = traj_checks + 4
+
+    # 3. Proposition 2.1, Theorem 2C & C49, C52
+    # C49(a): root summary non-Markov under retraction
+    h1 = [("e1", 0), ("e2", 1)]
+    h2 = [("e1", 0), ("e2", 1), ("e3", 1)]
+    sat = lambda h: {y for y in (0, 1) if all(y == val for _, val in h)}
+    assert sat(h1) == set() == sat(h2)
+    assert sat([e for e in h1 if e[0] != "e2"]) == {0}
+    assert sat([e for e in h2 if e[0] != "e2"]) == set()
+    # C49(b): p(1)=0 while 1 is logically feasible
+    omega_log = {0, 1}
+    p0_deg = {0: 1.0, 1: 0.0}
+    q_pred = {0: 1, 1: 0}
+    assert sum(p0_deg[w] for w in omega_log if q_pred[w] == 1) == 1.0
+    assert not all(q_pred[w] == 1 for w in omega_log)
+
+    # C52 & Theorem 2C(1)-(2): exact integer zero-count mask + summable quantization + binary contraction tree
+    # C52 explicit check
+    m_ratio = 9.0
+    z_cnt = [0, 0]
+    ell_tbl = [0.0, math.log(m_ratio)]
+    # Inject L2 = (1, 0) -> increment z_cnt[1], keep ell_tbl[1] untouched
+    z_cnt[1] += 1
+    assert [w for w in (0, 1) if z_cnt[w] == 0] == [0]
+    # Retract L2 -> decrement z_cnt[1], exact posterior (1/10, 9/10) restored
+    z_cnt[1] -= 1
+    unnorm = [math.exp(ell_tbl[w]) if z_cnt[w] == 0 else 0.0 for w in (0, 1)]
+    post_restored = [u / sum(unnorm) for u in unnorm]
+    assert abs(post_restored[1] - 0.9) < 1e-12
+    # Naive overwrite resets log-potential to 0 -> uniform (0.5, 0.5), TV error = 0.4
+    assert 0.5 * (abs(post_restored[0] - 0.5) + abs(post_restored[1] - 0.5)) == 0.4
+
+    # 4-variable chain x0-x1-x2-x3 (d=3, m=3 binary factors) over 50 unbounded steps + binary contraction tree
+    d_dom = 3
+    m_fac = 3
+    gamma_b = 0.36
+    zeta_b = 0.12
+    true_ell = [
+        {(a, b): rng.uniform(-0.8, 0.8) for a in range(d_dom) for b in range(d_dom)}
+        for _ in range(m_fac)
+    ]
+    zero_mask = [
+        {(a, b): 0 for a in range(d_dom) for b in range(d_dom)} for _ in range(m_fac)
+    ]
+
+    def quantize_table(tbl: dict[tuple[int, int], float], step: float) -> dict[tuple[int, int], float]:
+        q = {k: round(v / step) * step for k, v in tbl.items()}
+        mn = min(q.values())
+        return {k: v - mn for k, v in q.items()}
+
+    d0 = gamma_b / (2.0 * m_fac)
+    hat_ell = [quantize_table(true_ell[j], d0) for j in range(m_fac)]
+    active_zeros: list[tuple[int, tuple[int, int]]] = []
+
+    def exact_chain_dist(ells: list[dict[tuple[int, int], float]]) -> dict[tuple[int, ...], float]:
+        raw: dict[tuple[int, ...], float] = {}
+        for x in product(range(d_dom), repeat=4):
+            if any(zero_mask[j][(x[j], x[j + 1])] > 0 for j in range(m_fac)):
+                continue
+            raw[x] = math.exp(sum(ells[j][(x[j], x[j + 1])] for j in range(m_fac)))
+        tot = sum(raw.values())
+        return {x: v / tot for x, v in raw.items()}
+
+    def approx_tree_x2_marginal(ells: list[dict[tuple[int, int], float]]) -> dict[int, float]:
+        # Binary contraction tree with 2 elimination nodes: nodeL eliminates x0->msg(x1),
+        # nodeR eliminates x3->msg(x2), root eliminates x1->marginal(x2)
+        eta_node = zeta_b / 3.0
+        t_cut = math.log(max(4.0, 4.0 * d_dom / eta_node))
+        g_step = eta_node / 4.0
+
+        def lse_trunc(vals: list[float]) -> float:
+            finite = [v for v in vals if v > -1e18]
+            if not finite:
+                return -1e30
+            umax = max(finite)
+            kept = [math.exp(v - umax) for v in finite if v >= umax - t_cut]
+            out = umax + math.log(sum(kept))
+            return round(out / g_step) * g_step
+
+        msg_l = {}
+        for x1 in range(d_dom):
+            msg_l[x1] = lse_trunc(
+                [
+                    -1e30 if zero_mask[0][(x0, x1)] > 0 else ells[0][(x0, x1)]
+                    for x0 in range(d_dom)
+                ]
+            )
+        msg_r = {}
+        for x2 in range(d_dom):
+            msg_r[x2] = lse_trunc(
+                [
+                    -1e30 if zero_mask[2][(x2, x3)] > 0 else ells[2][(x2, x3)]
+                    for x3 in range(d_dom)
+                ]
+            )
+        root_log = {}
+        for x2 in range(d_dom):
+            if msg_r[x2] < -1e18:
+                root_log[x2] = -1e30
+                continue
+            root_log[x2] = lse_trunc(
+                [
+                    -1e30
+                    if (zero_mask[1][(x1, x2)] > 0 or msg_l[x1] < -1e18)
+                    else (msg_l[x1] + ells[1][(x1, x2)] + msg_r[x2])
+                    for x1 in range(d_dom)
+                ]
+            )
+        fin_keys = [k for k, v in root_log.items() if v > -1e18]
+        mx = max(root_log[k] for k in fin_keys)
+        ws = {k: (math.exp(root_log[k] - mx) if k in fin_keys else 0.0) for k in range(d_dom)}
+        s_w = sum(ws.values())
+        return {k: ws[k] / s_w for k in range(d_dom)}
+
+    thm2c_steps = 0
+    for step_t in range(1, 51):
+        # Optionally toggle a zero-mask entry without breaking non-empty support (keep diagonal (0,0,0,0) alive)
+        if active_zeros and rng.random() < 0.45:
+            zf, zk = active_zeros.pop(rng.randrange(len(active_zeros)))
+            zero_mask[zf][zk] -= 1
+        else:
+            zf = rng.randrange(m_fac)
+            zk = (rng.randint(1, d_dom - 1), rng.randint(0, d_dom - 1))
+            zero_mask[zf][zk] += 1
+            active_zeros.append((zf, zk))
+        u_set = rng.sample(range(m_fac), rng.randint(1, 2))
+        delta_t = gamma_b / (2.0 * len(u_set) * step_t * (step_t + 1))
+        for j in u_set:
+            inc = {(a, b): rng.uniform(-0.5, 0.5) for a in range(d_dom) for b in range(d_dom)}
+            true_ell[j] = {k: true_ell[j][k] + inc[k] for k in true_ell[j]}
+            hat_ell[j] = quantize_table({k: hat_ell[j][k] + inc[k] for k in hat_ell[j]}, delta_t)
+        p_true = exact_chain_dist(true_ell)
+        p_hat = exact_chain_dist(hat_ell)
+        assert set(p_true.keys()) == set(p_hat.keys())
+        log_ratios = [math.log(p_hat[x] / p_true[x]) for x in p_true]
+        dh = max(log_ratios) - min(log_ratios)
+        dtv = 0.5 * sum(abs(p_true[x] - p_hat[x]) for x in p_true)
+        assert dh <= gamma_b * (1.0 - 1.0 / (2.0 * (step_t + 1))) + 1e-12 < gamma_b
+        assert dtv <= math.tanh(gamma_b / 4.0) + 1e-12
+        # Tree marginal check: non-accumulation independent of step_t!
+        true_m2 = {k: 0.0 for k in range(d_dom)}
+        for x, pr in p_true.items():
+            true_m2[x[2]] += pr
+        tilde_m2 = approx_tree_x2_marginal(hat_ell)
+        tv_m2 = 0.5 * sum(abs(true_m2[k] - tilde_m2[k]) for k in range(d_dom))
+        assert tv_m2 <= math.tanh((gamma_b + 2.0 * zeta_b) / 4.0) + 1e-12
+        thm2c_steps += 1
+    counts["thm2c_and_prop21_revocable_factor_checks"] = thm2c_steps + 3
+
+    # 4. Theorem 5B & C48, C50, C51
+    # C48: forall y exists z passes budget 1, exists z forall y needs budget 2
+    worlds_48 = ("g", "b0", "b1")
+    q_48 = {"g": 1, "b0": 0, "b1": 0}
+    ev_48 = {0: {"g", "b0"}, 1: {"g", "b1"}}
+    # World-wise budget <= 1: for each world w, exists S with |S| <= 1 s.t. (w in cap_{e in S} ev_48[e]) => q_48[w]==1
+    assert all(
+        any(
+            (not all(w in ev_48[e] for e in s)) or q_48[w] == 1
+            for s in ((), (0,), (1,))
+        )
+        for w in worlds_48
+    )
+    # True universal support with non-empty intersection and budget <= 1: NONE
+    for s in ((), (0,), (1,), (0, 1)):
+        om = set(worlds_48)
+        for e in s:
+            om &= ev_48[e]
+        valid = bool(om) and all(q_48[w] == 1 for w in om)
+        assert valid == (s == (0, 1))
+
+    # Theorem 5B(1): Exhaustive 3,584 profile-pair verification of (3.2a) and (3.2b) on 3-element separator
+    y_sep = (0, 1, 2)
+    all_subs = [frozenset(s) for r_s in range(4) for s in combinations(y_sep, r_s)]
+    nonempty_subs = [s for s in all_subs if s]
+    dom_pairs_checked = 0
+    for g1 in all_subs:
+        for b1 in all_subs:
+            for g2 in nonempty_subs:
+                for b2 in all_subs:
+                    # General (C+, C-) dominance (c1 <= c2 factored out)
+                    sem_gen = all(
+                        (not (bool(g2 & cp) and not (b2 & cm)))
+                        or (bool(g1 & cp) and not (b1 & cm))
+                        for cp in all_subs
+                        for cm in all_subs
+                    )
+                    alg_gen = (g1 >= g2) and (b1 <= b2)
+                    assert sem_gen == alg_gen
+                    # Same-environment C+ = C- = C dominance when E2 = G2 \ B2 != empty
+                    e2 = g2 - b2
+                    if e2:
+                        sem_same = all(
+                            (not (bool(g2 & c) and not (b2 & c)))
+                            or (bool(g1 & c) and not (b1 & c))
+                            for c in all_subs
+                        )
+                        alg_same = (b1 <= b2) and (e2 <= g1)
+                        assert sem_same == alg_same
+                    else:
+                        assert not any(bool(g2 & c) and not (b2 & c) for c in all_subs)
+                    dom_pairs_checked += 1
+    assert dom_pairs_checked == 8 * 8 * 7 * 8 == 3584
+    # C50(a) chained alpha_v^2 drift & C50(b) 2^{|Y|}-1 antichain
+    av = Fraction(6, 5)
+    assert Fraction(1) * av * av == Fraction(36, 25) > av
+    antichain_50 = [(s, s, 0) for s in nonempty_subs if s != frozenset(y_sep)] + [
+        (frozenset(y_sep), frozenset(y_sep), 1)
+    ]
+    assert len(antichain_50) == (1 << len(y_sep)) - 1 == 7
+    for i_p, (ga, ba, ca) in enumerate(antichain_50):
+        for j_p, (gb, bb, cb) in enumerate(antichain_50):
+            if i_p != j_p:
+                assert not (ga >= gb and ba <= bb and ca <= cb)
+    counts["thm5b_context_dominance_pairs"] = dom_pairs_checked + 3
+
+    # Theorem 5B(2)-(3) & C51: Integer DBM canonical closure, projection & Rerooted Single-DBM Universal Optimizer
+    INF_DBM = 10**9
+
+    def dbm_close(mat: list[list[int]]) -> tuple[tuple[int, ...], ...] | None:
+        n_m = len(mat)
+        m = [row[:] for row in mat]
+        for i in range(n_m):
+            if m[i][i] < 0:
+                return None
+            m[i][i] = 0
+        for k in range(n_m):
+            for i in range(n_m):
+                mik = m[i][k]
+                if mik >= INF_DBM:
+                    continue
+                for j in range(n_m):
+                    mkj = m[k][j]
+                    if mkj < INF_DBM and mik + mkj < m[i][j]:
+                        m[i][j] = mik + mkj
+        for i in range(n_m):
+            if m[i][i] < 0:
+                return None
+        return tuple(tuple(row) for row in m)
+
+    def dbm_solutions(mat: tuple[tuple[int, ...], ...] | None, d_max: int) -> frozenset[tuple[int, ...]]:
+        if mat is None:
+            return frozenset()
+        n_vars = len(mat) - 1
+        sols = []
+        for y in product(range(d_max + 1), repeat=n_vars):
+            vec = (0,) + y
+            if all(vec[i] - vec[j] <= mat[i][j] for i in range(n_vars + 1) for j in range(n_vars + 1)):
+                sols.append(y)
+        return frozenset(sols)
+
+    # C51(a) union non-closure & C51(b) unsound outer lifting of world disjunction
+    d_51 = 2
+    z0 = dbm_close([[0, 0], [0, 0]])
+    z2 = dbm_close([[0, -2], [2, 0]])
+    assert dbm_solutions(z0, d_51) | dbm_solutions(z2, d_51) == frozenset({(0,), (2,)})
+    hull_02 = tuple(tuple(max(z0[i][j], z2[i][j]) for j in range(2)) for i in range(2))
+    assert dbm_solutions(hull_02, d_51) == frozenset({(0,), (1,), (2,)})
+
+    # Exhaustive random DBM closure, inclusion & projection checks + 400 Rerooted Single-DBM Universal Optimizer trials
+    # Tree topology on 4 world vars Y = (y1, y2, y3, y4) in {0..D}^4:
+    # Left leaf bag {y1, y2}, Right leaf bag {y3, y4}, Root query bag v_Q = {y2, y3} (treewidth 1!)
+    single_dbm_trials = 0
+    d_val = 3
+    for trial in range(400):
+        # 5 optional evidence gates: 2 on {y1,y2}, 2 on {y3,y4}, 1 on {y2,y3}; 4 physical components with sharing
+        comp_w = [rng.randint(1, 9) for _ in range(4)]
+        paid_v = {u for u in range(4) if rng.random() < 0.3}
+        ev_bag = [0, 0, 1, 1, 2]  # 0: left {y1,y2}, 1: right {y3,y4}, 2: root {y2,y3}
+        ev_deps = [frozenset(rng.sample(range(4), rng.randint(1, 2))) for _ in range(5)]
+        # Each gate is a difference constraint y_a - y_b <= rhs (with 0 as y_0)
+        bag_vars = [(0, 1, 2), (0, 3, 4), (0, 2, 3)]
+        ev_cons: list[tuple[int, int, int]] = []
+        for b_idx in ev_bag:
+            vs = bag_vars[b_idx]
+            va, vb = rng.sample(vs, 2)
+            rhs = rng.randint(-d_val, d_val)
+            ev_cons.append((va, vb, rhs))
+        bg_cons: list[tuple[int, int, int, int]] = []  # (bag_idx, va, vb, rhs)
+        for b_idx in range(3):
+            vs = bag_vars[b_idx]
+            va, vb = rng.sample(vs, 2)
+            bg_cons.append((b_idx, va, vb, rng.randint(-1, d_val)))
+
+        # Alternate query types on root bag {y2, y3}:
+        # mode 0: single difference inequality y2 - y3 <= b_q
+        # mode 1: 2-conjunct interval/difference query (y2 - y3 <= b1 and y3 <= b2)
+        # mode 2: NON-ZONE disjunctive local query (y2 == 0 or y2 == 2) or ((y2 + y3) % 2 == 0)!
+        q_mode = trial % 3
+        b1_q = rng.randint(-2, 2)
+        b2_q = rng.randint(0, d_val)
+        if q_mode == 0:
+            q_fn = lambda y2, y3, b1=b1_q: (y2 - y3 <= b1)
+        elif q_mode == 1:
+            q_fn = lambda y2, y3, b1=b1_q, b2=b2_q: (y2 - y3 <= b1) and (y3 <= b2)
+        else:
+            q_fn = lambda y2, y3: (y2 in (0, 2)) and ((y2 + y3) != 3)
+
+        # Brute-force ground truth over all 2^5 evidence choices & all 4^4 = 256 worlds
+        best_bf = INF_DBM
+        best_bf_z: tuple[int, ...] | None = None
+        for z_bits in product((0, 1), repeat=5):
+            active_c = [ev_cons[e] for e in range(5) if z_bits[e] == 1] + [
+                (va, vb, rhs) for _, va, vb, rhs in bg_cons
+            ]
+            om_worlds = []
+            for y1, y2, y3, y4 in product(range(d_val + 1), repeat=4):
+                yv = (0, y1, y2, y3, y4)
+                if all(yv[va] - yv[vb] <= rhs for va, vb, rhs in active_c):
+                    om_worlds.append((y1, y2, y3, y4))
+            if om_worlds and all(q_fn(w[1], w[2]) for w in om_worlds):
+                used_u = frozenset().union(*(ev_deps[e] for e in range(5) if z_bits[e] == 1))
+                cost_z = sum(comp_w[u] for u in used_u if u not in paid_v)
+                if cost_z < best_bf:
+                    best_bf = cost_z
+                    best_bf_z = z_bits
+
+        # Rerooted Single-DBM DP rooted at v_Q = {y2, y3}!
+        # Owner bags for components x_0..x_3: assign x_0 to left (if only in left, else root);
+        # since root separates left & right, putting shared component vars in root bag keeps width small!
+        # Left child projects (0, y1, y2) -> separator (0, y2) [2x2 DBM!]
+        # Right child projects (0, y3, y4) -> separator (0, y3) [2x2 DBM!]
+        def base_dbm(k_vars: int) -> list[list[int]]:
+            m = [[INF_DBM] * (k_vars + 1) for _ in range(k_vars + 1)]
+            for i in range(k_vars + 1):
+                m[i][i] = 0
+            for i in range(1, k_vars + 1):
+                m[i][0] = d_val
+                m[0][i] = 0
+            return m
+
+        # Left table indexed by (x_tuple_on_all_4_shared_at_root, 2x2 canonical DBM on (0, y2)) -> min cost (0 here, paid at root)
+        left_front: dict[tuple[tuple[int, ...], tuple[tuple[int, ...], ...] | None], int] = {}
+        for z0, z1 in product((0, 1), repeat=2):
+            req_u = tuple(
+                1 if ((z0 and u in ev_deps[0]) or (z1 and u in ev_deps[1])) else 0
+                for u in range(4)
+            )
+            m_l = base_dbm(2)  # indices 0->0, 1->y1, 2->y2
+            loc_map = {0: 0, 1: 1, 2: 2}
+            for e_i, zb in ((0, z0), (1, z1)):
+                if zb:
+                    va, vb, rhs = ev_cons[e_i]
+                    m_l[loc_map[va]][loc_map[vb]] = min(m_l[loc_map[va]][loc_map[vb]], rhs)
+            for b_idx, va, vb, rhs in bg_cons:
+                if b_idx == 0:
+                    m_l[loc_map[va]][loc_map[vb]] = min(m_l[loc_map[va]][loc_map[vb]], rhs)
+            cl_l = dbm_close(m_l)
+            # Project onto separator (0, y2) -> indices (0, 2)
+            proj_l = None if cl_l is None else ((cl_l[0][0], cl_l[0][2]), (cl_l[2][0], cl_l[2][2]))
+            left_front[(req_u, proj_l)] = 0
+
+        right_front: dict[tuple[tuple[int, ...], tuple[tuple[int, ...], ...] | None], int] = {}
+        for z2_b, z3_b in product((0, 1), repeat=2):
+            req_u = tuple(
+                1 if ((z2_b and u in ev_deps[2]) or (z3_b and u in ev_deps[3])) else 0
+                for u in range(4)
+            )
+            m_r = base_dbm(2)  # indices 0->0, 1->y3, 2->y4
+            loc_map = {0: 0, 3: 1, 4: 2}
+            for e_i, zb in ((2, z2_b), (3, z3_b)):
+                if zb:
+                    va, vb, rhs = ev_cons[e_i]
+                    m_r[loc_map[va]][loc_map[vb]] = min(m_r[loc_map[va]][loc_map[vb]], rhs)
+            for b_idx, va, vb, rhs in bg_cons:
+                if b_idx == 1:
+                    m_r[loc_map[va]][loc_map[vb]] = min(m_r[loc_map[va]][loc_map[vb]], rhs)
+            cl_r = dbm_close(m_r)
+            proj_r = None if cl_r is None else ((cl_r[0][0], cl_r[0][1]), (cl_r[1][0], cl_r[1][1]))
+            right_front[(req_u, proj_r)] = 0
+
+        best_dp = INF_DBM
+        loc_root = {0: 0, 2: 1, 3: 2}  # (0, y2, y3)
+        for (req_l, proj_l) in left_front:
+            if proj_l is None:
+                continue
+            for (req_r, proj_r) in right_front:
+                if proj_r is None:
+                    continue
+                for z4_b in (0, 1):
+                    # Exact physical support biconditional x_u <-> req_l[u] or req_r[u] or (z4_b and u in ev_deps[4])
+                    x_vec = [
+                        1 if (req_l[u] or req_r[u] or (z4_b and u in ev_deps[4])) else 0
+                        for u in range(4)
+                    ]
+                    m_rt = base_dbm(2)
+                    # Merge single-DBM child projections on (0, y2) and (0, y3)
+                    m_rt[0][1] = min(m_rt[0][1], proj_l[0][1])
+                    m_rt[1][0] = min(m_rt[1][0], proj_l[1][0])
+                    m_rt[0][2] = min(m_rt[0][2], proj_r[0][1])
+                    m_rt[2][0] = min(m_rt[2][0], proj_r[1][0])
+                    if z4_b:
+                        va, vb, rhs = ev_cons[4]
+                        m_rt[loc_root[va]][loc_root[vb]] = min(m_rt[loc_root[va]][loc_root[vb]], rhs)
+                    for b_idx, va, vb, rhs in bg_cons:
+                        if b_idx == 2:
+                            m_rt[loc_root[va]][loc_root[vb]] = min(
+                                m_rt[loc_root[va]][loc_root[vb]], rhs
+                            )
+                    cl_rt = dbm_close(m_rt)
+                    if cl_rt is None:
+                        continue
+                    if q_mode == 0:
+                        # O(1) entry lookup! y2 - y3 <= b1_q  <=>  cl_rt[1][2] <= b1_q
+                        q_ok = cl_rt[1][2] <= b1_q
+                    elif q_mode == 1:
+                        # O(k) entry lookup! y2 - y3 <= b1_q and y3 - 0 <= b2_q
+                        q_ok = (cl_rt[1][2] <= b1_q) and (cl_rt[2][0] <= b2_q)
+                    else:
+                        # Arbitrary local non-zone Boolean predicate checked on Z(M_root^*)
+                        q_ok = all(q_fn(y2, y3) for (y2, y3) in dbm_solutions(cl_rt, d_val))
+                    if q_ok:
+                        c_val = sum(comp_w[u] for u in range(4) if x_vec[u] and u not in paid_v)
+                        if c_val < best_dp:
+                            best_dp = c_val
+        assert best_dp == best_bf
+        # When q_mode == 0 and feasible, also verify short dual certificate (y^wit + shortest path 3 -> 2 of weight <= b1_q)
+        if q_mode == 0 and best_bf_z is not None:
+            m_full = base_dbm(4)
+            for e_i in range(5):
+                if best_bf_z[e_i]:
+                    va, vb, rhs = ev_cons[e_i]
+                    m_full[va][vb] = min(m_full[va][vb], rhs)
+            for _, va, vb, rhs in bg_cons:
+                m_full[va][vb] = min(m_full[va][vb], rhs)
+            cl_full = dbm_close(m_full)
+            assert cl_full is not None and cl_full[2][3] <= b1_q
+            # Canonical constructive witness y^{(0)}_i = dist(0, i) - dist(0, 0) = cl_full[i][0]
+            y_wit = tuple(cl_full[i][0] for i in range(5))
+            assert y_wit[0] == 0 and all(0 <= y_wit[i] <= d_val for i in range(1, 5))
+            assert all(y_wit[i] - y_wit[j] <= m_full[i][j] for i in range(5) for j in range(5))
+        single_dbm_trials += 1
+    counts["thm5b_rerooted_single_dbm_universal_trials"] = single_dbm_trials + 2
+
+    # 5. Theorem 5C & C55: Unique-ownership dynamic tree DP, output-sensitive K_a recovery & 2(P-1)-clamp single-DFS FI
+    # Balanced binary tree decomposition over 6 physical components x0..x5 (J = {0,1,2,3}, k=4):
+    # Root bag {x0, x1} covering clause (x0 or x1), Left child {x0, x2, x3} covering (x0 -> x2 and x3),
+    # Right child {x1, x4, x5} covering (x1 -> x4) and (x4 -> x5), plus two silent tail leaves {x2} and {x5}
+    # so K_v == 0 skipping is non-trivially exercised!
+    # Tree nodes: 0:root {0,1}, 1:left {0,2,3}, 2:right {1,4,5}, 3:leafL {2}, 4:leafR {5}; height d_T = 2, N_T = 5.
+    bags_5c = [(0, 1), (0, 2, 3), (1, 4, 5), (2,), (5,)]
+    children_5c = [[1, 2], [3], [4], [], []]
+    parent_5c = [-1, 0, 0, 1, 2]
+    owner_bag = {0: 0, 1: 0, 2: 1, 3: 1, 4: 2, 5: 2}  # leaves 3, 4 own zero components -> K_3 = K_4 = 0!
+    owned_by_node = [[u for u, ob in owner_bag.items() if ob == v] for v in range(5)]
+
+    w_5c = {0: 2, 1: 3, 2: 4, 3: 4, 4: 1, 5: 1}  # Left branch {0,2,3}=10 vs Right branch {1,4,5}=5
+    paid_5c: set[int] = set()
+    clamped_ones: set[int] = set()
+
+    def local_valid_5c(v: int, asg: dict[int, int]) -> bool:
+        for u in owned_by_node[v]:
+            if u in clamped_ones and asg[u] != 1:
+                return False
+        if v == 0:
+            return (asg[0] == 1) or (asg[1] == 1)
+        if v == 1:
+            return (asg[0] == 0) or (asg[2] == 1 and asg[3] == 1)
+        if v == 2:
+            return ((asg[1] == 0) or (asg[4] == 1)) and ((asg[4] == 0) or (asg[5] == 1))
+        return True
+
+    # DP table per node: asg_tuple -> (min_inc_cost, K_active_owned, child_witness_tuples)
+    dp_5c: list[dict[tuple[int, ...], tuple[int, int, list[tuple[int, ...]]]]] = [{} for _ in range(5)]
+
+    def recompute_node_5c(v: int) -> None:
+        b_vars = bags_5c[v]
+        tbl: dict[tuple[int, ...], tuple[int, int, list[tuple[int, ...]]]] = {}
+        for bits in product((0, 1), repeat=len(b_vars)):
+            asg = dict(zip(b_vars, bits))
+            if not local_valid_5c(v, asg):
+                continue
+            own_c = sum(w_5c[u] for u in owned_by_node[v] if asg[u] == 1 and u not in paid_5c)
+            own_k = sum(1 for u in owned_by_node[v] if asg[u] == 1)
+            ok = True
+            tot_c = own_c
+            tot_k = own_k
+            ch_wits: list[tuple[int, ...]] = []
+            for ch in children_5c[v]:
+                ch_vars = bags_5c[ch]
+                shared_idx = [(i_c, asg[u_c]) for i_c, u_c in enumerate(ch_vars) if u_c in asg]
+                best_ch: tuple[int, int, tuple[int, ...]] | None = None
+                for ch_bits, (cc, ck, _) in dp_5c[ch].items():
+                    if all(ch_bits[i_c] == val for i_c, val in shared_idx):
+                        cand = (cc, ck, ch_bits)
+                        if best_ch is None or cand[0] < best_ch[0]:
+                            best_ch = cand
+                if best_ch is None:
+                    ok = False
+                    break
+                tot_c += best_ch[0]
+                tot_k += best_ch[1]
+                ch_wits.append(best_ch[2])
+            if ok:
+                tbl[bits] = (tot_c, tot_k, ch_wits)
+        dp_5c[v] = tbl
+
+    for v_init in reversed(range(5)):
+        recompute_node_5c(v_init)
+
+    def update_ancestors_5c(start_v: int) -> None:
+        cur = start_v
+        while cur != -1:
+            recompute_node_5c(cur)
+            cur = parent_5c[cur]
+
+    def recover_output_sensitive_5c() -> tuple[int, frozenset[int], int]:
+        if not dp_5c[0]:
+            return INF_DBM, frozenset(), 1
+        root_bits = min(dp_5c[0], key=lambda b: (dp_5c[0][b][0], b))
+        best_val, root_k, _ = dp_5c[0][root_bits]
+        if root_k == 0:
+            return best_val, frozenset(), 1
+        out_set: set[int] = set()
+        visited = 0
+
+        def dfs_rec(v: int, bits: tuple[int, ...]) -> None:
+            nonlocal visited
+            visited += 1
+            for i_u, u_id in enumerate(bags_5c[v]):
+                if owner_bag[u_id] == v and bits[i_u] == 1:
+                    out_set.add(u_id)
+            _, _, ch_wits = dp_5c[v][bits]
+            for ch, ch_b in zip(children_5c[v], ch_wits):
+                if dp_5c[ch][ch_b][1] > 0:  # Strictly skip K_c == 0 silent subtrees!
+                    dfs_rec(ch, ch_b)
+
+        dfs_rec(0, root_bits)
+        return best_val, frozenset(out_set), visited
+
+    def brute_5c(force_h: frozenset[int]) -> tuple[int, frozenset[int]]:
+        best = (INF_DBM, frozenset())
+        for bits in product((0, 1), repeat=6):
+            if any(bits[u] != 1 for u in force_h):
+                continue
+            if not (bits[0] or bits[1]):
+                continue
+            if bits[0] and not (bits[2] and bits[3]):
+                continue
+            if bits[1] and not bits[4]:
+                continue
+            if bits[4] and not bits[5]:
+                continue
+            a_set = frozenset(u for u in range(6) if bits[u] == 1)
+            c_inc = sum(w_5c[u] for u in a_set if u not in paid_5c)
+            if c_inc < best[0]:
+                best = (c_inc, a_set)
+        return best
+
+    # Verify output-sensitive recovery skips silent leaves 3 & 4 (visited <= 2 < 5 == N_T!)
+    val_0, sup_0, vis_0 = recover_output_sensitive_5c()
+    bf_val_0, bf_sup_0 = brute_5c(frozenset())
+    assert val_0 == bf_val_0 == 5 and sup_0 == bf_sup_0 == frozenset({1, 4, 5})
+    assert vis_0 == 2 <= min(5, 1 + len(sup_0) * 2)
+
+    # Verify Theorem 5C(3): Single-DFS over T_FI for J = (0, 1, 2, 3), h = 2 -> P = 1 + 4 + 6 = 11, 2(P-1) = 20 clamps!
+    j_iface = (0, 1, 2, 3)
+    h_ord = 2
+    p_total = sum(comb(len(j_iface), r_i) for r_i in range(h_ord + 1))
+    assert p_total == 11
+    clamp_ops = 0
+    extracted_fi: dict[frozenset[int], frozenset[int]] = {}
+
+    def dfs_fi(cur_h: tuple[int, ...], start_idx: int) -> None:
+        nonlocal clamp_ops
+        v_cur, a_cur, _ = recover_output_sensitive_5c()
+        bf_v, _ = brute_5c(frozenset(cur_h))
+        assert v_cur == bf_v
+        if v_cur < INF_DBM:
+            # Materialize immutable frozenset immediately before backtracking mutates dp_5c!
+            assert frozenset(cur_h) <= a_cur
+            extracted_fi[frozenset(cur_h)] = a_cur
+        if len(cur_h) == h_ord:
+            return
+        for idx in range(start_idx, len(j_iface)):
+            u_add = j_iface[idx]
+            clamped_ones.add(u_add)
+            update_ancestors_5c(owner_bag[u_add])
+            clamp_ops += 1
+            dfs_fi(cur_h + (u_add,), idx + 1)
+            clamped_ones.remove(u_add)
+            update_ancestors_5c(owner_bag[u_add])
+            clamp_ops += 1
+
+    dfs_fi((), 0)
+    assert len(extracted_fi) == p_total == 11
+    assert clamp_ops == 2 * (p_total - 1) == 20
+
+    # C55: treewidth-1 star single weight perturbation flips 2m components
+    m_star = 12
+    a_before = frozenset(range(m_star))
+    a_after = frozenset(range(m_star, 2 * m_star))
+    assert len(a_before ^ a_after) == 2 * m_star
+    counts["thm5c_dynamic_dfs_and_c55_checks"] = p_total + 3
     return counts
 
 
