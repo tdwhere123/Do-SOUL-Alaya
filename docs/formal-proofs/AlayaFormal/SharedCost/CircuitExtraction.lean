@@ -571,7 +571,7 @@ theorem thm4B_4_residual_oe_and_c43b_separation :
       let w_res : U → ℝ := fun u ↦ if u ∈ V then 0 else w u
       setCost w (B ∪ V) = setCost w V + setCost w_res B) ∧
     (∀ {U : Type*} [DecidableEq U] {J V : Finset U} {m : ℕ}
-      (_hmk : m ≤ J.card) (hVJ : V ⊆ J),
+      (_ : m ≤ J.card) (_ : V ⊆ J),
       (∀ B ∈ J.powersetCard m, max m V.card ≤ (B ∪ V).card) ∧
         (∃ B_opt ∈ J.powersetCard m, (B_opt ∪ V).card = max m V.card)) ∧
     (∀ k m : ℕ, Fintype.card (Fin (k + 1) × Fin (m + 1)) = (k + 1) * (m + 1)) := by
