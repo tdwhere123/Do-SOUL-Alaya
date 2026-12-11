@@ -1699,18 +1699,4 @@ theorem nontrivial_pair_faithful_lift : pairLift.tightenedUpper pairClosure 2 = 
 
 end FiniteWitness
 
-#print axioms PolicyDAG.verified_executable
-#print axioms thmJ6_full_resource_certified_gap
-#print axioms thmJ7_chunked_anytime_exit_and_monotonicity
-#print axioms MacroCompressionMorphism.expand_sound
-#print axioms SimulationRelaxMorphism.simulate_sound
-#print axioms propJ8_bidirectional_compression_morphisms
-#print axioms LiftAttempt.propJ8_3_divergence_localization
-#print axioms FiniteWitness.strict_gap_narrowing_witness
-#print axioms FiniteWitness.finite_multistep_macro_instance
-#print axioms FiniteWitness.nontrivial_paired_morphisms
-#print axioms FiniteWitness.nontrivial_pair_faithful_lift
-#print axioms FiniteWitness.localization_instance
-#print axioms FiniteWitness.pruning_is_not_a_lower_bound
-
 end AlayaFormal.JointExecution

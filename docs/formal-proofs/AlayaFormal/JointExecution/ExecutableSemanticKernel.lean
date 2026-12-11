@@ -706,16 +706,4 @@ theorem candidate_inventory_does_not_establish_coverage :
 
 end FiniteWitnesses
 
-#print axioms thmJ1_conditional_issuance_soundness
-#print axioms thmJ1_visible_record_indistinguishability
-#print axioms positive_multistep_nonvacuous_certificate
-#print axioms vacuity_block_witness
-#print axioms condition_erasure_failure_witness
-#print axioms retraction_non_falsification_and_multi_path_survival
-#print axioms same_source_anchor_cannot_bypass_indistinguishability
-#print axioms checked_graph_has_no_closed_descent
-#print axioms retract_invalidates_dependent_DAG
-#print axioms retract_preserves_independent_DAG
-#print axioms finite_common_model_check
-
 end AlayaFormal.JointExecution

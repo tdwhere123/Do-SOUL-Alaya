@@ -2413,16 +2413,4 @@ export DirectedDistance
   (lemJ4_1_zero_quotient_and_reverse_path_bound thmJ3_support_wfa_directed_competitive_bound)
 export SharedDiamond (c82a_shared_diamond_capacity_phase_transition)
 
-#print axioms PhysicalGraph.shortest_attained
-#print axioms PhysicalExecution.thmJ2_physical_exec_eq_task_system
-#print axioms DirectedDistance.lemJ4_1_zero_quotient_and_reverse_path_bound
-#print axioms PhysicalExecution.thmJ3_physical_implementation
-#print axioms DirectedDistance.absorbed_control_accounted_bound
-#print axioms ServiceMetric.minimum_service_register_bound
-#print axioms SupportNecessity.non_support_tie_counterexample
-#print axioms SharedDiamond.c82a_shared_diamond_capacity_phase_transition
-#print axioms SharedDiamond.bounded_shortest_materialization_three
-#print axioms SharedDiamond.bounded_shortest_materialization_two
-#print axioms OneWayEviction.positive_joint_instance
-
 end AlayaFormal.JointExecution

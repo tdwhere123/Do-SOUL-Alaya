@@ -1237,21 +1237,4 @@ theorem op1b_exponential_irrelevant_avoidance_witness (bits : ℕ) :
     final_stable bits, final_value bits, concrete_value bits, total_value bits, rfl,
     by change ((2 : ℚ) : ℝ) = 2; norm_num, run, run.checkpoint.1, run.checkpoint.2.2.1⟩
 
-#print axioms partition_simulation_from_concrete
-#print axioms refinement_simulation_between_partitions
-#print axioms localCellSplit_card_exact
-#print axioms endogenous_split_preserves_congruence_coarsening
-#print axioms endogenous_fission_linear_size_and_step_bound
-#print axioms quotient_menu_card_bound
-#print axioms FissionSegment.value_mono
-#print axioms congruence_stabilization_exact_VRel
-#print axioms FiniteCellValue.solve_exact
-#print axioms gap_localizes_fission
-#print axioms ReplaySeparation.discovery_exact
-#print axioms fission_run_reaches_maximal
-#print axioms thmOP1B_endogenous_fission_anytime_convergence
-#print axioms FissionWitness.coarse_halt_conflict
-#print axioms FissionWitness.middle_peak_conflict
-#print axioms op1b_exponential_irrelevant_avoidance_witness
-
 end AlayaFormal.JointExecution

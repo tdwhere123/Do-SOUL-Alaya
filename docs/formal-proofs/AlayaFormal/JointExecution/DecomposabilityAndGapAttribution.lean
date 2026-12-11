@@ -952,35 +952,5 @@ theorem zero_interaction_ontology_impossibility {Ω Trace Answer : Type*}
   exact distinct (ha.symm.trans ((congrArg decoder same).trans hb))
 
 end Observations
-#print axioms independent_factors_full_state_count_vs_factored_repr
-#print axioms independent_binary_coordinates
-#print axioms factorRegisterCode
-#print axioms exact_solver_decomposability_iff
-#print axioms exact_additive_bellman
-#print axioms factorable_system_exact_additive_dp_and_wfa
-#print axioms factored_wfa_global_rate
-#print axioms separatedProductQuotient
-#print axioms decomposability_breakdown_witnesses
-#print axioms minimalFactorMerge_valid
-#print axioms minimalFactorMerge_cost
-#print axioms minimalFactorMerge_exact
-#print axioms minimalFactorMerge_optimal_among_partitions
-#print axioms enlarging_irreducible_block_costs_more
-#print axioms irreducible_edge_requires_joint_block
-#print axioms mergeStateEquiv
-#print axioms boundaryFiberEquiv
-#print axioms minimum_exact_interface_alphabet
-#print axioms interfaceRepair_exact_and_strictly_beats_merge
-#print axioms three_factor_interface_instance
-#print axioms interfaceCost_asymptotic_separation
-#print axioms budget_grid_lower
-#print axioms thmJ8_five_way_gap_attribution
-#print axioms no_split_benefit_when_delta_relax_zero
-#print axioms certified_structural_split_trigger
-#print axioms four_false_split_counterexamples
-#print axioms behaviorQuotientEquiv
-#print axioms observable_factor_criterion
-#print axioms intrinsic_behavioral_factorization
-#print axioms zero_interaction_ontology_impossibility
 
 end AlayaFormal.JointExecution

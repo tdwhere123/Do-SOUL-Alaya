@@ -873,21 +873,5 @@ theorem op1a_weak_coupling_distortion_witness :
   · simpa using frontier.2.2.1
   · simpa [relaxed,creditRate] using frontier.2.2.2
 
-#print axioms hierConfig_additive_vs_global_product_card
-#print axioms heterogeneous_sum_product
-#print axioms additive_strictly_lt_product
-#print axioms activeCluster_embed_eliminates_cross_peak
-#print axioms hierarchical_directed_distance_sandwich
-#print axioms thmOP1A_compressed_wfa_competitive_bound
-#print axioms executedWFA_physical_realization
-#print axioms DecisionRank.normalize
-#print axioms WeakClusterPair.transfer
-#print axioms thmOP1A_hierarchical_resource_slack_frontier_sandwich
-#print axioms thmOP1A_zero_coupling_exact_closure
-#print axioms thmOP1A_explicit_additive_gap_under_sensitivity
-#print axioms ternary_cluster_counts
-#print axioms op1a_zero_coupling_exact_witness
-#print axioms op1a_weak_coupling_distortion_witness
-
 end
 end AlayaFormal.JointExecution

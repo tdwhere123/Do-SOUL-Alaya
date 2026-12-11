@@ -20,7 +20,7 @@ Public configurations contain no remaining budget. A policy chooses an action
 before receiving its outcome; it has no argument containing the hidden mode.
 -/
 
-namespace AlayaFormal.JointExecution
+namespace AlayaFormal.JointExecution.BudgetQuantized
 
 open scoped BigOperators
 
@@ -2061,15 +2061,4 @@ theorem mixedBudget_reduced_budget_slack :
 
 end MixedBudgetWitness
 
-#print axioms eq8_7a_unified_belief_config_update
-#print axioms thmJ4_obs_consistent_exact_pareto_frontier
-#print axioms thmJ5_two_sided_budget_quantization_sandwich_and_slack
-#print axioms eq8_7c_integer_grid_bellman
-#print axioms extractUpperPolicy_executable
-#print axioms extractLowerPolicy_executable
-#print axioms c81_dyadic_transducer_permanent_gap
-#print axioms c82b_exact_deterministic_minimax_costs
-#print axioms c82b_generic_causal_policy_grid_values
-#print axioms mixedBudget_instantiates_J4_and_J5
-
-end AlayaFormal.JointExecution
+end AlayaFormal.JointExecution.BudgetQuantized
