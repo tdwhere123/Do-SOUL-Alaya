@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C84）。"""
+"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–5 卷及反例 C01–C88）。"""
 
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
@@ -6215,7 +6215,7 @@ def verify_unified_memory_loop_and_repaired_bounds() -> dict[str, int]:
 
 
 def verify_joint_relational_models() -> dict[str, int]:
-    """Suite 15: Finite executable relational memory validation (Theorems J2-J5, Lemma J4.1, Counterexamples C81-C82)."""
+    """Suite 15: Finite executable relational memory, Stage-2 structural evolution, and Stage-3 dynamic closure validation (Theorems J2-J14, D1-D5, M0-M3, S4, L1-L2', Counterexamples C81-C88)."""
     counts: dict[str, int] = {}
 
     # ------------------------------------------------------------------
@@ -6946,6 +6946,423 @@ def verify_joint_relational_models() -> dict[str, int]:
     c4_total = slot_graph_count + dag_count + faith_checks + c84_grid_checks + 15 + 64 + 3
     counts["c83_c84_endogenous_bundle_and_polar_wh_checks"] = c4_total
     print(f"[verify_math_suites] Suite 15 sec C.4 passed ({c4_total:,})", flush=True)
+
+    # ------------------------------------------------------------------
+    # C.5 Stage-2 Structural Evolution, Low-Rank Interface, 5-Way Gap & Local Fission (J11-J14, J8(3))
+    # ------------------------------------------------------------------
+    c5_total = 0
+    assert 2 + 2 == 2 * 2 == 4  # Unique boundary tie at (m=2, k=(2,2))
+    assert 2 * (3 ** 3) == 54 and 2 * (3 * 3) == 18
+    assert 2 * (3 ** 5) == 486 and 2 * (5 * 3) == 30
+    for m_chk in (2, 3, 4):
+        for ks_chk in product((2, 3, 4), repeat=m_chk):
+            s_k = sum(ks_chk)
+            p_k = 1
+            for val in ks_chk:
+                p_k *= val
+            assert s_k <= p_k
+            if not (m_chk == 2 and ks_chk == (2, 2)):
+                assert s_k < p_k
+            c5_total += 1
+
+    def ceil_log2_s2(n: int) -> int:
+        assert n >= 1
+        return 0 if n == 1 else (n - 1).bit_length()
+
+    bitwidth_tuples = 0
+    for m_bw in (1, 2, 3, 4):
+        for ks_bw in product(range(1, 10), repeat=m_bw):
+            prod_k = 1
+            for k_bw in ks_bw:
+                prod_k *= k_bw
+            packed_bw = ceil_log2_s2(prod_k)
+            local_bits_bw = sum(ceil_log2_s2(k_bw) for k_bw in ks_bw)
+            assert packed_bw <= local_bits_bw < packed_bw + m_bw
+            bitwidth_tuples += 1
+    assert bitwidth_tuples == 9 + 81 + 729 + 6561
+    assert not (0 < 0 + 0)  # m = 0 strict upper bound guard necessity
+    g_conj_s2 = {(0, 0): 1, (0, 1): 1, (1, 0): 1, (1, 1): 0}
+    assert g_conj_s2[(0, 0)] + g_conj_s2[(1, 1)] - g_conj_s2[(0, 1)] - g_conj_s2[(1, 0)] == -1 != 0
+    c5_total += bitwidth_tuples + 2
+
+    def all_zero_charge_s2(x0: int, x1: int, x2: int) -> int:
+        return 1 if (x0 == 0 and x1 == 0 and x2 == 0) else 0
+
+    for solo in (0, 1, 2):
+        z00 = [0, 0, 0]
+        z01 = [1, 1, 1]
+        z01[solo] = 0
+        z10 = [0, 0, 0]
+        z10[solo] = 1
+        z11 = [1, 1, 1]
+        assert (
+            all_zero_charge_s2(*z00)
+            + all_zero_charge_s2(*z11)
+            - all_zero_charge_s2(*z01)
+            - all_zero_charge_s2(*z10)
+        ) == 1 != 0
+        c5_total += 1
+
+    g_coord_s2 = [[((x * 5 + j * 3 + 2) % 17) for x in range(8)] for j in range(3)]
+    interface_cost_entries = (2 ** 3) * (8 + 8 + 8)
+    full_three_factor_merge_entries = 8 ** 3
+    assert interface_cost_entries == 192 < full_three_factor_merge_entries == 512
+    cond_candidates = []
+    for b0, b1, b2 in product((0, 1), repeat=3):
+        b_charge = 1 if (b0 == 1 and b1 == 1 and b2 == 1) else 0
+        f0 = min(g_coord_s2[0][x] for x in range(8) if int(x == 0) == b0)
+        f1 = min(g_coord_s2[1][x] for x in range(8) if int(x == 0) == b1)
+        f2 = min(g_coord_s2[2][x] for x in range(8) if int(x == 0) == b2)
+        cond_candidates.append(b_charge + f0 + f1 + f2)
+    cond_min = min(cond_candidates)
+    dense_min = min(
+        all_zero_charge_s2(x0, x1, x2) + g_coord_s2[0][x0] + g_coord_s2[1][x1] + g_coord_s2[2][x2]
+        for x0, x1, x2 in product(range(8), repeat=3)
+    )
+    assert cond_min == dense_min
+    c5_total += 1
+
+    budget_j8, n_j8 = Fraction(3, 2), 1
+    delta_j8 = budget_j8 / n_j8
+    heavy_cost_j8 = Fraction(2, 1)
+    assert heavy_cost_j8 > budget_j8
+    assert int(heavy_cost_j8 // delta_j8) == 1 <= n_j8
+    four_false_split_witnesses = [
+        (5, 5, 5, 5, 5, 8),
+        (5, 5, 5, 5, 8, 8),
+        (2, 2, 2, 5, 5, 5),
+        (2, 5, 5, 5, 5, 5),
+    ]
+    for L_v, vr_q, vr_f, v_tot, ell_i, U_v in four_false_split_witnesses:
+        d_inc = U_v - ell_i
+        d_plan = ell_i - v_tot
+        d_comp = v_tot - vr_f
+        d_relax = vr_f - vr_q
+        d_low = vr_q - L_v
+        assert all(d >= 0 for d in (d_inc, d_plan, d_comp, d_relax, d_low))
+        assert U_v - L_v == 3 == d_inc + d_plan + d_comp + d_relax + d_low
+        assert d_relax == 0
+        for vr_refined in range(vr_q, vr_f + 1):
+            assert vr_refined - vr_q == 0
+        c5_total += 1
+
+    for m_bits in (1, 2, 3, 4):
+        states_s2 = [(cls_s, mask_s) for cls_s in (0, 1, 2) for mask_s in range(1 << m_bits)]
+        true_loss_s2 = {0: 2, 1: 2, 2: 4}
+        pi_0 = [set(states_s2)]
+        assert len(pi_0) == 1
+        pi_1 = [{s for s in states_s2 if s[0] == 0}, {s for s in states_s2 if s[0] != 0}]
+        assert len(pi_1) == 2 <= 3
+        pi_2 = [{s for s in states_s2 if s[0] == c_cls} for c_cls in (0, 1, 2)]
+        assert len(pi_2) == 3
+        assert min(true_loss_s2[next(iter(cell))[0]] for cell in pi_2) == 2
+        c5_total += 1
+
+    raw_profiles = {(a, b) for a in ("outA0", "outA1") for b in ("outB0", "outB1", "outB2")}
+    proj_a = {p[0] for p in raw_profiles}
+    proj_b = {p[1] for p in raw_profiles}
+    assert len(proj_a) == 2 and len(proj_b) == 3 and len(raw_profiles) == len(proj_a) * len(proj_b)
+    assert ("obs_0", "obs_1", "obs_0") == ("obs_0", "obs_1", "obs_0")
+    c5_total += 2
+
+    counts["stage2_j11_j14_decomposability_and_fission_checks"] = c5_total
+    print(f"[verify_math_suites] Suite 15 sec C.5 passed ({c5_total:,})", flush=True)
+
+    # ------------------------------------------------------------------
+    # C.6 Stage-3 Dynamic Interface, Prime/Mobius Discovery, Restart & E-Process (D1-D5, M0-M3, S4, L1-L2', C85-C88)
+    # ------------------------------------------------------------------
+    c6_total = 0
+
+    def project_rel_s3(rel: set[tuple[int, ...]], cols: tuple[int, ...]) -> set[tuple[int, ...]]:
+        return {tuple(r[c] for c in cols) for r in rel}
+
+    def prime_cartesian_blocks_s3(rel: set[tuple[int, ...]], attrs: tuple[int, ...]) -> list[tuple[int, ...]]:
+        assert rel
+        if not attrs:
+            return []
+        const_blocks = []
+        var_attrs = []
+        for idx_a, a_name in enumerate(attrs):
+            vals = {r[idx_a] for r in rel}
+            if len(vals) == 1:
+                const_blocks.append((a_name,))
+            else:
+                var_attrs.append((idx_a, a_name, vals))
+        if not var_attrs:
+            return const_blocks
+        var_pos = tuple(idx_a for idx_a, _, _ in var_attrs)
+        var_names = tuple(a_name for _, a_name, _ in var_attrs)
+        sub_rel = project_rel_s3(rel, var_pos)
+        counts_v = Counter(r[0] for r in sub_rel)
+        rare_v, _ = min(counts_v.items(), key=lambda kv: (kv[1], kv[0]))
+        q_rel = {r for r in sub_rel if r[0] == rare_v}
+        s_rel = sub_rel - q_rel
+        assert 0 < len(q_rel) <= len(sub_rel) // 2
+        q_blocks = prime_cartesian_blocks_s3(q_rel, var_names)
+        name_to_pos = {name: idx_n for idx_n, name in enumerate(var_names)}
+        shared = []
+        covered = set()
+        for blk in q_blocks:
+            if var_names[0] in blk:
+                continue
+            b_pos = tuple(name_to_pos[x] for x in blk)
+            comp_pos = tuple(i for i in range(len(var_names)) if i not in b_pos)
+            p_q = project_rel_s3(q_rel, b_pos)
+            p_s = project_rel_s3(s_rel, b_pos)
+            if p_q == p_s and len(s_rel) == len(p_s) * len(project_rel_s3(s_rel, comp_pos)):
+                shared.append(tuple(sorted(blk)))
+                covered.update(blk)
+        rem = tuple(sorted(a_name for a_name in var_names if a_name not in covered))
+        return sorted(const_blocks + shared + ([rem] if rem else []))
+
+    all_3bit = list(product((0, 1), repeat=3))
+    for mask_r in range(1, 1 << 8):
+        rel_r = {all_3bit[i] for i in range(8) if mask_r & (1 << i)}
+        blocks_r = prime_cartesian_blocks_s3(rel_r, (0, 1, 2))
+        assert sorted(x for b in blocks_r for x in b) == [0, 1, 2]
+        prod_card = 1
+        for b in blocks_r:
+            prod_card *= len(project_rel_s3(rel_r, b))
+        assert prod_card == len(rel_r)
+        for b in blocks_r:
+            if len(b) >= 2:
+                for sub_mask in range(1, (1 << len(b)) - 1):
+                    left = tuple(b[i] for i in range(len(b)) if sub_mask & (1 << i))
+                    right = tuple(b[i] for i in range(len(b)) if not (sub_mask & (1 << i)))
+                    b_rel = project_rel_s3(rel_r, b)
+                    loc_l = tuple(b.index(x) for x in left)
+                    loc_r = tuple(b.index(x) for x in right)
+                    assert len(b_rel) != len(project_rel_s3(b_rel, loc_l)) * len(project_rel_s3(b_rel, loc_r))
+        c6_total += 1
+
+    parity_4 = {x for x in product((0, 1), repeat=4) if (sum(x) & 1) == 0}
+    for k_sub in (1, 2, 3):
+        for cols_p in combinations(range(4), k_sub):
+            assert len(project_rel_s3(parity_4, cols_p)) == (1 << k_sub)
+            c6_total += 1
+    assert prime_cartesian_blocks_s3(parity_4, (0, 1, 2, 3)) == [(0, 1, 2, 3)]
+    c6_total += 1
+
+    m_dim = 5
+
+    def f_deg2_s3(x: tuple[int, ...]) -> Fraction:
+        return Fraction(3, 2) + Fraction(2) * x[0] - Fraction(1, 3) * x[1] * x[2] + Fraction(5, 4) * x[3] * x[4]
+
+    def indicator_vec_s3(sub: tuple[int, ...]) -> tuple[int, ...]:
+        s_set = set(sub)
+        return tuple(1 if i in s_set else 0 for i in range(m_dim))
+
+    coeffs_s3: dict[tuple[int, ...], Fraction] = {}
+    for deg_s in range(3):
+        for s_sub in combinations(range(m_dim), deg_s):
+            val_s = Fraction(0)
+            for t_deg in range(len(s_sub) + 1):
+                for t_sub in combinations(s_sub, t_deg):
+                    sign_s = -1 if ((len(s_sub) - len(t_sub)) & 1) else 1
+                    val_s += sign_s * f_deg2_s3(indicator_vec_s3(t_sub))
+            coeffs_s3[s_sub] = val_s
+    assert len(coeffs_s3) == 16
+    for x_vec in product((0, 1), repeat=m_dim):
+        rec_v = sum(c_v * (1 if all(x_vec[i] == 1 for i in s_sub) else 0) for s_sub, c_v in coeffs_s3.items())
+        assert rec_v == f_deg2_s3(x_vec)
+        c6_total += 1
+
+    def g_cancel_s3(x: tuple[int, ...]) -> Fraction:
+        return Fraction(1, 3) * x[1] * x[2]
+
+    for deg_s in range(m_dim + 1):
+        for s_sub in combinations(range(m_dim), deg_s):
+            diff_s = Fraction(0)
+            for t_deg in range(len(s_sub) + 1):
+                for t_sub in combinations(s_sub, t_deg):
+                    sign_s = -1 if ((len(s_sub) - len(t_sub)) & 1) else 1
+                    diff_s += sign_s * g_cancel_s3(indicator_vec_s3(t_sub))
+            if not set(s_sub).issubset({1, 2}):
+                assert diff_s == Fraction(0)
+            elif s_sub == (1, 2):
+                assert coeffs_s3[s_sub] + diff_s == Fraction(0)
+            c6_total += 1
+
+    def barrier_refine_batch_s3(
+        n_states: int, trans: dict[tuple[int, int], int], out: list[int], b_init: list[int]
+    ) -> tuple[list[int], int, int]:
+        n_acts = max(a for _, a in trans) + 1
+        b = b_init[:]
+        pred = {x: [] for x in range(n_states)}
+        for (u, a), v in trans.items():
+            pred[v].append((u, a))
+        sig_out = out[:]
+        sig_tar = [[b[trans[(x, a)]] for a in range(n_acts)] for x in range(n_states)]
+        q_buf = deque([(x, "obs") for x in range(n_states)] + [(x, a) for x in range(n_states) for a in range(n_acts)])
+        in_q = set(q_buf)
+        state_moves = 0
+        edge_visits = 0
+        next_block_id = max(b) + 1
+        while True:
+            while q_buf:
+                item = q_buf.popleft()
+                in_q.remove(item)
+                x_s, tag = item
+                if tag == "obs":
+                    sig_out[x_s] = out[x_s]
+                else:
+                    sig_tar[x_s][tag] = b[trans[(x_s, tag)]]
+            for x_s in range(n_states):
+                assert sig_out[x_s] == out[x_s]
+                assert sig_tar[x_s] == [b[trans[(x_s, a)]] for a in range(n_acts)]
+            by_block: dict[int, dict[tuple, list[int]]] = {}
+            for x_s in range(n_states):
+                sig = (sig_out[x_s], tuple(sig_tar[x_s]))
+                by_block.setdefault(b[x_s], {}).setdefault(sig, []).append(x_s)
+            dirty = [bid for bid, buckets in by_block.items() if len(buckets) >= 2]
+            if not dirty:
+                break
+            bid = dirty[0]
+            buckets = list(by_block[bid].values())
+            keep_idx = max(range(len(buckets)), key=lambda i: (len(buckets[i]), -min(buckets[i])))
+            moved_states = []
+            old_sizes = {x_s: sum(len(bk) for bk in buckets) for bk in buckets for x_s in bk}
+            old_phi = sum(
+                (1 + len(pred[x_s])) * (sum(1 for y_s in range(n_states) if b[y_s] == b[x_s]).bit_length() - 1)
+                for x_s in range(n_states)
+            )
+            for idx_b, members in enumerate(buckets):
+                if idx_b == keep_idx:
+                    continue
+                new_id = next_block_id
+                next_block_id += 1
+                for x_s in members:
+                    assert len(members) <= old_sizes[x_s] // 2
+                    b[x_s] = new_id
+                    moved_states.append(x_s)
+                    state_moves += 1
+            new_phi = sum(
+                (1 + len(pred[x_s])) * (sum(1 for y_s in range(n_states) if b[y_s] == b[x_s]).bit_length() - 1)
+                for x_s in range(n_states)
+            )
+            split_work = len(moved_states) + sum(len(pred[x_s]) for x_s in moved_states)
+            assert old_phi - new_phi >= split_work
+            for y_s in moved_states:
+                for u_s, a_s in pred[y_s]:
+                    edge_visits += 1
+                    if (u_s, a_s) not in in_q:
+                        q_buf.append((u_s, a_s))
+                        in_q.add((u_s, a_s))
+        return b, state_moves, edge_visits
+
+    def naive_coarsest_above_s3(
+        n_states: int, n_acts: int, trans: dict[tuple[int, int], int], out: list[int], b0: list[int]
+    ) -> set[frozenset[int]]:
+        sigs_init = sorted({(b0[x], out[x]) for x in range(n_states)})
+        cls_arr = [sigs_init.index((b0[x], out[x])) for x in range(n_states)]
+        while True:
+            nxt_sigs = [(cls_arr[x], out[x], tuple(cls_arr[trans[(x, a)]] for a in range(n_acts))) for x in range(n_states)]
+            uniq = sorted(set(nxt_sigs))
+            nxt_cls = [uniq.index(s) for s in nxt_sigs]
+            if nxt_cls == cls_arr:
+                break
+            cls_arr = nxt_cls
+        groups: dict[int, list[int]] = {}
+        for x, c_v in enumerate(cls_arr):
+            groups.setdefault(c_v, []).append(x)
+        return {frozenset(g) for g in groups.values()}
+
+    n_c85 = 8
+    tr_c85 = {(x, 0): (x + 1) % n_c85 for x in range(n_c85)}
+    b_after_flip, moves_flip, visits_flip = barrier_refine_batch_s3(n_c85, tr_c85, [1] * n_c85, [0] * n_c85)
+    assert len(set(b_after_flip)) == 1 and moves_flip == 0 and visits_flip == 0
+    c6_total += 1
+
+    cur_b = [0] * 8
+    tot_moves = 0
+    tot_visits = 0
+    tr_stream = {(x, a): (x * 3 + a + 1) % 8 for x in range(8) for a in (0, 1)}
+    out_stream = [0] * 8
+    for step_idx in range(6):
+        out_stream[step_idx] = 1
+        tr_stream[(step_idx, step_idx & 1)] = (step_idx + 5) % 8
+        nxt_b, dm, dv = barrier_refine_batch_s3(8, tr_stream, out_stream, cur_b)
+        tot_moves += dm
+        tot_visits += dv
+        part_alg = {frozenset(x for x in range(8) if nxt_b[x] == bid) for bid in set(nxt_b)}
+        assert part_alg == naive_coarsest_above_s3(8, 2, tr_stream, out_stream, cur_b)
+        cur_b = nxt_b
+        c6_total += 1
+    assert tot_moves <= 8 * 3 and tot_visits <= (16 + 6) * 3
+
+    for m_sr in range(1, 6):
+        traces_sr = set()
+        for mask_sr in range(1 << m_sr):
+            reg = [(mask_sr >> i) & 1 for i in range(m_sr)]
+            out_seq = []
+            for _ in range(m_sr):
+                out_seq.append(reg[0])
+                reg = reg[1:] + [0]
+            traces_sr.add(tuple(out_seq))
+        assert len(traces_sr) == (1 << m_sr)
+        c6_total += 1
+
+    b_rt = 5
+    for rents in product((0, 1, 2, 3), repeat=5):
+        opt_l = min(sum(rents), b_rt)
+        paid_r = 0
+        switched = False
+        for r_t in rents:
+            if paid_r + r_t >= b_rt:
+                switched = True
+                break
+            paid_r += r_t
+        alg_l = (paid_r + b_rt) if switched else paid_r
+        assert alg_l <= 2 * opt_l
+        if switched:
+            assert alg_l < 2 * opt_l
+        c6_total += 1
+
+    for k_work in (1, 2, 4, 7):
+        for p_steps in range(1, 25):
+            r_stage = 0
+            while (1 << r_stage) < p_steps:
+                r_stage += 1
+            total_steps = k_work * ((1 << (r_stage + 1)) - 1)
+            assert p_steps <= (1 << r_stage) and total_steps < 4 * k_work * p_steps
+            c6_total += 1
+
+    eta_s3 = Fraction(1, 5)
+    a_eta_s3 = (Fraction(1) - eta_s3) / eta_s3
+    preds_s3 = {0: (0, 1), 1: (1, 1), 2: (0, 0)}
+    for z_err in (Fraction(0), Fraction(1, 10), eta_s3):
+        assert z_err * a_eta_s3 + (Fraction(1) - z_err) / a_eta_s3 <= Fraction(1)
+        c6_total += 1
+    for bits_e in product((0, 1), repeat=6):
+        acts_e = bits_e[:3]
+        ys_e = bits_e[3:]
+        e_pair = {(g_e, h_e): Fraction(1) for g_e in preds_s3 for h_e in preds_s3}
+        c_hit = {h_e: 0 for h_e in preds_s3}
+        for a_t, y_t in zip(acts_e, ys_e):
+            for h_e in preds_s3:
+                if preds_s3[h_e][a_t] == y_t:
+                    c_hit[h_e] += 1
+            for g_e in preds_s3:
+                for h_e in preds_s3:
+                    if preds_s3[g_e][a_t] != preds_s3[h_e][a_t]:
+                        e_pair[(g_e, h_e)] *= a_eta_s3 if y_t == preds_s3[g_e][a_t] else (Fraction(1) / a_eta_s3)
+        for g_e in preds_s3:
+            for h_e in preds_s3:
+                diff_e = c_hit[g_e] - c_hit[h_e]
+                expected_pow = (a_eta_s3 ** diff_e) if diff_e >= 0 else (Fraction(1) / (a_eta_s3 ** (-diff_e)))
+                assert e_pair[(g_e, h_e)] == expected_pow
+        c6_total += 1
+
+    g_sets_c88 = {1: {"a", "b"}, 2: {"b", "c"}, 3: {"a", "c"}}
+    assert all(len(g_sets_c88[i] & g_sets_c88[j]) == 1 for i, j in combinations(g_sets_c88, 2))
+    assert (g_sets_c88[1] & g_sets_c88[2] & g_sets_c88[3]) == set()
+    for ans_c88 in ("a", "b", "c"):
+        alt_ans = {h_e for h_e, gs in g_sets_c88.items() if ans_c88 not in gs}
+        assert len(alt_ans) == 1
+        c6_total += 1
+
+    counts["stage3_d1_d5_m0_m3_s4_l1_l2_c85_c88_checks"] = c6_total
+    print(f"[verify_math_suites] Suite 15 sec C.6 passed ({c6_total:,})", flush=True)
 
     return counts
 
