@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十四项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C80）。"""
+"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C82）。"""
 
 from collections import deque
+from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
+import heapq
 from itertools import combinations, permutations, product
 from math import comb, lcm
 import math
@@ -669,6 +672,7 @@ def verify_all() -> dict[str, int]:
         ("Suite 12 dynamic_simulation_cover_and_anti_thrashing", verify_dynamic_simulation_cover_and_anti_thrashing),
         ("Suite 13 space_observation_time_tradeoffs_and_closure", verify_space_observation_time_tradeoffs_and_closure),
         ("Suite 14 unified_memory_loop_and_repaired_bounds", verify_unified_memory_loop_and_repaired_bounds),
+        ("Suite 15 joint_relational_models_and_c81_c82", verify_joint_relational_models),
     ):
         part = suite_fn()
         stats.update(part)
@@ -6206,6 +6210,583 @@ def verify_unified_memory_loop_and_repaired_bounds() -> dict[str, int]:
 
     counts["review_c77_c80_fst_5_1a_and_s12_s15_checks"] = sec7
     print(f"[verify_math_suites] Suite 14 sec 7 passed ({sec7:,})", flush=True)
+
+    return counts
+
+
+def verify_joint_relational_models() -> dict[str, int]:
+    """Suite 15: Finite executable relational memory validation (Theorems J2-J5, Lemma J4.1, Counterexamples C81-C82)."""
+    counts: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # C.1 Exhaustive 3-state directed configuration task systems + WFA + Shared Diamond (C82a)
+    # ------------------------------------------------------------------
+    inf_val = math.inf
+    raw_n = 3
+    arcs = tuple((i, j) for i in range(raw_n) for j in range(raw_n) if i != j)
+    qualifications = tuple(range(1, 1 << raw_n))
+
+    def shortest_distances(weights: tuple[int, ...]) -> list[list[int]]:
+        d = [[0] * raw_n for _ in range(raw_n)]
+        for (i, j), value in zip(arcs, weights):
+            d[i][j] = value
+        for z in range(raw_n):
+            for x in range(raw_n):
+                for y in range(raw_n):
+                    cand = d[x][z] + d[z][y]
+                    if cand < d[x][y]:
+                        d[x][y] = cand
+        return d
+
+    def zero_quotient(d: list[list[int]]):
+        classes = []
+        remaining = set(range(raw_n))
+        while remaining:
+            x = min(remaining)
+            component = tuple(y for y in sorted(remaining) if d[x][y] == 0 and d[y][x] == 0)
+            classes.append(component)
+            remaining.difference_update(component)
+        cls_of = {x: idx for idx, group in enumerate(classes) for x in group}
+        qd = [[d[a[0]][b[0]] for b in classes] for a in classes]
+        for a in range(raw_n):
+            for b in range(raw_n):
+                assert qd[cls_of[a]][cls_of[b]] == d[a][b]
+        return classes, cls_of, qd
+
+    def offline_next(dp: list[float], distance: list[list[int]], allowed: tuple[int, ...]) -> list[float]:
+        result = [inf_val] * len(dp)
+        for y in allowed:
+            result[y] = 1 + min(dp[x] + distance[x][y] for x in range(len(dp)))
+        return result
+
+    all_sequences = tuple(product(qualifications, repeat=3))
+    graph_count = 0
+    prefix_checks = 0
+    distances_seen: set[tuple[tuple[int, ...], ...]] = set()
+    zero_one_way_graphs = 0
+    for weights in product((0, 1, 3), repeat=len(arcs)):
+        d = shortest_distances(weights)
+        distances_seen.add(tuple(tuple(row) for row in d))
+        classes, cls_of, qd = zero_quotient(d)
+        k = len(classes)
+        qm = [[qd[x][y] + qd[y][x] for y in range(k)] for x in range(k)]
+        assert all(qm[x][y] > 0 for x in range(k) for y in range(k) if x != y)
+        if any(d[x][y] == 0 < d[y][x] for x in range(raw_n) for y in range(raw_n)):
+            zero_one_way_graphs += 1
+        diameter = max(max(row) for row in qd)
+        metric_diameter = max(max(row) for row in qm)
+        raw_metric = [[d[x][y] + d[y][x] for y in range(raw_n)] for x in range(raw_n)]
+        graph_count += 1
+
+        for sequence in all_sequences:
+            directed_dp: list[float] = [0, inf_val, inf_val]
+            metric_dp: list[float] = [0, inf_val, inf_val]
+            current = cls_of[0]
+            current_raw = 0
+            normalized = qm[current][:]
+            directed_cost = 0
+            metric_cost = 0
+            for mask in sequence:
+                allowed_raw = tuple(x for x in range(raw_n) if mask & (1 << x))
+                allowed = tuple(sorted({cls_of[x] for x in allowed_raw}))
+                chosen = min(allowed, key=lambda y: (normalized[y] + 1 + qm[y][current], y))
+                unnormalized_new = [
+                    min(normalized[y] + 1 + qm[y][x] for y in allowed)
+                    for x in range(k)
+                ]
+                assert unnormalized_new[chosen] == normalized[chosen] + 1
+                assert unnormalized_new[current] == unnormalized_new[chosen] + qm[chosen][current]
+                delta = [unnormalized_new[x] - normalized[x] for x in range(k)]
+                assert all(v >= 0 for v in delta)
+                metric_step = qm[current][chosen] + 1
+                potential_step = unnormalized_new[chosen] - normalized[current]
+                assert metric_step + potential_step == delta[current] + delta[chosen]
+                assert metric_step + potential_step <= 2 * sum(delta)
+
+                next_raw = min(x for x in allowed_raw if cls_of[x] == chosen)
+                assert d[current_raw][next_raw] == qd[current][chosen]
+                assert raw_metric[current_raw][next_raw] == qm[current][chosen]
+                directed_cost += d[current_raw][next_raw] + 1
+                metric_cost += metric_step
+
+                normalizer = min(unnormalized_new)
+                new_normalized = [v - normalizer for v in unnormalized_new]
+                assert min(new_normalized) == 0
+                assert all(0 <= v <= metric_diameter for v in new_normalized)
+
+                directed_dp = offline_next(directed_dp, d, allowed_raw)
+                metric_dp = offline_next(metric_dp, raw_metric, allowed_raw)
+                opt_d = min(directed_dp)
+                opt_m = min(metric_dp)
+                assert metric_cost <= (2 * k - 1) * opt_m + 2 * (k - 1) * metric_diameter
+                assert opt_m <= k * opt_d + (k - 1) * diameter
+                assert directed_cost <= k * (2 * k - 1) * opt_d + (k - 1) * (2 * k + 3) * diameter
+                assert directed_cost <= metric_cost
+                current, current_raw, normalized = chosen, next_raw, new_normalized
+                prefix_checks += 1
+
+    assert graph_count == 729
+    assert len(distances_seen) == 281
+    assert zero_one_way_graphs == 552
+    assert prefix_checks == 750_141
+
+    # C82(a): Shared diamond physical configuration graph (M_data = 3 vs M_data = 2)
+    objects = ("r", "a", "b", "z")
+    load_cost = (4, 6, 6, 9)
+    recipes = ((1, (0,), 1), (2, (0,), 1), (3, (1, 2), 1))
+
+    def diamond_check(capacity: int) -> tuple[int, int, int, int]:
+        states = tuple(mask for mask in range(1 << len(objects)) if mask.bit_count() <= capacity)
+        adjacency: dict[int, list[tuple[int, int, str, int]]] = {mask: [] for mask in states}
+        for mask in states:
+            for bit, name in enumerate(objects):
+                flag = 1 << bit
+                if mask & flag:
+                    adjacency[mask].append((mask ^ flag, 0, f"evict {name}", mask.bit_count()))
+                elif mask.bit_count() < capacity:
+                    adjacency[mask].append((mask | flag, load_cost[bit], f"load {name}", mask.bit_count() + 1))
+            for result, parents, cost in recipes:
+                if (not (mask & (1 << result))) and all(mask & (1 << bit) for bit in parents) and mask.bit_count() < capacity:
+                    op = "compute " + objects[result]
+                    adjacency[mask].append((mask | (1 << result), cost, op, mask.bit_count() + 1))
+
+        dist: dict[int, float] = {mask: inf_val for mask in states}
+        hops: dict[int, float] = {mask: inf_val for mask in states}
+        parent: dict[int, tuple[int, int, str, int]] = {}
+        dist[0] = 0
+        hops[0] = 0
+        heap: list[tuple[float, float, int]] = [(0, 0, 0)]
+        while heap:
+            paid, path_len, mask = heapq.heappop(heap)
+            if (paid, path_len) != (dist[mask], hops[mask]):
+                continue
+            for nxt, cost, op, peak in adjacency[mask]:
+                cand = paid + cost
+                cand_hops = path_len + 1
+                if (cand, cand_hops) < (dist[nxt], hops[nxt]):
+                    dist[nxt] = cand
+                    hops[nxt] = cand_hops
+                    parent[nxt] = (mask, cost, op, peak)
+                    heapq.heappush(heap, (cand, cand_hops, nxt))
+
+        goal = min((mask for mask in states if mask & (1 << 3)), key=lambda m: (dist[m], hops[m], m))
+        cur = goal
+        path_cost = 0
+        while cur != 0:
+            prev, cost, _, peak = parent[cur]
+            assert peak <= capacity
+            path_cost += cost
+            cur = prev
+        assert path_cost == dist[goal]
+        z_edges = sum(1 for edges in adjacency.values() for e in edges if e[2] == "compute z")
+        return len(states), sum(len(v) for v in adjacency.values()), z_edges, int(dist[goal])
+
+    assert diamond_check(3) == (15, 63, 1, 7)
+    assert diamond_check(2) == (11, 34, 0, 9)
+    counts["thmj2_j3_lemj4_1_wfa_prefix_and_c82a_checks"] = prefix_checks + 2
+    print(f"[verify_math_suites] Suite 15 sec C.1 passed ({prefix_checks + 2:,})", flush=True)
+
+    # ------------------------------------------------------------------
+    # C.2 Bi-directional budget quantization, explicit exit & policy replay (Theorems J4-J5, C81)
+    # ------------------------------------------------------------------
+    zero_f, half_f, one_f = Fraction(0), Fraction(1, 2), Fraction(1)
+
+    @dataclass(frozen=True)
+    class Outcome:
+        label: str
+        child: str
+        cost: tuple[Fraction, ...]
+        peak: int
+
+    @dataclass(frozen=True)
+    class Action:
+        name: str
+        outcomes: tuple[Outcome, ...]
+
+    @dataclass(frozen=True)
+    class Node:
+        terminal: Fraction | None = None
+        actions: tuple[Action, ...] = ()
+
+    @dataclass
+    class TransducerModel:
+        dimensions: int
+        capacity: int
+        root: str
+        nodes: dict[str, Node]
+        declared_horizon: int | None = None
+
+    def vector_le(a: tuple, b: tuple) -> bool:
+        return all(x <= y for x, y in zip(a, b))
+
+    def pareto(points: list[tuple[tuple[Fraction, ...], Fraction]]):
+        unique = sorted(set(points))
+        return tuple(
+            p for p in unique
+            if not any(q != p and vector_le(q[0], p[0]) and q[1] <= p[1] for q in unique)
+        )
+
+    def enumerate_frontier(model: TransducerModel):
+        zero_cost = (zero_f,) * model.dimensions
+
+        @lru_cache(None)
+        def rec(node_id: str):
+            node = model.nodes[node_id]
+            if node.terminal is not None:
+                return ((zero_cost, node.terminal),)
+            candidates = []
+            for action in node.actions:
+                assert action.outcomes
+                if any(y.peak > model.capacity for y in action.outcomes):
+                    continue
+                child_fronts = [rec(y.child) for y in action.outcomes]
+                for choices in product(*child_fronts):
+                    resources = tuple(
+                        max(y.cost[i] + child[0][i] for y, child in zip(action.outcomes, choices))
+                        for i in range(model.dimensions)
+                    )
+                    loss = max(child[1] for child in choices)
+                    candidates.append((resources, loss))
+            return pareto(candidates)
+
+        return rec(model.root)
+
+    def exact_value(frontier, budget: tuple[Fraction, ...]) -> Fraction:
+        feasible = [loss for resources, loss in frontier if vector_le(resources, budget)]
+        assert feasible
+        return min(feasible)
+
+    def round_units(cost: Fraction, delta: Fraction, direction: str) -> int:
+        quotient = cost / delta
+        if direction == "down":
+            return quotient.numerator // quotient.denominator
+        assert direction == "up"
+        return (quotient.numerator + quotient.denominator - 1) // quotient.denominator
+
+    def grid_dp(model: TransducerModel, budget: tuple[Fraction, ...], grid: tuple[int, ...], direction: str):
+        delta = tuple(b / n for b, n in zip(budget, grid))
+        assert all(d > 0 for d in delta)
+
+        @lru_cache(None)
+        def rec(node_id: str, remaining: tuple[int, ...]):
+            node = model.nodes[node_id]
+            if node.terminal is not None:
+                return node.terminal, None
+            best, selected = None, None
+            for action_index, action in enumerate(node.actions):
+                if any(y.peak > model.capacity for y in action.outcomes):
+                    continue
+                branches = []
+                for outcome in action.outcomes:
+                    charged = tuple(round_units(c, d, direction) for c, d in zip(outcome.cost, delta))
+                    if not vector_le(charged, remaining):
+                        break
+                    after = tuple(b - c for b, c in zip(remaining, charged))
+                    child_value = rec(outcome.child, after)[0]
+                    if child_value is None:
+                        break
+                    branches.append(child_value)
+                else:
+                    candidate = max(branches)
+                    if best is None or candidate < best:
+                        best, selected = candidate, action_index
+            return best, selected
+
+        def extract(node_id: str, remaining: tuple[int, ...]) -> dict:
+            node = model.nodes[node_id]
+            loss, chosen = rec(node_id, remaining)
+            assert loss is not None
+            if node.terminal is not None:
+                return {"state": node_id, "kind": "terminal", "loss": loss}
+            assert chosen is not None
+            action = node.actions[chosen]
+            children = []
+            for outcome in action.outcomes:
+                charged = tuple(round_units(c, d, direction) for c, d in zip(outcome.cost, delta))
+                after = tuple(b - c for b, c in zip(remaining, charged))
+                children.append({"observation": outcome.label, "policy": extract(outcome.child, after)})
+            return {"state": node_id, "kind": "action", "action": action.name, "children": children}
+
+        value = rec(model.root, grid)[0]
+        assert value is not None
+        return value, extract(model.root, grid)
+
+    def longest_path(model: TransducerModel) -> int:
+        @lru_cache(None)
+        def rec(node_id: str) -> int:
+            node = model.nodes[node_id]
+            if node.terminal is not None:
+                return 0
+            return max([0] + [1 + rec(y.child) for a in node.actions for y in a.outcomes])
+
+        return rec(model.root)
+
+    def verify_extracted_policy(
+        model: TransducerModel, budget: tuple[Fraction, ...], policy: dict, claimed_loss: Fraction, horizon: int
+    ) -> tuple[int, int]:
+        leaves: list[tuple[tuple[Fraction, ...], Fraction, int, int]] = []
+
+        def visit(node_id: str, tree: dict, paid: tuple[Fraction, ...], peak: int, depth: int) -> None:
+            assert tree["state"] == node_id
+            assert vector_le(paid, budget)
+            assert peak <= model.capacity
+            assert depth <= horizon
+            node = model.nodes[node_id]
+            if tree["kind"] == "terminal":
+                assert node.terminal is not None
+                leaves.append((paid, node.terminal, peak, depth))
+                return
+            assert node.terminal is None and tree["kind"] == "action"
+            matches = [a for a in node.actions if a.name == tree["action"]]
+            assert len(matches) == 1
+            action = matches[0]
+            branches = {b["observation"]: b["policy"] for b in tree["children"]}
+            assert len(branches) == len(tree["children"]) == len(action.outcomes)
+            assert set(branches) == {y.label for y in action.outcomes}
+            for outcome in action.outcomes:
+                visit(
+                    outcome.child,
+                    branches[outcome.label],
+                    tuple(p + c for p, c in zip(paid, outcome.cost)),
+                    max(peak, outcome.peak),
+                    depth + 1,
+                )
+
+        visit(model.root, policy, (zero_f,) * model.dimensions, 0, 0)
+        assert leaves
+        assert max(loss for _, loss, _, _ in leaves) == claimed_loss
+        worst_res = tuple(max(cost[i] for cost, _, _, _ in leaves) for i in range(model.dimensions))
+        assert vector_le(worst_res, budget)
+        return len(leaves), max(depth for _, _, _, depth in leaves)
+
+    def validate_case(model: TransducerModel, budget: tuple[Fraction, ...], grid: tuple[int, ...]):
+        frontier = enumerate_frontier(model)
+        exact = exact_value(frontier, budget)
+        lower, lower_policy = grid_dp(model, budget, grid, "down")
+        upper, upper_policy = grid_dp(model, budget, grid, "up")
+        assert lower <= exact <= upper
+        longest = longest_path(model)
+        horizon = model.declared_horizon if model.declared_horizon is not None else longest
+        assert longest <= horizon
+        upper_leaves, upper_max_depth = verify_extracted_policy(model, budget, upper_policy, upper, horizon)
+        delta = tuple(b / n for b, n in zip(budget, grid))
+        slack_budget = tuple(b - horizon * d for b, d in zip(budget, delta))
+        if all(b >= 0 for b in slack_budget):
+            assert upper <= exact_value(frontier, slack_budget)
+        augmented_budget = tuple(b + horizon * d for b, d in zip(budget, delta))
+        assert exact_value(frontier, augmented_budget) <= lower
+        lower_leaves, _ = verify_extracted_policy(model, augmented_budget, lower_policy, lower, horizon)
+        return lower, exact, upper, upper_max_depth, upper_leaves + lower_leaves
+
+    def random_model(rng: random.Random, dimensions: int) -> TransducerModel:
+        nodes: dict[str, Node] = {"loss_0": Node(zero_f), "loss_half": Node(half_f), "loss_1": Node(one_f)}
+        available = list(nodes)
+        for level, count in enumerate((3, 2, 1)):
+            this_level = []
+            for idx in range(count):
+                node_id = f"layer_{level}_{idx}"
+                acts = [Action("exit", (Outcome("exited", "loss_1", (zero_f,) * dimensions, 0),))]
+                for a_idx in range(rng.randint(1, 3)):
+                    children = rng.sample(available, rng.randint(1, 2))
+                    outcomes = tuple(
+                        Outcome(
+                            f"y{j}",
+                            child,
+                            tuple(Fraction(rng.randint(0, 5), rng.choice((2, 3, 4))) for _ in range(dimensions)),
+                            rng.randint(0, 3),
+                        )
+                        for j, child in enumerate(children)
+                    )
+                    acts.append(Action(f"a{a_idx}", outcomes))
+                nodes[node_id] = Node(actions=tuple(acts))
+                this_level.append(node_id)
+            available.extend(this_level)
+        return TransducerModel(dimensions, rng.randint(1, 3), "layer_2_0", nodes)
+
+    def toy_manifest_model(horizon: int = 5, allow_probe: bool = True) -> TransducerModel:
+        nodes: dict[str, Node] = {"success": Node(zero_f), "honest_exit": Node(one_f)}
+
+        @lru_cache(None)
+        def make(stage: int, modes: int, cached: int, steps: int) -> str:
+            if stage == 3:
+                return "success"
+            node_id = f"q{stage}_k{modes}_c{cached}_h{steps}"
+            if steps == 0:
+                nodes[node_id] = Node()
+                return node_id
+            acts = [Action("exit", (Outcome("exited", "honest_exit", (zero_f,), 1 if cached != -1 else 0),))]
+            if allow_probe and stage == 0 and modes == 3:
+                acts.append(
+                    Action(
+                        "probe_manifest",
+                        tuple(
+                            Outcome(f"h{h}", make(stage, 1 << h, cached, steps - 1), (one_f,), 1 if cached != -1 else 0)
+                            for h in (0, 1)
+                        ),
+                    )
+                )
+            for root in (0, 1):
+                if cached != root:
+                    acts.append(Action(f"build_{root}", (Outcome("built", make(stage, modes, root, steps - 1), (Fraction(3),), 1),)))
+
+            def serve_outcomes(cost: Fraction) -> tuple[Outcome, ...]:
+                if stage == 0:
+                    return tuple(
+                        Outcome(f"q1_names_h{h}", make(1, 1 << h, cached, steps - 1), (cost,), 1)
+                        for h in (0, 1)
+                        if modes & (1 << h)
+                    )
+                return (Outcome("next_request", make(stage + 1, modes, cached, steps - 1), (cost,), 1),)
+
+            acts.append(Action("direct_service", serve_outcomes(Fraction(2))))
+            if cached != -1 and (stage == 0 or modes == (1 << cached)):
+                acts.append(Action("cache_service", serve_outcomes(zero_f)))
+            if cached != -1:
+                acts.append(Action("evict", (Outcome("evicted", make(stage, modes, -1, steps - 1), (zero_f,), 1),)))
+            nodes[node_id] = Node(actions=tuple(acts))
+            return node_id
+
+        root = make(0, 3, -1, horizon)
+        return TransducerModel(1, 1, root, nodes, declared_horizon=horizon)
+
+    two_thirds = TransducerModel(
+        1,
+        1,
+        "first",
+        {
+            "success": Node(zero_f),
+            "honest_exit": Node(one_f),
+            "second": Node(
+                actions=(
+                    Action("exit", (Outcome("exited", "honest_exit", (zero_f,), 0),)),
+                    Action("pay_two_thirds", (Outcome("ok", "success", (Fraction(2, 3),), 1),)),
+                )
+            ),
+            "first": Node(
+                actions=(
+                    Action("exit", (Outcome("exited", "honest_exit", (zero_f,), 0),)),
+                    Action("pay_one_third", (Outcome("ok", "second", (Fraction(1, 3),), 1),)),
+                )
+            ),
+        },
+    )
+    lower_witness = TransducerModel(
+        1,
+        1,
+        "root",
+        {
+            "success": Node(zero_f),
+            "honest_exit": Node(one_f),
+            "root": Node(
+                actions=(
+                    Action("exit", (Outcome("exited", "honest_exit", (zero_f,), 0),)),
+                    Action("cost_three_fifths", (Outcome("ok", "success", (Fraction(3, 5),), 1),)),
+                )
+            ),
+        },
+    )
+
+    rng_c2 = random.Random(20261211)
+    c2_cases = 0
+    c2_replays = 0
+    for idx in range(80):
+        dims = 1 if idx < 40 else 2
+        m = random_model(rng_c2, dims)
+        b_vec = tuple(Fraction(rng_c2.randint(2, 9), rng_c2.choice((2, 3))) for _ in range(dims))
+        g_vec = tuple(rng_c2.randint(2, 8) for _ in range(dims))
+        _, _, _, _, rep = validate_case(m, b_vec, g_vec)
+        c2_cases += 1
+        c2_replays += rep
+
+    toy = toy_manifest_model()
+    expired_toy = toy_manifest_model(horizon=0)
+    assert enumerate_frontier(expired_toy) == ()
+    assert expired_toy.nodes[expired_toy.root].terminal is None
+    assert expired_toy.nodes[expired_toy.root].actions == ()
+    for n_grid, exp_gap, exp_depth in ((7, one_f, 1), (8, zero_f, 5)):
+        lo, ex, up, dep, rep = validate_case(toy, (Fraction(4),), (n_grid,))
+        assert ex == zero_f and (up - lo) == exp_gap and dep == exp_depth
+        c2_cases += 1
+        c2_replays += rep
+    no_probe_front = enumerate_frontier(toy_manifest_model(allow_probe=False))
+    assert exact_value(no_probe_front, (Fraction(4),)) == one_f
+    assert exact_value(no_probe_front, (Fraction(5),)) == zero_f
+
+    for k_pow in range(1, 9):
+        lo, ex, up, _, rep = validate_case(two_thirds, (one_f,), (2 ** k_pow,))
+        assert (lo, ex, up) == (zero_f, zero_f, one_f)
+        c2_cases += 1
+        c2_replays += rep
+    lo, ex, up, _, rep = validate_case(two_thirds, (one_f,), (3,))
+    assert (lo, ex, up) == (zero_f, zero_f, zero_f)
+    c2_cases += 1
+    c2_replays += rep
+    lo, ex, up, _, rep = validate_case(lower_witness, (half_f,), (2,))
+    assert (lo, ex, up) == (zero_f, one_f, one_f)
+    c2_cases += 1
+    c2_replays += rep
+
+    assert c2_cases == 92 and c2_replays == 210
+    counts["thmj4_j5_budget_quantization_replay_and_c81_checks"] = c2_cases + c2_replays + 3
+    print(f"[verify_math_suites] Suite 15 sec C.2 passed ({c2_cases + c2_replays + 3:,})", flush=True)
+
+    # ------------------------------------------------------------------
+    # C.3 Independent two-root manifest deterministic minimax review (C82b)
+    # ------------------------------------------------------------------
+    modes_all = (0, 1)
+    init_state = (0, (0, 1), None)
+
+    def m_actions(state, allow_probe: bool):
+        stage, modes, cached = state
+        if stage == 3:
+            return []
+        res = []
+        if allow_probe and stage == 0 and len(modes) > 1:
+            res.append(("probe_manifest", 1, tuple((stage, (h,), cached) for h in modes)))
+        for root in modes_all:
+            if cached != root:
+                res.append((f"build_{root}", 3, ((stage, modes, root),)))
+
+        def after_service():
+            if stage == 0:
+                return tuple((1, (h,), cached) for h in modes)
+            return ((stage + 1, modes, cached),)
+
+        res.append(("direct_service", 2, after_service()))
+        if cached is not None and (stage == 0 or all(h == cached for h in modes)):
+            res.append(("cache_service", 0, after_service()))
+        if cached is not None:
+            res.append(("evict", 0, ((stage, modes, None),)))
+        return res
+
+    @lru_cache(None)
+    def minimax_val(state, steps: int, allow_probe: bool) -> float:
+        if state[0] == 3:
+            return 0
+        if steps == 0:
+            return inf_val
+        return min(
+            cost + max(minimax_val(ch, steps - 1, allow_probe) for ch in children)
+            for _, cost, children in m_actions(state, allow_probe)
+        )
+
+    def optimal_first(state, steps: int, allow_probe: bool) -> list[str]:
+        best = minimax_val(state, steps, allow_probe)
+        return [
+            name
+            for name, cost, children in m_actions(state, allow_probe)
+            if cost + max(minimax_val(ch, steps - 1, allow_probe) for ch in children) == best
+        ]
+
+    expected_minimax = {3: (6, 6), 4: (5, 5), 5: (4, 5), 6: (4, 5), 8: (4, 5)}
+    for steps, (exp_allow, exp_forbid) in expected_minimax.items():
+        assert minimax_val(init_state, steps, True) == exp_allow
+        assert minimax_val(init_state, steps, False) == exp_forbid
+    assert optimal_first(init_state, 5, True) == ["probe_manifest"]
+    assert optimal_first(init_state, 5, False) == ["direct_service"]
+
+    counts["c82b_two_root_manifest_minimax_checks"] = len(expected_minimax) * 2 + 2
+    print(f"[verify_math_suites] Suite 15 sec C.3 passed ({len(expected_minimax) * 2 + 2:,})", flush=True)
 
     return counts
 
