@@ -1,6 +1,7 @@
 module
 
 public import Mathlib
+public import AlayaFormal.JointExecution.OperationalProbeAndEpochClosure
 
 @[expose] public section
 
@@ -204,6 +205,122 @@ theorem hard_budget_completion_rate_converse {δ g gmin m L a B C : ℝ}
   apply (div_le_iff₀ (sub_pos.mpr hd')).2
   rw [one_div, Real.log_inv] at h
   linarith
+
+section CappedProbe
+
+open OperationalProbe
+
+variable {H A Y R : Type*} [Fintype A] [Fintype Y] [Fintype R]
+
+/-- Before sampling, check every action in the proposed distribution's support.
+If it cannot all be funded, terminate at this transcript with the reserved answer. -/
+noncomputable def cappedDecisionRule (price : A → ℝ) (B : ℝ) (base : DecisionRule A Y R)
+    (fallback : R) : DecisionRule A Y R := by
+  classical
+  let fits (s : Transcript A Y) := ∀ a, base.act s a ≠ 0 → pathCost price s + price a ≤ B
+  exact {
+    act := fun s a => if fits s then base.act s a else 0
+    finish := fun s r => if fits s then base.finish s r else if r = fallback then 1 else 0
+    act_nonneg := fun s a => by split <;> simp [base.act_nonneg]
+    finish_nonneg := fun s r => by split <;> first | exact base.finish_nonneg _ _ | positivity
+    normalized := fun s => by by_cases e : fits s <;> simp [e,base.normalized] }
+
+omit [Fintype Y] in
+private theorem capped_action_fits (price : A → ℝ) (B : ℝ) (base : DecisionRule A Y R)
+    (fallback : R) (s : Transcript A Y) (a : A)
+    (used : (cappedDecisionRule price B base fallback).act s a ≠ 0) :
+    pathCost price s + price a ≤ B := by
+  classical
+  unfold cappedDecisionRule at used
+  dsimp only at used
+  split at used
+  next ok => exact ok a used
+  next => contradiction
+
+/-- The physical charge at every reached action spends from the same remaining
+path budget. Summing this flow covers unfinished prefixes as well as terminal paths. -/
+private theorem capped_charge_bound (D : Experiment H A Y R) (B : ℝ) (hB : 0 ≤ B)
+    (base : DecisionRule A Y R) (fallback : R) (h : H) :
+    let π := cappedDecisionRule D.cost B base fallback
+    Summable (physicalCharge D π h D.cost) ∧ ∑' s, physicalCharge D π h D.cost s ≤ B := by
+  classical
+  let π := cappedDecisionRule D.cost B base fallback
+  let rem (s : Transcript A Y) := max (B - pathCost D.cost s) 0
+  let W := reachMass D π h
+  have step (s : Transcript A Y) (a : A) :
+      π.act s a * D.cost a + π.act s a * (∑ y, D.prob h a y * rem ((a,y)::s)) ≤
+      π.act s a * rem s := by
+    by_cases used : π.act s a = 0
+    · simp [used]
+    · have fits := capped_action_fits D.cost B base fallback s a used
+      have rest (y : Y) : rem ((a,y)::s) = B - pathCost D.cost s - D.cost a := by
+        change max (B - (D.cost a + pathCost D.cost s)) 0 = _
+        rw [max_eq_left (by linarith)]
+        ring
+      simp only [rest, ← Finset.sum_mul, D.mass, one_mul]
+      unfold rem
+      rw [max_eq_left (by linarith [D.cost_pos a])]
+      exact le_of_eq (by ring)
+  have flow (s : Transcript A Y) :
+      physicalCharge D π h D.cost s + ∑ x : A × Y, W (x::s) * rem (x::s) ≤ W s * rem s + 0 := by
+    have next : ∑ x : A × Y, W (x::s) * rem (x::s) =
+        W s * ∑ a, π.act s a * ∑ y, D.prob h a y * rem ((a,y)::s) := by
+      simp only [W,reach_next,sampleLaw,Fintype.sum_prod_type,Finset.mul_sum]
+      exact Finset.sum_congr rfl fun a _ => Finset.sum_congr rfl fun y _ => by ring
+    have act : ∑ a, π.act s a ≤ 1 := by
+      linarith [π.normalized s, Finset.sum_nonneg (s := Finset.univ) (fun r _ => π.finish_nonneg s r)]
+    rw [next,add_zero]
+    change W s * _ + W s * _ ≤ _
+    rw [← mul_add, ← Finset.sum_add_distrib]
+    apply mul_le_mul_of_nonneg_left _ (reach_nonneg _ _ _ _)
+    exact (Finset.sum_le_sum (fun a _ => step s a)).trans
+      (by rw [← Finset.sum_mul]; exact mul_le_of_le_one_left (le_max_right _ _) act)
+  have hn (s) : 0 ≤ physicalCharge D π h D.cost s :=
+    mul_nonneg (reach_nonneg _ _ _ _) (Finset.sum_nonneg fun a _ =>
+      mul_nonneg (π.act_nonneg _ _) (D.cost_pos _).le)
+  have budget := finite_history_potential (fun s => W s * rem s) _ (fun _ => 0)
+    (fun s => mul_nonneg (reach_nonneg _ _ _ _) (le_max_right _ _)) hn (fun _ => le_rfl) flow summable_zero
+  simpa [W,rem,pathCost,reachMass,reachFactor,likelihood,kernelLikelihood,max_eq_left hB,π] using budget
+
+/-- L3 on the capped rule itself. The mass of correct issued answers is at least
+`1-δ` under every hypothesis, so the complement charges wrong answers and
+noncompletion together. With a positive probe floor the capped rule issues an
+answer almost surely, including its fallback, so this is its wrong-answer risk. -/
+theorem capped_decision_rule_l3_budget_converse [Fintype H] [Nonempty A]
+    (D : Experiment H A Y R) (base : DecisionRule A Y R) (fallback : R) (h : H)
+    {B δ L cmin : ℝ} (hB : 0 ≤ B) (hd : 0 < δ) (hd' : δ < 1) (hL : 0 ≤ L)
+    (bound : ∀ g a y, |Real.log (D.prob h a y / D.prob g a y)| ≤ L)
+    (hc : 0 < cmin) (floor : ∀ a, cmin ≤ D.cost a)
+    (correct : ∀ g, 1-δ ≤ ∑ r ∈ D.good g, outputProb D (cappedDecisionRule D.cost B base fallback) g r) :
+    let π := cappedDecisionRule D.cost B base fallback
+    let upper := informationUpper (gammaStar D h) (gammaMin D h) (D.good h).card L cmin B
+    (∀ s r, terminalMass D π h r s ≠ 0 → pathCost D.cost s ≤ B) ∧
+    (∑' s, (∑ r, terminalMass D π h r s) * pathCost D.cost s) ≤ B ∧
+    (∑' s, physicalCharge D π h D.cost s) ≤ B ∧
+    (∀ g, ∑ r, outputProb D π g r = 1) ∧
+    (1-δ)*Real.log (1/δ) ≤ upper ∧ Real.exp (-upper/(1-δ)) ≤ δ := by
+  let π := cappedDecisionRule D.cost B base fallback
+  obtain ⟨finite,budget⟩ := capped_charge_bound D B hB base fallback h
+  have l3 := OperationalProbe.finite_probe_multianswer_cost_lower D π h hd hd' hL bound hc floor correct finite
+  have rates := answer_rate_attained_positive D h (D.good_ne h).choose_spec
+  have gmin : 0 < gammaMin D h := (Finset.lt_inf'_iff (D.good_ne h)).2
+    (fun r hr => (answer_rate_attained_positive D h hr).2.1)
+  refine ⟨?_, (terminal_cost_bound D π h D.cost (fun a => (D.cost_pos a).le) finite).2.trans budget,
+    budget, fun g => finite_time_issues_answer D π g (time_le_cost D π g hc floor
+      (capped_charge_bound D B hB base fallback g).1).1,
+    hard_budget_completion_rate_converse hd hd' rates.2.2 gmin (Nat.cast_nonneg _) hL hc budget l3⟩
+  intro s r issued
+  cases s with
+  | nil => simpa [pathCost] using hB
+  | cons x s =>
+    have used : π.act s x.1 ≠ 0 := by
+      intro zero
+      exact issued (by change (π.act s x.1 * _) * _ * _ = 0; simp [zero])
+    change D.cost x.1 + pathCost D.cost s ≤ B
+    rw [add_comm]
+    exact capped_action_fits _ _ base fallback _ _ used
+
+end CappedProbe
 
 /-- Truncating the root at zero also covers targets below the additive overhead. -/
 theorem minimum_hard_budget_threshold {g q s B : ℝ} (hg : 0 < g) (hq : 0 ≤ q)
@@ -645,7 +762,8 @@ theorem guard_posting_iff {U : ℕ} (g : WriteGuard U) (k : Fin U) :
       obtain ⟨ha,hb⟩ := List.mem_filter.mp hm
       exact ⟨b,ha,of_decide_eq_true hb⟩
 
-/-- A posting list has distinct guard IDs. Multiple IDs may have identical intervals. -/
+/-- Buckets preserve registration multiplicity. Distinct registrations in
+`build` give distinct IDs within each posting, even for identical intervals. -/
 structure GuardIndex (U : ℕ) (I : Type*) where
   equality : Fin U → List I
   ranges : DyadicBlock → List I
@@ -663,7 +781,8 @@ private theorem posting_work {I : Type*} (f : DyadicBlock → List I) (bs : List
   | nil => rfl
   | cons b bs ih => simp [ih]; omega
 
-/-- Exact posting-read work, including duplicate emissions across different writes.
+/-- Exact posting-read work, including repeated registrations in a bucket and
+duplicate emissions across writes. With `ids.Nodup`, each built bucket is distinct.
 Deduplication needs one additional indexed insertion attempt per emitted ID if charged separately. -/
 theorem write_set_generation_sound_and_bounded {U : ℕ} {I : Type*}
     (idx : GuardIndex U I) (guard : I → WriteGuard U) (W : Finset (Fin U))
@@ -1728,6 +1847,61 @@ theorem build_correct (g : I → WriteGuard U) (ids : List I) (i : I) :
     · intro b
       simp [build,register,register_blocks_iff,ih.2]
       grind
+
+private theorem cover_nodup (d lo hi : ℕ) : (dyadicCover d lo hi).Nodup := by
+  induction d generalizing lo hi with
+  | zero => simp [dyadicCover]
+  | succ d ih =>
+    by_cases h : lo < hi
+    · rw [dyadicCover, ite_eq_left h, List.nodup_append]
+      refine ⟨?_, (ih _ _).map (fun _ _ e => DyadicBlock.twice.inj e), ?_⟩
+      · unfold fringe
+        split_ifs <;> simp_all
+        omega
+      · intro x hx z hx' eq
+        subst z
+        obtain ⟨b,_,rfl⟩ := List.mem_map.mp hx'
+        exact fringe_twice _ _ _ hx
+    · simp [dyadicCover,h]
+
+private theorem register_blocks_value (i : I) (old : DyadicBlock → List I)
+    (bs : List DyadicBlock) (unique : bs.Nodup) (q : DyadicBlock) :
+    registerBlocks i old bs q = if q ∈ bs then i :: old q else old q := by
+  induction bs with
+  | nil => simp [registerBlocks]
+  | cons b bs ih =>
+    obtain ⟨fresh,tail⟩ := List.nodup_cons.mp unique
+    by_cases eq : q = b
+    · subst q; simp [registerBlocks,ih tail,fresh]
+    · simp [registerBlocks,eq,ih tail]
+
+/-- A guard contributes once per key or dyadic block. Repeated input IDs
+register again, so distinctness of the input is the posting uniqueness premise. -/
+theorem build_postings_nodup (g : I → WriteGuard U) (ids : List I) (unique : ids.Nodup) :
+    (∀ k, ((build g ids).equality k).Nodup) ∧ (∀ b, ((build g ids).ranges b).Nodup) := by
+  induction ids with
+  | nil => simp [build]
+  | cons i ids ih =>
+    obtain ⟨fresh,tail⟩ := List.nodup_cons.mp unique
+    obtain ⟨eqs,ranges⟩ := ih tail
+    constructor
+    · intro k
+      have absent : i ∉ (build g ids).equality k :=
+        fun hm => fresh (((build_correct g ids i).1 k).mp hm).1
+      cases key : (g i).equalityKey with
+      | none => simpa [build,register,key] using eqs k
+      | some j =>
+        by_cases e : k = j
+        · subst j; simp [build,register,key,absent,eqs]
+        · simpa [build,register,key,e] using eqs k
+    · intro b
+      have blocks : (g i).blocks.Nodup := by
+        cases g i <;> simp [WriteGuard.blocks,cover_nodup]
+      have absent : i ∉ (build g ids).ranges b :=
+        fun hm => fresh (((build_correct g ids i).2 b).mp hm).1
+      change (registerBlocks i _ (g i).blocks b).Nodup
+      rw [register_blocks_value _ _ _ blocks]
+      split <;> simp [absent,ranges]
 
 /-- Deduplicated mathematical set of emitted verifier IDs. The earlier read-work
 identity prices duplicate visits before deduplication across distinct writes. -/

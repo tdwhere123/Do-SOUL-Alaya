@@ -7046,15 +7046,34 @@ def verify_joint_relational_models() -> dict[str, int]:
             assert vr_refined - vr_q == 0
         c5_total += 1
 
+    def apply_endogenous_split_s2(
+        partition: list[set[tuple[int, int]]], pred_fn
+    ) -> list[set[tuple[int, int]]]:
+        out_part: list[set[tuple[int, int]]] = []
+        did_split = False
+        for cell in partition:
+            if not did_split:
+                pos_c = {s for s in cell if pred_fn(s)}
+                neg_c = cell - pos_c
+                if pos_c and neg_c:
+                    out_part.append(pos_c)
+                    out_part.append(neg_c)
+                    did_split = True
+                    continue
+            out_part.append(cell)
+        assert did_split
+        return out_part
+
     for m_bits in (1, 2, 3, 4):
         states_s2 = [(cls_s, mask_s) for cls_s in (0, 1, 2) for mask_s in range(1 << m_bits)]
         true_loss_s2 = {0: 2, 1: 2, 2: 4}
         pi_0 = [set(states_s2)]
         assert len(pi_0) == 1
-        pi_1 = [{s for s in states_s2 if s[0] == 0}, {s for s in states_s2 if s[0] != 0}]
+        pi_1 = apply_endogenous_split_s2(pi_0, lambda s: s[0] == 0)
         assert len(pi_1) == 2 <= 3
-        pi_2 = [{s for s in states_s2 if s[0] == c_cls} for c_cls in (0, 1, 2)]
+        pi_2 = apply_endogenous_split_s2(pi_1, lambda s: s[0] == 1)
         assert len(pi_2) == 3
+        assert all(len({s[0] for s in cell}) == 1 for cell in pi_2)
         assert min(true_loss_s2[next(iter(cell))[0]] for cell in pi_2) == 2
         c5_total += 1
 
@@ -7062,7 +7081,14 @@ def verify_joint_relational_models() -> dict[str, int]:
     proj_a = {p[0] for p in raw_profiles}
     proj_b = {p[1] for p in raw_profiles}
     assert len(proj_a) == 2 and len(proj_b) == 3 and len(raw_profiles) == len(proj_a) * len(proj_b)
-    assert ("obs_0", "obs_1", "obs_0") == ("obs_0", "obs_1", "obs_0")
+    # Zero-interaction ontology indistinguishability + distinguishing control.
+    world_alpha = {"label": "alpha_entity", "resp": {0: "obs_0", 1: "obs_1", 2: "obs_0"}}
+    world_beta = {"label": "beta_entity", "resp": {0: "obs_0", 1: "obs_1", 2: "obs_0"}}
+    world_gamma = {"label": "gamma_entity", "resp": {0: "obs_0", 1: "obs_1", 2: "obs_1"}}
+    obs_tests = (0, 1, 2)
+    run_obs = lambda w: tuple(w["resp"][t] for t in obs_tests)
+    assert world_alpha["label"] != world_beta["label"] and run_obs(world_alpha) == run_obs(world_beta)
+    assert run_obs(world_alpha) != run_obs(world_gamma)
     c5_total += 2
 
     counts["stage2_j11_j14_decomposability_and_fission_checks"] = c5_total
@@ -7184,32 +7210,49 @@ def verify_joint_relational_models() -> dict[str, int]:
             c6_total += 1
 
     def barrier_refine_batch_s3(
-        n_states: int, trans: dict[tuple[int, int], int], out: list[int], b_init: list[int]
+        n_states: int,
+        trans: dict[tuple[int, int], int],
+        out: list[int],
+        b_init: list[int],
+        old_out: list[int] | None = None,
+        premature_after_first: bool = False,
     ) -> tuple[list[int], int, int]:
         n_acts = max(a for _, a in trans) + 1
         b = b_init[:]
         pred = {x: [] for x in range(n_states)}
         for (u, a), v in trans.items():
             pred[v].append((u, a))
-        sig_out = out[:]
+        # Start from stale cached outputs when provided (exercising real queue drain).
+        sig_out = old_out[:] if old_out is not None else out[:]
         sig_tar = [[b[trans[(x, a)]] for a in range(n_acts)] for x in range(n_states)]
         q_buf = deque([(x, "obs") for x in range(n_states)] + [(x, a) for x in range(n_states) for a in range(n_acts)])
         in_q = set(q_buf)
         state_moves = 0
         edge_visits = 0
         next_block_id = max(b) + 1
+        did_premature = False
         while True:
-            while q_buf:
-                item = q_buf.popleft()
-                in_q.remove(item)
-                x_s, tag = item
+            if premature_after_first and not did_premature:
+                did_premature = True
+                # Flush only the first pending observation before splitting prematurely (C85(a)).
+                x_s, tag = q_buf.popleft()
+                in_q.remove((x_s, tag))
                 if tag == "obs":
                     sig_out[x_s] = out[x_s]
                 else:
                     sig_tar[x_s][tag] = b[trans[(x_s, tag)]]
-            for x_s in range(n_states):
-                assert sig_out[x_s] == out[x_s]
-                assert sig_tar[x_s] == [b[trans[(x_s, a)]] for a in range(n_acts)]
+            else:
+                while q_buf:
+                    item = q_buf.popleft()
+                    in_q.remove(item)
+                    x_s, tag = item
+                    if tag == "obs":
+                        sig_out[x_s] = out[x_s]
+                    else:
+                        sig_tar[x_s][tag] = b[trans[(x_s, tag)]]
+                for x_s in range(n_states):
+                    assert sig_out[x_s] == out[x_s]
+                    assert sig_tar[x_s] == [b[trans[(x_s, a)]] for a in range(n_acts)]
             by_block: dict[int, dict[tuple, list[int]]] = {}
             for x_s in range(n_states):
                 sig = (sig_out[x_s], tuple(sig_tar[x_s]))
@@ -7269,9 +7312,15 @@ def verify_joint_relational_models() -> dict[str, int]:
 
     n_c85 = 8
     tr_c85 = {(x, 0): (x + 1) % n_c85 for x in range(n_c85)}
-    b_after_flip, moves_flip, visits_flip = barrier_refine_batch_s3(n_c85, tr_c85, [1] * n_c85, [0] * n_c85)
+    b_after_flip, moves_flip, visits_flip = barrier_refine_batch_s3(
+        n_c85, tr_c85, [1] * n_c85, [0] * n_c85, old_out=[0] * n_c85, premature_after_first=False
+    )
     assert len(set(b_after_flip)) == 1 and moves_flip == 0 and visits_flip == 0
-    c6_total += 1
+    b_premature, moves_prem, _ = barrier_refine_batch_s3(
+        n_c85, tr_c85, [1] * n_c85, [0] * n_c85, old_out=[0] * n_c85, premature_after_first=True
+    )
+    assert len(set(b_premature)) == n_c85 and moves_prem > 0
+    c6_total += 2
 
     cur_b = [0] * 8
     tot_moves = 0
@@ -7279,9 +7328,10 @@ def verify_joint_relational_models() -> dict[str, int]:
     tr_stream = {(x, a): (x * 3 + a + 1) % 8 for x in range(8) for a in (0, 1)}
     out_stream = [0] * 8
     for step_idx in range(6):
+        prev_out_s3 = out_stream[:]
         out_stream[step_idx] = 1
         tr_stream[(step_idx, step_idx & 1)] = (step_idx + 5) % 8
-        nxt_b, dm, dv = barrier_refine_batch_s3(8, tr_stream, out_stream, cur_b)
+        nxt_b, dm, dv = barrier_refine_batch_s3(8, tr_stream, out_stream, cur_b, old_out=prev_out_s3)
         tot_moves += dm
         tot_visits += dv
         part_alg = {frozenset(x for x in range(8) if nxt_b[x] == bid) for bid in set(nxt_b)}
@@ -7320,11 +7370,24 @@ def verify_joint_relational_models() -> dict[str, int]:
 
     for k_work in (1, 2, 4, 7):
         for p_steps in range(1, 25):
-            r_stage = 0
-            while (1 << r_stage) < p_steps:
-                r_stage += 1
-            total_steps = k_work * ((1 << (r_stage + 1)) - 1)
-            assert p_steps <= (1 << r_stage) and total_steps < 4 * k_work * p_steps
+            # Actually execute serial geometric-doubling restart jobs, summing spent quanta.
+            executed_work = 0
+            peak_active = 0
+            winner_worker = k_work - 1
+            stage_idx = 0
+            solved = False
+            while not solved:
+                quantum = 1 << stage_idx
+                for w_idx in range(k_work):
+                    active_now = 1
+                    peak_active = max(peak_active, active_now)
+                    if w_idx == winner_worker and quantum >= p_steps:
+                        executed_work += p_steps
+                        solved = True
+                        break
+                    executed_work += quantum
+                stage_idx += 1
+            assert peak_active == 1 and executed_work < 4 * k_work * p_steps
             c6_total += 1
 
     eta_s3 = Fraction(1, 5)
@@ -7468,22 +7531,28 @@ def verify_joint_relational_models() -> dict[str, int]:
     assert (9 - 4 - 1 + 0) == 4
     c7_total += 1
 
-    # D5 post-service capped 3-competitiveness + uncapped burst separation.
+    # D5 post-service capped 3-competitiveness + uncapped burst separation via one shared routine.
+    def run_postservice_lease(rents_seq, b_val: int) -> int:
+        paid_val = 0
+        switched_val = False
+        for r_t in rents_seq:
+            paid_val += r_t
+            if paid_val >= b_val:
+                switched_val = True
+                break
+        return (paid_val + b_val) if switched_val else paid_val
+
     b_d5 = 4
     for rents_d5 in product(range(b_d5 + 1), repeat=4):
         opt_d5 = min(sum(rents_d5), b_d5)
-        paid_d5 = 0
-        switched_d5 = False
-        for r_t in rents_d5:
-            paid_d5 += r_t
-            if paid_d5 >= b_d5:
-                switched_d5 = True
-                break
-        alg_d5 = (paid_d5 + b_d5) if switched_d5 else paid_d5
+        alg_d5 = run_postservice_lease(rents_d5, b_d5)
         assert alg_d5 <= 3 * opt_d5
         c7_total += 1
     for k_burst in range(1, 10):
-        assert (k_burst * b_d5 + b_d5) == (k_burst + 1) * b_d5
+        burst_rents = (k_burst * b_d5,)
+        opt_burst = min(sum(burst_rents), b_d5)
+        alg_burst = run_postservice_lease(burst_rents, b_d5)
+        assert opt_burst == b_d5 and alg_burst == (k_burst + 1) * opt_burst
         c7_total += 1
 
     # M6 D4+ tree-path pairwise DP (L=4, k=8, r=2 -> 76 < 4096) & M4+ swap-remove + dyadic stabbing.

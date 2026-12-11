@@ -1473,6 +1473,72 @@ theorem restricted_game_cutset {P A Y : Type} (G : Finset P) (g : P → LiftGame
     (¬ ∃ p ∈ G, CanLift B (g p)) ↔ ∀ p ∈ G, FailureCut B (g p) := by
   simp [finite_lifting_game_determinacy]
 
+/-- Replay a complete contingent policy from the planner's retained table.
+The opponent selects an actual outcome of that policy before the leaf check. -/
+def optimalReplayGame {P Y : Type} (policies : Finset P) (value : P → ℚ) (L : ℚ)
+    (cost : P → Y → ℚ) (replay : P → Y → Bool) :
+    LiftGame {p // p ∈ optimalSubgraph policies value L} Y :=
+  .choose fun p => .observe fun y => .leaf (cost p.val y) (replay p.val y)
+
+private theorem replay_game_winning {P Y : Type} (policies : Finset P) (value : P → ℚ) (L B : ℚ)
+    (cost : P → Y → ℚ) (replay : P → Y → Bool) :
+    CanLift B (optimalReplayGame policies value L cost replay) ↔
+    ∃ p ∈ optimalSubgraph policies value L, ∀ y, cost p y ≤ B ∧ replay p y = true := by
+  change (∃ p : {p // p ∈ optimalSubgraph policies value L}, ∀ y, _) ↔ _
+  exact ⟨fun ⟨p,ok⟩ => ⟨p.val,p.property,ok⟩, fun ⟨p,hp,ok⟩ => ⟨⟨p,hp⟩,ok⟩⟩
+
+/-- The concrete roster consists of policies whose every branch replays and
+fits. Successful replay preserves the planner objective. A winning strategy
+attains both the lower optimum and the concrete optimum at the same value. -/
+theorem optimal_replay_game_concrete_lift {P Y : Type} (policies : Finset P)
+    (value physical : P → ℚ) (L B : ℚ) (cost : P → Y → ℚ) (replay : P → Y → Bool)
+    (lower : ∀ p ∈ policies, L ≤ value p)
+    (faithful : ∀ p ∈ policies, (∀ y, cost p y ≤ B ∧ replay p y = true) → physical p = value p) :
+    let concrete := {p | p ∈ policies ∧ ∀ y, cost p y ≤ B ∧ replay p y = true}
+    let win := CanLift B (optimalReplayGame policies value L cost replay)
+    (win ↔ ∃ p ∈ concrete, physical p ≤ L) ∧
+    (win → IsLeast (value '' (policies : Set P)) L ∧ IsLeast (physical '' concrete) L) := by
+  dsimp only
+  rw [replay_game_winning]
+  constructor
+  · constructor
+    · rintro ⟨p,hp,ok⟩
+      obtain ⟨mem,small⟩ := Finset.mem_filter.mp hp
+      exact ⟨p,⟨mem,ok⟩,(faithful p mem ok).le.trans small⟩
+    · rintro ⟨p,⟨mem,ok⟩,small⟩
+      exact ⟨p,Finset.mem_filter.mpr ⟨mem,(faithful p mem ok).ge.trans small⟩,ok⟩
+  · rintro ⟨p,hp,ok⟩
+    obtain ⟨mem,small⟩ := Finset.mem_filter.mp hp
+    have eq := le_antisymm small (lower p mem)
+    exact ⟨⟨⟨p,mem,eq⟩,fun _ ⟨j,hj,e⟩ => e ▸ lower j hj⟩,
+      ⟨⟨p,⟨mem,ok⟩,(faithful p mem ok).trans eq⟩,fun _ ⟨j,⟨hj,passes⟩,e⟩ =>
+        e ▸ (lower j hj).trans (faithful j hj passes).ge⟩⟩
+
+/-- An environment strategy gives a cut of actual losing leaves hitting every
+retained controller choice. The shared repair either empties the next roster
+or puts its minimum strictly above the old lower value. -/
+theorem optimal_replay_game_cutset_repair {P Y : Type} [Fintype Y] [DecidableEq P] [DecidableEq Y]
+    (policies : Finset P) (value : P → ℚ) (L B : ℚ) (m : ℕ) (hB : 0 < B) (hm : 0 < m)
+    (c : P → Y → Fin m → ℚ) (replay : P → Y → Bool) :
+    let G := optimalSubgraph policies value L
+    let cost := fun p y => ∑ t, c p y t
+    let n := max 1 (cutDenominator G B m c)
+    let next := policies.filter fun p => ∀ y, replay p y = true ∧ ∑ t, ⌊c p y t / (B/n)⌋ ≤ (n : ℤ)
+    FailureCut B (optimalReplayGame policies value L cost replay) ↔
+      ∃ cut ⊆ badLeaves G B cost replay, (∀ p ∈ G, ∃ y, (p,y) ∈ cut) ∧
+        ∀ hn : next.Nonempty, L < next.inf' hn value := by
+  classical
+  dsimp only
+  have dual := op4_optimal_subgraph_duality policies value L B (fun p y => ∑ t, c p y t) replay
+  dsimp only at dual
+  rw [← finite_lifting_game_determinacy, replay_game_winning, dual, not_not]
+  constructor
+  · intro hits
+    exact ⟨_,Finset.Subset.refl _,hits,cutset_next_optimum policies value L B m hB hm c replay hits⟩
+  · rintro ⟨cut,sub,hits,_⟩ p hp
+    obtain ⟨y,hy⟩ := hits p hp
+    exact ⟨y,sub hy⟩
+
 /-! ## Common-birth evidence registers -/
 
 section Registers
@@ -1558,6 +1624,161 @@ theorem epoch_sweep_exact (A : Finset G) (ep : G → Fin E) (c d : G → ℤ)
     · exact ⟨ep h,Or.inl ⟨rfl,hm⟩⟩
     · exact ⟨r,Or.inr hm⟩
 
+/-- A sweep row holds both maxima, including bottom for an empty bucket.
+The meter counts indexed field accesses, comparisons, score arithmetic and
+register updates in a unit-cost RAM model. -/
+structure EpochMaxima where
+  earlier : WithBot ℤ
+  later : WithBot ℤ
+  ops : ℕ
+
+def reduceEpoch (ep : G → Fin E) (c d : G → ℤ) (snap : G → Fin E → ℤ)
+    (r : Fin E) : List G → EpochMaxima
+  | [] => ⟨⊥,⊥,2⟩
+  | g::gs =>
+    let row := reduceEpoch ep c d snap r gs
+    let born := ep g
+    if born < r then
+      -- Birth read/test, three score reads, two subtractions, maximum and store.
+      ⟨(↑(c g - snap g r - d g) : WithBot ℤ) ⊔ row.earlier, row.later, row.ops + 9⟩
+    else if born = r then
+      ⟨row.earlier, (↑(c g - snap g r - d g) : WithBot ℤ) ⊔ row.later, row.ops + 10⟩
+    else ⟨row.earlier,row.later,row.ops + 3⟩
+
+private theorem reduce_epoch_spec (ep : G → Fin E) (c d : G → ℤ) (snap : G → Fin E → ℤ)
+    (r : Fin E) (alive : List G) :
+    let row := reduceEpoch ep c d snap r alive
+    row.earlier = earlierBucket alive.toFinset ep c d snap r ∧
+    row.later = laterBucket alive.toFinset ep c d snap r ∧ row.ops ≤ 10*alive.length+2 := by
+  induction alive with
+  | nil => simp [reduceEpoch,earlierBucket,laterBucket,bucketMax]
+  | cons g gs ih =>
+    obtain ⟨old,fresh,ops⟩ := ih
+    simp only [earlierBucket,laterBucket,bucketMax] at old fresh ⊢
+    by_cases before : ep g < r
+    · simp [reduceEpoch,before,ne_of_lt before,Finset.filter_insert,old,fresh]
+      omega
+    · by_cases same : ep g = r
+      · simp [reduceEpoch,same,Finset.filter_insert,old,fresh]
+        omega
+      · simp [reduceEpoch,before,same,Finset.filter_insert,old,fresh]
+        omega
+
+/-- A flag is combined in place conceptually. Only eligible later rows incur
+the table and snapshot reads, subtraction, threshold test and Boolean update. -/
+def laterFlag (table : Vector EpochMaxima E) (born : Fin E) (current : ℤ)
+    (snap : Fin E → ℤ) : List (Fin E) → Bool × ℕ
+  | [] => (false,0)
+  | r::rs =>
+    let tail := laterFlag table born current snap rs
+    if born ≤ r then
+      (decide (((current - snap r : ℤ) : WithBot ℤ) ≤ table[r.val].later) || tail.1, tail.2 + 6)
+    else (tail.1,tail.2 + 1)
+
+private theorem later_flag_spec (table : Vector EpochMaxima E) (born : Fin E) (current : ℤ)
+    (snap : Fin E → ℤ) (rs : List (Fin E)) :
+    let flag := laterFlag table born current snap rs
+    (flag.1 = true ↔ ∃ r ∈ rs, born ≤ r ∧ ((current - snap r : ℤ) : WithBot ℤ) ≤ table[r.val].later) ∧
+      flag.2 ≤ 6*rs.length := by
+  induction rs with
+  | nil => simp [laterFlag]
+  | cons r rs ih =>
+    obtain ⟨flag,meter⟩ := ih
+    by_cases eligible : born ≤ r <;> simp [laterFlag,eligible,flag] <;> omega
+
+structure EpochSweepResult (G : Type) where
+  victims : List G
+  ops : ℕ
+
+def emitVictims (table : Vector EpochMaxima E) (epochs : List (Fin E))
+    (ep : G → Fin E) (c : G → ℤ) (snap : G → Fin E → ℤ) : List G → EpochSweepResult G
+  | [] => ⟨[],0⟩
+  | h::hs =>
+    let tail := emitVictims table epochs ep c snap hs
+    let born := ep h
+    let current := c h
+    let later := laterFlag table born current (snap h) epochs
+    let flag := decide ((current : WithBot ℤ) ≤ table[born.val].earlier) || later.1
+    -- Two candidate reads, birth-row read/test, flag combination and output test.
+    if flag then ⟨h :: tail.victims, tail.ops + later.2 + 7⟩
+    else ⟨tail.victims, tail.ops + later.2 + 6⟩
+
+omit [DecidableEq G] in
+private theorem emission_spec (table : Vector EpochMaxima E) (epochs : List (Fin E))
+    (ep : G → Fin E) (c : G → ℤ) (snap : G → Fin E → ℤ) (alive : List G) :
+    let out := emitVictims table epochs ep c snap alive
+    (∀ h, h ∈ out.victims ↔ h ∈ alive ∧
+      ((c h : WithBot ℤ) ≤ table[(ep h).val].earlier ∨ ∃ r ∈ epochs, ep h ≤ r ∧
+        ((c h - snap h r : ℤ) : WithBot ℤ) ≤ table[r.val].later)) ∧
+    out.victims.Sublist alive ∧ out.ops ≤ alive.length * (6*epochs.length+7) := by
+  induction alive with
+  | nil => simp [emitVictims]
+  | cons g gs ih =>
+    obtain ⟨members,sub,meter⟩ := ih
+    obtain ⟨flag,work⟩ := later_flag_spec table (ep g) (c g) (snap g) epochs
+    dsimp only [emitVictims]
+    split
+    next yes =>
+      simp only [Bool.or_eq_true,decide_eq_true_eq,flag] at yes
+      refine ⟨fun h => ?_,sub.cons_cons g,?_⟩
+      · simp only [List.mem_cons,members]
+        grind
+      · simp only [List.length_cons,Nat.add_mul,one_mul]
+        omega
+    next no =>
+      simp only [Bool.or_eq_true,decide_eq_true_eq,flag] at no
+      refine ⟨fun h => ?_,sub.cons g,?_⟩
+      · simp only [List.mem_cons,members]
+        grind
+      · simp only [List.length_cons,Nat.add_mul,one_mul]
+        omega
+
+/-- Materialize both maxima once per epoch in an indexed vector. Then visit
+each live list entry once and emit it at most once, regardless of how many
+epochs eliminate it. The extra three units per row pay for materialization,
+reading its local counter and accumulating it into the sweep total. -/
+def meteredEpochSweep (alive : List G) (ep : G → Fin E) (c d : G → ℤ) (snap : G → Fin E → ℤ) :
+    EpochSweepResult G :=
+  let epochs := List.finRange E
+  let table := Vector.ofFn fun r => reduceEpoch ep c d snap r alive
+  let out := emitVictims table epochs ep c snap alive
+  ⟨out.victims, (epochs.map (fun r => table[r.val].ops + 3)).sum + out.ops⟩
+
+theorem metered_epoch_sweep_exact (alive : List G) (ep : G → Fin E) (c d : G → ℤ)
+    (snap : G → Fin E → ℤ) (birth : ∀ g, snap g (ep g) = 0) (h : G) :
+    h ∈ (meteredEpochSweep alive ep c d snap).victims ↔
+      h ∈ alive ∧ PairwiseEliminated alive.toFinset ep c d snap h := by
+  rw [op3_bidirectional_epoch_register_iff _ _ _ _ _ birth]
+  let table := Vector.ofFn fun r => reduceEpoch ep c d snap r alive
+  have eqn := (emission_spec table (List.finRange E) ep c snap alive).1 h
+  simpa [meteredEpochSweep,table,BucketEliminated,(reduce_epoch_spec ep c d snap _ alive).1,
+    (reduce_epoch_spec ep c d snap _ alive).2.1] using eqn
+
+omit [DecidableEq G] in
+theorem metered_epoch_victims_nodup (alive : List G) (unique : alive.Nodup) (ep : G → Fin E)
+    (c d : G → ℤ) (snap : G → Fin E → ℤ) : (meteredEpochSweep alive ep c d snap).victims.Nodup :=
+  unique.sublist (emission_spec _ (List.finRange E) ep c snap alive).2.1
+
+theorem metered_epoch_sweep_ops (alive : List G) (ep : G → Fin E) (c d : G → ℤ)
+    (snap : G → Fin E → ℤ) :
+    (meteredEpochSweep alive ep c d snap).ops ≤ 16 * (alive.length * E + alive.length + E) := by
+  let table := Vector.ofFn fun r => reduceEpoch ep c d snap r alive
+  have build (rs : List (Fin E)) :
+      (rs.map (fun r => table[r.val].ops + 3)).sum ≤ rs.length * (10*alive.length+5) := by
+    induction rs with
+    | nil => simp
+    | cons r rs ih =>
+      have row := (reduce_epoch_spec ep c d snap r alive).2.2
+      have lookup : table[r.val].ops = (reduceEpoch ep c d snap r alive).ops := by simp [table]
+      simp only [List.map_cons,List.sum_cons,List.length_cons,Nat.add_mul,one_mul,lookup]
+      omega
+  have first := build (List.finRange E)
+  have second := (emission_spec table (List.finRange E) ep c snap alive).2.2
+  simp only [List.length_finRange] at first second
+  calc
+    _ ≤ E * (10*alive.length+5) + alive.length * (6*E+7) := Nat.add_le_add first second
+    _ ≤ _ := by nlinarith
+
 /-- The birth slot holds the current hit counter. Its historical entry is always zero. -/
 def packHits (ep : G → Fin E) (current : G → ℤ) (atEpoch : G → Fin E → ℤ) (g : G) (r : Fin E) :=
   if ep g = r then current g else atEpoch g r
@@ -1582,17 +1803,63 @@ theorem dated_registers {A : Finset G} (epoch : Fin E → ℕ) (ordered : Strict
 end Registers
 
 def coinEpoch (g : Fin 3) : Fin 2 := if g = 2 then 1 else 0
-def coinHits (g : Fin 3) : ℤ :=
-  if g = 2 then 0 else ((List.replicate 4 true).count (decide (g = 0)) : ℤ)
-def coinSnap (g : Fin 3) (r : Fin 2) : ℤ := if r = 1 then coinHits g else 0
+abbrev FourToss := Fin 4 → Bool
 
-theorem c92_birth_assassination_vs_bidirectional_epoch :
-    (1/2 : ℚ)^4 = 1/16 ∧ 4 ≤ coinHits 0 - min (coinHits 0) (coinHits 1) ∧
-    ¬ BucketEliminated Finset.univ coinEpoch coinHits (fun _ => 4) coinSnap 2 := by
-  refine ⟨by norm_num, by decide, ?_⟩
-  rw [← op3_bidirectional_epoch_register_iff _ _ _ _ _ (by intro g; fin_cases g <;> decide)]
+/-- Product law of four independent fair tosses, in exact rational units. -/
+def fourTossWeight (_ : FourToss) : ℚ := (1/2 : ℚ)^4
+
+def fourTossProbability (event : Finset FourToss) : ℚ := ∑ ω ∈ event, fourTossWeight ω
+
+theorem four_toss_normalized : fourTossProbability Finset.univ = 1 := by
+  norm_num [fourTossProbability,fourTossWeight,Fintype.card_pi]
+
+def traceHits (ω : FourToss) (g : Fin 3) : ℤ :=
+  if g = 2 then 0 else ((List.ofFn ω).count (decide (g = 0)) : ℤ)
+
+def traceSnap (ω : FourToss) (g : Fin 3) (r : Fin 2) : ℤ := if r = 1 then traceHits ω g else 0
+
+def naiveAssassinatedAtBirth (ω : FourToss) : Prop :=
+  4 ≤ traceHits ω 0 - min (traceHits ω 0) (traceHits ω 1)
+
+def bidirectionalAssassinatedAtBirth (ω : FourToss) : Prop :=
+  BucketEliminated Finset.univ coinEpoch (traceHits ω) (fun _ => 4) (traceSnap ω) 2
+
+instance (ω : FourToss) : Decidable (naiveAssassinatedAtBirth ω) := by
+  unfold naiveAssassinatedAtBirth
+  infer_instance
+
+instance (ω : FourToss) : Decidable (bidirectionalAssassinatedAtBirth ω) := by
+  unfold bidirectionalAssassinatedAtBirth BucketEliminated
+  infer_instance
+
+def coinHits := traceHits (fun _ => true)
+def coinSnap := traceSnap (fun _ => true)
+
+theorem naive_assassination_iff_all_heads :
+    ∀ ω, naiveAssassinatedAtBirth ω ↔ ω = fun _ => true := by decide
+
+theorem bidirectional_birth_safe (ω : FourToss) : ¬ bidirectionalAssassinatedAtBirth ω := by
+  unfold bidirectionalAssassinatedAtBirth
+  rw [← op3_bidirectional_epoch_register_iff _ _ _ _ _ (by
+    intro g; fin_cases g <;> simp [coinEpoch,traceSnap,traceHits])]
   rintro ⟨g, _, hg⟩
-  fin_cases g <;> revert hg <;> decide
+  fin_cases g <;> simp [coinEpoch,traceSnap,traceHits] at hg
+
+/-- The all-heads fixed challenger wins the naive historical comparison on
+exactly one of the sixteen traces. Common-birth comparison has no losing trace. -/
+theorem c92_birth_assassination_vs_bidirectional_epoch :
+    fourTossProbability (Finset.univ.filter fun ω => naiveAssassinatedAtBirth ω) = 1/16 ∧
+    fourTossProbability (Finset.univ.filter fun ω => bidirectionalAssassinatedAtBirth ω) = 0 ∧
+    (∀ ω, ¬ bidirectionalAssassinatedAtBirth ω) ∧
+    4 ≤ coinHits 0 - min (coinHits 0) (coinHits 1) ∧
+    ¬ BucketEliminated Finset.univ coinEpoch coinHits (fun _ => 4) coinSnap 2 := by
+  refine ⟨?_, ?_, bidirectional_birth_safe, by decide, bidirectional_birth_safe _⟩
+  · have event : Finset.univ.filter naiveAssassinatedAtBirth = {fun _ => true} := by
+      ext ω
+      simp [naive_assassination_iff_all_heads]
+    rw [event]
+    norm_num [fourTossProbability,fourTossWeight]
+  · simp [fourTossProbability,bidirectional_birth_safe]
 
 def epochWeight (r : ℕ) : ℚ := 1/(((r : ℚ)+1)*(r+2))
 

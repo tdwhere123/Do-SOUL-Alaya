@@ -133,10 +133,14 @@ theorem lease_free_endpoint_breaks_two_competitive :
     (leaseScan (1 + 4) 0 [5]).1 > 2 * min (5 : ℚ) 1 := by
   norm_num [leaseScan]
 
-/-- Using only C=1 as the threshold and then paying the omitted S=4 also
-violates the bound against the free-endpoint comparator on five unit rents. -/
+/-- A unit quote triggers the one-way threshold immediately. Returning to the
+fine endpoint then costs four more; the round-trip policy simply rents. -/
 theorem lease_omitted_return_threshold_breaks_two_competitive :
-    (leaseScan 1 0 [1, 1, 1, 1, 1]).1 + 4 > 2 * min (5 : ℚ) 1 := by
+    let rents : List ℚ := [1]
+    let opt := min rents.sum (1 + 4)
+    leaseScan 1 0 rents = (1, true) ∧ opt = 1 ∧
+    (leaseScan 1 0 rents).1 + 4 > 2 * opt ∧
+    leaseScan (1 + 4) 0 rents = (1, false) ∧ (leaseScan (1 + 4) 0 rents).1 ≤ 2 * opt := by
   norm_num [leaseScan]
 
 /-! ## Staged drift: transport the global trajectory's first state -/
@@ -510,6 +514,10 @@ theorem elimination_history_no_fill {n w : ℕ} (E : EliminationEnvelope n w)
 constant seed are not algebra operations. Every list element is one operation. -/
 structure TabulationKernel (V : Type) (n : ℕ) where
   arity : ℕ
+  /-- Position in the causal elimination order that produced this kernel. -/
+  eliminated : ℕ
+  /-- Variable named by each distinct coordinate of a tabulated row. -/
+  coordinates : Fin arity ↪ ℕ
   domain : ℕ
   seed : V
   rowProgram : Fin (domain ^ arity) → List ((Fin n → V) → V → V)
@@ -595,23 +603,32 @@ noncomputable def updateOperations (changed : Leaf → Prop) : ContractionTree L
   | t@(.synth _ kernel children) => if 0 < t.changedLeaves changed then
       kernel.program.length + ∑ i, updateOperations changed (children i) else 0
 
-def LocalKernelChecks (c d b : ℕ) : ContractionTree Leaf V → Prop
+def HostedKernels {n : ℕ} (initial : Finset (Finset (Fin n))) (c d : ℕ) :
+    ContractionTree Leaf V → Prop
   | .leaf _ => True
-  | .synth _ kernel children => kernel.domain ≤ d ∧ kernel.arity ≤ b ∧
-      (∀ i, (kernel.rowProgram i).length ≤ c) ∧ ∀ i, LocalKernelChecks c d b (children i)
+  | .synth _ kernel children => (∃ h : kernel.eliminated < n,
+      let v : Fin n := ⟨kernel.eliminated,h⟩
+      univ.map kernel.coordinates ⊆
+        (insert v (synthesizedScope (eliminationHistory initial v.val) v)).image Fin.val) ∧
+      kernel.domain ≤ d ∧ (∀ i, (kernel.rowProgram i).length ≤ c) ∧
+      ∀ i, HostedKernels initial c d (children i)
+
+def CacheValid (old : Leaf → ℕ × V) (oldCache : ContractionTree Leaf V → V) : Prop :=
+  ∀ node, oldCache node = node.eval old
 
 /-- The old snapshot supplies the cache at every node. Clean nodes read that
 cached value; dirty nodes run their row programs after recursively updating their
 children. Leaf table replacement and cache lookup are not algebra operations. -/
-noncomputable def cachedUpdate (changed : Leaf → Prop) (old new : Leaf → ℕ × V) :
+noncomputable def cachedUpdate (changed : Leaf → Prop) (oldCache : ContractionTree Leaf V → V)
+    (new : Leaf → ℕ × V) :
     ContractionTree Leaf V → V × ℕ
-  | .leaf l => by classical exact (if changed l then (new l).2 else (old l).2, 0)
-  | t@(.synth _ kernel children) =>
+  | .leaf l => by classical exact (if changed l then (new l).2 else oldCache (.leaf l), 0)
+  | t@(.synth n kernel children) =>
       if 0 < t.changedLeaves changed then
-        let childResults := fun i => cachedUpdate changed old new (children i)
-        let result := runPrimitives (fun i => (childResults i).1) kernel.program kernel.seed
-        (result.1, result.2 + ∑ i, (childResults i).2)
-      else (t.eval old, 0)
+        let childResults := Vector.ofFn fun i => cachedUpdate changed oldCache new (children i)
+        let result := runPrimitives (fun i => childResults[i.val].1) kernel.program kernel.seed
+        (result.1, result.2 + ∑ i : Fin n, childResults[i.val].2)
+      else (oldCache t, 0)
 
 /-- Exact preservation applies at every subtree occurrence outside the changed
 leaves' ancestor closure. Equality includes version stamps as well as tables. -/
@@ -636,15 +653,16 @@ theorem unchanged_subtree_value (t : ContractionTree Leaf V) (changed : Leaf →
     exact ih i (hz i)
 
 theorem cachedUpdate_correct_and_counted (t : ContractionTree Leaf V) (changed : Leaf → Prop)
-    (old new : Leaf → ℕ × V) (same : ∀ l, ¬changed l → old l = new l) :
-    (t.cachedUpdate changed old new).1 = t.eval new ∧
-    (t.cachedUpdate changed old new).2 = t.updateOperations changed := by
+    (old new : Leaf → ℕ × V) (same : ∀ l, ¬changed l → old l = new l)
+    (oldCache : ContractionTree Leaf V → V) (valid : CacheValid old oldCache) :
+    (t.cachedUpdate changed oldCache new).1 = t.eval new ∧
+    (t.cachedUpdate changed oldCache new).2 = t.updateOperations changed := by
   classical
   induction t with
   | leaf l =>
     by_cases h : changed l
     · simp [cachedUpdate, eval, updateOperations, h]
-    · simp [cachedUpdate, eval, updateOperations, h, same l h]
+    · simp [cachedUpdate, valid (.leaf l), eval, updateOperations, h, same l h]
   | synth n kernel children ih =>
     by_cases h : 0 < (ContractionTree.synth n kernel children).changedLeaves changed
     · simp only [cachedUpdate, updateOperations, ite_eq_left h]
@@ -653,15 +671,15 @@ theorem cachedUpdate_correct_and_counted (t : ContractionTree Leaf V) (changed :
         change kernel.eval _ = kernel.eval _
         congr 1
         funext i
-        exact (ih i).1
+        simpa using (ih i).1
       · rw [runPrimitives_steps]
         congr 1
         apply Finset.sum_congr rfl
         intro i _
-        exact (ih i).2
+        simpa using (ih i).2
     · have clean : (ContractionTree.synth n kernel children).changedLeaves changed = 0 := by omega
       simp only [cachedUpdate, updateOperations, ite_eq_right h]
-      exact ⟨unchanged_subtree_value _ changed old new same clean, True.intro⟩
+      exact ⟨(valid _).trans (unchanged_subtree_value _ changed old new same clean), True.intro⟩
 
 theorem dirtyNodes_bound (t : ContractionTree Leaf V) (changed : Leaf → Prop) :
     t.dirtyNodes changed ≤ t.changedLeaves changed * (t.height + 1) := by
@@ -693,16 +711,26 @@ theorem dirtyNodes_bound (t : ContractionTree Leaf V) (changed : Leaf → Prop) 
       rw [ite_eq_right h]
       exact Nat.zero_le _
 
-theorem updateOperations_bound (t : ContractionTree Leaf V) (changed : Leaf → Prop)
-    (c d b : ℕ) (hd : 1 ≤ d) (checks : t.LocalKernelChecks c d b) :
-    t.updateOperations changed ≤ t.dirtyNodes changed * (c * d ^ b) := by
+theorem updateOperations_bound {n w : ℕ} (E : EliminationEnvelope n w)
+    (initial : Finset (Finset (Fin n)))
+    (cliques : ∀ scope ∈ initial, E.graph.IsClique (↑scope : Set (Fin n)))
+    (t : ContractionTree Leaf V) (changed : Leaf → Prop)
+    (c d : ℕ) (hd : 1 ≤ d) (checks : t.HostedKernels initial c d) :
+    t.updateOperations changed ≤ t.dirtyNodes changed * (c * d ^ (w+1)) := by
   classical
   induction t with
   | leaf l => simp [updateOperations]
-  | synth n kernel children ih =>
-    obtain ⟨hdom, harity, hrow, hchildren⟩ := checks
-    have hk := tabulation_primitive_count kernel c d b hd hdom harity hrow
-    have hs := Finset.sum_le_sum (fun i (_ : i ∈ (Finset.univ : Finset (Fin n))) =>
+  | synth ar kernel children ih =>
+    obtain ⟨⟨stage,housed⟩,hdom,hrow,hchildren⟩ := checks
+    let v : Fin n := ⟨kernel.eliminated,stage⟩
+    have harity : kernel.arity ≤ (insert v (synthesizedScope (eliminationHistory initial v.val) v)).card := by
+      simpa only [Finset.card_map, Finset.card_univ, Fintype.card_fin,
+        Finset.card_image_of_injective _ Fin.val_injective] using Finset.card_le_card housed
+    have hist := elimination_history_no_fill E initial cliques v.val
+    have sub := synthesized_scope_inside_later E _ v hist.1 hist.2
+    have width := (Finset.card_le_card (Finset.insert_subset_insert v sub)).trans (E.width v)
+    have hk := tabulation_primitive_count kernel c d (w+1) hd hdom (harity.trans width) hrow
+    have hs := Finset.sum_le_sum (fun i (_ : i ∈ (Finset.univ : Finset (Fin ar))) =>
       ih i (hchildren i))
     rw [← Finset.sum_mul] at hs
     simp only [updateOperations, dirtyNodes]
@@ -710,29 +738,30 @@ theorem updateOperations_bound (t : ContractionTree Leaf V) (changed : Leaf → 
 
 end ContractionTree
 
-/-- D4 combines the independent graph, cache, and work statements. The work bill
-counts the actual row-program primitives in the changed ancestor closure. -/
+/-- Each row program is hosted at an actual elimination step. Its tabulation
+exponent is bounded by that step's bag, hence by the envelope width plus one. -/
 theorem versioned_contraction_update_work {n w : ℕ} (E : EliminationEnvelope n w)
     (initial : Finset (Finset (Fin n)))
     (cliques : ∀ scope ∈ initial, E.graph.IsClique (↑scope : Set (Fin n)))
     {Leaf V : Type} (tree : ContractionTree Leaf V) (changed : Leaf → Prop)
     (old new : Leaf → ℕ × V) (same : ∀ l, ¬changed l → old l = new l)
-    (H c d b : ℕ) (hH : tree.height ≤ H) (hd : 1 ≤ d)
-    (checks : tree.LocalKernelChecks c d b) :
+    (oldCache : ContractionTree Leaf V → V) (valid : ContractionTree.CacheValid old oldCache)
+    (H c d : ℕ) (hH : tree.height ≤ H) (hd : 1 ≤ d)
+    (checks : tree.HostedKernels initial c d) :
     (∀ k scope, scope ∈ eliminationHistory initial k → E.graph.IsClique (↑scope : Set (Fin n))) ∧
     (tree.changedLeaves changed = 0 → tree.eval old = tree.eval new) ∧
     tree.dirtyNodes changed ≤ tree.changedLeaves changed * (H + 1) ∧
-    tree.updateOperations changed ≤ c * tree.changedLeaves changed * (H + 1) * d ^ b ∧
-    (tree.cachedUpdate changed old new).1 = tree.eval new ∧
-    (tree.cachedUpdate changed old new).2 ≤ c * tree.changedLeaves changed * (H + 1) * d ^ b := by
+    tree.updateOperations changed ≤ c * tree.changedLeaves changed * (H + 1) * d ^ (w+1) ∧
+    (tree.cachedUpdate changed oldCache new).1 = tree.eval new ∧
+    (tree.cachedUpdate changed oldCache new).2 ≤ c * tree.changedLeaves changed * (H + 1) * d ^ (w+1) := by
   have hdirt := (tree.dirtyNodes_bound changed).trans (Nat.mul_le_mul_left _ (by omega : tree.height + 1 ≤ H + 1))
-  have hops := tree.updateOperations_bound changed c d b hd checks
-  have budget : tree.updateOperations changed ≤ c * tree.changedLeaves changed * (H + 1) * d ^ b := by
+  have hops := tree.updateOperations_bound E initial cliques changed c d hd checks
+  have budget : tree.updateOperations changed ≤ c * tree.changedLeaves changed * (H + 1) * d ^ (w+1) := by
     calc
-      _ ≤ (tree.changedLeaves changed * (H + 1)) * (c * d ^ b) :=
+      _ ≤ (tree.changedLeaves changed * (H + 1)) * (c * d ^ (w+1)) :=
         hops.trans (Nat.mul_le_mul_right _ hdirt)
       _ = _ := by ring
-  have execution := tree.cachedUpdate_correct_and_counted changed old new same
+  have execution := tree.cachedUpdate_correct_and_counted changed old new same oldCache valid
   exact ⟨fun k => (elimination_history_no_fill E initial cliques k).1,
     tree.unchanged_subtree_value changed old new same, hdirt, budget,
     execution.1, execution.2.trans_le budget⟩
@@ -774,25 +803,6 @@ theorem powers_two_sum (r : ℕ) : (∑ j ∈ Finset.range (r + 1), 2 ^ j) = 2 ^
     have hp : 0 < 2 ^ (r + 1) := pow_pos (by omega) _
     omega
 
-/-- An Option is the active-context state: release, acquire exactly one worker,
-then release before the next acquire. Contexts are never accumulated in a phase. -/
-def serialContexts {K : ℕ} (jobs : List (Fin K × ℕ)) : List (Option (Fin K)) :=
-  jobs.flatMap (fun job => [none, some job.1, none])
-
-def activeContexts {K : ℕ} : Option (Fin K) → ℕ
-  | none => 0
-  | some _ => 1
-
-theorem serial_peak_one {K : ℕ} (jobs : List (Fin K × ℕ)) (nonempty : jobs ≠ []) :
-    (∀ state ∈ serialContexts jobs, activeContexts state ≤ 1) ∧
-    ∃ state ∈ serialContexts jobs, activeContexts state = 1 := by
-  constructor
-  · intro state _
-    cases state <;> simp [activeContexts]
-  · cases jobs with
-    | nil => exact False.elim (nonempty rfl)
-    | cons job rest => exact ⟨some job.1, by simp [serialContexts], rfl⟩
-
 /-- r is the first phase large enough for p. The success premise is evaluated on
 the frozen prefix, and the successful job really occurs in the serial job list. -/
 theorem restart_portfolio_budget_four_factor {K p r : ℕ} (hK : 0 < K) (hp : 0 < p)
@@ -801,9 +811,7 @@ theorem restart_portfolio_budget_four_factor {K p r : ℕ} (hK : 0 < K) (hp : 0 
     (success : ∀ q, p ≤ q → succeeds worker q) :
     (worker, 2 ^ r) ∈ restartJobs K r ∧ succeeds worker (2 ^ r) ∧
     restartWork K r = K * (2 ^ (r + 1) - 1) ∧
-    restartWork K r < 4 * K * p ∧
-    (∀ state ∈ serialContexts (restartJobs K r), activeContexts state ≤ 1) ∧
-    (∃ state ∈ serialContexts (restartJobs K r), activeContexts state = 1) := by
+    restartWork K r < 4 * K * p := by
   have member : (worker, 2 ^ r) ∈ restartJobs K r := by
     apply List.mem_flatMap.mpr
     refine ⟨r, List.mem_range.mpr (by omega), ?_⟩
@@ -821,24 +829,52 @@ theorem restart_portfolio_budget_four_factor {K p r : ℕ} (hK : 0 < K) (hp : 0 
     rw [exactWork, pow_succ]
     have hmul := Nat.mul_lt_mul_of_pos_left (show 2 ^ r * 2 - 1 < 4 * p by omega) hK
     nlinarith
-  have peak := serial_peak_one (restartJobs K r) (fun h => by simp [h] at member)
-  exact ⟨member, success _ enough, exactWork, strict, peak⟩
+  exact ⟨member, success _ enough, exactWork, strict⟩
 
-/-- A worker's first-success step is fixed by its frozen input/random tape.
-An unsuccessful run spends its whole quantum; a successful run stops at p and
-terminates the portfolio immediately. No context survives a failed job. -/
+inductive ContextEvent (K : ℕ) where
+  | acquire (worker : Fin K)
+  | release (worker : Fin K)
+
+def contextPeak {K : ℕ} (live : ℕ) : List (ContextEvent K) → ℕ
+  | [] => live
+  | .acquire _ :: rest => max live (contextPeak (live + 1) rest)
+  | .release _ :: rest => max live (contextPeak (live - 1) rest)
+
+structure RestartResult (K : ℕ) where
+  work : ℕ
+  success : Bool
+  events : List (ContextEvent K)
+
+/-- A failed job releases its context before starting the next job. Success
+emits the final release and returns immediately. -/
 def executeRestart {K : ℕ} (firstSuccess : Fin K → Option ℕ) :
-    List (Fin K × ℕ) → ℕ × Bool
-  | [] => (0, false)
+    List (Fin K × ℕ) → RestartResult K
+  | [] => ⟨0, false, []⟩
   | (i, quantum) :: jobs =>
-      match firstSuccess i with
-      | some p => if p ≤ quantum then (p, true)
-          else let rest := executeRestart firstSuccess jobs; (quantum + rest.1, rest.2)
-      | none => let rest := executeRestart firstSuccess jobs; (quantum + rest.1, rest.2)
+    let failed := fun (_ : Unit) =>
+      let rest := executeRestart firstSuccess jobs
+      ⟨quantum + rest.work, rest.success, .acquire i :: .release i :: rest.events⟩
+    match firstSuccess i with
+    | some p => if p ≤ quantum then ⟨p, true, [.acquire i, .release i]⟩ else failed ()
+    | none => failed ()
+
+theorem serial_peak_one {K : ℕ} (firstSuccess : Fin K → Option ℕ)
+    (jobs : List (Fin K × ℕ)) :
+    contextPeak 0 (executeRestart firstSuccess jobs).events = if jobs.isEmpty then 0 else 1 := by
+  induction jobs with
+  | nil => rfl
+  | cons job jobs ih =>
+    obtain ⟨i,q⟩ := job
+    cases h : firstSuccess i with
+    | none => simp [executeRestart, h, contextPeak, ih]; split <;> decide
+    | some p =>
+      by_cases hp : p ≤ q
+      · simp [executeRestart, h, hp, contextPeak]
+      · simp [executeRestart, h, hp, contextPeak, ih]; split <;> decide
 
 theorem executeRestart_work_bound {K : ℕ} (firstSuccess : Fin K → Option ℕ)
     (jobs : List (Fin K × ℕ)) :
-    (executeRestart firstSuccess jobs).1 ≤ (jobs.map Prod.snd).sum := by
+    (executeRestart firstSuccess jobs).work ≤ (jobs.map Prod.snd).sum := by
   induction jobs with
   | nil => rfl
   | cons job jobs ih =>
@@ -854,7 +890,7 @@ theorem executeRestart_work_bound {K : ℕ} (firstSuccess : Fin K → Option ℕ
 theorem executeRestart_hits {K : ℕ} (firstSuccess : Fin K → Option ℕ)
     (jobs : List (Fin K × ℕ)) (i : Fin K) (p q : ℕ)
     (known : firstSuccess i = some p) (fits : p ≤ q) (member : (i, q) ∈ jobs) :
-    (executeRestart firstSuccess jobs).2 = true := by
+    (executeRestart firstSuccess jobs).success = true := by
   induction jobs with
   | nil => simp at member
   | cons job jobs ih =>
@@ -877,19 +913,21 @@ theorem restart_portfolio_four_factor {K p r : ℕ} (hK : 0 < K) (hp : 0 < p)
     (firstSuccess : Fin K → Option ℕ) (worker : Fin K)
     (success : firstSuccess worker = some p) :
     let result := executeRestart firstSuccess (restartJobs K r)
-    result.2 = true ∧ result.1 ≤ K * (2 ^ (r + 1) - 1) ∧
+    result.success = true ∧ result.work ≤ K * (2 ^ (r + 1) - 1) ∧
     K * (2 ^ (r + 1) - 1) < 4 * K * p ∧
-    (∀ state ∈ serialContexts (restartJobs K r), activeContexts state ≤ 1) ∧
-    (∃ state ∈ serialContexts (restartJobs K r), activeContexts state = 1) := by
+    contextPeak 0 result.events = 1 := by
   dsimp only
   have phase := restart_portfolio_budget_four_factor hK hp enough first
     (fun i q => ∃ k, firstSuccess i = some k ∧ k ≤ q) worker
     (fun q hq => ⟨p, success, hq⟩)
   have work := executeRestart_work_bound firstSuccess (restartJobs K r)
   refine ⟨executeRestart_hits firstSuccess _ worker p (2 ^ r) success enough phase.1,
-    ?_, ?_, phase.2.2.2.2⟩
+    ?_, ?_, ?_⟩
   · exact work.trans_eq phase.2.2.1
-  · simpa only [← phase.2.2.1] using phase.2.2.2.1
+  · simpa only [← phase.2.2.1] using phase.2.2.2
+  · rw [serial_peak_one]
+    have hn : restartJobs K r ≠ [] := fun he => by simpa [he] using phase.1
+    simp [hn]
 
 /-! ## Two equally optimal abstract paths: failure of one is not a value gap -/
 

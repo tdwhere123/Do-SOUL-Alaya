@@ -1364,8 +1364,8 @@ private theorem weighted_affinity_bound (p q t : X → ℝ) (hp : ∀ x, 0 ≤ p
     (r := fun x => t x*Real.sqrt (p x*q x)) (fun x _ => by rw [mul_pow, Real.sq_sqrt (mul_nonneg (hp x) (hq x))]; exact le_of_eq (by ring))
   nlinarith [mul_le_of_le_one_right hp' hq', Real.sq_sqrt (hp'.trans err), Real.sqrt_nonneg δ]
 
-/-- A randomized two-point test on a fixed product design. Here the affinity is
-that of the actual joint action/feedback laws in one round. -/
+/-- Round-count lower bound for a randomized two-point test on a fixed product
+design. The affinity is that of the joint action/feedback laws in one round. -/
 theorem fixed_design_hellinger_cost_lower (p q : X → ℝ) (hp : ∀ x, 0 ≤ p x) (hq : ∀ x, 0 ≤ q x)
     (pm : ∑ x, p x = 1) (qm : ∑ x, q x = 1) {δ : ℝ} (hδ : 0 < δ)
     (hr : 0 < hellinger p q) (hlt : hellinger p q < 1) (n : ℕ)
@@ -1410,6 +1410,17 @@ theorem fixed_design_hellinger_cost_lower (p q : X → ℝ) (hp : ∀ x, 0 ≤ p
   apply (div_le_iff₀ (by linarith [Real.log_neg hr hlt] : 0 < -2*Real.log (hellinger p q))).mpr
   push_cast at hl
   linarith
+
+/-- Price the round-count bound in physical units using a positive per-probe floor. -/
+theorem fixed_design_hellinger_physical_cost_lower (p q : X → ℝ)
+    (hp : ∀ x, 0 ≤ p x) (hq : ∀ x, 0 ≤ q x) (pm : ∑ x, p x = 1) (qm : ∑ x, q x = 1)
+    {δ cmin totalCost : ℝ} (hδ : 0 < δ) (hr : 0 < hellinger p q) (hlt : hellinger p q < 1)
+    (n : ℕ) (test : (Fin n → X) → ℝ) (ht : ∀ z, test z ∈ Set.Icc 0 1)
+    (ep : ∑ z, test z*(∏ i, p (z i)) ≤ δ) (eq : ∑ z, (1-test z)*(∏ i, q (z i)) ≤ δ)
+    (price : 0 < cmin) (charged : (n : ℝ) * cmin ≤ totalCost) :
+    (Real.log (1/(4*δ))/(-2*Real.log (hellinger p q))) * cmin ≤ totalCost :=
+  (mul_le_mul_of_nonneg_right
+    (fixed_design_hellinger_cost_lower p q hp hq pm qm hδ hr hlt n test ht ep eq) price.le).trans charged
 
 end FixedDesignTesting
 
@@ -3591,9 +3602,12 @@ def reserveQuotedChunk {V K Result : Type*} {p n : ℕ} {E : CausalExecModel p} 
   coexistence_guard := memory
 
 /-- C1 composes the stable, version-bound publication barrier with the J7 path
-and operational learning event. An independently certified representation
-gap is the exact extra charge when comparing to the larger structure class. -/
-theorem budgeted_epoch_composition {p n m : ℕ} {O : Type*} (interface : State n m O)
+and operational learning event. The caller bounds the probabilities of loss,
+harm and noncoverage, supplies the representation error outside noncoverage
+and the separation bound outside loss and harm, and certifies roster membership
+and the solver's additive error on every outcome. -/
+theorem budgeted_epoch_composition {p n m : ℕ} {O V K Result : Type*} (interface : State n m O)
+    (quote : ActionQuote V K Result p) (frozen current : V) (reads writes : Finset K) (result : Result)
     {E : CausalExecModel p} {C : ControlFloor p} {B abort : Resource p} {M Mctrl : ℕ}
     {planner : ChunkedPlanner E C B abort M Mctrl} {journal s} (run : EpochRun planner journal s)
     {Ω R : Type*} [MeasurableSpace Ω] (μ : Measure Ω) [IsProbabilityMeasure μ]
@@ -3606,7 +3620,9 @@ theorem budgeted_epoch_composition {p n m : ℕ} {O : Type*} (interface : State 
     (solver : ∀ ω, selected ω (out ω) ≤ S.inf' ne (selected ω) + ζ)
     (full : Set R) (inc : ∀ r ∈ S, r ∈ full) (bounded : BddBelow (realCost '' full)) :
     let gap := S.inf' ne realCost - sInf (realCost '' full)
-    (∀ table, publishedInterface interface s.contractValid = some table →
+    (∀ table, publishQuotedInterface quote frozen current reads writes result interface s.contractValid = some table →
+      frozen = current ∧ quote.applicable current ∧ reads = quote.reads ∧ writes = quote.writes ∧
+      quote.check current result = true ∧
       s.contractValid = true ∧ interface.queue = ∅ ∧ interface.dirty = ∅ ∧
       ∀ actions x y, table x = table y → observationTrace interface actions x = observationTrace interface actions y) ∧
     (∀ i, spent journal i + abort i ≤ B i) ∧
@@ -3621,7 +3637,8 @@ theorem budgeted_epoch_composition {p n m : ℕ} {O : Type*} (interface : State 
     linarith [separation ω retained clean]
   obtain ⟨safe,live,risk⟩ := epoch_cost_and_risk run μ S ne realCost rep out lost harmful uncovered
     risks member cover solve
-  refine ⟨fun _ issued => published_multistep_sound interface issued, safe, live, ?_, risk,
+  refine ⟨fun _ issued => quoted_publication_sound quote frozen current reads writes result interface _ issued,
+    safe, live, ?_, risk,
     representation_gap_nonneg S ne realCost full inc bounded, by ring⟩
   intro ω good
   simp only [Set.mem_union,not_or] at good

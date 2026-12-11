@@ -629,7 +629,8 @@ end State.Split
 /-- Coarsening has a stable input and output at the same semantic version. The
 migration receipt lists primitive operations charged separately by the caller. -/
 inductive MigrationOp where
-  | construct | verify | relabel | synchronize
+  | construct | verify | synchronize
+  | relabel (state oldBlock newBlock : Nat)
   | installState (state : Nat) | installCell (source action : Nat)
   deriving DecidableEq
 
@@ -638,7 +639,17 @@ structure Coarsening (s : State n m O) where
   stopped : s.queue = ∅ ∧ s.dirty = ∅
   pureMerge : Refines s.block block
   checked : Stable s.target s.output block
-  receipt : List MigrationOp
+  extraWork : List MigrationOp
+
+def Coarsening.receipt {s : State n m O} (c : Coarsening s) : List MigrationOp :=
+  ((univ : Finset (Fin n)).filter fun x => s.block x ≠ c.block x).toList.map
+    (fun x => .relabel x.val (s.block x) (c.block x)) ++ c.extraWork
+
+theorem Coarsening.changed_recorded {s : State n m O} (c : Coarsening s) (x : Fin n)
+    (changed : s.block x ≠ c.block x) :
+    .relabel x.val (s.block x) (c.block x) ∈ c.receipt := by
+  apply List.mem_append_left
+  exact List.mem_map.mpr ⟨x, by simpa using changed, rfl⟩
 
 def Coarsening.finish {s : State n m O} (c : Coarsening s) :=
   State.initial s.target s.output c.block
@@ -969,41 +980,14 @@ theorem processed_edge_bound (tr : Stream s t) (hv : s.Valid) (hm : tr.count Act
   rw [Nat.mul_add,Nat.mul_one]
   omega
 
-/-- Count initial loads, input writes, coordinate processing, bucket headers,
-ID migrations, and reverse-index visits. Merge receipts and decoding have
-their own units; dictionary implementation costs multiply abstract primitives. -/
-def primitiveWork (tr : Stream s t) :=
-  n + edges n m + tr.count Action.rewrites + tr.count Action.outputs +
-    tr.count Action.edgePops + tr.count Action.obsPops + tr.count Action.metadata +
-    tr.count Action.moves + tr.count Action.visits
-
-theorem lifecycle_total_work (tr : Stream s t) (hv : s.Valid) (input : Nat) :
-    tr.primitiveWork + tr.count Action.migration + input ≤
-      4 * ((n + edges n m + tr.count Action.rewrites) * (1 + Nat.log 2 n) +
-      tr.count Action.outputs + tr.count Action.credit) + tr.count Action.migration + input := by
-  have h := tr.coarsening_potential_ledger hv
-  have he := tr.processed_events hv
-  have hm := tr.count_mono Action.metadata (fun a => a.moves * 2) (by
-    intro u a
-    cases a with
-    | split p _ => simpa [Action.metadata,Action.moves,Nat.mul_comm] using p.metadata_le
-    | edge _ _ | output _ _ | pop _ _ | merge _ => simp [Action.metadata,Action.moves])
-  rw [count_mul] at hm
-  rw [Nat.mul_add (n + edges n m + tr.count Action.rewrites), Nat.mul_one]
-  unfold primitiveWork
-  omega
-
-theorem dynamic_refinement_total_work (tr : Stream s t) (hv : s.Valid) (hm : tr.count Action.merges = 0) :
-    tr.primitiveWork ≤ 4 * ((n + edges n m + tr.count Action.rewrites) * (1 + Nat.log 2 n) +
-      tr.count Action.outputs) := by
-  have z : tr.count Action.credit = 0 := by
-    induction tr with
-    | nil => rfl
-    | cons a tail ih =>
-      obtain ⟨ha,ht⟩ := Nat.add_eq_zero_iff.mp hm
-      have hz : a.credit = 0 := by cases a <;> simp_all [Action.credit,Action.merges]
-      simp [count,hz,ih (a.valid hv) ht]
-  simpa [z] using tr.lifecycle_total_work hv 0
+theorem credit_zero (tr : Stream s t) (hv : s.Valid) (hm : tr.count Action.merges = 0) :
+    tr.count Action.credit = 0 := by
+  induction tr with
+  | nil => rfl
+  | cons a tail ih =>
+    obtain ⟨ha,ht⟩ := Nat.add_eq_zero_iff.mp hm
+    have hz : a.credit = 0 := by cases a <;> simp_all [Action.credit,Action.merges]
+    simp [count,hz,ih (a.valid hv) ht]
 end Stream
 
 
@@ -1155,7 +1139,7 @@ def merge : Coarsening batchOne where
   checked := by
     intro x y _
     fin_cases x <;> fin_cases y <;> decide
-  receipt := [.construct,.verify,.relabel,.synchronize]
+  extraWork := [.construct,.verify,.synchronize]
 
 def twoBatches : Stream start merge.finish :=
   .cons (.output 0 true) (.cons (.pop (0,none) (by simp [Action.next,State.writeOutput]))
@@ -1183,7 +1167,12 @@ theorem multi_batch_coarsening_witness :
   · simp only [twoBatches,Stream.count,Action.migration,Nat.zero_add,Nat.add_zero]
     change merge.rebuildReceipt.length = 8
     rw [merge.rebuild_length]
-    decide
+    have changed : ((univ : Finset (Fin 2)).filter fun x =>
+        batchOne.block x ≠ merge.block x) = {1} := by
+      ext x
+      fin_cases x <;> decide
+    rw [Coarsening.receipt, changed]
+    simp [merge, edges]
   simp only [twoBatches,Stream.count,Action.credit,Nat.zero_add,Nat.add_zero]
   change potential merge.finish - potential batchOne = 4
   rw [hz,hp]
@@ -1321,16 +1310,25 @@ def popIndex (k : Key n m) : Directory (s.pop k) := by
     by_cases h : 1 < (heads t).card <;> simp [h,hi,he,d.dirty_ok,mem_dirty_iff]
 
 /-- Build an inverse allocation dictionary by visiting each moved header once. -/
-def groupHeaders {K : Type*} (name : K → Nat) (zs : List K) : Nat → Finset K :=
-  zs.foldr (fun z tail => Function.update tail (name z) (insert z (tail (name z)))) (fun _ => ∅)
+def groupHeaders {K : Type*} (name : K → Nat) : List K → (Nat → Finset K) × Nat
+  | [] => (fun _ => ∅, 0)
+  | z :: zs =>
+    let tail := groupHeaders name zs
+    (Function.update tail.1 (name z) (insert z (tail.1 (name z))), tail.2 + 1)
+
+theorem groupHeaders_count {K : Type*} (name : K → Nat) (zs : List K) :
+    (groupHeaders name zs).2 = zs.length := by
+  induction zs with
+  | nil => rfl
+  | cons z zs ih => simp [groupHeaders, ih]
 
 theorem mem_groupHeaders {K : Type*} (name : K → Nat) (zs : List K) (i : Nat) (z : K) :
-    z ∈ groupHeaders name zs i ↔ z ∈ zs ∧ name z = i := by
+    z ∈ (groupHeaders name zs).1 i ↔ z ∈ zs ∧ name z = i := by
   induction zs with
   | nil => simp [groupHeaders]
   | cons k ks ih =>
-    change z ∈ Function.update (groupHeaders name ks) (name k)
-      (insert k (groupHeaders name ks (name k))) i ↔ _
+    change z ∈ Function.update (groupHeaders name ks).1 (name k)
+      (insert k ((groupHeaders name ks).1 (name k))) i ↔ _
     by_cases h : i = name k
     · subst i
       simp only [Function.update_self,mem_insert,List.mem_cons,ih]
@@ -1346,7 +1344,7 @@ theorem allocate_eq (p : Split s) (z : Signature m O) :
     d.allocate p z = s.ceiling + 1 + s.representative p.id z := by
   simp [allocate,representative,d.members_ok]
 
-def splitIndex (p : Split s) : Directory p.applySplit := by
+def splitIndex (p : Split s) : Directory p.applySplit × Nat := by
   let others := (d.headers p.id).erase p.keep
   let name := d.allocate p
   have fresh (z : Signature m O) (x : Fin n) : s.block x < name z := by
@@ -1375,7 +1373,8 @@ def splitIndex (p : Split s) : Directory p.applySplit := by
     rw [hr]
     simp only [row,Function.update_apply]
     split_ifs <;> simp only [d.members_ok,mem_bucket,Finset.notMem_empty] <;> grind
-  let heads := fun i => Function.update d.headers p.id {p.keep} i ∪ groupHeaders name others.toList i
+  let grouped := groupHeaders name others.toList
+  let heads := fun i => Function.update d.headers p.id {p.keep} i ∪ grouped.1 i
   have id_fresh (z : Signature m O) : p.id < name z := by
     obtain ⟨x,hx,_⟩ := s.key_witness p.present
     exact hx ▸ fresh z x
@@ -1384,7 +1383,7 @@ def splitIndex (p : Split s) : Directory p.applySplit := by
     rw [p.applySplit.mem_keys_iff,← row_ok]
     have oldPresent (j : Nat) : z ∈ d.headers j ↔ (d.members j z).Nonempty := by
       rw [d.headers_ok,d.members_ok,s.mem_keys_iff]
-    simp only [heads,mem_union,mem_groupHeaders,Finset.mem_toList]
+    simp only [heads,grouped,mem_union,mem_groupHeaders,Finset.mem_toList]
     by_cases hk : z ∈ others
     · have hz := (movedKey z).mp hk
       have hp : (d.members p.id z).Nonempty := (oldPresent _).mp (d.headers_ok _ ▸ hz.1)
@@ -1407,7 +1406,7 @@ def splitIndex (p : Split s) : Directory p.applySplit := by
   have sizes_ok (i : Nat) (z : Signature m O) : sizes i z = (row i z).card := by
     simp only [sizes,row,Function.update_apply,d.sizes_ok]
     split_ifs <;> rfl
-  refine ⟨row,heads,d.dirtyIds.erase p.id,sizes,sizes_ok,row_ok,heads_ok,?_⟩
+  refine (⟨row,heads,d.dirtyIds.erase p.id,sizes,sizes_ok,row_ok,heads_ok,?_⟩, grouped.2)
   ext i
   rw [mem_erase,d.dirty_ok,mem_dirty_iff,mem_dirty_iff,← heads_ok]
   have uniqueName {z w : Signature m O} (hz : z ∈ others) (hw : w ∈ others)
@@ -1418,10 +1417,10 @@ def splitIndex (p : Split s) : Directory p.applySplit := by
     exact s.representative_inj _ x y hx hy he
   by_cases hi : i = p.id
   · subst i
-    have he : groupHeaders name others.toList p.id = ∅ := by
+    have he : (groupHeaders name others.toList).1 p.id = ∅ := by
       ext z
       simp [mem_groupHeaders,ne_of_gt (id_fresh z)]
-    simp [heads,he]
+    simp [heads,grouped,he]
   · by_cases alloc : ∃ z ∈ others, name z = i
     · obtain ⟨z,hz,rfl⟩ := alloc
       have oldEmpty : s.keys (name z) = ∅ := by
@@ -1429,15 +1428,15 @@ def splitIndex (p : Split s) : Directory p.applySplit := by
         intro w hw
         obtain ⟨x,hx,_⟩ := s.key_witness hw
         exact (ne_of_lt (fresh z x)) hx
-      have he : groupHeaders name others.toList (name z) = {z} := by
+      have he : (groupHeaders name others.toList).1 (name z) = {z} := by
         ext w
         simp only [mem_groupHeaders,Finset.mem_toList,mem_singleton]
         exact ⟨fun h => uniqueName h.1 hz h.2,fun h => h.symm ▸ ⟨hz,rfl⟩⟩
-      simp [heads,Function.update,hi,he,oldEmpty,d.headers_ok]
-    · have he : groupHeaders name others.toList i = ∅ := by
+      simp [heads,grouped,Function.update,hi,he,oldEmpty,d.headers_ok]
+    · have he : (groupHeaders name others.toList).1 i = ∅ := by
         ext z
         simpa [mem_groupHeaders] using (show ¬ (z ∈ others ∧ name z = i) from fun h => alloc ⟨z,h⟩)
-      simp [heads,Function.update,hi,he,d.headers_ok]
+      simp [heads,grouped,Function.update,hi,he,d.headers_ok]
 
 
 def writes (p : Split s) : List (Fin n × Nat) :=
@@ -1504,26 +1503,85 @@ theorem wake_eq (p : Split s) : d.wake p = p.incoming := by
   simp only [wake,Split.incoming,Split.moved,mem_biUnion,d.headers_ok,d.members_ok]
   aesop
 
-def splitState (p : Split s) : State n m O :=
-  { s with block := d.installSplit p, queue := s.queue ∪ Split.edgeKeys (d.wake p)
-           ceiling := s.ceiling + 1 + n
-           bounded := fun x => by rw [installSplit_eq]; exact p.applySplit.bounded x }
+def splitState (p : Split s) : State n m O × (Nat × Nat) :=
+  let edits := d.writes p
+  let wakes := d.wake p
+  let installed : State n m O :=
+    { s with block := install s.block edits, queue := s.queue ∪ Split.edgeKeys wakes
+             ceiling := s.ceiling + 1 + n
+             bounded := fun x => by
+               change d.installSplit p x ≤ _
+               rw [installSplit_eq]; exact p.applySplit.bounded x }
+  (installed, edits.length, wakes.card)
 
-theorem splitState_eq (p : Split s) : d.splitState p = p.applySplit := by
-  simp [splitState,installSplit_eq,wake_eq,Split.applySplit]
+theorem splitState_eq (p : Split s) : (d.splitState p).1 = p.applySplit := by
+  have writes : install s.block (d.writes p) = p.renamed := d.installSplit_eq p
+  simp [splitState, writes, wake_eq, Split.applySplit]
 
-/-- Selection ranges over headers. Taking the size of a materialized member
-list is the stored cardinality primitive, independent of its element type. -/
-theorem select (t : Nat) (ht : t ∈ d.dirtyIds) : ∃ p : Split s, p.id = t ∧
-    p.keep ∈ d.headers t ∧ ∀ z ∈ d.headers t, d.sizes t z ≤ d.sizes t p.keep := by
-  rw [d.dirty_ok] at ht
-  have hn : (d.headers t).Nonempty := by
-    rw [← Finset.card_pos,d.headers_ok]
-    exact Nat.zero_lt_of_lt ((s.mem_dirty_iff t).mp ht)
-  obtain ⟨k,hk,hm⟩ := Finset.exists_max_image (d.headers t) (d.sizes t) hn
-  let p : Split s := ⟨t,k,ht,d.headers_ok t ▸ hk,by
-    simpa [d.headers_ok,d.sizes_ok,d.members_ok] using hm⟩
-  exact ⟨p,rfl,hk,hm⟩
+/-- Each header contributes one stored-size read. The running winner carries its
+size, so subsequent comparisons can reuse it. -/
+def largestHeader {K : Type*} (f : K → Nat) (first : K) : (rest : List K) →
+    {best : K × Nat // best.2 = f best.1 ∧ best.1 ∈ first :: rest ∧
+      ∀ z ∈ first :: rest, f z ≤ best.2} × Nat
+  | [] => (⟨(first,f first), by simp⟩, 1)
+  | a :: rest =>
+    let tail := largestHeader f a rest
+    let score := f first
+    if h : tail.1.val.2 ≤ score then
+      (⟨(first,score), rfl, List.mem_cons_self .., by
+        intro z hz
+        rcases List.mem_cons.mp hz with rfl | hz
+        · exact le_rfl
+        · exact (tail.1.property.2.2 z hz).trans h⟩, tail.2 + 1)
+    else
+      (⟨tail.1.val, tail.1.property.1, List.mem_cons_of_mem _ tail.1.property.2.1, by
+        intro z hz
+        rcases List.mem_cons.mp hz with rfl | hz
+        · exact le_of_lt (lt_of_not_ge h)
+        · exact tail.1.property.2.2 z hz⟩, tail.2 + 1)
+
+theorem largestHeader_count {K : Type*} (f : K → Nat) (a : K) (rest : List K) :
+    (largestHeader f a rest).2 = (a :: rest).length := by
+  induction rest generalizing a with
+  | nil => rfl
+  | cons k ks ih => simp only [largestHeader]; split <;> simp [ih]
+
+def select (t : Nat) (ht : t ∈ d.dirtyIds) :
+    {p : Split s // p.id = t} × Nat := by
+  have dirty : t ∈ s.dirty := d.dirty_ok ▸ ht
+  have nonempty : (d.headers t).Nonempty := by
+    rw [← Finset.card_pos, d.headers_ok]
+    exact Nat.zero_lt_of_lt ((s.mem_dirty_iff t).mp dirty)
+  match h : (d.headers t).toList with
+  | [] => exact False.elim (nonempty.ne_empty (by simpa using h))
+  | k :: ks =>
+    let picked := largestHeader (d.sizes t) k ks
+    let winner := picked.1.val.1
+    have present : winner ∈ d.headers t := Finset.mem_toList.mp (h ▸ picked.1.property.2.1)
+    have maximal : ∀ z ∈ d.headers t, d.sizes t z ≤ d.sizes t winner := by
+      intro z hz
+      exact (picked.1.property.2.2 z (h ▸ Finset.mem_toList.mpr hz)).trans_eq picked.1.property.1
+    exact (⟨⟨t,winner,dirty,d.headers_ok t ▸ present,by
+      simpa only [d.headers_ok, d.sizes_ok, d.members_ok] using maximal⟩,rfl⟩,picked.2)
+
+theorem select_count (t : Nat) (ht : t ∈ d.dirtyIds) :
+    (d.select t ht).2 = (d.headers t).card := by
+  have pos : 1 < (d.headers t).card := by
+    rw [d.headers_ok]; exact (s.mem_dirty_iff t).mp (d.dirty_ok ▸ ht)
+  unfold select
+  split
+  · rename_i h
+    have hz := congrArg List.length h
+    simp only [Finset.length_toList, List.length_nil] at hz
+    omega
+  · rename_i k ks h
+    change (largestHeader (d.sizes t) k ks).2 = _
+    rw [largestHeader_count, ← h, Finset.length_toList]
+
+theorem splitIndex_count (p : Split s) :
+    (d.splitIndex p).2 = ((d.headers p.id).erase p.keep).card := by
+  change (groupHeaders _ _).2 = _
+  rw [groupHeaders_count, Finset.length_toList]
 
 end Directory
 end State
@@ -1533,73 +1591,192 @@ structure Alg_BarrierRefine (n m : Nat) (O : Type*) where
   state : State n m O
   directory : State.Directory state
 
-def Alg_BarrierRefine.step (machine : Alg_BarrierRefine n m O) (a : Action machine.state) :
-    Alg_BarrierRefine n m O :=
-  match a with
-  | .edge e v => ⟨machine.state.writeEdge e v,machine.directory.carry rfl rfl⟩
-  | .output x v => ⟨machine.state.writeOutput x v,machine.directory.carry rfl rfl⟩
-  | .pop k _ => ⟨machine.state.pop k,machine.directory.popIndex k⟩
-  | .split p _ => ⟨machine.directory.splitState p,by
-      rw [machine.directory.splitState_eq p]; exact machine.directory.splitIndex p⟩
-  | .merge c => ⟨c.finish,State.Directory.load c.finish⟩
+/-- A split request names only a dirty block. The indexed machine chooses which
+bucket retains the old ID, installs the writes, and queues its incoming edges. -/
+inductive Command {s : State n m O} (d : State.Directory s) where
+  | edge (e : Cell n m) (v : Fin n)
+  | output (x : Fin n) (v : O)
+  | pop (k : Key n m) (queued : k ∈ s.queue)
+  | split (t : Nat) (dirty : t ∈ d.dirtyIds) (barrier : s.queue = ∅)
+  | merge (c : Coarsening s)
 
-theorem indexed_step_projects (machine : Alg_BarrierRefine n m O) (a : Action machine.state) :
-    (machine.step a).state = a.next := by
-  cases a with
-  | split p _ => exact machine.directory.splitState_eq p
-  | edge _ _ | output _ _ | pop _ _ | merge _ => rfl
+structure StepWork where
+  selected : Nat := 0
+  grouped : Nat := 0
+  written : Nat := 0
+  woken : Nat := 0
+  other : Nat := 0
+
+def StepWork.total (w : StepWork) := w.selected + w.grouped + w.written + w.woken + w.other
+
+structure StepResult (s : State n m O) where
+  action : Action s
+  installed : State n m O
+  projects : installed = action.next
+  directory : State.Directory installed
+  work : StepWork
+
+def Alg_BarrierRefine.step (machine : Alg_BarrierRefine n m O) :
+    Command machine.directory → StepResult machine.state
+  | .edge e v => ⟨.edge e v, _, rfl, machine.directory.carry rfl rfl, {other := 1}⟩
+  | .output x v => ⟨.output x v, _, rfl, machine.directory.carry rfl rfl, {other := 1}⟩
+  | .pop k hk => ⟨.pop k hk, _, rfl, machine.directory.popIndex k, {other := 1}⟩
+  | .merge c => ⟨.merge c, _, rfl, State.Directory.load c.finish, {}⟩
+  | .split t ht barrier =>
+    let d := machine.directory
+    let chosen := d.select t ht
+    let p := chosen.1.val
+    let groups := d.splitIndex p
+    let installed := d.splitState p
+    ⟨.split p barrier, installed.1, d.splitState_eq p,
+      Eq.mpr (congrArg State.Directory (d.splitState_eq p)) groups.1,
+      ⟨chosen.2, groups.2, installed.2.1, installed.2.2, 0⟩⟩
+
+def StepResult.prepend {s t : State n m O} (result : StepResult s)
+    (tail : Stream result.installed t) : Stream s t :=
+  .cons result.action (result.projects ▸ tail)
+
+theorem StepResult.count_prepend {s t : State n m O} (result : StepResult s)
+    (tail : Stream result.installed t) (f : {u : State n m O} → Action u → Nat) :
+    (result.prepend tail).count f = f result.action + tail.count f := by
+  cases result with
+  | mk a u eq dir w => subst u; rfl
+
+def Action.stepBudget {s : State n m O} (a : Action s) :=
+  a.rewrites + a.outputs + a.edgePops + a.obsPops + a.moves * 4 + a.visits
+
+theorem indexed_step_projects (machine : Alg_BarrierRefine n m O) (cmd : Command machine.directory) :
+    (machine.step cmd).work.total ≤ (machine.step cmd).action.stepBudget := by
+  cases cmd with
+  | edge | output | merge => rfl
+  | pop k _ => obtain ⟨x, _ | a⟩ := k <;> rfl
+  | split t ht hq =>
+    let d := machine.directory
+    let p := (d.select t ht).1.val
+    have hid : p.id = t := (d.select t ht).1.property
+    change (d.select t ht).2 + (d.splitIndex p).2 + (d.writes p).length + (d.wake p).card + 0 ≤
+      0 + 0 + 0 + 0 + p.moved.card * 4 + p.incoming.card
+    rw [d.select_count, d.splitIndex_count, d.writes_count, d.wake_eq, ← hid, d.headers_ok]
+    rw [Finset.card_erase_of_mem p.present]
+    have selected := p.metadata_le
+    have grouped := p.metadata_paid
+    omega
+
+inductive IndexedTrace : {s : State n m O} → State.Directory s → State n m O → Type _ where
+  | done {s} (d : State.Directory s) : IndexedTrace d s
+  | cons {s t} {d : State.Directory s} (cmd : Command d)
+      (tail : IndexedTrace ((Alg_BarrierRefine.mk s d).step cmd).directory t) : IndexedTrace d t
+
+namespace IndexedTrace
+
+variable {s t : State n m O} {d : State.Directory s}
+
+def stream : {s t : State n m O} → {d : State.Directory s} → IndexedTrace d t → Stream s t
+  | _, _, _, .done _ => .nil _
+  | _, _, _, .cons cmd tail => ((Alg_BarrierRefine.mk _ _).step cmd).prepend (stream tail)
+
+def work : {s t : State n m O} → {d : State.Directory s} → IndexedTrace d t → Nat
+  | _, _, _, .done _ => 0
+  | _, _, _, .cons cmd tail => ((Alg_BarrierRefine.mk _ _).step cmd).work.total + work tail
+
+def finish : {s t : State n m O} → {d : State.Directory s} → IndexedTrace d t → State.Directory t
+  | _, _, _, .done d => d
+  | _, _, _, .cons _ tail => finish tail
+
+theorem count_cons {s t : State n m O} {d : State.Directory s} (cmd : Command d)
+    (tail : IndexedTrace ((Alg_BarrierRefine.mk s d).step cmd).directory t)
+    (f : {u : State n m O} → Action u → Nat) :
+    (.cons cmd tail : IndexedTrace d t).stream.count f =
+      f ((Alg_BarrierRefine.mk s d).step cmd).action + tail.stream.count f :=
+  StepResult.count_prepend _ _ _
+
+theorem work_bound (run : IndexedTrace d t) : run.work ≤ run.stream.count Action.stepBudget := by
+  induction run with
+  | done => rfl
+  | @cons s t d cmd tail ih =>
+    rw [count_cons]
+    exact Nat.add_le_add (indexed_step_projects ⟨s,d⟩ cmd) ih
+
+end IndexedTrace
+
+namespace Stream
+
+variable {s t : State n m O} {d : State.Directory s}
+
+/-- The selection scan visits at most two headers per moved state. Each moved
+header is grouped once and each moved state receives one ID write. -/
+theorem lifecycle_total_work (run : IndexedTrace d t) (hv : s.Valid) (input : Nat) :
+    n + edges n m + run.work + run.stream.count Action.migration + input ≤
+      4 * ((n + edges n m + run.stream.count Action.rewrites) * (1 + Nat.log 2 n) +
+      run.stream.count Action.outputs + run.stream.count Action.credit) +
+      run.stream.count Action.migration + input := by
+  have budget := run.work_bound
+  have expanded (tr : Stream s t) : tr.count Action.stepBudget =
+      tr.count Action.rewrites + tr.count Action.outputs + tr.count Action.edgePops +
+      tr.count Action.obsPops + tr.count Action.moves * 4 + tr.count Action.visits := by
+    change tr.count (fun a => a.rewrites + a.outputs + a.edgePops + a.obsPops +
+      a.moves * 4 + a.visits) = _
+    simp only [count_add, count_mul]
+  rw [expanded] at budget
+  have ledger := run.stream.coarsening_potential_ledger hv
+  obtain ⟨pops,obs⟩ := run.stream.processed_events hv
+  rw [Nat.mul_add (n + edges n m + run.stream.count Action.rewrites), Nat.mul_one]
+  omega
+
+theorem dynamic_refinement_total_work (run : IndexedTrace d t) (hv : s.Valid)
+    (hm : run.stream.count Action.merges = 0) :
+    n + edges n m + run.work ≤ 4 * ((n + edges n m + run.stream.count Action.rewrites) *
+      (1 + Nat.log 2 n) + run.stream.count Action.outputs) := by
+  have h := lifecycle_total_work run hv 0
+  simpa [run.stream.credit_zero hv hm] using h
+
+end Stream
 
 
-def Action.splits {s : State n m O} : Action s → Nat | .split .. => 1 | _ => 0
-
-/-- A fixed-version execution is an instrumented stream of the same transitions. -/
-theorem State.Run.realize {s t : State n m O} {j} (r : State.Run s t j) :
-    ∃ tr : Stream s t, tr.count Action.splits = j ∧
-      tr.count Action.rewrites + tr.count Action.outputs + tr.count Action.merges = 0 := by
-  induction r with
-  | done s => exact ⟨.nil s,rfl,rfl⟩
-  | drain k hk _ ih =>
-    obtain ⟨tail,hs,hv⟩ := ih
-    refine ⟨.cons (.pop k hk) tail,?_,?_⟩
-    · change 0 + tail.count Action.splits = _
-      rw [Nat.zero_add,hs]
-    · change (0 + tail.count Action.rewrites) + (0 + tail.count Action.outputs) +
-        (0 + tail.count Action.merges) = 0
-      simpa only [Nat.zero_add] using hv
-  | split hq p _ ih =>
-    obtain ⟨tail,hs,hv⟩ := ih
-    refine ⟨.cons (.split p hq) tail,?_,?_⟩
-    · change 1 + tail.count Action.splits = _
-      rw [hs,Nat.add_comm]
-    · change (0 + tail.count Action.rewrites) + (0 + tail.count Action.outputs) +
-        (0 + tail.count Action.merges) = 0
-      simpa only [Nat.zero_add] using hv
-
-/-- Replay any stream against its stored directory. Each transition installs
-the next directory and transports it along the proved one-step projection. -/
-def Stream.execute {s t : State n m O} (tr : Stream s t) (d : State.Directory s) : State.Directory t :=
-  match tr with
-  | .nil _ => d
-  | .cons a tail =>
-    let machine := Alg_BarrierRefine.mk _ d
-    tail.execute (indexed_step_projects machine a ▸ (machine.step a).directory)
+/-- Drain pending keys first. At a barrier, pass the dirty ID to the actual
+selection fold. The returned stream therefore follows its concrete tie choices. -/
+theorem indexed_settle (s : State n m O) (d : State.Directory s) :
+    ∃ (t : State n m O) (run : IndexedTrace d t) (j : Nat),
+      State.Run s t j ∧ t.queue = ∅ ∧ t.dirty = ∅ ∧
+      run.stream.count Action.merges = 0 ∧ run.stream.count Action.rewrites = 0 ∧
+      run.stream.count Action.outputs = 0 := by
+  by_cases hq : s.queue = ∅
+  · by_cases hd : d.dirtyIds = ∅
+    · exact ⟨s,.done d,0,.done s,hq,d.dirty_ok.symm.trans hd,rfl,rfl,rfl⟩
+    · obtain ⟨id, ht⟩ := Finset.nonempty_iff_ne_empty.mpr hd
+      let cmd := Command.split id ht hq
+      let res := (Alg_BarrierRefine.mk s d).step cmd
+      let p := (d.select id ht).1.val
+      have decrease : res.installed.rank < s.rank := by rw [res.projects]; exact s.rank_split p
+      obtain ⟨t,tail,j,hr,stop,clean,hm,he,ho⟩ := indexed_settle res.installed res.directory
+      have validTail : State.Run p.applySplit t j := by
+        have eq : res.installed = p.applySplit := res.projects
+        rw [← eq]; exact hr
+      refine ⟨t,.cons cmd tail,j+1,.split hq p validTail,stop,clean,?_,?_,?_⟩ <;>
+        rw [IndexedTrace.count_cons] <;> simp only [hm,he,ho,Nat.add_zero] <;> rfl
+  · obtain ⟨k,hk⟩ := Finset.nonempty_iff_ne_empty.mpr hq
+    let cmd : Command d := .pop k hk
+    let res := (Alg_BarrierRefine.mk s d).step cmd
+    have decrease : res.installed.rank < s.rank := s.rank_pop k hk
+    obtain ⟨t,tail,j,hr,stop,clean,hm,he,ho⟩ := indexed_settle res.installed res.directory
+    refine ⟨t,.cons cmd tail,j,.drain k hk hr,stop,clean,?_,?_,?_⟩ <;>
+      rw [IndexedTrace.count_cons] <;> simp only [hm,he,ho,Nat.add_zero] <;> rfl
+termination_by s.rank
 
 theorem indexed_barrier_result (machine : Alg_BarrierRefine n m O) (h : machine.state.Valid)
-    (hn : 0 < n) : ∃ (t : State n m O) (tr : Stream machine.state t),
-    (tr.execute machine.directory).dirtyIds = ∅ ∧ t.queue = ∅ ∧
-    tr.count Action.splits ≤ n - 1 ∧
-    Coarsest machine.state.target machine.state.output machine.state.block t.block := by
-  obtain ⟨t,j,r,hq,hd⟩ := machine.state.barrier_terminates
-  obtain ⟨tr,hs,_⟩ := r.realize
-  exact ⟨t,tr,(tr.execute machine.directory).dirty_ok.trans hd,hq,
-    by rw [hs]; exact State.split_count_bound hn r,State.barrier_refinement_coarsest_above_previous r h hq hd⟩
-
-
+    (hn : 0 < n) : ∃ (t : State n m O) (run : IndexedTrace machine.directory t) (j : Nat),
+    State.Run machine.state t j ∧ run.finish.dirtyIds = ∅ ∧ t.queue = ∅ ∧ j ≤ n - 1 ∧
+    Coarsest machine.state.target machine.state.output machine.state.block t.block ∧
+    n + edges n m + run.work ≤ 4 * ((n + edges n m) * (1 + Nat.log 2 n)) := by
+  obtain ⟨t,run,j,hr,hq,hd,hm,he,ho⟩ := indexed_settle machine.state machine.directory
+  exact ⟨t,run,j,hr,run.finish.dirty_ok.trans hd,hq,State.split_count_bound hn hr,
+    State.barrier_refinement_coarsest_above_previous hr h hq hd,
+    by simpa [he,ho] using Stream.dynamic_refinement_total_work run h hm⟩
 
 export State (quiescent_signature_current barrier_refinement_coarsest_above_previous)
 export State.Split (block_size_halves_on_id_change weighted_refinement_potential_drop)
 export Cycle (c85a_unbarriered_false_refinement)
-export Stream (edge_incarnation_scan_bound dynamic_refinement_total_work coarsening_potential_ledger
+export Stream (edge_incarnation_scan_bound coarsening_potential_ledger dynamic_refinement_total_work
   lifecycle_total_work)
 
 end

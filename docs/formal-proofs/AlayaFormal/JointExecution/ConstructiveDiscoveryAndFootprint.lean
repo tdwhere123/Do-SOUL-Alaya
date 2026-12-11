@@ -37,8 +37,9 @@ abbrev Env (K V : Type*) := K → V
 def execute (E : Env K V) : QueryTree K V O → List (K × V) × O
   | .done o => ([], o)
   | .read k next =>
-    let tail := execute E (next (E k))
-    ((k, E k) :: tail.1, tail.2)
+    let value := E k
+    let tail := execute E (next value)
+    ((k, value) :: tail.1, tail.2)
 
 def footprint [DecidableEq K] (t : QueryTree K V O) (E : Env K V) : Finset K :=
   ((execute E t).1.map Prod.fst).toFinset
@@ -73,40 +74,6 @@ theorem changed_output_mem_affected [DecidableEq K] [DecidableEq I]
   apply hw
   intro hkw
   exact h (Finset.mem_biUnion.mpr ⟨k, hkw, Finset.mem_filter.mpr ⟨hi, hk⟩⟩)
-
-/-- One undo/insert walks the supplied dictionary search path. Old and new footprints
-are charged separately, even for a key present in both versions. -/
-def refreshWork [DecidableEq K] (t : QueryTree K V O) (E E' : Env K V)
-    (probes : K → List K) : ℕ :=
-  (execute E' t).1.length + (∑ k ∈ footprint t E, (probes k).length) +
-    ∑ k ∈ footprint t E', (probes k).length
-
-def invalidationWork [DecidableEq K] [DecidableEq I] (tasks : Finset I)
-    (t : I → QueryTree K V O) (E E' : Env K V) (W : Finset K) (probes : K → List K)
-    (witnesses : List X) : ℕ :=
-  (∑ k ∈ W, (1 + (inverseReads tasks t E k).card)) +
-    (∑ i ∈ affected tasks t E W, refreshWork (t i) E E' probes) + witnesses.length
-
-theorem footprint_operation_bound [DecidableEq K] [DecidableEq I] (tasks : Finset I)
-    (t : I → QueryTree K V O) (E E' : Env K V) (W : Finset K) (probes : K → List K)
-    (ell : ℕ) (hd : ∀ k, (probes k).length ≤ ell) (witnesses : List X) :
-    invalidationWork tasks t E E' W probes witnesses ≤ W.card +
-      (∑ k ∈ W, (inverseReads tasks t E k).card) +
-      (∑ i ∈ affected tasks t E W, ((execute E' (t i)).1.length +
-        ((footprint (t i) E).card + (footprint (t i) E').card) * ell)) + witnesses.length := by
-  have bound (s : Finset K) : (∑ k ∈ s, (probes k).length) ≤ s.card * ell := by
-    simpa using Finset.sum_le_sum (s := s) (fun k _ => hd k)
-  simp only [invalidationWork, Finset.sum_add_distrib, Finset.sum_const, smul_eq_mul, mul_one]
-  apply Nat.add_le_add_right
-  apply Nat.add_le_add_left
-  rw [← Finset.sum_add_distrib]
-  apply Finset.sum_le_sum
-  intro i _
-  dsimp [refreshWork]
-  rw [add_mul]
-  have h₁ := bound (footprint (t i) E)
-  have h₂ := bound (footprint (t i) E')
-  omega
 
 end Footprint
 
@@ -907,24 +874,54 @@ theorem differenceStep_remaining (P : Finset J) (b : Finset J → ℚ) {i : J} (
 
 /-- Materialize all cells before exposing the next lookup function. Indexing and allocation
 are distinct from the rational operations counted below. -/
-def materialize {n : ℕ} {A : Type*} (e : A ≃ Fin n) (f : A → ℚ) : A → ℚ :=
+def materialize {n : ℕ} {A B : Type*} (e : A ≃ Fin n) (f : A → B) : A → B :=
   let data := Vector.ofFn (fun j => f (e.symm j))
   fun a => data[(e a).val]'(e a).isLt
 
-theorem materialize_apply {n : ℕ} {A : Type*} (e : A ≃ Fin n) (f : A → ℚ) (a : A) :
+theorem materialize_apply {n : ℕ} {A B : Type*} (e : A ≃ Fin n) (f : A → B) (a : A) :
     materialize e f a = f a := by simp [materialize]
 
 abbrev Cell (C : Finset J) := {S : Finset J // S ∈ C.powerset}
 
+def countedFold {A B : Type*} (step : A → B → A × ℕ) (start : A) : List B → A × ℕ
+  | [] => (start, 0)
+  | x :: xs =>
+    let first := step start x
+    let rest := countedFold step first.1 xs
+    (rest.1, first.2 + rest.2)
+
+theorem countedFold_value {A B : Type*} (step : A → B → A × ℕ) (a : A) (xs : List B) :
+    (countedFold step a xs).1 = xs.foldl (fun acc i => (step acc i).1) a := by
+  induction xs generalizing a with
+  | nil => rfl
+  | cons x xs ih => exact ih _
+
+theorem countedFold_work {A B : Type*} (step : A → B → A × ℕ) (cost : B → ℕ)
+    (meter : ∀ acc i, (step acc i).2 = cost i) (a : A) (xs : List B) :
+    (countedFold step a xs).2 = (xs.map cost).sum := by
+  induction xs generalizing a with
+  | nil => rfl
+  | cons x xs ih => simp [countedFold, meter, ih]
+
+theorem countedFold_unit {A B : Type*} (step : A → B → A) (a : A) (xs : List B) :
+    (countedFold (fun acc i => (step acc i, 1)) a xs).2 = xs.length := by
+  induction xs generalizing a with
+  | nil => rfl
+  | cons x xs ih => simp [countedFold, ih, Nat.add_comm]
+
 def cachedPass {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n) (i : J) (a : Cell C → ℚ) :
-    Cell C → ℚ :=
-  materialize e fun S => if i ∈ S.val then a S -
+    (Cell C → ℚ) × ℕ :=
+  let cells := materialize e fun S => if i ∈ S.val then (a S -
     a ⟨S.val.erase i, Finset.mem_powerset.mpr
-      ((Finset.erase_subset _ _).trans (Finset.mem_powerset.mp S.property))⟩ else a S
+      ((Finset.erase_subset _ _).trans (Finset.mem_powerset.mp S.property))⟩, 1) else (a S, 0)
+  (fun S => (cells S).1, ∑ S ∈ C.powerset.attach, (cells S).2)
+
+def fastTransformRun {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n) (order : List J)
+    (g : Finset J → ℚ) := countedFold (fun a i => cachedPass e i a)
+      (materialize e fun S => g S.val) order
 
 def fastTransform {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n) (order : List J)
-    (g : Finset J → ℚ) : Cell C → ℚ :=
-  order.foldl (fun a i => cachedPass e i a) (materialize e fun S => g S.val)
+    (g : Finset J → ℚ) : Cell C → ℚ := (fastTransformRun e order g).1
 
 theorem fast_transform_correct {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n)
     (order : List J) (hn : order.Nodup) (hc : order.toFinset = C) (g : Finset J → ℚ)
@@ -932,16 +929,16 @@ theorem fast_transform_correct {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n)
   let b := mobius g
   have go (l : List J) (P : Finset J) (a : Cell C → ℚ) (hl : l.Nodup)
       (hd : ∀ i ∈ l, i ∉ P) (ha : ∀ u : Cell C, a u = remainingSum P b u.val) :
-      ∀ u : Cell C, l.foldl (fun acc i => cachedPass e i acc) a u =
+      ∀ u : Cell C, l.foldl (fun acc i => (cachedPass e i acc).1) a u =
         remainingSum (P ∪ l.toFinset) b u.val := by
     induction l generalizing P a with
     | nil => simpa using ha
     | cons i l ih =>
       have hn' := List.nodup_cons.mp hl
       have hi := hd i (by simp)
-      have next (u : Cell C) : cachedPass e i a u = remainingSum (insert i P) b u.val := by
-        rw [← differenceStep_remaining P b hi, cachedPass, materialize_apply]
-        simp only [differenceStep, ha]
+      have next (u : Cell C) : (cachedPass e i a).1 u = remainingSum (insert i P) b u.val := by
+        rw [← differenceStep_remaining P b hi]
+        by_cases h : i ∈ u.val <;> simp [cachedPass, materialize_apply, differenceStep, h, ha]
       intro u
       rw [List.foldl_cons, ih (insert i P) _ hn'.2 (by
         intro j hj
@@ -953,16 +950,23 @@ theorem fast_transform_correct {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n)
     rw [materialize_apply]
     simpa [remainingSum, b, zeta] using (zeta_mobius g u.val).symm
   have result := go order ∅ _ hn (by simp) start S
-  simpa [fastTransform, hc, remainingSum, Finset.mem_powerset.mp S.property,
+  simpa [fastTransform, fastTransformRun, countedFold_value, hc, remainingSum, Finset.mem_powerset.mp S.property,
     Finset.sdiff_eq_empty_iff_subset.mpr (Finset.mem_powerset.mp S.property),
     Finset.inter_eq_left.mpr (Finset.mem_powerset.mp S.property), b] using result
 
 def passSubtractions (C : Finset J) (i : J) : ℕ :=
   ∑ S ∈ C.powerset, if i ∈ S then 1 else 0
 
-theorem fast_transform_operation_count (C : Finset J) (order : List J) (hn : order.Nodup)
+theorem cachedPass_work {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n) (i : J) (a : Cell C → ℚ) :
+    (cachedPass e i a).2 = passSubtractions C i := by
+  unfold cachedPass passSubtractions
+  simp only [materialize_apply, apply_ite Prod.snd]
+  exact Finset.sum_attach C.powerset (fun S => if i ∈ S then (1 : ℕ) else 0)
+
+theorem fast_transform_operation_count {C : Finset J} {n : ℕ} (e : Cell C ≃ Fin n)
+    (g : Finset J → ℚ) (order : List J) (hn : order.Nodup)
     (hc : order.toFinset = C) :
-    (order.map (passSubtractions C)).sum = C.card * 2^(C.card-1) ∧
+    (fastTransformRun e order g).2 = C.card * 2^(C.card-1) ∧
       C.card * 2^(C.card-1) ≤ C.card * 2^C.card := by
   have one (i : J) (hi : i ∈ C) : passSubtractions C i = 2^(C.card-1) := by
     let D := C.erase i
@@ -981,7 +985,8 @@ theorem fast_transform_operation_count (C : Finset J) (order : List J) (hn : ord
     intro i hi
     exact one i (hc ▸ List.mem_toFinset.mpr hi)
   constructor
-  · simp [mapEq, len, List.map_const']
+  · rw [fastTransformRun, countedFold_work _ (passSubtractions C) (fun acc i => cachedPass_work e i acc)]
+    simp [mapEq, len, List.map_const']
   · gcongr
     omega
 
@@ -1976,25 +1981,32 @@ theorem signed_accumulation (S : Finset J) (readValue : Finset J → ℚ) (keys 
 /-- The buffer receives one oracle answer per low-order anchor. Each fold step then
 performs exactly one rational addition or subtraction against a buffered answer. -/
 noncomputable def cachedRecovery {m w n : ℕ} (e : {S // S ∈ validAnchors m w} ≃ Fin n)
-    (f : (Fin m → Bool) → ℚ) : Finset (Fin m) → ℚ :=
+    (f : (Fin m → Bool) → ℚ) : Finset (Fin m) → ℚ × ℕ :=
   let table := materialize e fun S => f (anchor S.val)
   let lookup (T : Finset (Fin m)) := if h : T.card ≤ w then
     table ⟨T,Finset.mem_filter.mpr ⟨Finset.mem_univ _,h⟩⟩ else 0
-  fun S => if S.card ≤ w then S.powerset.toList.foldl (accumulate S lookup) 0 else 0
+  fun S => if S.card ≤ w then
+    countedFold (fun acc T => (accumulate S lookup acc T, 1)) 0 S.powerset.toList else (0, 0)
 
 theorem cachedRecovery_spec {m w n : ℕ} (e : {S // S ∈ validAnchors m w} ≃ Fin n)
     (f : (Fin m → Bool) → ℚ) (h : DegreeLE f w) :
-    cachedRecovery e f = coeff f ∧ n = ∑ j ∈ Finset.range (min w m + 1), m.choose j := by
-  constructor
-  · funext S
+    (∀ S, (cachedRecovery e f S).1 = coeff f S) ∧
+    (∀ S, (cachedRecovery e f S).2 = if S.card ≤ w then 2 ^ S.card else 0) ∧
+    n = ∑ j ∈ Finset.range (min w m + 1), m.choose j := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro S
     by_cases hs : S.card ≤ w
-    · simp only [cachedRecovery, hs, ↓reduceIte, signed_accumulation, zero_add,
+    · simp only [cachedRecovery, hs, ↓reduceIte, countedFold_value, signed_accumulation, zero_add,
         Finset.sum_map_toList, coeff, mobius]
       apply Finset.sum_congr rfl
       intro T ht
       have hw := (Finset.card_le_card (Finset.mem_powerset.mp ht)).trans hs
       simp [hw,materialize_apply]
     · simp [cachedRecovery, hs, h S (by omega)]
+  · intro S
+    by_cases hs : S.card ≤ w
+    · simp [cachedRecovery, hs, countedFold_unit]
+    · simp [cachedRecovery, hs]
   · have hn := Fintype.card_congr e
     simp only [Fintype.card_coe, Fintype.card_fin] at hn
     exact hn.symm.trans (validAnchors_card m w)
@@ -2123,39 +2135,142 @@ section InvalidationProgram
 
 variable {K I V O X : Type*} [DecidableEq K] [DecidableEq I]
 
-inductive RefreshAction (K I V X : Type*) where
-  | lookup (k : K)
-  | posting (i : I)
-  | read (i : I) (k : K) (v : V)
-  | removeProbe (i : I) (k visited : K)
-  | insertProbe (i : I) (k visited : K)
-  | witness (x : X)
+abbrev PostingIndex (K I : Type*) := K → Finset I
 
-/-- Inverse postings and old footprints are persisted inputs from the previous run.
-Only an affected verifier is executed against the new environment. -/
-noncomputable def invalidationActions (idx : K → Finset I) (old : I → Finset K)
-    (trees : I → QueryTree K V O) (E' : Env K V) (W : Finset K)
-    (probes : K → List K) (witnesses : List X) : List (RefreshAction K I V X) :=
-  let visits := W.toList.flatMap fun k => RefreshAction.lookup k :: (idx k).toList.map RefreshAction.posting
-  let reruns := (W.biUnion idx).toList.flatMap fun i =>
-    let result := execute E' (trees i)
-    let fresh := (result.1.map Prod.fst).toFinset
-    (result.1.map fun kv => RefreshAction.read i kv.1 kv.2) ++
-      ((old i).toList.flatMap fun k => (probes k).map (RefreshAction.removeProbe i k)) ++
-      (fresh.toList.flatMap fun k => (probes k).map (RefreshAction.insertProbe i k))
-  visits ++ reruns ++ witnesses.map RefreshAction.witness
+def IndexSound (tasks : Finset I) (idx : PostingIndex K I) (reads : I → Finset K) : Prop :=
+  ∀ i k, i ∈ idx k ↔ i ∈ tasks ∧ k ∈ reads i
 
-theorem invalidation_action_count (tasks : Finset I) (trees : I → QueryTree K V O)
-    (E E' : Env K V) (W : Finset K) (probes : K → List K) (witnesses : List X)
-    (idx : K → Finset I) (old : I → Finset K)
-    (hi : ∀ k, idx k = inverseReads tasks trees E k) (ho : ∀ i, old i = footprint (trees i) E) :
-    (invalidationActions idx old trees E' W probes witnesses).length =
-      invalidationWork tasks trees E E' W probes witnesses := by
-  rw [funext hi, funext ho]
-  simp only [invalidationActions, List.length_append, List.length_flatMap, List.length_cons,
-    List.length_map, Finset.length_toList, Finset.sum_map_toList,
-    invalidationWork, refreshWork, affected, footprint]
-  simp only [Nat.add_comm 1]
+def visitPosting (seen : Finset I) : List I → Finset I × ℕ
+  | [] => (seen, 0)
+  | i :: rest =>
+    let visited := visitPosting (insert i seen) rest
+    (visited.1, visited.2 + 1)
+
+theorem visitPosting_spec (seen : Finset I) (posting : List I) :
+    visitPosting seen posting = (posting.toFinset ∪ seen, posting.length) := by
+  induction posting generalizing seen with
+  | nil => simp [visitPosting]
+  | cons i rest ih => simp [visitPosting, ih, Finset.union_insert]
+
+/-- Each written key performs a dictionary lookup and enumerates its posting.
+The affected tasks are deduplicated before replay. -/
+noncomputable def scanPostings (idx : PostingIndex K I) : List K → Finset I × ℕ
+  | [] => (∅, 0)
+  | k :: ks =>
+    let posting := idx k
+    let rest := scanPostings idx ks
+    let visits := visitPosting rest.1 posting.toList
+    (visits.1, 1 + visits.2 + rest.2)
+
+theorem scanPostings_spec (idx : PostingIndex K I) (keys : List K) :
+    (scanPostings idx keys).1 = keys.toFinset.biUnion idx ∧
+    (scanPostings idx keys).2 = (keys.map fun k => 1 + (idx k).card).sum := by
+  classical
+  induction keys with
+  | nil => simp [scanPostings]
+  | cons k ks ih => simp [scanPostings, visitPosting_spec, ih.1, ih.2]
+
+/-- One abstract posting mutation per key. Both the post-state and the bill are
+returned by the same run, even when deleting the last task at a key. -/
+def editPostings (add : Bool) (i : I) (idx : PostingIndex K I) :
+    List K → PostingIndex K I × ℕ
+  | [] => (idx, 0)
+  | k :: ks =>
+    let rest := editPostings add i idx ks
+    let posting := rest.1 k
+    (Function.update rest.1 k (if add then insert i posting else posting.erase i), rest.2 + 1)
+
+theorem editPostings_spec (add : Bool) (i : I) (idx : PostingIndex K I) (keys : List K) :
+    (∀ j k, j ∈ (editPostings add i idx keys).1 k ↔
+      if j = i ∧ k ∈ keys then add = true else j ∈ idx k) ∧
+    (editPostings add i idx keys).2 = keys.length := by
+  induction keys with
+  | nil => simp [editPostings]
+  | cons key ks ih =>
+    refine ⟨?_, by simp [editPostings, ih.2]⟩
+    intro j k
+    by_cases hk : k = key <;> by_cases hj : j = i <;> cases add <;>
+      simp [editPostings, Function.update, hk, hj, ih.1]
+
+noncomputable def refreshTasks (idx : PostingIndex K I) (old : I → Finset K)
+    (trees : I → QueryTree K V O) (E' : Env K V) : List I → PostingIndex K I × ℕ
+  | [] => (idx, 0)
+  | i :: rest =>
+    let tail := refreshTasks idx old trees E' rest
+    let reads := (execute E' (trees i)).1
+    let removed := editPostings false i tail.1 (old i).toList
+    let inserted := editPostings true i removed.1 (reads.map Prod.fst).toFinset.toList
+    (inserted.1, reads.length + removed.2 + inserted.2 + tail.2)
+
+theorem refreshTasks_spec (idx : PostingIndex K I) (old : I → Finset K)
+    (trees : I → QueryTree K V O) (E' : Env K V) (affectedTasks : List I) :
+    (∀ j k, j ∈ (refreshTasks idx old trees E' affectedTasks).1 k ↔
+      (j ∈ affectedTasks ∧ k ∈ footprint (trees j) E') ∨
+      (j ∈ idx k ∧ ¬(j ∈ affectedTasks ∧ k ∈ old j))) ∧
+    (refreshTasks idx old trees E' affectedTasks).2 =
+      (affectedTasks.map fun i => (execute E' (trees i)).1.length +
+        (old i).card + (footprint (trees i) E').card).sum := by
+  induction affectedTasks with
+  | nil => simp [refreshTasks]
+  | cons i rest ih =>
+    constructor
+    · intro j k
+      simp only [refreshTasks, (editPostings_spec ..).1, Finset.mem_toList,
+        List.mem_cons, ih.1, footprint]
+      split_ifs <;> grind
+    · simp only [refreshTasks, (editPostings_spec ..).2, Finset.length_toList,
+        ih.2, List.map_cons, List.sum_cons, footprint]
+
+structure InvalidationResult (K I X : Type*) where
+  index : PostingIndex K I
+  operations : ℕ
+  emitted : List X
+
+/-- Lookups and membership writes cost one abstract dictionary operation each.
+Input witnesses are emitted once after all affected verifiers have been rerun. -/
+noncomputable def applyInvalidation (idx : PostingIndex K I) (old : I → Finset K)
+    (trees : I → QueryTree K V O) (E' : Env K V) (W : Finset K) (witnesses : List X) :
+    InvalidationResult K I X :=
+  let scan := scanPostings idx W.toList
+  let refreshed := refreshTasks idx old trees E' scan.1.toList
+  ⟨refreshed.1, scan.2 + refreshed.2 + witnesses.length, witnesses⟩
+
+theorem invalidation_action_count (idx : PostingIndex K I) (old : I → Finset K)
+    (trees : I → QueryTree K V O) (E' : Env K V) (W : Finset K) (witnesses : List X) :
+    (applyInvalidation idx old trees E' W witnesses).operations = W.card + (∑ k ∈ W, (idx k).card) +
+      (∑ i ∈ W.biUnion idx, ((execute E' (trees i)).1.length +
+        (old i).card + (footprint (trees i) E').card)) + witnesses.length := by
+  simp [applyInvalidation, (scanPostings_spec ..).1, (scanPostings_spec ..).2,
+    (refreshTasks_spec ..).2, Finset.sum_add_distrib]
+
+theorem footprint_operation_bound (tasks : Finset I) (trees : I → QueryTree K V O)
+    (E E' : Env K V) (W : Finset K) (witnesses : List X)
+    (idx : PostingIndex K I) (old : I → Finset K) (sound : IndexSound tasks idx old)
+    (prev : ∀ i ∈ tasks, old i = footprint (trees i) E)
+    (frame : ∀ k ∉ W, E' k = E k) :
+    let run := applyInvalidation idx old trees E' W witnesses
+    IndexSound tasks run.index (fun i => footprint (trees i) E') ∧ run.emitted = witnesses ∧
+    run.operations = W.card + (∑ k ∈ W, (idx k).card) +
+      (∑ i ∈ W.biUnion idx, ((execute E' (trees i)).1.length +
+        (old i).card + (footprint (trees i) E').card)) + witnesses.length := by
+  refine ⟨?_, rfl, invalidation_action_count ..⟩
+  intro i k
+  simp only [applyInvalidation, (scanPostings_spec ..).1, Finset.toList_toFinset,
+    (refreshTasks_spec ..).1, Finset.mem_toList, sound i k]
+  by_cases ha : i ∈ W.biUnion idx
+  · obtain ⟨key, _, hi⟩ := Finset.mem_biUnion.mp ha
+    have reg := ((sound i key).mp hi).1
+    simp [ha, reg]
+  · by_cases reg : i ∈ tasks
+    · have keep : footprint (trees i) E' = old i := by
+        rw [prev i reg]
+        apply (deterministic_trace_frame (trees i) E E' _).2
+        intro key hk
+        apply frame
+        exact fun hw => ha (Finset.mem_biUnion.mpr ⟨key,hw,(sound i key).mpr
+          ⟨reg,(prev i reg).symm ▸ hk⟩⟩)
+      simp [ha, reg, keep]
+    · simp [ha, reg]
 
 end InvalidationProgram
 

@@ -439,26 +439,26 @@ def cityInterval : City → ℕ × ℕ
   | .Chicago => (10, 20)
   | .Evanston => (15, 25)
 
-/-- At t=18 both intervals cover the query, but neither is a *completed* interval.
-The no-supersedes frontier statement concerns the concurrent assertions, not S_{tq}.
-Treating those two different eligibility policies as identical would be inconsistent. -/
+/-- Both policies query the same interval rows and supersession relation. -/
 theorem c83b_overlapping_intervals_preserve_branch :
-    activeFrontier ({.Chicago, .Evanston} : Finset City) (fun _ _ => False) =
-      {.Chicago, .Evanston} ∧
-    (activeFrontier ({.Chicago, .Evanston} : Finset City) (fun _ _ => False)).card = 2 ∧
-    (cityInterval .Chicago).1 ≤ 18 ∧ 18 ≤ (cityInterval .Chicago).2 ∧
-    (cityInterval .Evanston).1 ≤ 18 ∧ 18 ≤ (cityInterval .Evanston).2 ∧
-    ¬ (cityInterval .Chicago).2 ≤ 18 ∧ ¬ (cityInterval .Evanston).2 ≤ 18 ∧
-    City.Chicago ∈ ({.Chicago, .Evanston} : Finset City) ∧
-    City.Chicago ∉ ({.Evanston} : Finset City) := by
+    let rows : Finset City := {.Chicago, .Evanston}
+    let active := activeFrontier (rows.filter fun c =>
+      (cityInterval c).1 ≤ 18 ∧ 18 ≤ (cityInterval c).2) (fun _ _ => False)
+    let completed := activeFrontier (rows.filter fun c => (cityInterval c).2 ≤ 18)
+      (fun _ _ => False)
+    active = {.Chicago, .Evanston} ∧ active.card = 2 ∧
+    completed = ∅ ∧ completed.card = 0 := by
   classical
-  norm_num [activeFrontier, cityInterval, Finset.filter_true]
-
-/-- Certificates bind coverage to a claim and generation. Coverage itself must be checked,
-rather than supplied as a target cardinality field. -/
-structure ScopeCert (Claim Version : Type*) where
-  target : Claim
-  version : Version
+  let rows : Finset City := {.Chicago, .Evanston}
+  have active : rows.filter (fun c => (cityInterval c).1 ≤ 18 ∧ 18 ≤ (cityInterval c).2) = rows := by
+    ext c
+    cases c <;> decide
+  have completed : rows.filter (fun c => (cityInterval c).2 ≤ 18) = ∅ := by
+    ext c
+    cases c <;> decide
+  dsimp only
+  rw [active, completed]
+  simp [activeFrontier, rows]
 
 theorem accumulative_quotient_cardinality_lower_bound {Instance : Type*}
     (equiv : Setoid Instance) [DecidableEq (Quotient equiv)] (d : ℕ)
@@ -477,14 +477,20 @@ theorem accumulative_quotient_cardinality_lower_bound {Instance : Type*}
 theorem accumulative_quotient_cardinality_exact_with_scope {Instance Claim Version : Type*}
     (equiv : Setoid Instance) [DecidableEq (Quotient equiv)] (d : ℕ)
     (classes : Fin d → Quotient equiv) (distinct : Function.Injective classes)
-    (actual : Finset (Quotient equiv)) (attested : ∀ i, classes i ∈ actual)
-    (claim : Claim) (version : Version) (cert : ScopeCert Claim Version)
-    (_matching : cert.target = claim ∧ cert.version = version)
-    (checkedCoverage : ∀ q ∈ actual, ∃ i, classes i = q) : actual.card = d := by
-  have he : actual = Finset.univ.image classes := by
+    (actual : Claim → Version → Finset (Quotient equiv)) (claim : Claim) (version : Version)
+    (attested : ∀ i, classes i ∈ actual claim version)
+    (cert : UMScopeRefutationCert Claim Version)
+    (matching : cert.targetClaim = claim ∧ cert.scopeVersion = version ∧
+      cert.refutesPresupposition = true)
+    (checkedCoverage : cert.refutesPresupposition = true →
+      ∀ q ∈ actual cert.targetClaim cert.scopeVersion, ∃ i, classes i = q) :
+    (actual claim version).card = d := by
+  have covers := checkedCoverage matching.2.2
+  rw [matching.1, matching.2.1] at covers
+  have he : actual claim version = Finset.univ.image classes := by
     ext q
     simp only [Finset.mem_image, Finset.mem_univ, true_and]
-    exact ⟨checkedCoverage q, fun ⟨i, he⟩ => he ▸ attested i⟩
+    exact ⟨covers q, fun ⟨i, he⟩ => he ▸ attested i⟩
   rw [he, Finset.card_image_of_injective _ distinct]
   simp
 
@@ -699,18 +705,89 @@ def compileSnapshot (g : ℕ) (base : Finset U) (P : U → Bool)
     (Dref : U → Finset U) (hyperedges : U → Finset Edge) : ColumnarSnapshot U Edge :=
   ⟨g, base, fun u => ⟨P u, Dref u, hyperedges u⟩⟩
 
-/-- Delta rows are verified now; surviving base rows reuse the frozen columns. Delta wins
-on overlap, including a reintroduced tombstoned ID. Eligibility remains a typed column. -/
-def overlayLookup (snap : ColumnarSnapshot U Edge) (tomb delta : Finset U)
-    (verify : U → CompiledRow U Edge) (u : U) : Option (CompiledRow U Edge) :=
-  if u ∈ delta then some (verify u)
-  else if u ∈ snap.base ∧ u ∉ tomb then some (snap.columns u) else none
-
-def recomputeLookup (base tomb delta : Finset U) (verify : U → CompiledRow U Edge)
-    (u : U) : Option (CompiledRow U Edge) :=
-  if u ∈ (base \ tomb) ∪ delta then some (verify u) else none
-
 inductive VerificationAction (U : Type*) | generationStamp (g : ℕ) | verifyRow (u : U)
+
+abbrev RowLookup (U Edge : Type*) := U → Option (CompiledRow U Edge)
+
+/-- The row read and the trace entry originate in the same installation step. -/
+def installRows (verify : U → CompiledRow U Edge) (base : RowLookup U Edge) :
+    List U → RowLookup U Edge × List (VerificationAction U)
+  | [] => (base, [])
+  | u :: us =>
+    let rest := installRows verify base us
+    let row := verify u
+    (Function.update rest.1 u (some row), .verifyRow u :: rest.2)
+
+theorem installRows_spec (verify : U → CompiledRow U Edge) (base : RowLookup U Edge)
+    (rows : List U) :
+    (installRows verify base rows).1 = (fun u => if u ∈ rows then some (verify u) else base u) ∧
+    (installRows verify base rows).2 = rows.map VerificationAction.verifyRow := by
+  induction rows with
+  | nil => simp [installRows]
+  | cons u us ih =>
+    refine ⟨?_, by simp [installRows, ih.2]⟩
+    funext x
+    by_cases h : x = u <;> simp [installRows, Function.update, ih.1, h]
+
+def ColumnarSnapshot.baseLookup (snap : ColumnarSnapshot U Edge) (tomb : Finset U) : RowLookup U Edge :=
+  fun u => if u ∈ snap.base ∧ u ∉ tomb then some (snap.columns u) else none
+
+/-- Check the stamp once before exposing any column. The delta overwrites even a
+tombstoned base row, and the installed table shares the verified delta reads. -/
+noncomputable def overlayLookup (expected : ℕ) (snap : ColumnarSnapshot U Edge) (tomb delta : Finset U)
+    (verify : U → CompiledRow U Edge) : Option (RowLookup U Edge) × List (VerificationAction U) :=
+  if snap.generation = expected then
+    let installed := installRows verify (snap.baseLookup tomb) delta.toList
+    (some installed.1, .generationStamp snap.generation :: installed.2)
+  else (none, [.generationStamp snap.generation])
+
+theorem overlay_stale_generation (expected : ℕ) (snap : ColumnarSnapshot U Edge)
+    (tomb delta : Finset U) (verify : U → CompiledRow U Edge) (stale : snap.generation ≠ expected) :
+    overlayLookup expected snap tomb delta verify = (none, [.generationStamp snap.generation]) := by
+  simp [overlayLookup, stale]
+
+def recomputeLookup (base tomb delta : Finset U) (frozen fresh : U → CompiledRow U Edge) :
+    RowLookup U Edge := fun u =>
+  if u ∈ (base \ tomb) ∪ delta then some (if u ∈ delta then fresh u else frozen u) else none
+
+/-- Both dependency columns contribute successors. A missing or ineligible row
+cannot enter the closure, even when a predecessor names its ID. -/
+def columnStep (lookup : RowLookup U Edge) (seeds : Finset U) (targets : Edge → Finset U) :
+    Set U →o Set U where
+  toFun reached := {v | (∃ row, lookup v = some row ∧ row.eligible = true) ∧
+    (v ∈ seeds ∨ ∃ u ∈ reached, ∃ row, lookup u = some row ∧
+      (v ∈ row.referential ∨ ∃ e ∈ row.slotHyperedges, v ∈ targets e))}
+  monotone' := by
+    rintro X Y h v ⟨eligible, root | ⟨u,hu,row,read,edge⟩⟩
+    · exact ⟨eligible, Or.inl root⟩
+    · exact ⟨eligible, Or.inr ⟨u,h hu,row,read,edge⟩⟩
+
+/-- With both IDs present and eligible, losing the only dependency column
+changes reachability. Either column can independently carry that dependency. -/
+theorem missing_column_changes_closure :
+    let table (ref edge : Bool) : RowLookup Bool Unit := fun u =>
+      some ⟨true, if !u && ref then {true} else ∅, if !u && edge then {()} else ∅⟩
+    let F := fun ref edge => columnStep (table ref edge) {false} (fun _ => {true})
+    true ∈ (F true false).lfp ∧ true ∈ (F false true).lfp ∧ true ∉ (F false false).lfp := by
+  intro table F
+  have root (r e : Bool) : false ∈ (F r e).lfp := by
+    rw [← (F r e).map_lfp]
+    exact ⟨⟨_, rfl, rfl⟩, Or.inl (by simp)⟩
+  constructor
+  · rw [← (F true false).map_lfp]
+    exact ⟨⟨_, rfl, rfl⟩, Or.inr ⟨false, root _ _, _, rfl, Or.inl (by decide)⟩⟩
+  constructor
+  · rw [← (F false true).map_lfp]
+    exact ⟨⟨_, rfl, rfl⟩, Or.inr ⟨false, root _ _, _, rfl, Or.inr ⟨(), by decide, by decide⟩⟩⟩
+  · have closed : (F false false).lfp ⊆ ({false} : Set Bool) := by
+      apply (F false false).lfp_le
+      rintro u ⟨_, seed | ⟨v, _, row, hr, edge⟩⟩
+      · simpa using seed
+      · simp [table] at hr
+        subst row
+        simp at edge
+    intro h
+    exact Bool.noConfusion (closed h : true = false)
 
 def verificationWork (Cverify : ℕ) : List (VerificationAction U) → ℕ
   | [] => 0
@@ -724,30 +801,41 @@ theorem verification_row_trace_cost (Cverify : ℕ) (rows : List U) :
   | nil => simp [verificationWork]
   | cons u rest ih => simp [verificationWork, ih, Nat.add_mul, Nat.add_comm]
 
-/-- J10(3): exact columns and lfp under mutation, and exact work counts for the declared
-check traces. Frozen P_g, D_ref and hyperedges are recomputed by the same pure functions.
-This does not assert that arbitrary graph edits preserve previously compiled closures:
-such an edit needs a new generation or an invalidated/reverified delta row. -/
-theorem columnar_snapshot_overlay_homomorphism {V : Type*} [CompleteLattice V]
-    (g : ℕ) (base tomb delta : Finset U) (P : U → Bool) (Dref : U → Finset U)
-    (hyperedges : U → Finset Edge) (step : Finset U → (V →o V)) (Cverify : ℕ) :
-    let verify := fun u => (⟨P u, Dref u, hyperedges u⟩ : CompiledRow U Edge)
-    (∀ u, overlayLookup (compileSnapshot g base P Dref hyperedges) tomb delta verify u =
-      recomputeLookup base tomb delta verify u) ∧
-    (step (umActiveOverlay base tomb delta)).lfp = (step ((base \ tomb) ∪ delta)).lfp ∧
-    verificationWork Cverify (base.toList.map VerificationAction.verifyRow) =
-      base.card * Cverify ∧
-    verificationWork Cverify (.generationStamp g :: delta.toList.map VerificationAction.verifyRow) =
-      1 + delta.card * Cverify ∧
-    1 + delta.card * Cverify ≤ (Cverify + 1) * (delta.card + 1) := by
+/-- The published lookup, least fixed point, and verification bill all come from
+one generation-checked run. Fresh delta rows may differ from the base columns. -/
+theorem columnar_snapshot_overlay_homomorphism
+    (g : ℕ) (base tomb delta seeds : Finset U) (P : U → Bool) (Dref : U → Finset U)
+    (hyperedges : U → Finset Edge) (fresh : U → CompiledRow U Edge)
+    (targets : Edge → Finset U) (Cverify : ℕ) :
+    let snap := compileSnapshot g base P Dref hyperedges
+    let run := overlayLookup g snap tomb delta fresh
+    let merged := recomputeLookup base tomb delta snap.columns fresh
+    ∃ table, run.1 = some table ∧ (∀ u, table u = merged u) ∧
+      (columnStep table seeds targets).lfp = (columnStep merged seeds targets).lfp ∧
+      verificationWork Cverify run.2 = 1 + delta.card * Cverify ∧
+      verificationWork Cverify (installRows snap.columns (fun _ => none) base.toList).2 =
+        base.card * Cverify := by
   dsimp only
-  refine ⟨?_, um_snapshot_overlay_least_fixed_point base tomb delta _ rfl step, ?_, ?_, ?_⟩
-  · intro u
+  let snap := compileSnapshot g base P Dref hyperedges
+  let baseRows := snap.baseLookup tomb
+  let installed := installRows fresh baseRows delta.toList
+  have spec := installRows_spec fresh baseRows delta.toList
+  have eq : installed.1 = recomputeLookup base tomb delta snap.columns fresh := by
+    rw [show installed.1 = _ from spec.1]
+    funext u
     by_cases hd : u ∈ delta <;> by_cases hb : u ∈ base <;> by_cases ht : u ∈ tomb <;>
-      simp [overlayLookup, recomputeLookup, compileSnapshot, hd, hb, ht]
-  · simpa using verification_row_trace_cost Cverify base.toList
-  · simp [verificationWork, verification_row_trace_cost]
-  · nlinarith
+      simp [baseRows, ColumnarSnapshot.baseLookup, snap, compileSnapshot, recomputeLookup, hd, hb, ht]
+  have checked : overlayLookup g snap tomb delta fresh =
+      (some installed.1, .generationStamp g :: installed.2) := by
+    rw [overlayLookup, ite_eq_left (show snap.generation = g from rfl)]
+    rfl
+  refine ⟨installed.1, congrArg Prod.fst checked,
+    congrFun eq, ?_, ?_, ?_⟩
+  · rw [eq]
+  · rw [checked]
+    change verificationWork Cverify (.generationStamp g :: installed.2) = _
+    simp [verificationWork, show installed.2 = _ from spec.2, verification_row_trace_cost]
+  · rw [(installRows_spec _ _ _).2, verification_row_trace_cost, Finset.length_toList]
 
 end ColumnarSnapshot
 
