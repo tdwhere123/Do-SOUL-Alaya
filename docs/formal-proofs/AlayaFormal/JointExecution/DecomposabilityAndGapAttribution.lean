@@ -5,8 +5,9 @@ public import AlayaFormal.JointExecution.FullResourceCertifiedPlanning
 
 /-! # Exact decomposition, repair and attribution
 
-Table sizes below count entries in specified dense representations. They do not bound all
-possible algorithms. Independent factors retain their entire Cartesian state space.
+Independent factors retain all `∏ j, k j` coordinate-distinguishable configurations.
+Separate fixed-width registers occupy `∑ j, Nat.clog 2 (k j)` bits. In the additive
+solver, `∑ j, k j` counts state-table entries per layer.
 -/
 
 @[expose] public section
@@ -28,6 +29,7 @@ noncomputable def factorIndexCode :
 
 def factorBitWidth := ∑ j, Nat.clog 2 (Fintype.card (X j))
 
+/-- Cartesian state count, per-layer local table width, and lossless coordinate indexing. -/
 theorem independent_factors_full_state_count_vs_factored_repr :
     Fintype.card (ProdState X) = ∏ j, Fintype.card (X j) ∧
     Fintype.card (Σ j, X j) = ∑ j, Fintype.card (X j) ∧
@@ -58,6 +60,50 @@ noncomputable def factorRegisterCode :
     funext j
     exact Fin.ext (congrArg (fun z : Fin (2 ^ Nat.clog 2 (Fintype.card (X j))) => z.val) (congrFun eq j))
 
+/-- For a positive number of inhabited factors, independent fixed-width registers avoid
+joint packing at a cost of strictly fewer than one rounding bit per factor on average. -/
+theorem factorBitWidth_rounding [∀ j, Nonempty (X j)] (hm : 0 < m) :
+    let packed := Nat.clog 2 (∏ j, Fintype.card (X j))
+    packed ≤ factorBitWidth X ∧ factorBitWidth X < packed + m := by
+  let k := fun j => Fintype.card (X j)
+  let w := fun j => Nat.clog 2 (k j)
+  have localUpper (j) : 2 ^ w j < 2 * k j := by
+    have hk : 0 < k j := Fintype.card_pos
+    cases h : w j with
+    | zero => simp only [pow_zero]; omega
+    | succ n =>
+      have hlt : n < Nat.clog 2 (k j) := by change n < w j; omega
+      have := (Nat.lt_clog_iff_pow_lt one_lt_two).mp hlt
+      rw [pow_succ]
+      omega
+  have bounds (s : Finset (Fin m)) :
+      (∏ j ∈ s, k j) ≤ 2 ^ (∑ j ∈ s, w j) ∧
+      (s.Nonempty → 2 ^ (∑ j ∈ s, w j) < 2 ^ s.card * ∏ j ∈ s, k j) := by
+    induction s using Finset.induction_on with
+    | empty => simp
+    | @insert i s hi ih =>
+      have hu : 2 ^ (∑ j ∈ s, w j) ≤ 2 ^ s.card * ∏ j ∈ s, k j := by
+        rcases s.eq_empty_or_nonempty with rfl | hn
+        · simp
+        · exact (ih.2 hn).le
+      simp only [Finset.prod_insert hi, Finset.sum_insert hi, Finset.card_insert_of_notMem hi,
+        pow_add, pow_succ]
+      refine ⟨Nat.mul_le_mul (Nat.le_pow_clog one_lt_two _) ih.1, fun _ => ?_⟩
+      calc
+        _ < (2 * k i) * 2 ^ (∑ j ∈ s, w j) :=
+          Nat.mul_lt_mul_of_pos_right (localUpper i) (by positivity)
+        _ ≤ (2 * k i) * (2 ^ s.card * ∏ j ∈ s, k j) := Nat.mul_le_mul_left _ hu
+        _ = _ := by ring
+  have hn : (Finset.univ : Finset (Fin m)).Nonempty := ⟨⟨0, hm⟩, Finset.mem_univ _⟩
+  obtain ⟨lo, hi⟩ := bounds Finset.univ
+  change Nat.clog 2 (∏ j, k j) ≤ (∑ j, w j) ∧ (∑ j, w j) < Nat.clog 2 (∏ j, k j) + m
+  refine ⟨(Nat.clog_le_iff_le_pow one_lt_two).2 lo, ?_⟩
+  have strict : 2 ^ (∑ j, w j) < 2 ^ (Nat.clog 2 (∏ j, k j) + m) := by
+    rw [pow_add, mul_comm]
+    exact (by simpa using hi hn : 2 ^ (∑ j, w j) < 2 ^ m * ∏ j, k j).trans_le
+      (Nat.mul_le_mul_left _ (Nat.le_pow_clog one_lt_two _))
+  exact lt_of_not_ge fun h => strict.not_ge (Nat.pow_le_pow_right (by decide) h)
+
 end Representation
 
 section AdditiveSolver
@@ -69,8 +115,9 @@ def ExactAdditiveFactorability (d : DirectedDistance (ProdState X))
     (g : ℕ → (j : Fin m) → X j → ℝ) : Prop :=
   (∀ x y, d.d x y = ∑ j, (e j).d (x j) (y j)) ∧ (∀ t x, f t x = ∑ j, g t j (x j))
 
-/-- Universal exactness includes one-step problems with fixed start and service endpoint.
-The diagonal isolates service and subtraction recovers directed movement. -/
+/-- Pointwise one-step cost additivity with both endpoints pinned characterizes additive
+movement and service. The diagonal isolates service. Free-endpoint minimization is a
+separate consequence in `exact_additive_bellman`. -/
 theorem exact_solver_decomposability_iff (d : DirectedDistance (ProdState X))
     (e : ∀ j, DirectedDistance (X j)) (f : ℕ → ProdState X → ℝ)
     (g : ℕ → (j : Fin m) → X j → ℝ) :
@@ -199,7 +246,9 @@ theorem local_competitive_envelope {J : Type*} [Fintype J]
   rw [Finset.sum_add_distrib, Finset.mul_sum]
   exact add_le_add_left (Finset.sum_le_sum fun j _ => mul_le_mul_of_nonneg_right (bound j) (pos j)) _
 
-/-- Apply the maximum coefficient directly to the unrestricted joint comparator. -/
+/-- The unrestricted joint comparator has coefficient `max_j k_j (2 k_j - 1)`, with
+the local diameter overheads summed. The maximum is the sharp uniform envelope of the
+local coefficients for arbitrary nonnegative local comparator costs. -/
 theorem factored_wfa_global_rate
     {C : Fin m → Type*} [∀ j, Fintype (C j)] [∀ j, Nonempty (C j)]
     (d : ∀ j, DirectedDistance (C j)) (x : (j : Fin m) → (d j).ZeroQuotient)
@@ -580,17 +629,8 @@ def boundaryFiberEquiv :
     ((j : J) → X j) ≃ (Σ i : Boundary I, {x : (j : J) → X j // (fun j : S => φ j (x j)) = i}) :=
   (Equiv.sigmaFiberEquiv (fun x : (j : J) → X j => (fun j : S => φ j (x j)))).symm
 
-theorem interfaceRepair_exact_and_strictly_beats_merge :
-    finiteMin (fun x : (j : J) → X j =>
-      (charge (fun j => φ j (x j)) + ∑ j : S, g j (x j)) + ∑ j : ↥(Sᶜ), g j (x j)) =
-      interfaceConditioningRepair S φ onto g charge ∧
-    (∀ k r : J → ℕ, IsLeast {mergeCost k S, interfaceCost k r S} (minCostRepair k r S)) ∧
-    (let all := (Finset.univ : Finset (Fin 3))
-     interfaceCost (fun _ => 8) (fun _ => 2) all = 192 ∧
-     mergeCost (fun _ => 8) all = 512 ∧
-     interfaceCost (fun _ => 8) (fun _ => 2) all < mergeCost (fun _ => 8) all) := by
-  refine ⟨interfaceRepair_exact S φ onto g charge, ?_, by decide⟩
-  intro k r
+theorem minCostRepair_isLeast (k r : J → ℕ) :
+    IsLeast {mergeCost k S, interfaceCost k r S} (minCostRepair k r S) := by
   unfold minCostRepair
   rcases le_total (mergeCost k S) (interfaceCost k r S) with h | h
   · simp [IsLeast, lowerBounds, h]
@@ -623,6 +663,78 @@ theorem three_factor_interface_instance :
     let y : Fin 3 → Fin 8 := fun a => if a = j then 1 else 0
     have hy : ¬ ∀ a, y a = 0 := fun h => by simpa [y] using h j
     exact ⟨fun _ => 0, y, fun a ha => by simp [y,ha], by simp [allZeroCharge, hy]⟩
+
+end InterfaceRepair
+
+namespace ThreeFactor
+
+abbrev X (_ : Fin 3) := Fin 8
+abbrev I (_ : Fin 3) := Bool
+abbrev scope : Finset (Fin 3) := Finset.univ
+def encode (j : scope) (x : X j) : I j := decide (x = 0)
+
+theorem onto (j : scope) : Function.Surjective (encode j) := by
+  intro bit
+  cases bit
+  · exact ⟨1, rfl⟩
+  · exact ⟨0, rfl⟩
+
+def boundaryCharge (bits : (j : scope) → I j) : ℝ := if ∀ j, bits j = true then 1 else 0
+
+def edge (z : (j : scope) → X j) : ℝ := boundaryCharge (fun j => encode j (z j))
+
+theorem edge_eq (x : ProdState X) : edge (fun j => x j) = allZeroCharge x := by
+  simp [edge, boundaryCharge, encode, allZeroCharge, scope]
+
+def AdditiveOn (P : FactorPartition (Fin 3)) : Prop :=
+  ∃ table : (b : Finset (Fin 3)) → ((j : b) → X j) → ℝ,
+    ∀ x : ProdState X, allZeroCharge x = ∑ b ∈ P.blocks, table b (fun j => x j)
+
+end ThreeFactor
+
+open ThreeFactor in
+/-- Static one-step minimization with arbitrary local costs and an all-zero coupled charge.
+Every additive partition needs the full block. Its minimum dense table size is 512.
+Conditioning on one bit per coordinate evaluates the same minimum using 192 entries. -/
+theorem three_factor_repair_end_to_end_witness (g : (j : Fin 3) → X j → ℝ) :
+    let k := fun j => Fintype.card (X j)
+    let r := fun j => Fintype.card (I j)
+    let full := finiteMin (fun x : ProdState X => allZeroCharge x + ∑ j : scope, g j (x j))
+    (∀ P, AdditiveOn P → scope ∈ P.blocks) ∧
+    IsLeast {n | ∃ P, AdditiveOn P ∧ partitionTableCost k P.blocks = n} (mergeCost k scope) ∧
+    full = finiteMin (fun z : (j : scope) → X j => edge z + ∑ j : scope, g j (z j)) ∧
+    full = interfaceConditioningRepair scope encode onto g boundaryCharge ∧
+    Fintype.card (ProdState X) = mergeCost k scope ∧
+    interfaceCost k r scope = 192 ∧ interfaceCost k r scope < mergeCost k scope ∧
+    mergeCost k scope = 512 := by
+  let k := fun j => Fintype.card (X j)
+  have joint (P) (h : AdditiveOn P) : ∃ b ∈ P.blocks, scope ⊆ b := by
+    obtain ⟨table, ht⟩ := h
+    exact irreducible_edge_requires_joint_block scope Finset.univ_nonempty allZeroCharge
+      three_factor_interface_instance.1 P table ht
+  refine ⟨fun P h => ?_, ⟨?_, ?_⟩, ?_, ?_, ?_, by decide, by decide, by decide⟩
+  · obtain ⟨b, hb, hsub⟩ := joint P h
+    rwa [Finset.Subset.antisymm hsub (Finset.subset_univ b)]
+  · obtain ⟨P, hP⟩ := minimalFactorMerge_valid scope Finset.univ_nonempty
+    refine ⟨P, ⟨fun b z => if ∀ j : b, z j = 0 then 1 else 0, fun x => ?_⟩, ?_⟩
+    · have singleton : P.blocks = {scope} := hP.trans (by decide)
+      rw [singleton, Finset.sum_singleton]
+      simp [allZeroCharge, scope]
+    · rw [hP, minimalFactorMerge_cost]
+  · rintro n ⟨P, h, rfl⟩
+    obtain ⟨b, hb, hsub⟩ := joint P h
+    exact minimalFactorMerge_optimal_among_partitions k (fun _ => by change 2 ≤ 8; decide) scope
+      Finset.univ_nonempty P b hb hsub
+  · have outer : (∑ j : ↥(scopeᶜ), finiteMin (g j)) = 0 := Finset.sum_eq_zero
+      (fun j _ => False.elim (Finset.mem_compl.mp j.2 (Finset.mem_univ _)))
+    have h := minimalFactorMerge_exact scope g edge
+    rw [outer, add_zero] at h
+    simpa [edge_eq, scope] using h
+  · have h := interfaceRepair_exact scope encode onto g boundaryCharge
+    change finiteMin (fun x : ProdState X => (edge (fun j => x j) + _) + _) = _ at h
+    simpa [edge_eq, scope] using h
+  · rw [Fintype.card_pi]
+    decide
 
 private theorem linear_binomial_lower (r n : ℕ) :
     (n+1)*r^n + r^(n+1) ≤ (r+1)^(n+1) := by
@@ -662,172 +774,173 @@ theorem interfaceCost_asymptotic_separation (r k : ℕ) (hrk : r < k) (C : ℕ) 
     _ ≤ k^(a+1)*k^(b+1) := Nat.mul_le_mul (lin a) (lin b)
     _ = _ := by rw [← pow_add, ← eq]
 
-end InterfaceRepair
-
 section GapAttribution
 
 variable {p : ℕ} {A E F : CausalExecModel p}
 
+/-- Real differences along the finite certified chain. The two endpoint differences
+measure incumbent-certificate and lower-certificate slack respectively. -/
 structure GapAttribution where
-  search : ℝ
+  incumbentSlack : ℝ
   plan : ℝ
   compression : ℝ
   relaxation : ℝ
-  quantization : ℝ
+  lowerSlack : ℝ
 
+/-- These real differences are interpreted under the finite bounds established by J8. -/
 noncomputable def gapAttribution (A E F : CausalExecModel p) (B P : Resource p)
     (M ctrl : ℕ) (U L : ℝ) : GapAttribution :=
-  ⟨U - VRel A (B-P) (M-ctrl), VRel A (B-P) (M-ctrl) - VRel A B M,
-   VRel A B M - VRel E B M, VRel E B M - VRel F B M, VRel F B M - L⟩
+  let residual := (VRel A (B-P) (M-ctrl)).toReal
+  let abstractValue := (VRel A B M).toReal
+  let physical := (VRel E B M).toReal
+  let relaxed := (VRel F B M).toReal
+  ⟨U - residual, residual - abstractValue, abstractValue - physical, physical - relaxed, relaxed - L⟩
+
+/-- The finite interval brackets the full-resource optimum at the stated control floor. -/
+structure CertifiedGap (E : CausalExecModel p) (C : ControlFloor p) (B : Resource p) (M : ℕ)
+    (U L : ℝ) (δ : GapAttribution) : Prop where
+  sum_eq : U - L = δ.incumbentSlack + δ.plan + δ.compression + δ.relaxation + δ.lowerSlack
+  nonneg : 0 ≤ δ.incumbentSlack ∧ 0 ≤ δ.plan ∧ 0 ≤ δ.compression ∧
+    0 ≤ δ.relaxation ∧ 0 ≤ δ.lowerSlack
+  interval : L ≤ VTot E C B M ∧ VTot E C B M ≤ U
 
 theorem relaxedValue_budget_mono {B b : Resource p} {M m : ℕ}
-    (w : RelaxedController A b m) (hb : b ≤ B) (hm : m ≤ M) : VRel A B M ≤ VRel A b m := by
-  apply le_csInf (s := relaxedLosses A b m) ⟨_, w, rfl⟩
-  rintro u ⟨c, rfl⟩
-  let large : RelaxedController A B M := ⟨c.policy, c.legal, fun i => (c.budget i).trans (hb i),
-    c.memory.trans hm⟩
-  exact csInf_le (relaxed_bdd A B M) ⟨large, rfl⟩
-
-/-- Downward rounding applies to spent resources. It enlarges the available residual budget
-and therefore gives a valid lower value for minimization. -/
-def budgetAfterRoundedSpend (B spent : Resource p) (step : ℚ) : Resource p :=
-  fun i => B i - step * (⌊spent i / step⌋ : ℚ)
-
-theorem budget_grid_lower {B spent : Resource p} {M : ℕ} (step : ℚ) (pos : 0 < step)
-    (w : RelaxedController E (B-spent) M) :
-    VRel E (budgetAfterRoundedSpend B spent step) M ≤ VRel E (B-spent) M := by
-  apply relaxedValue_budget_mono w _ le_rfl
-  intro i
-  change B i - spent i ≤ B i - step * (⌊spent i / step⌋ : ℚ)
-  have h := (le_div_iff₀ pos).mp (Int.floor_le (spent i / step))
-  linarith [mul_comm step (⌊spent i / step⌋ : ℚ)]
+    (hb : b ≤ B) (hm : m ≤ M) : VRel A B M ≤ VRel A b m := by
+  apply le_iInf
+  intro c
+  exact VRel_le_loss (⟨c.policy, c.legal, fun i => (c.budget i).trans (hb i),
+    c.memory.trans hm⟩ : RelaxedController A B M)
 
 /-- Expansion must fit the concrete peak even when comparing control-free values. -/
 theorem MacroCompressionMorphism.relaxedValue_le (ι : MacroCompressionMorphism A E)
-    {B : Resource p} {M : ℕ} (peak : ι.peakBound ≤ M) (w : RelaxedController A B M) :
-    VRel E B M ≤ VRel A B M := by
-  apply le_csInf (s := relaxedLosses A B M) ⟨_, w, rfl⟩
-  rintro u ⟨c, rfl⟩
+    {B : Resource p} {M : ℕ} (peak : ι.peakBound ≤ M) : VRel E B M ≤ VRel A B M := by
+  apply le_iInf
+  intro c
   have hs := ι.expand_sound c.policy A.initial E.initial A.horizon B
     (c.policy.worstLoss A.initial) ι.initial c.legal c.budget le_rfl
   let expanded : RelaxedController E B M :=
     ⟨_, PolicyDAG.legal_mono _ _ hs.1 ι.horizon, hs.2.1, hs.2.2.1.trans peak⟩
-  have hu : VRel E B M ≤ (expanded.policy.worstLoss E.initial : ℝ) :=
-    csInf_le (relaxed_bdd E B M) ⟨expanded, rfl⟩
-  exact hu.trans (by exact_mod_cast hs.2.2.2)
+  exact (VRel_le_loss expanded).trans (by exact_mod_cast hs.2.2.2)
 
-/-- Both the reduced abstract comparator and the executable concrete incumbent are certified.
-The five summands use optimistic comparators; the full-resource optimum stays in the interval. -/
+private theorem finite_value {v : EReal} {L U : ℝ} (lo : (L : EReal) ≤ v) (hi : v ≤ U) :
+    (v.toReal : EReal) = v := by
+  apply EReal.coe_toReal <;> rintro rfl <;> simp_all
+
+/-- Five nonnegative differences between finite comparators. An executable DAG and covered
+control bill bound the residual abstract value, compression transports its upper bound,
+and simulation transports the relaxed lower bound. The first and last differences are
+incumbent-certificate slack and lower-certificate slack for the supplied endpoints. -/
 theorem thmJ8_five_way_gap_attribution (π : SimulationRelaxMorphism E F)
-    (ι : MacroCompressionMorphism A E) {B : Resource p} {M : ℕ} (P : Resource p)
-    (ctrl planningPeak : ℕ) (d : PolicyDAG A) (verified : verifyPolicyDAG d = true)
-    (paid : ∀ i, 0 ≤ P i) (budget : ∀ i, P i + (d.node d.root).reserve i ≤ B i)
+    (ι : MacroCompressionMorphism A E) (C : ControlFloor p) {B : Resource p} {M : ℕ}
+    (P : Resource p) (ctrl planningPeak : ℕ) (d : PolicyDAG A) (verified : verifyPolicyDAG d = true)
+    (paid : C.Covered P ctrl planningPeak) (budget : ∀ i, P i + (d.node d.root).reserve i ≤ B i)
     (abstractPeak : d.memoryBound + ctrl ≤ M) (physicalPeak : ι.peakBound + ctrl ≤ M)
     (planning : planningPeak ≤ M) (U L : ℝ) (upper : ((d.node d.root).upper : ℝ) ≤ U)
     (lower : L ≤ VRel F B M) :
-    let δ := gapAttribution A E F B P M ctrl U L
-    U - L = δ.search + δ.plan + δ.compression + δ.relaxation + δ.quantization ∧
-    0 ≤ δ.search ∧ 0 ≤ δ.plan ∧ 0 ≤ δ.compression ∧ 0 ≤ δ.relaxation ∧
-    0 ≤ δ.quantization ∧ L ≤ VTot E B M ∧ VTot E B M ≤ U := by
+    CertifiedGap E C B M U L (gapAttribution A E F B P M ctrl U L) := by
   have hv := d.verified_executable verified
   let small : RelaxedController A (B-P) (M-ctrl) := {
     policy := d.executable
     legal := hv.1
     budget := fun i => by change _ ≤ B i - P i; linarith [hv.2.1 i, budget i]
     memory := by have := hv.2.2.1; omega }
-  let large := (certifiedAlgorithm d verified P ctrl planningPeak paid budget abstractPeak planning).strip
-  obtain ⟨c, _, _, _, total⟩ := ι.upper_bound d verified P ctrl planningPeak paid budget physicalPeak planning
-  have hs : VRel A (B-P) (M-ctrl) ≤ (d.executable.worstLoss A.initial : ℝ) :=
-    csInf_le (relaxed_bdd ..) ⟨small, rfl⟩
-  have hd : (d.executable.worstLoss A.initial : ℝ) ≤ ((d.node d.root).upper : ℝ) := by
-    exact_mod_cast hv.2.2.2
-  have hp := relaxedValue_budget_mono small
-    (show B-P ≤ B from fun i => sub_le_self _ (paid i)) (Nat.sub_le M ctrl)
-  have hc := ι.relaxedValue_le (by omega : ι.peakBound ≤ M) large
-  have hr := π.value_le c.strip
-  exact ⟨by dsimp [gapAttribution]; ring, sub_nonneg.mpr (hs.trans (hd.trans upper)),
-    sub_nonneg.mpr hp, sub_nonneg.mpr hc, sub_nonneg.mpr hr, sub_nonneg.mpr lower,
-    lower.trans (hr.trans (optimistic_control_free_le_total c)), total.trans upper⟩
+  have cert : VRel A (B-P) (M-ctrl) ≤ (U : EReal) := (VRel_le_loss small).trans
+    (EReal.coe_le_coe_iff.mpr (le_trans (by exact_mod_cast hv.2.2.2) upper))
+  have plan := relaxedValue_budget_mono (A := A)
+    (show B-P ≤ B from fun i => sub_le_self _ ((C.minPaid_nonneg i).trans (paid.1 i)))
+    (Nat.sub_le M ctrl)
+  have comp := ι.relaxedValue_le (B := B) (by omega : ι.peakBound ≤ M)
+  have relax := π.value_le (B := B) (M := M)
+  have f := finite_value lower (relax.trans (comp.trans (plan.trans cert)))
+  have e := finite_value (lower.trans relax) (comp.trans (plan.trans cert))
+  have a := finite_value ((lower.trans relax).trans comp) (plan.trans cert)
+  have s := finite_value (((lower.trans relax).trans comp).trans plan) cert
+  obtain ⟨_, _, _, _, total⟩ := ι.upper_bound d verified P ctrl planningPeak paid budget physicalPeak planning
+  refine ⟨by dsimp [gapAttribution]; ring, ?_,
+    (lower.trans relax).trans optimistic_control_free_le_total, total.trans (EReal.coe_le_coe_iff.mpr upper)⟩
+  change 0 ≤ U - _ ∧ 0 ≤ _ - _ ∧ 0 ≤ _ - _ ∧ 0 ≤ _ - _ ∧ 0 ≤ _ - L
+  simp only [sub_nonneg, ← EReal.coe_le_coe_iff, s, a, e, f]
+  exact ⟨cert, plan, comp, relax, lower⟩
 
+/-- A finite entry of the downward budget-grid Bellman table supplies L. Its lower
+certificate slack is exactly the budget-grid quantization gap at the relaxed model. -/
+theorem thmJ8_five_way_attribution_with_grid_quantizer (π : SimulationRelaxMorphism E F)
+    (ι : MacroCompressionMorphism A E) (C : ControlFloor p) {B : Resource p} {M : ℕ}
+    (P : Resource p) (ctrl planningPeak : ℕ) (d : PolicyDAG A) (verified : verifyPolicyDAG d = true)
+    (paid : C.Covered P ctrl planningPeak) (budget : ∀ i, P i + (d.node d.root).reserve i ≤ B i)
+    (abstractPeak : d.memoryBound + ctrl ≤ M) (physicalPeak : ι.peakBound + ctrl ≤ M)
+    (planning : planningPeak ≤ M) (U : ℝ) (upper : ((d.node d.root).upper : ℝ) ≤ U)
+    (n : Fin p → ℕ) (L : ℚ) (entry : downwardGridLower F B n M = L) :
+    CertifiedGap E C B M U L (gapAttribution A E F B P M ctrl U L) :=
+  thmJ8_five_way_gap_attribution π ι C P ctrl planningPeak d verified paid budget abstractPeak
+    physicalPeak planning U L upper (downwardGridLower_le_VRel entry)
+
+/-- A factor-through refinement cannot raise a closed, feasible relaxation bound. -/
 theorem no_split_benefit_when_delta_relax_zero {R : CausalExecModel p}
     (fine : SimulationRelaxMorphism E R) (coarse : SimulationRelaxMorphism R F)
     {B : Resource p} {M : ℕ} (w : RelaxedController E B M)
-    (closed : VRel E B M - VRel F B M = 0) : VRel R B M = VRel F B M :=
-  le_antisymm ((fine.value_le w).trans_eq (sub_eq_zero.mp closed)) (coarse.value_le (fine.controller w))
+    (closed : (VRel E B M).toReal - (VRel F B M).toReal = 0) : VRel R B M = VRel F B M := by
+  have hi := VRel_le_loss w
+  have lo : ((0 : ℝ) : EReal) ≤ VRel F B M := by simpa using (zero_lower_bound (E := F) (B := B) (M := M))
+  have chain := (coarse.value_le (B := B) (M := M)).trans fine.value_le
+  have same := congrArg (fun x : ℝ => (x : EReal)) (sub_eq_zero.mp closed)
+  rw [finite_value (lo.trans chain) hi, finite_value lo (chain.trans hi)] at same
+  exact le_antisymm (fine.value_le.trans_eq same) coarse.value_le
 
-/-- Positive relaxation headroom identifies a source of the gap. A particular refinement
-still needs its own strict improvement witness. -/
-theorem certified_structural_split_trigger (B P : Resource p) (M ctrl : ℕ) (U L : ℝ) :
-    let δ := gapAttribution A E F B P M ctrl U L
-    0 < δ.relaxation ↔ δ.search + δ.plan + δ.compression + δ.quantization < U-L := by
-  dsimp [gapAttribution]
-  constructor <;> intro h <;> linarith
+/-- Strict relaxation headroom is exactly the remainder after the other four certified
+differences. A particular refinement still needs its own strict improvement witness. -/
+theorem certified_structural_split_trigger {C : ControlFloor p} {B : Resource p} {M : ℕ}
+    {U L : ℝ} {δ : GapAttribution} (cert : CertifiedGap E C B M U L δ) :
+    0 < δ.relaxation ↔ δ.incumbentSlack + δ.plan + δ.compression + δ.lowerSlack < U-L := by
+  constructor <;> intro h <;> linarith [cert.sum_eq]
 
-namespace GapWitness
-
-open FiniteWitness
-
-def tightBudget : Resource 1 := fun _ => 1
-
-theorem tight_value : VRel model tightBudget 5 = 5 := by
-  let d := dag false
-  have hd := d.verified_executable (dag_verified false)
-  let cheap : RelaxedController model tightBudget 5 :=
-    ⟨d.executable, hd.1, fun i => (hd.2.1 i).trans (by norm_num [d, dag, tightBudget]),
-      hd.2.2.1.trans (by decide)⟩
-  have hi : VRel model tightBudget 5 ≤ (cheap.policy.worstLoss model.initial : ℝ) :=
-    csInf_le (relaxed_bdd ..) ⟨cheap, rfl⟩
-  apply le_antisymm (hi.trans (by exact_mod_cast hd.2.2.2))
-  apply le_csInf (s := relaxedLosses model tightBudget 5) ⟨_, cheap, rfl⟩
-  rintro u ⟨c, rfl⟩
-  have lower : (5 : ℚ) ≤ c.policy.worstLoss model.initial := by
-    have legal := c.legal
-    have budget := c.budget 0
-    cases ht : c.policy with
-    | halt => rw [ht] at legal; simp [CausalPolicy.Legal] at legal
-    | act a next =>
-      rw [ht] at legal budget
-      have hy : false ∈ model.support model.initial a := Finset.mem_univ _
-      have hb := CausalPolicy.branch_resource model.initial a next false hy 0
-      have hl := CausalPolicy.branch_loss model.initial a next false hy
-      have term := zero_horizon_loss (next false) _ (legal false hy)
-      cases a with
-      | false =>
-        rw [term] at hl
-        exact hl
-      | true =>
-        have nn := (next false).resource_nonneg (model.successor model.initial true false) 0
-        change (2 : ℚ) + _ ≤ _ at hb
-        change _ ≤ (1 : ℚ) at budget
-        linarith
-  exact_mod_cast lower
-
-end GapWitness
+def GapWitness.planningFloor : ControlFloor 1 := ⟨fun _ => 17 / 2, fun _ => by norm_num, 0, 0⟩
 
 open FiniteWitness GapWitness in
-/-- The first lower certificate rounds nine spent units down to zero on a ten-unit grid. All four upper
-endpoints are verified DAG certificates. The planning example spends nine of ten budget
-units, and the pruning example deletes the good action. -/
+/-- Each positive width of three is certified by J8 with zero relaxation headroom.
+The four causes are a loose incumbent, compulsory planning spend, pruning the good action,
+and one-cell downward quantization at budget 3/2. Refining that grid to three cells
+closes the interval for the same DAG, budget and control floor. -/
 theorem four_false_split_counterexamples :
-    let bad := (((dag false).node (dag false).root).upper : ℝ)
-    let prunedUpper := ((prunedDAG.node prunedDAG.root).upper : ℝ)
-    let grid := VRel model (budgetAfterRoundedSpend budget (fun _ => 9) 10) 5
-    let quant := gapAttribution model model model tightBudget 0 5 0 bad grid
-    let search := gapAttribution model model model budget 0 5 0 bad 2
-    let plan := gapAttribution model model model budget (fun _ => 9) 5 0 bad 2
-    let comp := gapAttribution pruned model model budget 0 5 0 prunedUpper 2
-    quant = ⟨0,0,0,0,3⟩ ∧ search = ⟨3,0,0,0,0⟩ ∧ plan = ⟨0,3,0,0,0⟩ ∧ comp = ⟨0,0,3,0,0⟩ ∧
-    0 < bad-grid ∧ 0 < bad-2 ∧ 0 < prunedUpper-2 ∧
-    verifyPolicyDAG (dag true) = true ∧ verifyPolicyDAG (dag false) = true ∧
-    verifyPolicyDAG prunedDAG = true := by
-  have reduced : budget - (fun _ => 9) = tightBudget := by ext i; norm_num [budget, tightBudget]
-  have rounded : budgetAfterRoundedSpend budget (fun _ => 9) 10 = budget := by
-    ext i
-    norm_num [budgetAfterRoundedSpend, budget]
+    let isolated := fun (A : CausalExecModel 1) (C : ControlFloor 1) (B P : Resource 1)
+        (δ : GapAttribution) =>
+      gapAttribution A model model B P 5 0 5 2 = δ ∧ CertifiedGap model C B 5 5 2 δ
+    isolated model (zeroFloor 1) budget 0 ⟨3,0,0,0,0⟩ ∧
+    isolated model planningFloor budget (fun _ => 17 / 2) ⟨0,3,0,0,0⟩ ∧
+    isolated pruned (zeroFloor 1) budget 0 ⟨0,0,3,0,0⟩ ∧
+    isolated model (zeroFloor 1) fractionalBudget 0 ⟨0,0,0,0,3⟩ ∧
+    downwardGridLower model fractionalBudget (fun _ => 1) 5 = (2 : ℚ) ∧ (0 : ℝ) < 5 - 2 ∧
+    downwardGridLower model fractionalBudget (fun _ => 3) 5 = (5 : ℚ) ∧
+    CertifiedGap model (zeroFloor 1) fractionalBudget 5 5 5 ⟨0,0,0,0,0⟩ := by
   dsimp only
-  change _ ∧ _ ∧ _ ∧ _ ∧ 0 < (5:ℝ)-_ ∧ 0 < (5:ℝ)-2 ∧ 0 < (5:ℝ)-2 ∧ _
-  simp only [dag_verified, pruned_dag_verified, and_true]
-  norm_num [gapAttribution, reduced, rounded, value_exact.1, pruned_value_exact, tight_value, dag, prunedDAG]
+  have lower := value_exact.1.ge
+  have search := thmJ8_five_way_gap_attribution identityRelaxation identityCompression
+    (zeroFloor 1) (B := budget) (M := 5) 0 0 0 (dag false) (dag_verified false)
+    (by decide) (by decide +kernel) (by decide) (by decide) (by decide) 5 2 (by norm_num [dag]) lower
+  have plan := thmJ8_five_way_gap_attribution identityRelaxation identityCompression
+    planningFloor (B := budget) (M := 5) (fun _ => 17 / 2) 0 0 (dag false) (dag_verified false)
+    (by decide +kernel) (by decide +kernel) (by decide) (by decide) (by decide) 5 2 (by norm_num [dag]) lower
+  have comp := thmJ8_five_way_gap_attribution identityRelaxation pruneCompression
+    (zeroFloor 1) (B := budget) (M := 5) 0 0 0 prunedDAG pruned_dag_verified
+    (by decide) (by decide +kernel) (by decide) (by decide) (by decide) 5 2 (by norm_num [prunedDAG, dag]) lower
+  have coarse := loose_bounds_do_not_force_failed_lifting.2.2.2.1
+  have fine : downwardGridLower model fractionalBudget (fun _ => 3) 5 = (5 : ℚ) := by decide +kernel
+  have closed := thmJ8_five_way_gap_attribution identityRelaxation identityCompression
+    (zeroFloor 1) (B := fractionalBudget) (M := 5) 0 0 0 (dag false) (dag_verified false)
+    (by decide) (by decide +kernel) (by decide) (by decide) (by decide) 5 5 (by norm_num [dag])
+    (by exact_mod_cast downwardGridLower_le_VRel fine)
+  have quant := thmJ8_five_way_attribution_with_grid_quantizer identityRelaxation identityCompression
+    (zeroFloor 1) (B := fractionalBudget) (M := 5) 0 0 0 (dag false) (dag_verified false)
+    (by decide) (by decide +kernel) (by decide) (by decide) (by decide) 5 (by norm_num [dag])
+    (fun _ => 1) 2 coarse
+  have residual : budget - (fun _ => 17 / 2) = fractionalBudget := by
+    funext i
+    norm_num [Pi.sub_apply, budget, fractionalBudget]
+  norm_num [gapAttribution, residual, value_exact.1, fractional_value, pruned_value_exact]
+    at search plan comp quant closed
+  refine ⟨⟨?_, search⟩, ⟨?_, plan⟩, ⟨?_, comp⟩, ⟨?_, quant⟩,
+    coarse, by norm_num, fine, closed⟩ <;>
+    norm_num [gapAttribution, residual, value_exact.1, fractional_value, pruned_value_exact]
 
 end GapAttribution
 
@@ -919,7 +1032,8 @@ theorem observable_factor_criterion (left : H → A) (right : H → B)
       hp, fun h t => hl h _ (realL _).choose_spec.symm t,
       fun h t => hr h _ (realR _).choose_spec.symm t⟩
 
-/-- On the intrinsic alphabets every coordinate value is realized, including when H is empty. -/
+/-- Given a candidate split of the tests, raw left and right outcome profiles construct
+the coordinates. Every coordinate value is realized, including when H is empty. -/
 theorem intrinsic_behavioral_factorization :
     let l := profile (testProfileLeft obs)
     let r := profile (testProfileRight obs)
@@ -941,15 +1055,98 @@ theorem intrinsic_behavioral_factorization :
     obtain ⟨z, hl, hr⟩ := swap h k
     exact ⟨z, Prod.ext (Subtype.ext (funext hl)) (Subtype.ext (funext hr))⟩
 
-/-- A raw-trace decoder gives identical outputs on observationally identical worlds.
-In particular a uniform semantic decoder cannot be correct on both distinct worlds. -/
-theorem zero_interaction_ontology_impossibility {Ω Trace Answer : Type*}
-    (trace : Ω → Trace) (a b : Ω) (distinct : a ≠ b) (same : trace a = trace b) :
-    (∀ decoder : Trace → Answer, decoder (trace a) = decoder (trace b)) ∧
-    ¬ ∃ decoder : Trace → Ω, decoder (trace a) = a ∧ decoder (trace b) = b := by
-  refine ⟨fun decoder => congrArg decoder same, ?_⟩
-  rintro ⟨decoder, ha, hb⟩
-  exact distinct (ha.symm.trans ((congrArg decoder same).trans hb))
+abbrev BehaviorQuotient (read : H → T → O) := Quotient (behaviorSetoid read)
+
+def restrictTests (read : H → T → O) (S : Finset T) (h : H) (t : S) := read h t
+
+/-- The quotient equivalence must send each history to its two actual restricted classes. -/
+def ExactTestSplit [Fintype T] [DecidableEq T] (read : H → T → O) (S : Finset T) : Prop :=
+  ∃ e : BehaviorQuotient read ≃
+      BehaviorQuotient (restrictTests read S) × BehaviorQuotient (restrictTests read Sᶜ),
+    ∀ h, e (Quotient.mk _ h) = (Quotient.mk _ h, Quotient.mk _ h)
+
+private theorem restricted_class_nontrivial (read : H → T → O) :
+    Nontrivial (BehaviorQuotient read) ↔ ∃ h k t, read h t ≠ read k t := by
+  classical
+  constructor
+  · rintro ⟨⟨a, b, ne⟩⟩
+    obtain ⟨h, rfl⟩ := Quotient.mk_surjective a
+    obtain ⟨k, rfl⟩ := Quotient.mk_surjective b
+    by_contra! all
+    exact ne (Quotient.sound (funext (all h k)))
+  · rintro ⟨h, k, t, ne⟩
+    exact ⟨⟨Quotient.mk _ h, Quotient.mk _ k, fun eq => ne (congrFun (Quotient.exact eq) t)⟩⟩
+
+private theorem exactTestSplit_iff [Fintype T] [DecidableEq T] (read : H → T → O) (S : Finset T) :
+    ExactTestSplit read S ↔ ∀ h k, ∃ z,
+      (∀ t : S, read z t = read h t) ∧ (∀ t : ↥(Sᶜ), read z t = read k t) := by
+  let pair := fun h : H => (Quotient.mk (behaviorSetoid (restrictTests read S)) h,
+    Quotient.mk (behaviorSetoid (restrictTests read Sᶜ)) h)
+  let split : BehaviorQuotient read → _ := Quotient.lift pair (by
+    intro h k eq
+    exact Prod.ext (Quotient.sound (funext fun t => congrFun eq t.val))
+      (Quotient.sound (funext fun t => congrFun eq t.val)))
+  constructor
+  · rintro ⟨e, he⟩ h k
+    obtain ⟨q, hq⟩ := e.surjective ((pair h).1, (pair k).2)
+    obtain ⟨z, rfl⟩ := Quotient.mk_surjective q
+    rw [he] at hq
+    exact ⟨z, congrFun (Quotient.exact (congrArg Prod.fst hq)),
+      congrFun (Quotient.exact (congrArg Prod.snd hq))⟩
+  · intro paste
+    have inj : Function.Injective split := by
+      intro a b
+      refine Quotient.inductionOn₂ a b ?_
+      intro h k eq
+      change pair h = pair k at eq
+      apply Quotient.sound
+      apply funext
+      intro t
+      by_cases ht : t ∈ S
+      · exact congrFun (Quotient.exact (congrArg Prod.fst eq)) ⟨t, ht⟩
+      · exact congrFun (Quotient.exact (congrArg Prod.snd eq)) ⟨t, Finset.mem_compl.mpr ht⟩
+    have sur : Function.Surjective split := by
+      rintro ⟨a,b⟩
+      obtain ⟨h, rfl⟩ := Quotient.mk_surjective a
+      obtain ⟨k, rfl⟩ := Quotient.mk_surjective b
+      obtain ⟨z, hl, hr⟩ := paste h k
+      exact ⟨Quotient.mk _ z, Prod.ext (Quotient.sound (funext hl)) (Quotient.sound (funext hr))⟩
+    exact ⟨Equiv.ofBijective split ⟨inj, sur⟩, fun _ => rfl⟩
+
+/-- Starting with one finite test set, a proper bipartition gives two nontrivial quotient
+factors precisely when both sides distinguish histories and all mixed profiles occur. -/
+theorem undifferentiated_test_set_nontrivial_factorization_iff [Fintype T] [DecidableEq T]
+    (read : H → T → O) :
+    (∃ S : Finset T, S.Nonempty ∧ Sᶜ.Nonempty ∧
+      Nontrivial (BehaviorQuotient (restrictTests read S)) ∧
+      Nontrivial (BehaviorQuotient (restrictTests read Sᶜ)) ∧ ExactTestSplit read S) ↔
+    ∃ S : Finset T, S.Nonempty ∧ Sᶜ.Nonempty ∧
+      (∃ (h k : H) (t : S), read h t ≠ read k t) ∧ (∃ (h k : H) (t : ↥(Sᶜ)), read h t ≠ read k t) ∧
+      ∀ h k, ∃ z, (∀ t : S, read z t = read h t) ∧ (∀ t : ↥(Sᶜ), read z t = read k t) := by
+  simp only [restricted_class_nontrivial, exactTestSplit_iff, restrictTests]
+
+/-- Four Boolean histories realize the product of two distinct two-profile factors. -/
+theorem two_boolean_tests_nontrivial_factorization :
+    let read := fun (h : Bool → Bool) (t : Bool) => h t
+    ∃ S : Finset Bool, S.Nonempty ∧ Sᶜ.Nonempty ∧
+      Nontrivial (BehaviorQuotient (restrictTests read S)) ∧
+      Nontrivial (BehaviorQuotient (restrictTests read Sᶜ)) ∧ ExactTestSplit read S := by
+  apply (undifferentiated_test_set_nontrivial_factorization_iff _).2
+  let S : Finset Bool := {false}
+  refine ⟨S, ⟨false, by decide⟩, ⟨true, by decide⟩,
+    ⟨fun _ => false, fun _ => true, ⟨false, by decide⟩, by decide⟩,
+    ⟨fun _ => false, fun _ => true, ⟨true, by decide⟩, by decide⟩, ?_⟩
+  intro h k
+  exact ⟨fun t => if t ∈ S then h t else k t, fun t => ite_eq_left t.2,
+    fun t => ite_eq_right (Finset.mem_compl.mp t.2)⟩
+
+/-- Identical raw traces cannot recover two different required semantic names. -/
+theorem zero_interaction_ontology_impossibility {Ω Trace Name : Type*}
+    (trace : Ω → Trace) (semanticName : Ω → Name) (a b : Ω)
+    (different : semanticName a ≠ semanticName b) (same : trace a = trace b) :
+    ¬ ∃ decode : Trace → Name, decode (trace a) = semanticName a ∧ decode (trace b) = semanticName b := by
+  rintro ⟨decode, ha, hb⟩
+  exact different (ha.symm.trans ((congrArg decode same).trans hb))
 
 end Observations
 
