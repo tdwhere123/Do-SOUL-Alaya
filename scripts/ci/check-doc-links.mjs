@@ -141,7 +141,10 @@ function visit(dir, onFile) {
       entry.name === ".git" ||
       entry.name === ".pnpm-store" ||
       entry.name === ".do-it" ||
-      entry.name === ".bench-artifacts"
+      entry.name === ".bench-artifacts" ||
+      entry.name === ".lake" ||
+      entry.name === ".colab-artifacts" ||
+      entry.name === ".worktrees"
     ) {
       continue;
     }

@@ -1,0 +1,21 @@
+name = "alaya-formal"
+version = "0.1.0"
+defaultTargets = ["AlayaFormal", "audit-axioms"]
+
+[leanOptions]
+pp.unicode.fun = true
+autoImplicit = false
+relaxedAutoImplicit = false
+
+[[require]]
+name = "mathlib"
+scope = "leanprover-community"
+rev = "v4.36.0"
+
+[[lean_lib]]
+name = "AlayaFormal"
+
+[[lean_exe]]
+name = "audit-axioms"
+root = "AlayaFormal.AuditAxioms"
+supportInterpreter = true

@@ -2,6 +2,10 @@ node_modules/
 .pnpm-store/
 dist/
 build/
+.lake/
+.colab-artifacts/
+__pycache__/
+*.pyc
 coverage/
 *.tsbuildinfo
 .turbo/
