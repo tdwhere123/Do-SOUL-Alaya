@@ -14,7 +14,7 @@ The verifier checks actual half-open byte slices, typed substitutions, decreasin
 target metadata, disclosure, and a common model. Its soundness proof is strong induction on the
 checked topological indices, rather than a premise asserting that the graph is sound.
 
-All nodes listed in a certificate are declared dependencies, including any redundant nodes.
+Only nodes reachable from the root are proof dependencies; redundant array entries are not support.
 Approval authorizes a condition as a leaf; it does not assert its truth in every reality state.
 Soundness quantifies over the declared interpretations satisfying records and disclosed conditions;
 it makes no coverage claim about an actual world, an author, a parser, or a language model.
@@ -214,6 +214,47 @@ def InferenceRule.instantiatedPremises {σ : KernelSignature} (r : InferenceRule
     (sub : Substitution σ r.variableCount) : List (Statement σ) :=
   r.premises.map (fun p => p.instantiate sub)
 
+/-- Reality needs both kinds of leaf support; records and conditions preserve their own kind. -/
+inductive SupportKind
+  | source | condition
+  deriving DecidableEq
+
+instance : Fintype SupportKind where
+  elems := {.source, .condition}
+  complete := by intro kind; cases kind <;> simp
+
+def Formula.requiresSupport {σ : KernelSignature} : Formula σ → SupportKind → Bool
+  | .record _, .condition => false
+  | .condition _ _, .source => false
+  | _, _ => true
+
+/-- No empty rules or manufactured support: a reality rule must lift record + condition or chain
+through a reality premise. Auxiliary record/condition conclusions must also preserve leaf support. -/
+def RuleWellFormed {σ : KernelSignature} (r : InferenceRule σ) : Prop :=
+  r.premises ≠ [] ∧ ∀ kind, r.conclusion.formula.requiresSupport kind = true →
+    ∃ premise ∈ r.premises, premise.formula.requiresSupport kind = true
+
+instance {σ : KernelSignature} (r : InferenceRule σ) : Decidable (RuleWellFormed r) := by
+  unfold RuleWellFormed
+  infer_instance
+
+/-- The support check enforces precisely the two permitted shapes for a reality conclusion. -/
+theorem reality_rule_lifts_or_chains {σ : KernelSignature} (r : InferenceRule σ)
+    (wf : RuleWellFormed r) (p : Fin σ.claims) (conclusion : r.conclusion.formula = .reality p) :
+    ((∃ premise ∈ r.premises, ∃ id, premise.formula = .record id) ∧
+      (∃ premise ∈ r.premises, ∃ category id, premise.formula = .condition category id)) ∨
+    (∃ premise ∈ r.premises, ∃ id, premise.formula = .reality id) := by
+  obtain ⟨a, ha, sa⟩ := wf.2 .source (by simp [conclusion, Formula.requiresSupport])
+  obtain ⟨b, hb, sb⟩ := wf.2 .condition (by simp [conclusion, Formula.requiresSupport])
+  cases ea : a.formula with
+  | record id =>
+    cases eb : b.formula with
+    | record _ => simp [eb, Formula.requiresSupport] at sb
+    | condition category id' => exact Or.inl ⟨⟨a, ha, id, ea⟩, ⟨b, hb, category, id', eb⟩⟩
+    | reality id' => exact Or.inr ⟨b, hb, id', eb⟩
+  | condition _ _ => simp [ea, Formula.requiresSupport] at sa
+  | reality id => exact Or.inr ⟨a, ha, id, ea⟩
+
 def RulesSemanticallyValid {σ : KernelSignature} (d : DeclaredSemantics σ) (rules : RuleSet σ) :
     Prop := ∀ r (sub : Substitution σ (rules.rule r).variableCount) (m : Fin d.count),
       (∀ p ∈ (rules.rule r).instantiatedPremises sub, Satisfies d m p) →
@@ -252,6 +293,67 @@ structure ProofDAG (σ : KernelSignature) (rules : RuleSet σ) where
   node : Fin size → ProofNode σ rules size
   root : Fin size
 
+/-- Executable DFS on decreasing node indices. Clause (i) rejects every nondecreasing edge,
+so on an accepted DAG this is exactly reflexive parent-edge reachability. -/
+def reachableFrom {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules)
+    (i v : Fin g.size) : Bool :=
+  decide (i = v) || (g.node i).parents.any (fun parent =>
+    if _h : parent.val < i.val then reachableFrom g parent v else false)
+termination_by i.val
+
+def ReachableFromRoot {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules)
+    (v : Fin g.size) : Prop := reachableFrom g g.root v = true
+
+instance {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules) (v : Fin g.size) :
+    Decidable (ReachableFromRoot g v) := inferInstanceAs (Decidable (_ = true))
+
+theorem reachableFrom_self {σ : KernelSignature} {rules : RuleSet σ}
+    (g : ProofDAG σ rules) (i : Fin g.size) : reachableFrom g i i = true := by
+  rw [reachableFrom]
+  simp
+
+theorem reachableFrom_parent {σ : KernelSignature} {rules : RuleSet σ}
+    (g : ProofDAG σ rules) {i parent v : Fin g.size}
+    (edge : parent ∈ (g.node i).parents) (rank : parent.val < i.val)
+    (path : reachableFrom g parent v = true) : reachableFrom g i v = true := by
+  rw [reachableFrom, Bool.or_eq_true]
+  right
+  apply List.any_eq_true.mpr
+  exact ⟨parent, edge, by simpa [rank] using path⟩
+
+theorem reachableFrom_trans {σ : KernelSignature} {rules : RuleSet σ}
+    (g : ProofDAG σ rules) (i j v : Fin g.size)
+    (first : reachableFrom g i j = true) (second : reachableFrom g j v = true) :
+    reachableFrom g i v = true := by
+  have compose : ∀ k : Nat, ∀ i : Fin g.size, i.val = k → ∀ j v,
+      reachableFrom g i j = true → reachableFrom g j v = true →
+        reachableFrom g i v = true := by
+    intro k
+    induction k using Nat.strong_induction_on with
+    | ind k ih =>
+      intro i hi j v first second
+      rw [reachableFrom, Bool.or_eq_true] at first
+      rcases first with same | step
+      · have same' : i = j := of_decide_eq_true same
+        simpa [same'] using second
+      · obtain ⟨parent, edge, path⟩ := List.any_eq_true.mp step
+        split at path
+        next rank =>
+          exact reachableFrom_parent g edge rank
+            (ih parent.val (by omega) parent rfl j v path second)
+        next => simp at path
+  exact compose i.val i rfl j v first second
+
+theorem root_reachable {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules) :
+    ReachableFromRoot g g.root := reachableFrom_self g g.root
+
+theorem reachable_parent {σ : KernelSignature} {rules : RuleSet σ}
+    (g : ProofDAG σ rules) {i parent : Fin g.size} (path : ReachableFromRoot g i)
+    (edge : parent ∈ (g.node i).parents) (rank : parent.val < i.val) :
+    ReachableFromRoot g parent :=
+  reachableFrom_trans g g.root i parent path
+    (reachableFrom_parent g edge rank (reachableFrom_self g parent))
+
 structure IssuanceContext (σ : KernelSignature) where
   snapshot : SourceSnapshot σ
   approved : Finset (ExplicitCondition σ)
@@ -277,15 +379,17 @@ instance {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
   unfold NodeWellTyped
   split <;> infer_instance
 
-/-- (i) Typed edges, exact substitution, leaf grammar, approval, and checked decreasing ranks. -/
+/-- (i) Reachable nodes are typed; all edges decrease and every rule preserves leaf support. -/
 def ClauseI {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
     (ctx : IssuanceContext σ) (g : ProofDAG σ rules) : Prop :=
-  (∀ i, NodeWellTyped d ctx g i) ∧ ∀ i, ∀ parent ∈ (g.node i).parents, parent.val < i.val
+  (∀ i, ReachableFromRoot g i → NodeWellTyped d ctx g i) ∧
+    (∀ i, ∀ parent ∈ (g.node i).parents, parent.val < i.val) ∧
+    ∀ r, RuleWellFormed (rules.rule r)
 
-/-- (ii) Every declared source leaf reopens at the current active version with matching bytes. -/
+/-- (ii) Every root-reachable source leaf reopens with current active version and matching bytes. -/
 def ClauseII {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
     (ctx : IssuanceContext σ) (g : ProofDAG σ rules) : Prop :=
-  ∀ i r, g.node i = .source r → ctx.snapshot.reopens (d.records r)
+  ∀ i, ReachableFromRoot g i → ∀ r, g.node i = .source r → ctx.snapshot.reopens (d.records r)
 
 /-- (iii) The root and encoded output equal the requested reality assertion and all its metadata. -/
 def ClauseIII {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules)
@@ -295,11 +399,13 @@ def ClauseIII {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules
 /-- (iv) Neither approval nor assumption permits erasing a depended-upon explicit condition. -/
 def ClauseIV {σ : KernelSignature} {rules : RuleSet σ} (g : ProofDAG σ rules)
     (out : CertifiedOutput σ) : Prop :=
-  ∀ i c, (g.node i = .approved c ∨ g.node i = .assumption c) → c ∈ out.conditions
+  ∀ i, ReachableFromRoot g i → ∀ c,
+    (g.node i = .approved c ∨ g.node i = .assumption c) → c ∈ out.conditions
 
 def SourcesHold {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
     (g : ProofDAG σ rules) (m : Fin d.count) : Prop :=
-  ∀ i r, g.node i = .source r → Record (d.world m).bytes (d.records r)
+  ∀ i, ReachableFromRoot g i → ∀ r,
+    g.node i = .source r → Record (d.world m).bytes (d.records r)
 
 def Admissible {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
     (g : ProofDAG σ rules) (out : CertifiedOutput σ) (m : Fin d.count) : Prop :=
@@ -389,8 +495,8 @@ theorem checked_graph_has_no_closed_descent {σ : KernelSignature} {rules : Rule
       (fun child parent => parent ∈ (g.node child).parents) a b → b.val < a.val := by
     intro a b path
     induction path with
-    | single edge => exact h.2 _ _ edge
-    | tail _ edge ih => exact lt_trans (h.2 _ _ edge) ih
+    | single edge => exact h.2.1 _ _ edge
+    | tail _ edge ih => exact lt_trans (h.2.1 _ _ edge) ih
   exact (Nat.lt_irrefl i.val) (descent i i cycle)
 
 /-- The semantic induction uses the actual checked edges and instantiated premise list. -/
@@ -399,13 +505,14 @@ theorem checked_nodes_sound {σ : KernelSignature} {rules : RuleSet σ}
     (out : CertifiedOutput σ) (valid : RulesSemanticallyValid d rules)
     (typed : ClauseI d ctx g) (disclosed : ClauseIV g out)
     (m : Fin d.count) (adm : Admissible d g out m) :
-    ∀ i, Satisfies d m (g.statement i) := by
-  have allNodes : ∀ k : Nat, ∀ i : Fin g.size, i.val = k → Satisfies d m (g.statement i) := by
+    ∀ i, ReachableFromRoot g i → Satisfies d m (g.statement i) := by
+  have allNodes : ∀ k : Nat, ∀ i : Fin g.size, i.val = k →
+      ReachableFromRoot g i → Satisfies d m (g.statement i) := by
     intro k
     induction k using Nat.strong_induction_on with
     | ind k ih =>
-      intro i hi
-      have ti := typed.1 i
+      intro i hi reachable
+      have ti := typed.1 i reachable
       cases nodeEq : g.node i with
       | source r =>
         have ti' : (g.statement i).formula = .record r ∧
@@ -413,17 +520,17 @@ theorem checked_nodes_sound {σ : KernelSignature} {rules : RuleSet σ}
           simpa [NodeWellTyped, nodeEq] using ti
         change evaluates d m (g.statement i) = true
         simp only [evaluates, ti'.1, decide_eq_true_eq]
-        exact adm.1 i r nodeEq
+        exact adm.1 i reachable r nodeEq
       | approved c =>
         have ti' : g.statement i = c.statement ∧ c ∈ ctx.approved := by
           simpa [NodeWellTyped, nodeEq] using ti
         rw [ti'.1]
-        exact adm.2 c (disclosed i c (Or.inl nodeEq))
+        exact adm.2 c (disclosed i reachable c (Or.inl nodeEq))
       | assumption c =>
         have shape : g.statement i = c.statement := by
           simpa [NodeWellTyped, nodeEq] using ti
         rw [shape]
-        exact adm.2 c (disclosed i c (Or.inr nodeEq))
+        exact adm.2 c (disclosed i reachable c (Or.inr nodeEq))
       | inference r sub parents =>
         have shape : parents.map g.statement = (rules.rule r).instantiatedPremises sub ∧
             g.statement i = (rules.rule r).conclusion.instantiate sub := by
@@ -433,9 +540,11 @@ theorem checked_nodes_sound {σ : KernelSignature} {rules : RuleSet σ}
         intro p hp
         rw [← shape.1] at hp
         obtain ⟨parent, parentMem, parentEq⟩ := List.mem_map.mp hp
-        have rank := typed.2 i parent (by simpa [nodeEq, ProofNode.parents] using parentMem)
+        have edge : parent ∈ (g.node i).parents := by
+          simpa [nodeEq, ProofNode.parents] using parentMem
+        have rank := typed.2.1 i parent edge
         rw [← parentEq]
-        exact ih parent.val (by omega) parent rfl
+        exact ih parent.val (by omega) parent rfl (reachable_parent g reachable edge rank)
   intro i
   exact allNodes i.val i rfl
 
@@ -452,8 +561,100 @@ theorem thmJ1_conditional_issuance_soundness {σ : KernelSignature} {rules : Rul
   have sound : ∀ m, Admissible d g out m → Satisfies d m target.statement := by
     intro m hm
     rw [← root.1]
-    exact checked_nodes_sound d ctx g out valid types disclosure m hm g.root
+    exact checked_nodes_sound d ctx g out valid types disclosure m hm g.root (root_reachable g)
   exact ⟨sound, common.elim (fun m hm => ⟨m, hm, sound m hm⟩)⟩
+
+/-- Support is an actual verified source leaf or an actual disclosed condition leaf. -/
+def VerifiedLeafSupport {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
+    (ctx : IssuanceContext σ) (g : ProofDAG σ rules) (out : CertifiedOutput σ)
+    (kind : SupportKind) (i : Fin g.size) : Prop :=
+  match kind with
+  | .source => ∃ r, g.node i = .source r ∧ ctx.snapshot.reopens (d.records r)
+  | .condition => ∃ c, (g.node i = .approved c ∨ g.node i = .assumption c) ∧ c ∈ out.conditions
+
+/-- Decreasing induction follows rule premises all the way to leaves, including through auxiliary
+record/condition conclusions. Merely labelling an internal formula a record cannot forge support. -/
+theorem checked_nodes_have_leaf_support {σ : KernelSignature} {rules : RuleSet σ}
+    (d : DeclaredSemantics σ) (ctx : IssuanceContext σ) (g : ProofDAG σ rules)
+    (out : CertifiedOutput σ) (typed : ClauseI d ctx g) (live : ClauseII d ctx g)
+    (disclosed : ClauseIV g out) :
+    ∀ i, ReachableFromRoot g i → ∀ kind, (g.statement i).formula.requiresSupport kind = true →
+      ∃ leaf, reachableFrom g i leaf = true ∧ VerifiedLeafSupport d ctx g out kind leaf := by
+  have support : ∀ k : Nat, ∀ i : Fin g.size, i.val = k → ReachableFromRoot g i →
+      ∀ kind, (g.statement i).formula.requiresSupport kind = true →
+        ∃ leaf, reachableFrom g i leaf = true ∧ VerifiedLeafSupport d ctx g out kind leaf := by
+    intro k
+    induction k using Nat.strong_induction_on with
+    | ind k ih =>
+      intro i hi reachable kind required
+      have ti := typed.1 i reachable
+      cases nodeEq : g.node i with
+      | source r =>
+        have shape : (g.statement i).formula = .record r := by
+          exact (show (g.statement i).formula = .record r ∧
+            (g.statement i).metadata.version = (d.records r).version from
+              by simpa [NodeWellTyped, nodeEq] using ti).1
+        cases kind with
+        | source => exact ⟨i, reachableFrom_self g i, r, nodeEq, live i reachable r nodeEq⟩
+        | condition => simp [shape, Formula.requiresSupport] at required
+      | approved c =>
+        have shape : g.statement i = c.statement := by
+          exact (show g.statement i = c.statement ∧ c ∈ ctx.approved from
+            by simpa [NodeWellTyped, nodeEq] using ti).1
+        cases kind with
+        | source => simp [shape, ExplicitCondition.statement, Formula.requiresSupport] at required
+        | condition => exact ⟨i, reachableFrom_self g i, c, Or.inl nodeEq,
+            disclosed i reachable c (Or.inl nodeEq)⟩
+      | assumption c =>
+        have shape : g.statement i = c.statement := by
+          simpa [NodeWellTyped, nodeEq] using ti
+        cases kind with
+        | source => simp [shape, ExplicitCondition.statement, Formula.requiresSupport] at required
+        | condition => exact ⟨i, reachableFrom_self g i, c, Or.inr nodeEq,
+            disclosed i reachable c (Or.inr nodeEq)⟩
+      | inference r sub parents =>
+        have shape : parents.map g.statement = (rules.rule r).instantiatedPremises sub ∧
+            g.statement i = (rules.rule r).conclusion.instantiate sub := by
+          simpa [NodeWellTyped, nodeEq] using ti
+        have conclusion : (rules.rule r).conclusion.formula.requiresSupport kind = true := by
+          simpa [shape.2, StatementPattern.instantiate] using required
+        obtain ⟨premise, member, carries⟩ := (typed.2.2 r).2 kind conclusion
+        have member' : premise.instantiate sub ∈ parents.map g.statement := by
+          rw [shape.1]
+          exact List.mem_map.mpr ⟨premise, member, rfl⟩
+        obtain ⟨parent, edge', statement⟩ := List.mem_map.mp member'
+        have edge : parent ∈ (g.node i).parents := by
+          simpa [nodeEq, ProofNode.parents] using edge'
+        have rank := typed.2.1 i parent edge
+        have parentRequired : (g.statement parent).formula.requiresSupport kind = true := by
+          simpa [statement, StatementPattern.instantiate] using carries
+        obtain ⟨leaf, path, leafSupport⟩ := ih parent.val (by omega) parent rfl
+          (reachable_parent g reachable edge rank) kind parentRequired
+        exact ⟨leaf, reachableFrom_parent g edge rank path, leafSupport⟩
+  intro i
+  exact support i.val i rfl
+
+/-- Direct issuance corollary: reality always has both root-reachable reopened source support
+and a root-reachable explicit condition leaf in the disclosed output. No semantic-validity or
+separate lifting-contract hypothesis is needed for this structural guarantee. -/
+theorem verified_reality_has_source_and_condition_support {σ : KernelSignature} {rules : RuleSet σ}
+    (d : DeclaredSemantics σ) (ctx : IssuanceContext σ) (g : ProofDAG σ rules)
+    (target : RealityAssertion σ) (out : CertifiedOutput σ)
+    (verified : verifyIssuance d ctx g target out = true) :
+    (∃ i r, ReachableFromRoot g i ∧ g.node i = .source r ∧ ctx.snapshot.reopens (d.records r)) ∧
+    (∃ i c, ReachableFromRoot g i ∧
+      (g.node i = .approved c ∨ g.node i = .assumption c) ∧ c ∈ out.conditions) := by
+  obtain ⟨⟨typed, live, root, disclosed⟩, _⟩ :=
+    (verifyIssuance_correct d ctx g target out).mp verified
+  have support := checked_nodes_have_leaf_support d ctx g out typed live disclosed
+    g.root (root_reachable g)
+  have required : ∀ kind, (g.statement g.root).formula.requiresSupport kind = true := by
+    intro kind
+    rw [root.1]
+    cases kind <;> rfl
+  obtain ⟨source, path, r, node, reopens⟩ := support .source (required .source)
+  obtain ⟨condition, path', c, node', member⟩ := support .condition (required .condition)
+  exact ⟨⟨source, r, path, node, reopens⟩, ⟨condition, c, path', node', member⟩⟩
 
 /-- Equation (1.3b) keeps its conditions as explicit premises, separate from byte equality. -/
 def LiftingContract {σ : KernelSignature} (d : DeclaredSemantics σ)
@@ -475,7 +676,8 @@ def retractVersion {σ : KernelSignature} (ctx : IssuanceContext σ)
 
 def DependsOnVersion {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
     (g : ProofDAG σ rules) (source : Fin σ.sources) (version : Fin σ.versions) : Prop :=
-  ∃ i r, g.node i = .source r ∧ (d.records r).source = source ∧ (d.records r).version = version
+  ∃ i r, ReachableFromRoot g i ∧ g.node i = .source r ∧
+    (d.records r).source = source ∧ (d.records r).version = version
 
 theorem retract_invalidates_dependent_DAG {σ : KernelSignature} {rules : RuleSet σ}
     (d : DeclaredSemantics σ) (ctx : IssuanceContext σ) (g : ProofDAG σ rules)
@@ -485,8 +687,8 @@ theorem retract_invalidates_dependent_DAG {σ : KernelSignature} {rules : RuleSe
   intro verified
   obtain ⟨⟨_, live, _, _⟩, _⟩ :=
     (verifyIssuance_correct d (retractVersion ctx source version) g target out).mp verified
-  obtain ⟨i, r, node, hs, hv⟩ := dep
-  have active := (live i r node).2.1
+  obtain ⟨i, r, reachable, node, hs, hv⟩ := dep
+  have active := (live i reachable r node).2.1
   simp [retractVersion, hs, hv] at active
 
 /-- Independence preserves the complete verifier, including its original common-model witness. -/
@@ -501,16 +703,30 @@ theorem retract_preserves_independent_DAG {σ : KernelSignature} {rules : RuleSe
   apply (verifyIssuance_correct d (retractVersion ctx source version) g target out).mpr
   refine ⟨⟨?_, ?_, root, disclosure⟩, common⟩
   · exact types
-  · intro i r node
+  · intro i reachable r node
     have different : ¬ ((d.records r).source = source ∧ (d.records r).version = version) := by
       intro h
-      exact independent ⟨i, r, node, h⟩
+      exact independent ⟨i, r, reachable, node, h⟩
     change (d.records r).version = ctx.snapshot.currentVersion ∧
       (if (d.records r).source = source ∧ (d.records r).version = version then false
         else ctx.snapshot.active (d.records r).source (d.records r).version) = true ∧
       Record ctx.snapshot.bytes (d.records r)
     rw [ite_eq_right different]
-    exact live i r node
+    exact live i reachable r node
+
+/-- General dead-node preservation, covering any appended source leaf outside the root path.
+All nodes for the retracted version may remain in the array; only their unreachability matters. -/
+theorem retract_preserves_unreachable_dead_node_DAG {σ : KernelSignature} {rules : RuleSet σ}
+    (d : DeclaredSemantics σ) (ctx : IssuanceContext σ) (g : ProofDAG σ rules)
+    (source : Fin σ.sources) (version : Fin σ.versions) (target : RealityAssertion σ)
+    (out : CertifiedOutput σ)
+    (unreachable : ∀ i r, g.node i = .source r → (d.records r).source = source →
+      (d.records r).version = version → ¬ ReachableFromRoot g i)
+    (verified : verifyIssuance d ctx g target out = true) :
+    verifyIssuance d (retractVersion ctx source version) g target out = true := by
+  apply retract_preserves_independent_DAG d ctx g source version target out ?_ verified
+  rintro ⟨i, r, reachable, node, hs, hv⟩
+  exact unreachable i r node hs hv reachable
 
 /-- Identical visible inputs force the same deterministic output, regardless of source anchors. -/
 theorem thmJ1_visible_record_indistinguishability {Ω V A : Type*}
@@ -610,6 +826,38 @@ def independentDAG : ProofDAG exampleSignature exampleRules where
     .inference 3 exampleSubstitution [0, 1, 2, 3, 4]]
   root := 5
 
+/-- The independent six-node proof with an unrelated source-0 leaf appended at index 6. -/
+abbrev deadLeafDAG : ProofDAG exampleSignature exampleRules where
+  size := 7
+  statement := ![recordStatement 1, interpretationCondition.statement, authorityCondition.statement,
+    temporalCondition.statement, coreferenceCondition.statement, exampleTarget.statement,
+    recordStatement 0]
+  node := ![.source 1, .approved interpretationCondition, .approved authorityCondition,
+    .approved temporalCondition, .assumption coreferenceCondition,
+    .inference 3 exampleSubstitution [0, 1, 2, 3, 4], .source 0]
+  root := 5
+
+/-- The two audit attacks: either no premise, or only a record with no explicit lifting condition. -/
+abbrev unconditionalRules (includeRecord : Bool) : RuleSet exampleSignature :=
+  ⟨1, fun _ => ⟨1, if includeRecord then [pattern (.record 0)] else [],
+    pattern (.reality 1)⟩⟩
+
+def unconditionalDAG (includeRecord : Bool) :
+    ProofDAG exampleSignature (unconditionalRules includeRecord) where
+  size := 2
+  statement := ![recordStatement 0, exampleTarget.statement]
+  node := ![.source 0, .inference 0 exampleSubstitution (if includeRecord then [0] else [])]
+  root := 1
+
+theorem unconditional_reality_rule_rejected :
+    ((unconditionalRules false).rule 0).premises = [] ∧
+    ((unconditionalRules true).rule 0).premises = [pattern (.record 0)] ∧
+    verifyIssuance exampleSemantics exampleContext (unconditionalDAG false) exampleTarget
+      ⟨exampleTarget, ∅⟩ = false ∧
+    verifyIssuance exampleSemantics exampleContext (unconditionalDAG true) exampleTarget
+      ⟨exampleTarget, ∅⟩ = false := by
+  refine ⟨rfl, rfl, ?_, ?_⟩ <;> decide +kernel
+
 def contradictoryDAG : ProofDAG exampleSignature exampleRules where
   size := 4
   statement := ![recordStatement 0, authorityCondition.statement, denialCondition.statement,
@@ -627,7 +875,7 @@ theorem example_rules_valid : RulesSemanticallyValid exampleSemantics exampleRul
 set_option maxRecDepth 4096 in
 theorem positive_five_clause_verification :
     verifyIssuance exampleSemantics exampleContext positiveDAG exampleTarget exampleOutput = true :=
-  by decide
+  by decide +kernel
 
 theorem positive_multistep_nonvacuous_certificate :
     (∀ m, Admissible exampleSemantics positiveDAG exampleOutput m →
@@ -639,7 +887,7 @@ theorem positive_multistep_nonvacuous_certificate :
 
 theorem positive_common_model_exactly_one :
     commonModels exampleSemantics positiveDAG exampleOutput = {0} ∧
-      checkModelWitness exampleSemantics positiveDAG exampleOutput 0 = true := by decide
+      checkModelWitness exampleSemantics positiveDAG exampleOutput 0 = true := by decide +kernel
 
 theorem explicit_four_condition_lifting :
     LiftingContract exampleSemantics exampleConditions 0 exampleTarget := by decide
@@ -653,7 +901,7 @@ theorem vacuity_block_witness :
     (∀ m, ¬ Satisfies exampleSemantics m falseTarget.statement) ∧
     ¬ ClauseV exampleSemantics contradictoryDAG contradictoryOutput ∧
     verifyIssuance exampleSemantics exampleContext contradictoryDAG falseTarget
-      contradictoryOutput = false := by decide
+      contradictoryOutput = false := by decide +kernel
 
 /-- The same reopened record holds in both worlds; removing A falsely admits world 1. -/
 theorem condition_erasure_failure_witness :
@@ -664,7 +912,8 @@ theorem condition_erasure_failure_witness :
     Satisfies exampleSemantics 0 exampleTarget.statement ∧
     ¬ Satisfies exampleSemantics 1 exampleTarget.statement ∧
     ¬ ClauseIV positiveDAG { exampleOutput with conditions := ∅ } ∧
-    Admissible exampleSemantics positiveDAG { exampleOutput with conditions := ∅ } 1 := by decide
+    Admissible exampleSemantics positiveDAG { exampleOutput with conditions := ∅ } 1 :=
+  by decide +kernel
 
 theorem retraction_non_falsification_and_multi_path_survival :
     verifyIssuance exampleSemantics exampleContext positiveDAG exampleTarget exampleOutput = true ∧
@@ -679,12 +928,24 @@ theorem retraction_non_falsification_and_multi_path_survival :
       verifyIssuance exampleSemantics (retractVersion exampleContext 0 0)
         other exampleTarget exampleOutput = true) := by
   refine ⟨positive_five_clause_verification, ?_, ?_, ?_, ?_, ?_⟩
-  · decide
-  · decide
+  · decide +kernel
+  · decide +kernel
   · decide
   · intro h
-    exact h 0 (by decide) (by decide)
-  · exact ⟨independentDAG, by decide⟩
+    exact h 0 (by decide +kernel) (by decide)
+  · exact ⟨independentDAG, by decide +kernel⟩
+
+theorem unreachable_dead_source_retraction_witness :
+    deadLeafDAG.node 6 = .source 0 ∧
+    ¬ ReachableFromRoot deadLeafDAG 6 ∧
+    verifyIssuance exampleSemantics exampleContext deadLeafDAG exampleTarget exampleOutput = true ∧
+    verifyIssuance exampleSemantics (retractVersion exampleContext 0 0)
+      deadLeafDAG exampleTarget exampleOutput = true := by
+  have verified : verifyIssuance exampleSemantics exampleContext deadLeafDAG
+      exampleTarget exampleOutput = true := by decide +kernel
+  refine ⟨by decide, by decide +kernel, verified, ?_⟩
+  exact retract_preserves_unreachable_dead_node_DAG exampleSemantics exampleContext deadLeafDAG
+    0 0 exampleTarget exampleOutput (by decide +kernel) verified
 
 def visibleRecordsWithAnchor (_ : Fin 2) : Bytes × ByteRecord exampleSignature :=
   (exampleBytes 0 0, exampleRecord 0)
