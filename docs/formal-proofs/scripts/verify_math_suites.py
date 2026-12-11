@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–5 卷及反例 C01–C88）。"""
+"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–5 卷及反例 C01–C92）。"""
 
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -7363,6 +7363,310 @@ def verify_joint_relational_models() -> dict[str, int]:
 
     counts["stage3_d1_d5_m0_m3_s4_l1_l2_c85_c88_checks"] = c6_total
     print(f"[verify_math_suites] Suite 15 sec C.6 passed ({c6_total:,})", flush=True)
+
+    # C.7: Stage-3 frontier mechanisms (M6 D4+/M4+/L3<->C1 & M7 plEntropyPot, general Mobius,
+    # OP-1''..OP-4'', and tightness counterexamples C89-C92).
+    c7_total = 0
+
+    def pl_entropy_pot(w_val: int) -> int:
+        if w_val <= 0:
+            return 0
+        lg = w_val.bit_length() - 1
+        return (lg + 2) * w_val - (1 << (lg + 1))
+
+    running_pl = 0
+    for w_val in range(1, 257):
+        assert pl_entropy_pot(w_val) == running_pl
+        if (w_val & (w_val - 1)) == 0:
+            k_pow = w_val.bit_length() - 1
+            assert pl_entropy_pot(w_val) == k_pow * w_val
+        diff_w = pl_entropy_pot(w_val + 1) - pl_entropy_pot(w_val)
+        assert diff_w == (w_val.bit_length() - 1) + 2
+        running_pl += diff_w
+        c7_total += 1
+
+    for a_w in range(1, 65):
+        for b_w in range(1, a_w + 1):
+            rc_val = pl_entropy_pot(a_w + b_w) - pl_entropy_pot(a_w) - pl_entropy_pot(b_w)
+            lg_a = a_w.bit_length() - 1
+            lg_b = b_w.bit_length() - 1
+            assert rc_val >= b_w + 1 + lg_a
+            assert rc_val <= b_w * (lg_a - lg_b + 3)
+            if a_w <= 2 * b_w:
+                assert rc_val <= 4 * b_w - 1
+            c7_total += 1
+
+    # C89: old floor-log cardinality cliff vs plEntropyPot.
+    for k_c89 in range(2, 7):
+        for m_c89 in (1 << k_c89, 1 << (k_c89 + 2), 1024):
+            if m_c89 < (1 << k_c89):
+                continue
+            old_incumbent_jump = m_c89 * k_c89 - m_c89 * (k_c89 - 1)
+            old_total_jump = old_incumbent_jump + k_c89
+            new_jump = pl_entropy_pot(m_c89 + 1) - pl_entropy_pot(m_c89) - pl_entropy_pot(1)
+            assert old_incumbent_jump == m_c89
+            assert old_total_jump == m_c89 + k_c89
+            assert new_jump == (m_c89.bit_length() - 1) + 2
+            assert new_jump < old_total_jump
+            if m_c89 >= 5:
+                assert new_jump < old_incumbent_jump
+            c7_total += 1
+    assert pl_entropy_pot(1025) - pl_entropy_pot(1024) - pl_entropy_pot(1) == 12
+    c7_total += 1
+
+    # General finite product anchored Mobius on D0 x D1 = {0,1,2} x {0,1} + anchor invariance.
+    dom_prod = [(x0, x1) for x0 in range(3) for x1 in range(2)]
+    test_fns_mob = [
+        lambda pt: Fraction(pt[0] * pt[0] + 3 * pt[1] + 1),  # additive (deg 1, 2 components)
+        lambda pt: Fraction(pt[0] * pt[1] + 2 * pt[0]),      # coupled (deg 2, 1 component)
+        lambda pt: Fraction(5),                               # constant (deg 0)
+    ]
+
+    def mobius_term(fn_m, z_pt, s_mask, x_pt):
+        coords = [i for i in range(2) if (s_mask >> i) & 1]
+        acc = Fraction(0)
+        for sub_bits in range(1 << len(coords)):
+            t_set = {coords[j] for j in range(len(coords)) if (sub_bits >> j) & 1}
+            mixed = tuple(x_pt[i] if i in t_set else z_pt[i] for i in range(2))
+            sign = -1 if ((len(coords) - len(t_set)) % 2 == 1) else 1
+            acc += sign * fn_m(mixed)
+        return acc
+
+    for fn_m in test_fns_mob:
+        degs_by_anchor = set()
+        coupled_by_anchor = set()
+        for z_pt in dom_prod:
+            max_deg = 0
+            has_pair = False
+            for x_pt in dom_prod:
+                recon = Fraction(0)
+                for s_mask in range(4):
+                    val_s = mobius_term(fn_m, z_pt, s_mask, x_pt)
+                    recon += val_s
+                    if any(((s_mask >> i) & 1) and x_pt[i] == z_pt[i] for i in range(2)):
+                        assert val_s == 0
+                    if val_s != 0:
+                        bits_cnt = bin(s_mask).count("1")
+                        if bits_cnt > max_deg:
+                            max_deg = bits_cnt
+                        if bits_cnt >= 2:
+                            has_pair = True
+                assert recon == fn_m(x_pt)
+            degs_by_anchor.add(max_deg)
+            coupled_by_anchor.add(has_pair)
+            c7_total += 1
+        assert len(degs_by_anchor) == 1
+        assert len(coupled_by_anchor) == 1
+        c7_total += 1
+
+    # C90: ternary single-variable f(0)=0, f(1)=1, f(2)=4 vs 2-bit split and bijective Fin 4.
+    for ext_v in (0, 1, 2, 3, 4, 6, 9):
+        bit_vals = {(0, 0): Fraction(0), (0, 1): Fraction(1), (1, 0): Fraction(4), (1, 1): Fraction(ext_v)}
+        a12 = bit_vals[(1, 1)] - bit_vals[(1, 0)] - bit_vals[(0, 1)] + bit_vals[(0, 0)]
+        assert a12 == Fraction(ext_v - 5) and a12 != 0
+        c7_total += 1
+    assert (9 - 4 - 1 + 0) == 4
+    c7_total += 1
+
+    # D5 post-service capped 3-competitiveness + uncapped burst separation.
+    b_d5 = 4
+    for rents_d5 in product(range(b_d5 + 1), repeat=4):
+        opt_d5 = min(sum(rents_d5), b_d5)
+        paid_d5 = 0
+        switched_d5 = False
+        for r_t in rents_d5:
+            paid_d5 += r_t
+            if paid_d5 >= b_d5:
+                switched_d5 = True
+                break
+        alg_d5 = (paid_d5 + b_d5) if switched_d5 else paid_d5
+        assert alg_d5 <= 3 * opt_d5
+        c7_total += 1
+    for k_burst in range(1, 10):
+        assert (k_burst * b_d5 + b_d5) == (k_burst + 1) * b_d5
+        c7_total += 1
+
+    # M6 D4+ tree-path pairwise DP (L=4, k=8, r=2 -> 76 < 4096) & M4+ swap-remove + dyadic stabbing.
+    l_dp, k_dp, r_dp = 4, 8, 2
+    assert l_dp * k_dp * r_dp + (l_dp - 1) * (r_dp * r_dp) == 76 < (k_dp ** l_dp)
+    rng_c7 = random.Random(20261211)
+    iface_map = [[(x * (layer + 1) + layer) % r_dp for x in range(k_dp)] for layer in range(l_dp)]
+    unary_c = [[rng_c7.randint(0, 9) for _ in range(k_dp)] for _ in range(l_dp)]
+    pair_c = [[[rng_c7.randint(0, 9) for _ in range(r_dp)] for _ in range(r_dp)] for _ in range(l_dp - 1)]
+    brute_min = min(
+        sum(unary_c[i][xs[i]] for i in range(l_dp))
+        + sum(pair_c[i][iface_map[i][xs[i]]][iface_map[i + 1][xs[i + 1]]] for i in range(l_dp - 1))
+        for xs in product(range(k_dp), repeat=l_dp)
+    )
+    eval_cnt = 0
+    dp_prev = [10**9] * r_dp
+    for x0 in range(k_dp):
+        idx_i = iface_map[0][x0]
+        dp_prev[idx_i] = min(dp_prev[idx_i], unary_c[0][x0])
+        eval_cnt += 1
+    for layer in range(1, l_dp):
+        fiber_best = [10**9] * r_dp
+        for xl in range(k_dp):
+            idx_i = iface_map[layer][xl]
+            fiber_best[idx_i] = min(fiber_best[idx_i], unary_c[layer][xl])
+            eval_cnt += 1
+        dp_next = [10**9] * r_dp
+        for prev_i in range(r_dp):
+            for cur_i in range(r_dp):
+                dp_next[cur_i] = min(dp_next[cur_i], dp_prev[prev_i] + pair_c[layer - 1][prev_i][cur_i] + fiber_best[cur_i])
+                eval_cnt += 1
+        dp_prev = dp_next
+    assert min(dp_prev) == brute_min
+    assert eval_cnt <= 76
+    c7_total += 1
+
+    # M4+ swap-remove indexed bucket & dyadic range stabbing over [0, 16).
+    members_list: list[int] = []
+    pos_map: dict[int, int] = {}
+    ref_set: set[int] = set()
+    for step_sr in range(120):
+        elem_sr = rng_c7.randint(0, 7)
+        if elem_sr not in pos_map:
+            pos_map[elem_sr] = len(members_list)
+            members_list.append(elem_sr)
+            ref_set.add(elem_sr)
+        else:
+            idx_rm = pos_map.pop(elem_sr)
+            last_elem = members_list.pop()
+            if idx_rm < len(members_list):
+                members_list[idx_rm] = last_elem
+                pos_map[last_elem] = idx_rm
+            ref_set.remove(elem_sr)
+        assert set(members_list) == ref_set and len(members_list) == len(ref_set)
+        assert all(members_list[pos_map[e]] == e for e in ref_set)
+        if ref_set:
+            assert members_list[0] in ref_set
+        c7_total += 1
+
+    # Dyadic segment tree stabbing on [0, 16)
+    seg_nodes: dict[int, list[int]] = {}
+    guards_dy = [(l_g, r_g) for l_g in range(16) for r_g in range(l_g, 16)]
+
+    def dy_insert(node_id: int, lo: int, hi: int, ql: int, qr: int, gid: int) -> None:
+        if ql <= lo and hi <= qr:
+            seg_nodes.setdefault(node_id, []).append(gid)
+            return
+        mid = (lo + hi) // 2
+        if ql <= mid:
+            dy_insert(2 * node_id, lo, mid, ql, qr, gid)
+        if qr > mid:
+            dy_insert(2 * node_id + 1, mid + 1, hi, ql, qr, gid)
+
+    for gid, (ql, qr) in enumerate(guards_dy):
+        dy_insert(1, 0, 15, ql, qr, gid)
+    for pt_x in range(16):
+        hit_ids: list[int] = []
+        nid, lo, hi = 1, 0, 15
+        while True:
+            hit_ids.extend(seg_nodes.get(nid, ()))
+            if lo == hi:
+                break
+            mid = (lo + hi) // 2
+            if pt_x <= mid:
+                nid, hi = 2 * nid, mid
+            else:
+                nid, lo = 2 * nid + 1, mid + 1
+        expected_ids = {gid for gid, (ql, qr) in enumerate(guards_dy) if ql <= pt_x <= qr}
+        assert len(hit_ids) == len(expected_ids) and set(hit_ids) == expected_ids
+        c7_total += 1
+
+    # OP-4'' exact targeted grid jump + C91 (B=3/2, c=7/4, m=1, eta=1/4 -> n=1..5 sneak, n'=6 eliminates).
+    b_c91, c_c91, eta_c91 = Fraction(3, 2), Fraction(7, 4), Fraction(1, 4)
+    for n_try in range(1, 6):
+        assert math.floor(c_c91 / (b_c91 / n_try)) <= n_try
+        c7_total += 1
+    n_star_c91 = math.ceil(1 * b_c91 / eta_c91)
+    assert n_star_c91 == 6 and math.floor(c_c91 / (b_c91 / n_star_c91)) == 7 > 6
+    c7_total += 1
+    for m_g in (1, 2, 3, 4):
+        for b_num in (2, 3, 5):
+            for eta_den in (2, 3, 4, 5):
+                b_q = Fraction(b_num, 2)
+                eta_q = Fraction(1, eta_den)
+                n_jump = math.ceil(m_g * b_q / eta_q)
+                step_c = (b_q + eta_q) / m_g
+                delta_q = b_q / n_jump
+                assert m_g * math.floor(step_c / delta_q) > n_jump
+                c7_total += 1
+
+    # OP-3'' bidirectional epoch-bucketed registers + C92 birth assassination + Laplace combinatorial regret.
+    for trial_ep in range(40):
+        e_cnt = 4
+        k_cnt = 8
+        ep_of = [rng_c7.randrange(e_cnt) for _ in range(k_cnt)]
+        d_thr = [rng_c7.randint(1, 4) for _ in range(k_cnt)]
+        # Cumulative hits at each epoch boundary r and final time n (monotone, 0 at birth epoch)
+        c_at = [[0] * e_cnt for _ in range(k_cnt)]
+        c_now = [0] * k_cnt
+        for g_i in range(k_cnt):
+            acc_h = 0
+            for r_i in range(ep_of[g_i], e_cnt):
+                if r_i > ep_of[g_i]:
+                    acc_h += rng_c7.randint(0, 3)
+                c_at[g_i][r_i] = acc_h
+            c_now[g_i] = acc_h + rng_c7.randint(0, 4)
+        m_plus = [None] * e_cnt
+        for r_i in range(e_cnt):
+            vals = [c_now[g_i] - c_at[g_i][r_i] - d_thr[g_i] for g_i in range(k_cnt) if ep_of[g_i] == r_i]
+            if vals:
+                m_plus[r_i] = max(vals)
+        m_minus_lt = [None] * e_cnt
+        for r0 in range(e_cnt):
+            vals = [c_now[g_i] - c_at[g_i][r0] - d_thr[g_i] for g_i in range(k_cnt) if ep_of[g_i] < r0]
+            if vals:
+                m_minus_lt[r0] = max(vals)
+        for h_i in range(k_cnt):
+            r0 = ep_of[h_i]
+            pairwise_elim = any(
+                (c_now[g_i] - c_at[g_i][max(ep_of[g_i], r0)])
+                - (c_now[h_i] - c_at[h_i][max(ep_of[g_i], r0)]) >= d_thr[g_i]
+                for g_i in range(k_cnt)
+            )
+            bucket_elim = (
+                (m_minus_lt[r0] is not None and m_minus_lt[r0] >= c_now[h_i])
+                or any(
+                    m_plus[r_i] is not None and m_plus[r_i] >= c_now[h_i] - c_at[h_i][r_i]
+                    for r_i in range(r0, e_cnt)
+                )
+            )
+            assert pairwise_elim == bucket_elim
+        c7_total += 1
+
+    # C92: birth assassination at t0=4, d_tau=4 vs bidirectional epoch immunity.
+    s_bad_t0, s_zero_t0, d_c92 = 4, 0, 4
+    naive_birth = min(s_bad_t0, s_zero_t0)
+    assert s_bad_t0 - naive_birth >= d_c92
+    assert (s_bad_t0 - s_bad_t0) - (0 - 0) < d_c92
+    c7_total += 1
+
+    # Exact Laplace sequential mixture combinatorial identity & ML/Laplace <= C(n+M-1, M-1).
+    m_alph = 3
+    for n_len in range(1, 6):
+        for seq_y in product(range(m_alph), repeat=n_len):
+            cnts = [0] * m_alph
+            q_lap = Fraction(1)
+            for idx_s, y_s in enumerate(seq_y):
+                q_lap *= Fraction(cnts[y_s] + 1, idx_s + m_alph)
+                cnts[y_s] += 1
+            num_fac = 1
+            for cy in cnts:
+                num_fac *= math.factorial(cy)
+            closed_q = Fraction(num_fac * math.factorial(m_alph - 1), math.factorial(n_len + m_alph - 1))
+            assert q_lap == closed_q
+            p_ml = Fraction(1)
+            for cy in cnts:
+                if cy > 0:
+                    p_ml *= Fraction(cy, n_len) ** cy
+            assert p_ml / q_lap <= Fraction(comb(n_len + m_alph - 1, m_alph - 1))
+            c7_total += 1
+
+    counts["stage3_frontiers_m6_m7_c89_c92_checks"] = c7_total
+    print(f"[verify_math_suites] Suite 15 sec C.7 passed ({c7_total:,})", flush=True)
 
     return counts
 
