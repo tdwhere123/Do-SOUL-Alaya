@@ -444,22 +444,6 @@ theorem policyValue_attained (h : ℕ) (x : X) (F : CausalPolicy A Y h → Prop)
   obtain ⟨hlegal, hF⟩ := Finset.mem_filter.mp hπ
   exact ⟨π, (Finset.mem_filter.mp hlegal).2, hF, he.symm⟩
 
-/-- Explicit finite argmin extraction; `none` records infeasibility. -/
-noncomputable def extractPolicy (h : ℕ) (x : X) (F : CausalPolicy A Y h → Prop) :
-    Option (CausalPolicy A Y h) := by
-  classical
-  exact if hv : policyValue E h x F < ⊤ then
-    some (Classical.choose (policyValue_attained E h x F hv)) else none
-
-theorem extractPolicy_spec (h : ℕ) (x : X) (F : CausalPolicy A Y h → Prop)
-    (hv : policyValue E h x F < ⊤) :
-    ∃ π, extractPolicy E h x F = some π ∧ Legal E h x π ∧ F π ∧
-      ((policyPoint E E.cost h x π).2 : WithTop ℚ) = policyValue E h x F := by
-  classical
-  refine ⟨Classical.choose (policyValue_attained E h x F hv), ?_,
-    Classical.choose_spec (policyValue_attained E h x F hv)⟩
-  simp [extractPolicy, hv]
-
 noncomputable def exactValue (h : ℕ) (x : X) (B : Fin p → ℚ) : WithTop ℚ :=
   policyValue E h x fun π ↦ ∀ i, (policyPoint E E.cost h x π).1 i ≤ B i
 
@@ -832,12 +816,6 @@ noncomputable def Vupper (h : ℕ) (x : X) (b : Fin p → ℤ) : WithTop ℚ :=
 noncomputable def Vlower (h : ℕ) (x : X) (b : Fin p → ℤ) : WithTop ℚ :=
   policyValue E h x (gridFeasible E G false h x b)
 
-noncomputable def extractUpperPolicy (h : ℕ) (x : X) (b : Fin p → ℤ) :
-    Option (CausalPolicy A Y h) := extractPolicy E h x (gridFeasible E G true h x b)
-
-noncomputable def extractLowerPolicy (h : ℕ) (x : X) (b : Fin p → ℤ) :
-    Option (CausalPolicy A Y h) := extractPolicy E h x (gridFeasible E G false h x b)
-
 omit [Fintype A] [Fintype Y] in
 theorem quantized_policy_resource_bounds (h : ℕ) (x : X) (π : CausalPolicy A Y h)
     (hG : PolicyGuard E (zeroStep E G) h x π) (i : Fin p) :
@@ -911,24 +889,6 @@ theorem thmJ5_two_sided_budget_quantization_sandwich_and_slack (H : ℕ) (x : X)
       linarith [hB i]
     simpa only [ite_true, Int.cast_natCast, G.mesh_mul_cells] using ht
   · exact policyValue_mono E H x _ _ fun π _ hπ ↦ lower_replay_feasible E G H x π hπ
-
-theorem extractUpperPolicy_replay (H : ℕ) (x : X)
-    (hv : Vupper E G H x (fun i ↦ G.cells i) < ⊤) :
-    ∃ π, extractUpperPolicy E G H x (fun i ↦ G.cells i) = some π ∧
-      Legal E H x π ∧
-      (∀ i, (policyPoint E E.cost H x π).1 i ≤ G.budget i) ∧
-      ((policyPoint E E.cost H x π).2 : WithTop ℚ) = Vupper E G H x (fun i ↦ G.cells i) := by
-  obtain ⟨π, he, hlegal, hgrid, hloss⟩ := extractPolicy_spec E H x _ hv
-  exact ⟨π, he, hlegal, upper_replay_feasible E G H x π hgrid, hloss⟩
-
-theorem extractLowerPolicy_replay (H : ℕ) (x : X)
-    (hv : Vlower E G H x (fun i ↦ G.cells i) < ⊤) :
-    ∃ π, extractLowerPolicy E G H x (fun i ↦ G.cells i) = some π ∧
-      Legal E H x π ∧
-      (∀ i, (policyPoint E E.cost H x π).1 i ≤ G.budget i + H * G.mesh i) ∧
-      ((policyPoint E E.cost H x π).2 : WithTop ℚ) = Vlower E G H x (fun i ↦ G.cells i) := by
-  obtain ⟨π, he, hlegal, hgrid, hloss⟩ := extractPolicy_spec E H x _ hv
-  exact ⟨π, he, hlegal, lower_replay_feasible E G H x π hgrid, hloss⟩
 
 end QuantizedValues
 
@@ -1054,27 +1014,268 @@ theorem executable_of_resource_feasible (h : ℕ) (x : X) (B : Fin p → ℚ)
       have hn := policy_resource_nonneg E E.cost E.cost_nonneg h (E.next x a y) (k y) i
       linarith [hr i]
 
-variable [Fintype A] [Fintype Y]
-
-/-- Upper-table extraction is executable under true budgets, at every prefix. -/
-theorem extractUpperPolicy_executable (G : BudgetGrid p) (H : ℕ) (x : X)
-    (hv : Vupper E G H x (fun i ↦ G.cells i) < ⊤) :
-    ∃ π, extractUpperPolicy E G H x (fun i ↦ G.cells i) = some π ∧
-      ExecutableUnderBudget E H x G.budget π ∧
-      ((policyPoint E E.cost H x π).2 : WithTop ℚ) = Vupper E G H x (fun i ↦ G.cells i) := by
-  obtain ⟨π, he, hl, hr, hvπ⟩ := extractUpperPolicy_replay E G H x hv
-  exact ⟨π, he, executable_of_resource_feasible E H x G.budget π hl hr, hvπ⟩
-
-/-- Lower-table extraction replays at every prefix under the expanded true budget. -/
-theorem extractLowerPolicy_executable (G : BudgetGrid p) (H : ℕ) (x : X)
-    (hv : Vlower E G H x (fun i ↦ G.cells i) < ⊤) :
-    ∃ π, extractLowerPolicy E G H x (fun i ↦ G.cells i) = some π ∧
-      ExecutableUnderBudget E H x (fun i ↦ G.budget i + H * G.mesh i) π ∧
-      ((policyPoint E E.cost H x π).2 : WithTop ℚ) = Vlower E G H x (fun i ↦ G.cells i) := by
-  obtain ⟨π, he, hl, hr, hvπ⟩ := extractLowerPolicy_replay E G H x hv
-  exact ⟨π, he, executable_of_resource_feasible E H x _ π hl hr, hvπ⟩
-
 end BudgetReplay
+
+section PointerTable
+
+variable {X A Y : Type} {p : ℕ} [Fintype A] [Fintype Y]
+variable [LinearOrder A] [DecidableEq Y]
+variable (E : ExecutionModel X A Y p) (G : BudgetGrid p)
+variable [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)]
+
+/-- These are executable model inputs; no decision procedure for policy trees is used. -/
+def gridActionAdmissible (x : X) (a : A) : Prop :=
+  E.enabled x a ∧ ∀ y ∈ E.support x a,
+    E.peak x a y ≤ E.capacity ∧ ∀ i, G.budget i = 0 → E.cost x a y i = 0
+
+instance (x : X) (a : A) : Decidable (gridActionAdmissible E G x a) :=
+  inferInstanceAs (Decidable (E.enabled x a ∧ ∀ y ∈ E.support x a,
+    E.peak x a y ≤ E.capacity ∧ ∀ i, G.budget i = 0 → E.cost x a y i = 0))
+
+/-- Bottom-up integer-grid DP. Only the preceding horizon is read. Negative
+physical balances fail even at terminals; a zero mesh ignores its integer coordinate. -/
+def bellmanTable (upper : Bool) : ℕ → X → (Fin p → ℤ) → WithTop ℚ
+  | 0, x, b => if E.terminal x ∧ ∀ i, 0 ≤ G.mesh i * (b i : ℚ) then E.loss x else ⊤
+  | h + 1, x, b => if E.terminal x then
+      if ∀ i, 0 ≤ G.mesh i * (b i : ℚ) then E.loss x else ⊤
+    else (Finset.univ : Finset A).inf fun a ↦
+      if gridActionAdmissible E G x a then
+        (E.support x a).sup' (E.support_nonempty x a) fun y ↦
+          bellmanTable upper h (E.next x a y)
+            (fun i ↦ b i - gridUnits E G upper x a y i)
+      else ⊤
+
+def pointerActionValue (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+    (a : A) : WithTop ℚ :=
+  if gridActionAdmissible E G x a then
+    (E.support x a).sup' (E.support_nonempty x a) fun y ↦
+      bellmanTable E G upper h (E.next x a y)
+        (fun i ↦ b i - gridUnits E G upper x a y i)
+  else ⊤
+
+/-- A structural finite-list scan, with the first action winning ties. -/
+def firstOptimalAction (f : A → WithTop ℚ) (v : WithTop ℚ) : List A → Option A
+  | [] => none
+  | a :: as => if f a = v ∧ v < ⊤ then some a else firstOptimalAction f v as
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem firstOptimalAction_complete (f : A → WithTop ℚ) (v : WithTop ℚ)
+    (as : List A) (hv : v < ⊤) (ha : ∃ a ∈ as, f a = v) :
+    ∃ a, firstOptimalAction f v as = some a ∧ f a = v := by
+  induction as with
+  | nil => simp at ha
+  | cons a as ih =>
+    by_cases he : f a = v
+    · exact ⟨a, by simp [firstOptimalAction, he, hv], he⟩
+    · obtain ⟨b, hb, hbe⟩ := ha
+      have hbas : b ∈ as := by
+        rcases List.mem_cons.mp hb with hba | hbas
+        · subst b
+          exact (he hbe).elim
+        · exact hbas
+      obtain ⟨c, hc, hce⟩ := ih ⟨b, hbas, hbe⟩
+      exact ⟨c, by simpa [firstOptimalAction, he] using hc, hce⟩
+
+/-- The saved DP pointer contains one action, never a chosen full policy tree.
+The fixed action order makes all ties deterministic. -/
+def bellmanPointer (upper : Bool) : ℕ → X → (Fin p → ℤ) → Option A
+  | 0, _, _ => none
+  | h + 1, x, b => if E.terminal x then none else
+      firstOptimalAction (pointerActionValue E G upper h x b)
+        (bellmanTable E G upper (h + 1) x b) (Finset.univ.sort (· ≤ ·))
+
+/-- Replay saved pointers, deducting integer charges before decoding each child.
+Off-support children are harmless stops. A failed supported child fails the decoder. -/
+def decodePointerPolicy (upper : Bool) :
+    (h : ℕ) → X → (Fin p → ℤ) → Option (CausalPolicy A Y h)
+  | 0, x, b => if E.terminal x ∧ ∀ i, 0 ≤ G.mesh i * (b i : ℚ)
+      then some (stopPolicy 0) else none
+  | h + 1, x, b => if E.terminal x then
+      if ∀ i, 0 ≤ G.mesh i * (b i : ℚ) then some (stopPolicy (h + 1)) else none
+    else match bellmanPointer E G upper (h + 1) x b with
+      | none => none
+      | some a =>
+        let children := fun y ↦ decodePointerPolicy upper h (E.next x a y)
+          (fun i ↦ b i - gridUnits E G upper x a y i)
+        if ∀ y ∈ E.support x a, (children y).isSome then
+          some (Sum.inr (a, fun y ↦ (children y).getD (stopPolicy h)))
+        else none
+
+omit [LinearOrder A] [DecidableEq Y] [DecidablePred E.terminal]
+    [∀ x, DecidablePred (E.enabled x)] in
+theorem gridValue_negative (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+    (hb : ¬ ∀ i, 0 ≤ G.mesh i * (b i : ℚ)) : gridValue E G upper h x b = ⊤ := by
+  classical
+  push Not at hb
+  obtain ⟨i, hi⟩ := hb
+  apply top_le_iff.mp
+  apply le_policyValue
+  intro π _ hπ
+  have hn := policy_resource_nonneg E (if upper then upperCharge E G else lowerCharge E G)
+    (fun x a y i ↦ by
+      rw [gridUnits_scaled]
+      exact mul_nonneg (G.mesh_nonneg i) (by exact_mod_cast gridUnits_nonneg E G upper x a y i))
+    h x π i
+  exact (not_le_of_gt hi (hn.trans (hπ.2 i))).elim
+
+omit [LinearOrder A] in
+theorem bellmanTable_eq_gridValue (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ) :
+    bellmanTable E G upper h x b = gridValue E G upper h x b := by
+  induction h generalizing x b with
+  | zero =>
+    by_cases ht : E.terminal x
+    · by_cases hb : ∀ i, 0 ≤ G.mesh i * (b i : ℚ)
+      · rw [bellmanTable, ite_eq_left ⟨ht, hb⟩]
+        change (E.loss x : WithTop ℚ) = budgetValue E
+          (if upper then upperCharge E G else lowerCharge E G) (zeroStep E G) 0 x
+          (fun i ↦ G.mesh i * (b i : ℚ))
+        exact (budgetValue_terminal E _ _ 0 x _ ht hb).symm
+      · simp [bellmanTable, hb, gridValue_negative E G upper 0 x b hb]
+    · simp [bellmanTable, ht, gridValue_zero_nonterminal E G upper x b ht]
+  | succ h ih =>
+    by_cases ht : E.terminal x
+    · by_cases hb : ∀ i, 0 ≤ G.mesh i * (b i : ℚ)
+      · rw [bellmanTable, ite_eq_left ht, ite_eq_left hb]
+        change (E.loss x : WithTop ℚ) = budgetValue E
+          (if upper then upperCharge E G else lowerCharge E G) (zeroStep E G) (h + 1) x
+          (fun i ↦ G.mesh i * (b i : ℚ))
+        exact (budgetValue_terminal E _ _ (h + 1) x _ ht hb).symm
+      · simp [bellmanTable, ht, hb, gridValue_negative E G upper (h + 1) x b hb]
+    · rw [bellmanTable, ite_eq_right ht, eq8_7c_integer_grid_bellman E G upper h x b ht]
+      simp_rw [ih]
+      apply Finset.inf_congr rfl
+      intro a _
+      by_cases ha : gridActionAdmissible E G x a
+      · have ha' : E.enabled x a ∧ ∀ y ∈ E.support x a,
+            E.peak x a y ≤ E.capacity ∧ zeroStep E G x a y := ha
+        rw [ite_eq_left ha, ite_eq_left ha']
+      · have ha' : ¬ (E.enabled x a ∧ ∀ y ∈ E.support x a,
+            E.peak x a y ≤ E.capacity ∧ zeroStep E G x a y) := ha
+        rw [ite_eq_right ha, ite_eq_right ha']
+
+theorem bellmanPointer_spec (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+    (ht : ¬ E.terminal x) (hv : bellmanTable E G upper (h + 1) x b < ⊤) :
+    ∃ a, bellmanPointer E G upper (h + 1) x b = some a ∧
+      gridActionAdmissible E G x a ∧
+      (E.support x a).sup' (E.support_nonempty x a) (fun y ↦
+        bellmanTable E G upper h (E.next x a y)
+          (fun i ↦ b i - gridUnits E G upper x a y i)) =
+        bellmanTable E G upper (h + 1) x b := by
+  have he : bellmanTable E G upper (h + 1) x b =
+      (Finset.univ : Finset A).inf (pointerActionValue E G upper h x b) := by
+    rw [bellmanTable, ite_eq_right ht]
+    rfl
+  have hne : (Finset.univ : Finset A).Nonempty := by
+    by_contra hn
+    rw [he, Finset.not_nonempty_iff_eq_empty.mp hn] at hv
+    simp at hv
+  obtain ⟨a, _, ha⟩ := finiteInf_attained (Finset.univ : Finset A)
+    (pointerActionValue E G upper h x b) hne
+  obtain ⟨a, hp, ha⟩ := firstOptimalAction_complete
+    (pointerActionValue E G upper h x b) _ (Finset.univ.sort (· ≤ ·)) hv
+    ⟨a, by simp, ha.symm.trans he.symm⟩
+  have had : gridActionAdmissible E G x a := by
+    by_contra hn
+    simp [pointerActionValue, hn] at ha
+    exact (ne_of_lt hv) ha.symm
+  exact ⟨a, by simpa [bellmanPointer, ht] using hp, had,
+    by simpa [pointerActionValue, had] using ha⟩
+
+/-- Finite DP entries decode to legal, grid-feasible policies with exactly the
+saved value. The proof follows the decoder, not finite enumeration of policies. -/
+theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+    (hv : gridValue E G upper h x b < ⊤) :
+    ∃ π, decodePointerPolicy E G upper h x b = some π ∧ Legal E h x π ∧
+      gridFeasible E G upper h x b π ∧
+      ((policyPoint E E.cost h x π).2 : WithTop ℚ) = gridValue E G upper h x b := by
+  have hv' : bellmanTable E G upper h x b < ⊤ :=
+    (bellmanTable_eq_gridValue E G upper h x b).symm ▸ hv
+  induction h generalizing x b with
+  | zero =>
+    have hc : E.terminal x ∧ ∀ i, 0 ≤ G.mesh i * (b i : ℚ) := by
+      by_contra hn
+      simp [bellmanTable, hn] at hv'
+    refine ⟨stopPolicy 0, by simp [decodePointerPolicy, hc], hc.1, ⟨trivial, hc.2⟩, ?_⟩
+    rw [← bellmanTable_eq_gridValue]
+    simp [bellmanTable, hc, policyPoint]
+  | succ h ih =>
+    by_cases ht : E.terminal x
+    · have hb : ∀ i, 0 ≤ G.mesh i * (b i : ℚ) := by
+        by_contra hn
+        simp [bellmanTable, ht, hn] at hv'
+      refine ⟨stopPolicy (h + 1), by simp [decodePointerPolicy, ht, hb], ht,
+        ⟨trivial, hb⟩, ?_⟩
+      rw [← bellmanTable_eq_gridValue]
+      simp [bellmanTable, ht, hb, policyPoint, stopPolicy]
+    · obtain ⟨a, hp, had, ha⟩ := bellmanPointer_spec E G upper h x b ht hv'
+      let children := fun y ↦ decodePointerPolicy E G upper h (E.next x a y)
+        (fun i ↦ b i - gridUnits E G upper x a y i)
+      let k := fun y ↦ (children y).getD (stopPolicy h)
+      have hc (y : Y) (hy : y ∈ E.support x a) :
+          (children y).isSome ∧ Legal E h (E.next x a y) (k y) ∧
+          gridFeasible E G upper h (E.next x a y)
+            (fun i ↦ b i - gridUnits E G upper x a y i) (k y) ∧
+          ((policyPoint E E.cost h (E.next x a y) (k y)).2 : WithTop ℚ) =
+            gridValue E G upper h (E.next x a y)
+              (fun i ↦ b i - gridUnits E G upper x a y i) := by
+        have hvy : bellmanTable E G upper h (E.next x a y)
+            (fun i ↦ b i - gridUnits E G upper x a y i) < ⊤ :=
+          (Finset.le_sup' _ hy).trans_lt (ha ▸ hv')
+        rw [bellmanTable_eq_gridValue] at hvy
+        obtain ⟨π, he, hl, hg, hvπ⟩ := ih _ _ hvy
+          ((bellmanTable_eq_gridValue E G upper h _ _).symm ▸ hvy)
+        have hk : k y = π := by simp [k, children, he]
+        exact ⟨by simp [children, he], hk.symm ▸ hl, hk.symm ▸ hg, hk.symm ▸ hvπ⟩
+      have hrem (y : Y) : (fun i ↦ G.mesh i * (b i : ℚ) -
+          (if upper then upperCharge E G else lowerCharge E G) x a y i) =
+          (fun i ↦ G.mesh i * ((b i - gridUnits E G upper x a y i : ℤ) : ℚ)) := by
+        funext i
+        rw [gridUnits_scaled, Int.cast_sub]
+        ring
+      have hπ := (budgetPredicate_act_iff E
+        (if upper then upperCharge E G else lowerCharge E G) (zeroStep E G)
+        h x (fun i ↦ G.mesh i * (b i : ℚ)) a k).mpr
+        ⟨ht, had.1, fun y hy ↦ ⟨(had.2 y hy).1, (had.2 y hy).2,
+          (hc y hy).2.1, by rw [hrem y]; exact (hc y hy).2.2.1⟩⟩
+      refine ⟨Sum.inr (a, k), ?_, hπ.1, hπ.2, ?_⟩
+      · simp only [decodePointerPolicy, ite_eq_right ht, hp]
+        rw [ite_eq_left (fun y hy ↦ (hc y hy).1)]
+      · rw [coe_policy_loss_act, ← bellmanTable_eq_gridValue, ← ha]
+        have he (y : Y) (hy : y ∈ E.support x a) :
+            ((policyPoint E E.cost h (E.next x a y) (k y)).2 : WithTop ℚ) =
+              bellmanTable E G upper h (E.next x a y)
+                (fun i ↦ b i - gridUnits E G upper x a y i) :=
+          (hc y hy).2.2.2.trans (bellmanTable_eq_gridValue E G upper h _ _).symm
+        apply le_antisymm
+        · apply Finset.sup'_le (E.support_nonempty x a)
+          intro y hy
+          rw [he y hy]
+          exact Finset.le_sup' (fun y ↦ bellmanTable E G upper h (E.next x a y)
+            (fun i ↦ b i - gridUnits E G upper x a y i)) hy
+        · apply Finset.sup'_le (E.support_nonempty x a)
+          intro y hy
+          rw [← he y hy]
+          exact Finset.le_sup' (fun y ↦
+            ((policyPoint E E.cost h (E.next x a y) (k y)).2 : WithTop ℚ)) hy
+
+/-- J5 operational extraction: every supported prefix checks the actual rational
+fee and the exact physical peak. Lower rounding uses precisely the stated slack. -/
+theorem decodePointerPolicy_sound_and_executable (upper : Bool) (H : ℕ) (x : X)
+    (hv : gridValue E G upper H x (fun i ↦ G.cells i) < ⊤) :
+    ∃ π, decodePointerPolicy E G upper H x (fun i ↦ G.cells i) = some π ∧
+      Legal E H x π ∧
+      ExecutableUnderBudget E H x
+        (fun i ↦ if upper then G.budget i else G.budget i + H * G.mesh i) π ∧
+      ((policyPoint E E.cost H x π).2 : WithTop ℚ) =
+        gridValue E G upper H x (fun i ↦ G.cells i) := by
+  obtain ⟨π, he, hl, hg, hvπ⟩ := decodePointerPolicy_sound E G upper H x _ hv
+  refine ⟨π, he, hl, executable_of_resource_feasible E H x _ π hl ?_, hvπ⟩
+  cases upper with
+  | false => exact lower_replay_feasible E G H x π hg
+  | true => exact upper_replay_feasible E G H x π hg
+
+end PointerTable
 
 section DyadicArithmetic
 
@@ -1403,21 +1604,14 @@ instance : Fintype ManifestAction where
   elems := {.probe, .build false, .build true, .direct, .cached, .evict, .exit}
   complete := by intro x; cases x with | build r => cases r <;> simp | _ => simp
 
-/-- A single cache slot enforces capacity one structurally. The paid counter is
-a finite public ledger, not a remaining budget; 15 covers every five-action run. -/
+/-- A single cache slot enforces capacity one structurally. The unbounded paid
+ledger records actual fees and imposes no action or horizon restriction. -/
 structure ManifestState where
   phase : ManifestPhase
   cache : Option Bool
   known : Option Bool
-  billed : Fin 16
+  billed : ℕ
   deriving DecidableEq
-
-instance : Fintype ManifestState := Fintype.ofEquiv
-  (ManifestPhase × Option Bool × Option Bool × Fin 16)
-  { toFun := fun x ↦ ⟨x.1, x.2.1, x.2.2.1, x.2.2.2⟩
-    invFun := fun x ↦ (x.phase, x.cache, x.known, x.billed)
-    left_inv := by intro x; rfl
-    right_inv := by intro x; rfl }
 
 def manifestInitial : ManifestState := ⟨.q₀, none, none, 0⟩
 
@@ -1434,10 +1628,10 @@ def manifestTerminal (x : ManifestState) : Bool :=
   x.phase == .complete || x.phase == .exited
 
 def manifestEnabled (allowProbe allowExit : Bool) (x : ManifestState) (a : ManifestAction) : Bool :=
-  !manifestTerminal x && decide (x.billed.val + manifestFee a < 16) &&
+  !manifestTerminal x &&
     match a with
     | .probe => allowProbe && x.known.isNone
-    | .build _ => x.cache.isNone
+    | .build r => decide (x.cache ≠ some r)
     | .direct => true
     | .cached => x.cache.isSome && (x.phase == .q₀ || x.cache == x.known)
     | .evict => x.cache.isSome
@@ -1462,7 +1656,7 @@ def manifestNext (x : ManifestState) (a : ManifestAction) (y : Option Bool) : Ma
     | _ => x.phase
   cache := match a with | .build r => some r | .evict => none | _ => x.cache
   known := match y with | some r => some r | none => x.known
-  billed := ⟨(x.billed.val + manifestFee a) % 16, Nat.mod_lt _ (by norm_num)⟩
+  billed := x.billed + manifestFee a
 
 /-- The hidden root is persistent; probes and the first service reveal it. -/
 def manifestTransition (θ : Bool) (x : ManifestState) (a : ManifestAction)
@@ -1552,10 +1746,10 @@ def manifestModel (allowProbe costObjective : Bool) :
   peak := fun x a _ ↦ if a = .evict ∧ x.cache = none then 0 else 1
   capacity := 1
   terminal := fun x ↦ manifestTerminal x = true
-  loss := fun x ↦ if costObjective then x.billed.val else if x.phase = .exited then 1 else 0
+  loss := fun x ↦ if costObjective then x.billed else if x.phase = .exited then 1 else 0
 
 def manifestLoss (costObjective : Bool) (x : ManifestState) : WithTop ℚ :=
-  if costObjective then (x.billed.val : ℚ) else if x.phase = .exited then 1 else 0
+  if costObjective then (x.billed : ℚ) else if x.phase = .exited then 1 else 0
 
 theorem manifestLoss_eq_model_loss (probe cost : Bool) (x : ManifestState) :
     manifestLoss cost x = ((manifestModel probe cost).loss x : WithTop ℚ) := by
@@ -1862,7 +2056,7 @@ theorem manifest_cost_loss_eq_resource (probe : Bool) (h : ℕ) (x : ManifestSta
     (π : CausalPolicy ManifestAction (Option Bool) h)
     (hπ : Legal (manifestModel probe true) h x π) :
     (policyPoint (manifestModel probe true) (manifestModel probe true).cost h x π).2 =
-      (x.billed.val : ℚ) +
+      (x.billed : ℚ) +
         (policyPoint (manifestModel probe true) (manifestModel probe true).cost h x π).1 0 := by
   let E := manifestModel probe true
   induction h generalizing x with
@@ -1872,24 +2066,20 @@ theorem manifest_cost_loss_eq_resource (probe : Bool) (h : ℕ) (x : ManifestSta
     | inl _ => simp [policyPoint, manifestModel]
     | inr ak =>
       rcases ak with ⟨a, k⟩
-      have hen : manifestEnabled probe false x a = true := hπ.2.1
-      have hpaid : x.billed.val + manifestFee a < 16 := by
-        simp only [manifestEnabled, Bool.and_eq_true, decide_eq_true_eq] at hen
-        exact hen.1.2
       have hchild (y : Option Bool) (hy : y ∈ E.support x a) :
           (policyPoint E E.cost h (E.next x a y) (k y)).2 =
-            (x.billed.val : ℚ) + (manifestFee a : ℚ) +
+            (x.billed : ℚ) + (manifestFee a : ℚ) +
               (policyPoint E E.cost h (E.next x a y) (k y)).1 0 := by
         have hh := ih (E.next x a y) (k y) (hπ.2.2 y hy).2
-        have hb : ((E.next x a y).billed.val : ℚ) =
-            (x.billed.val : ℚ) + (manifestFee a : ℚ) := by
+        have hb : ((E.next x a y).billed : ℚ) =
+            (x.billed : ℚ) + (manifestFee a : ℚ) := by
           dsimp only [E, manifestModel, manifestNext]
-          rw [Nat.mod_eq_of_lt hpaid, Nat.cast_add]
+          exact Nat.cast_add _ _
         rw [hb] at hh
         exact hh
       change (E.support x a).sup' (E.support_nonempty x a)
           (fun y ↦ (policyPoint E E.cost h (E.next x a y) (k y)).2) =
-        (x.billed.val : ℚ) + (E.support x a).sup' (E.support_nonempty x a)
+        (x.billed : ℚ) + (E.support x a).sup' (E.support_nonempty x a)
           (fun y ↦ E.cost x a y 0 + (policyPoint E E.cost h (E.next x a y) (k y)).1 0)
       apply le_antisymm
       · apply Finset.sup'_le (E.support_nonempty x a)
@@ -1905,7 +2095,7 @@ theorem manifest_cost_loss_eq_resource (probe : Bool) (h : ℕ) (x : ManifestSta
         have hl := Finset.le_sup'
           (fun y ↦ (policyPoint E E.cost h (E.next x a y) (k y)).2) hy
         rw [hchild y hy] at hl
-        change (x.billed.val : ℚ) + ((manifestFee a : ℚ) + _) ≤ _
+        change (x.billed : ℚ) + ((manifestFee a : ℚ) + _) ≤ _
         linarith only [hl]
 
 theorem manifest_all_policy_cost_bound (probe cost : Bool) (h : ℕ) (x : ManifestState)
@@ -1926,8 +2116,8 @@ noncomputable def manifestResourceMinimax (probe : Bool) (H : ℕ) : WithTop ℚ
   (legalPolicies (manifestModel probe true) H manifestInitial).inf fun π ↦
     ((policyPoint (manifestModel probe true) (manifestModel probe true).cost H manifestInitial π).1 0 : WithTop ℚ)
 
-/-- The number computed by the concrete DP is exactly minimax worst-case cost.
-The bookkeeping bound 15 is redundant for every horizon in the counterexample. -/
+/-- The concrete DP is the policy minimax at the three directly evaluated horizons;
+the bookkeeping budget 15 bounds every policy fee at these horizons. -/
 theorem manifestMinimaxCost_is_policy_minimax (probe : Bool) (H : ℕ) (hH : H ≤ 5) :
     manifestMinimaxCost probe H = manifestResourceMinimax probe H := by
   classical
@@ -1947,7 +2137,7 @@ theorem manifestMinimaxCost_is_policy_minimax (probe : Bool) (H : ℕ) (hH : H �
   apply Finset.inf_congr rfl
   intro π hπ
   have hl := manifest_cost_loss_eq_resource probe H manifestInitial π (Finset.mem_filter.mp hπ).2
-  simp only [manifestInitial, Fin.val_zero, Nat.cast_zero, zero_add] at hl
+  simp only [manifestInitial, Nat.cast_zero, zero_add] at hl
   exact congrArg (fun v : ℚ ↦ (v : WithTop ℚ)) hl
 
 theorem c82b_exact_deterministic_minimax_costs :
@@ -1962,13 +2152,140 @@ theorem c82b_exact_deterministic_minimax_costs :
     (manifestMinimaxCost_is_policy_minimax true 5 (by norm_num)).symm.trans h₅,
     (manifestMinimaxCost_is_policy_minimax false 5 (by norm_num)).symm.trans h₆⟩
 
+/-- Early terminal stops embed a policy into any larger action horizon. -/
+def extendPolicy {A Y : Type} (extra : ℕ) :
+    (h : ℕ) → CausalPolicy A Y h → CausalPolicy A Y (extra + h)
+  | 0, _ => stopPolicy extra
+  | _ + 1, Sum.inl _ => Sum.inl ()
+  | h + 1, Sum.inr (a, k) => Sum.inr (a, fun y ↦ extendPolicy extra h (k y))
+
+theorem extendPolicy_legal {X A Y : Type} {p : ℕ} (E : ExecutionModel X A Y p)
+    (extra h : ℕ) (x : X) (π : CausalPolicy A Y h) (hπ : Legal E h x π) :
+    Legal E (extra + h) x (extendPolicy extra h π) := by
+  induction h generalizing x with
+  | zero => cases extra <;> exact hπ
+  | succ h ih =>
+    cases π with
+    | inl _ => exact hπ
+    | inr ak => exact ⟨hπ.1, hπ.2.1, fun y hy ↦
+        ⟨(hπ.2.2 y hy).1, ih _ _ (hπ.2.2 y hy).2⟩⟩
+
+theorem extendPolicy_point {X A Y : Type} {p : ℕ} (E : ExecutionModel X A Y p)
+    (d : X → A → Y → Fin p → ℚ) (extra h : ℕ) (x : X) (π : CausalPolicy A Y h) :
+    policyPoint E d (extra + h) x (extendPolicy extra h π) = policyPoint E d h x π := by
+  induction h generalizing x with
+  | zero => cases extra <;> rfl
+  | succ h ih =>
+    cases π with
+    | inl _ => rfl
+    | inr ak =>
+      rcases ak with ⟨a, k⟩
+      dsimp only [extendPolicy, policyPoint]
+      exact congrArg (fun points : Y → ResourceLoss p ↦
+        ((fun i ↦ (E.support x a).sup' (E.support_nonempty x a)
+          (fun y ↦ d x a y i + (points y).1 i)),
+          (E.support x a).sup' (E.support_nonempty x a) (fun y ↦ (points y).2)))
+        (funext fun y ↦ ih (E.next x a y) (k y))
+
+theorem manifestResourceMinimax_antitone {H K : ℕ} (hHK : H ≤ K) (probe : Bool) :
+    manifestResourceMinimax probe K ≤ manifestResourceMinimax probe H := by
+  classical
+  obtain ⟨extra, rfl⟩ := Nat.exists_eq_add_of_le hHK
+  rw [Nat.add_comm H extra]
+  apply Finset.le_inf
+  intro π hπ
+  have hl := (Finset.mem_filter.mp hπ).2
+  have he := extendPolicy_legal (manifestModel probe true) extra H manifestInitial π hl
+  exact (Finset.inf_le (Finset.mem_filter.mpr ⟨Finset.mem_univ _, he⟩)).trans_eq
+    (congrArg (fun v : ResourceLoss 1 ↦ (v.1 0 : WithTop ℚ))
+      (extendPolicy_point (manifestModel probe true) (manifestModel probe true).cost
+        extra H manifestInitial π))
+
+/-- A horizon-independent adversarial remaining-cost certificate. It depends on
+service progress and public cache/knowledge, never on a bounded paid counter. -/
+def manifestPotential (probe : Bool) (x : ManifestState) : ℕ :=
+  match x.phase with
+  | .complete | .exited => 0
+  | .q₂ => if x.cache.isSome && x.cache == x.known then 0 else 2
+  | .q₁ => if x.known.isNone then 4 else if x.cache == x.known then 0 else 3
+  | .q₀ => if x.known.isSome then (if x.cache == x.known then 0 else 3)
+      else if x.cache.isSome then 3 else if probe then 4 else 5
+
+set_option maxRecDepth 100000 in
+set_option maxHeartbeats 2000000 in
+theorem manifestPotential_finite_step :
+    ∀ (probe : Bool) (phase : ManifestPhase) (cache known : Option Bool) (a : ManifestAction),
+      let x : ManifestState := ⟨phase, cache, known, 0⟩
+      manifestEnabled probe false x a = true →
+        ∃ y ∈ (manifestOutcomes x a).toFinset,
+          manifestPotential probe x ≤ manifestFee a + manifestPotential probe (manifestNext x a y) := by
+  decide
+
+theorem manifestPotential_step (probe : Bool) (x : ManifestState) (a : ManifestAction)
+    (ha : manifestEnabled probe false x a = true) :
+    ∃ y ∈ (manifestOutcomes x a).toFinset,
+      manifestPotential probe x ≤ manifestFee a + manifestPotential probe (manifestNext x a y) := by
+  rcases x with ⟨phase, cache, known, billed⟩
+  exact manifestPotential_finite_step probe phase cache known a ha
+
+theorem manifestPotential_terminal (probe : Bool) (x : ManifestState)
+    (ht : manifestTerminal x = true) : manifestPotential probe x = 0 := by
+  cases hp : x.phase <;> simp [manifestTerminal, hp] at ht <;> simp [manifestPotential, hp]
+
+/-- The adversary preserves the potential lower bound along some supported child
+at every action, for arbitrary horizons and arbitrarily large paid ledgers. -/
+theorem manifestPotential_le_policy_resource (probe : Bool) (h : ℕ) (x : ManifestState)
+    (π : CausalPolicy ManifestAction (Option Bool) h)
+    (hπ : Legal (manifestModel probe true) h x π) :
+    (manifestPotential probe x : ℚ) ≤
+      (policyPoint (manifestModel probe true) (manifestModel probe true).cost h x π).1 0 := by
+  induction h generalizing x with
+  | zero => simp [policyPoint, manifestPotential_terminal probe x hπ]
+  | succ h ih =>
+    cases π with
+    | inl _ => simp [policyPoint, manifestPotential_terminal probe x hπ]
+    | inr ak =>
+      rcases ak with ⟨a, k⟩
+      obtain ⟨y, hy, hpot⟩ := manifestPotential_step probe x a hπ.2.1
+      have hi := ih (manifestNext x a y) (k y) (hπ.2.2 y hy).2
+      have hs := Finset.le_sup' (fun y ↦ (manifestFee a : ℚ) +
+        (policyPoint (manifestModel probe true) (manifestModel probe true).cost
+          h (manifestNext x a y) (k y)).1 0) hy
+      have hq : (manifestPotential probe x : ℚ) ≤
+          (manifestFee a : ℚ) + (manifestPotential probe (manifestNext x a y) : ℚ) := by
+        exact_mod_cast hpot
+      exact (hq.trans (add_le_add le_rfl hi)).trans hs
+
+/-- C82(b), Vol. I §5.3: the exact 4/5 separation holds for every H ≥ 5.
+The lower bound is an arbitrary-horizon invariant, independent of the H=5 table. -/
+theorem c82b_exact_deterministic_minimax_all_horizons (H : ℕ) (hH : 5 ≤ H) :
+    manifestResourceMinimax true H = 4 ∧ manifestResourceMinimax false H = 5 := by
+  classical
+  have hlo (probe : Bool) : (if probe then (4 : WithTop ℚ) else 5) ≤
+      manifestResourceMinimax probe H := by
+    apply Finset.le_inf
+    intro π hπ
+    have hp := manifestPotential_le_policy_resource probe H manifestInitial π
+      (Finset.mem_filter.mp hπ).2
+    cases probe <;> norm_num [manifestPotential, manifestInitial] at hp ⊢ <;>
+      exact WithTop.coe_le_coe.mpr hp
+  have hbase := c82b_exact_deterministic_minimax_costs
+  constructor
+  · apply le_antisymm
+    · exact (manifestResourceMinimax_antitone hH true).trans_eq hbase.2.2.2.2.1
+    · exact hlo true
+  · apply le_antisymm
+    · exact (manifestResourceMinimax_antitone hH false).trans_eq hbase.2.2.2.2.2
+    · exact hlo false
+
 theorem manifest_direct_service_never_creates_root (x : ManifestState) (y : Option Bool) :
     (manifestNext x .direct y).cache = x.cache := rfl
 
-theorem manifest_build_requires_empty_slot (probe exit : Bool) (x : ManifestState) (r : Bool)
-    (h : manifestEnabled probe exit x (.build r) = true) : x.cache = none := by
-  simp only [manifestEnabled, Bool.and_eq_true] at h
-  exact Option.isNone_iff_eq_none.mp h.2
+theorem manifest_build_replaces_other_root (probe exit : Bool) (x : ManifestState) (r : Bool)
+    (h : manifestEnabled probe exit x (.build r) = true) :
+    x.cache ≠ some r ∧ ∀ y, (manifestNext x (.build r) y).cache = some r := by
+  simp only [manifestEnabled, Bool.and_eq_true, decide_eq_true_eq] at h
+  exact ⟨h.2, fun _ ↦ rfl⟩
 
 theorem manifest_q₀_reveals_hidden_root (x : ManifestState) (hphase : x.phase = .q₀)
     (hknown : x.known = none) :
