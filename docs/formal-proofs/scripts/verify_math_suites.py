@@ -6857,14 +6857,28 @@ def verify_joint_relational_models() -> dict[str, int]:
 
     w_true = 1
     span_denotations = [{0, 1}, {1, 2}, {1, 3}, {0, 1, 2, 3}]
+    hallucinated_denotations = [{0, 2}, {0, 3}, {2, 3}, set()]
     faith_checks = 0
     for span_mask in range(1, 1 << 4):
-        for _ in range(1 << 4):
+        for hall_mask in range(1 << 4):
+            verified_spans = [
+                span_denotations[idx] for idx in range(4) if span_mask & (1 << idx)
+            ]
+            hallucinated_claims = [
+                hallucinated_denotations[idx] for idx in range(4) if hall_mask & (1 << idx)
+            ]
             compatible = {0, 1, 2, 3}
-            for idx in range(4):
-                if span_mask & (1 << idx):
-                    compatible &= span_denotations[idx]
+            for s in verified_spans:
+                compatible &= s
             assert w_true in compatible
+            # Verify that isolating hallucinated claims from hard issuance prevents
+            # false refutation of w_true across every nonempty hallucination subset.
+            if hallucinated_claims:
+                unguarded = set(compatible)
+                for h in hallucinated_claims:
+                    unguarded &= h
+                assert w_true not in unguarded
+                assert unguarded != compatible
             faith_checks += 1
     assert faith_checks == 15 * 16
 

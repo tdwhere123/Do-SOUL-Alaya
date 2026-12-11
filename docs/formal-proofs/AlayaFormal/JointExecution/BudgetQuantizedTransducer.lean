@@ -1085,22 +1085,32 @@ def bellmanPointer (upper : Bool) : ℕ → X → (Fin p → ℤ) → Option A
       firstOptimalAction (pointerActionValue E G upper h x b)
         (bellmanTable E G upper (h + 1) x b) (Finset.univ.sort (· ≤ ·))
 
-/-- Replay saved pointers, deducting integer charges before decoding each child.
-Off-support children are harmless stops. A failed supported child fails the decoder. -/
-def decodePointerPolicy (upper : Bool) :
+/-- An opaque saved-pointer table mapping `(remainingHorizon, state, gridBalance)`
+to a stored action pointer. -/
+abbrev SavedPointerTable (X A : Type) (p : ℕ) := ℕ → X → (Fin p → ℤ) → Option A
+
+/-- Replay saved action pointers from `ptr` strictly by table lookup, without
+evaluating Bellman values or scanning actions. Off-support children are harmless stops;
+a failed supported child fails the decoder. -/
+def decodeSavedPointers (upper : Bool) (ptr : SavedPointerTable X A p) :
     (h : ℕ) → X → (Fin p → ℤ) → Option (CausalPolicy A Y h)
   | 0, x, b => if E.terminal x ∧ ∀ i, 0 ≤ G.mesh i * (b i : ℚ)
       then some (stopPolicy 0) else none
   | h + 1, x, b => if E.terminal x then
       if ∀ i, 0 ≤ G.mesh i * (b i : ℚ) then some (stopPolicy (h + 1)) else none
-    else match bellmanPointer E G upper (h + 1) x b with
+    else match ptr (h + 1) x b with
       | none => none
       | some a =>
-        let children := fun y ↦ decodePointerPolicy upper h (E.next x a y)
+        let children := fun y ↦ decodeSavedPointers upper ptr h (E.next x a y)
           (fun i ↦ b i - gridUnits E G upper x a y i)
         if ∀ y ∈ E.support x a, (children y).isSome then
           some (Sum.inr (a, fun y ↦ (children y).getD (stopPolicy h)))
         else none
+
+/-- Backward-compatible decoder reading the functional Bellman pointer table. -/
+def decodePointerPolicy (upper : Bool) :
+    (h : ℕ) → X → (Fin p → ℤ) → Option (CausalPolicy A Y h) :=
+  decodeSavedPointers E G upper (bellmanPointer E G upper)
 
 omit [LinearOrder A] [DecidableEq Y] [DecidablePred E.terminal]
     [∀ x, DecidablePred (E.enabled x)] in
@@ -1182,11 +1192,55 @@ theorem bellmanPointer_spec (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
   exact ⟨a, by simpa [bellmanPointer, ht] using hp, had,
     by simpa [pointerActionValue, had] using ha⟩
 
-/-- Finite DP entries decode to legal, grid-feasible policies with exactly the
-saved value. The proof follows the decoder, not finite enumeration of policies. -/
-theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+/-- Contract satisfied by any saved pointer table populated for horizons `≤ H`
+and reachable grid balances `0 ≤ b_i ≤ G.cells i`. -/
+def ValidPointerTable (upper : Bool) (H : ℕ) (ptr : SavedPointerTable X A p) : Prop :=
+  ∀ h < H, ∀ (x : X) (b : Fin p → ℤ),
+    (∀ i, 0 ≤ b i ∧ b i ≤ G.cells i) →
+    ¬ E.terminal x → bellmanTable E G upper (h + 1) x b < ⊤ →
+    ∃ a, ptr (h + 1) x b = some a ∧
+      gridActionAdmissible E G x a ∧
+      (E.support x a).sup' (E.support_nonempty x a) (fun y ↦
+        bellmanTable E G upper h (E.next x a y)
+          (fun i ↦ b i - gridUnits E G upper x a y i)) =
+        bellmanTable E G upper (h + 1) x b
+
+theorem bellmanPointer_valid (upper : Bool) (H : ℕ) :
+    ValidPointerTable E G upper H (bellmanPointer E G upper) :=
+  fun h _ x b _ ht hv ↦ bellmanPointer_spec E G upper h x b ht hv
+
+omit [LinearOrder A] in
+private theorem child_balance_in_box (upper : Bool) (h : ℕ) (x : X) (a : A) (y : Y)
+    (b : Fin p → ℤ) (hb : ∀ i, 0 ≤ b i ∧ b i ≤ G.cells i)
+    (hvy : bellmanTable E G upper h (E.next x a y)
+      (fun i ↦ b i - gridUnits E G upper x a y i) < ⊤) :
+    ∀ i, 0 ≤ b i - gridUnits E G upper x a y i ∧
+      b i - gridUnits E G upper x a y i ≤ G.cells i := by
+  intro i
+  have hgn := gridUnits_nonneg E G upper x a y i
+  refine ⟨?_, by linarith [(hb i).2]⟩
+  by_cases hm : G.mesh i = 0
+  · simp [gridUnits, hm, (hb i).1]
+  · have hpos : 0 < G.mesh i := lt_of_le_of_ne (G.mesh_nonneg i) (Ne.symm hm)
+    have hall : ∀ j, 0 ≤ G.mesh j * ((b j - gridUnits E G upper x a y j : ℤ) : ℚ) := by
+      by_contra hneg
+      have htop := gridValue_negative E G upper h (E.next x a y)
+        (fun j ↦ b j - gridUnits E G upper x a y j) hneg
+      rw [← bellmanTable_eq_gridValue] at htop
+      exact (ne_of_lt hvy) htop
+    have hq : (0 : ℚ) ≤ (b i - gridUnits E G upper x a y i : ℤ) :=
+      nonneg_of_mul_nonneg_right (hall i) hpos
+    exact_mod_cast hq
+
+omit [LinearOrder A] in
+/-- Any valid saved pointer table decodes strictly by lookup to a legal,
+grid-feasible policy with the exact Bellman value. -/
+theorem decodeSavedPointers_sound (upper : Bool) (H : ℕ)
+    (ptr : SavedPointerTable X A p) (hptr : ValidPointerTable E G upper H ptr)
+    (h : ℕ) (hh : h ≤ H) (x : X) (b : Fin p → ℤ)
+    (hbBox : ∀ i, 0 ≤ b i ∧ b i ≤ G.cells i)
     (hv : gridValue E G upper h x b < ⊤) :
-    ∃ π, decodePointerPolicy E G upper h x b = some π ∧ Legal E h x π ∧
+    ∃ π, decodeSavedPointers E G upper ptr h x b = some π ∧ Legal E h x π ∧
       gridFeasible E G upper h x b π ∧
       ((policyPoint E E.cost h x π).2 : WithTop ℚ) = gridValue E G upper h x b := by
   have hv' : bellmanTable E G upper h x b < ⊤ :=
@@ -1196,7 +1250,7 @@ theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p �
     have hc : E.terminal x ∧ ∀ i, 0 ≤ G.mesh i * (b i : ℚ) := by
       by_contra hn
       simp [bellmanTable, hn] at hv'
-    refine ⟨stopPolicy 0, by simp [decodePointerPolicy, hc], hc.1, ⟨trivial, hc.2⟩, ?_⟩
+    refine ⟨stopPolicy 0, by simp [decodeSavedPointers, hc], hc.1, ⟨trivial, hc.2⟩, ?_⟩
     rw [← bellmanTable_eq_gridValue]
     simp [bellmanTable, hc, policyPoint]
   | succ h ih =>
@@ -1204,12 +1258,12 @@ theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p �
     · have hb : ∀ i, 0 ≤ G.mesh i * (b i : ℚ) := by
         by_contra hn
         simp [bellmanTable, ht, hn] at hv'
-      refine ⟨stopPolicy (h + 1), by simp [decodePointerPolicy, ht, hb], ht,
+      refine ⟨stopPolicy (h + 1), by simp [decodeSavedPointers, ht, hb], ht,
         ⟨trivial, hb⟩, ?_⟩
       rw [← bellmanTable_eq_gridValue]
       simp [bellmanTable, ht, hb, policyPoint, stopPolicy]
-    · obtain ⟨a, hp, had, ha⟩ := bellmanPointer_spec E G upper h x b ht hv'
-      let children := fun y ↦ decodePointerPolicy E G upper h (E.next x a y)
+    · obtain ⟨a, hp, had, ha⟩ := hptr h (Nat.lt_of_succ_le hh) x b hbBox ht hv'
+      let children := fun y ↦ decodeSavedPointers E G upper ptr h (E.next x a y)
         (fun i ↦ b i - gridUnits E G upper x a y i)
       let k := fun y ↦ (children y).getD (stopPolicy h)
       have hc (y : Y) (hy : y ∈ E.support x a) :
@@ -1219,12 +1273,14 @@ theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p �
           ((policyPoint E E.cost h (E.next x a y) (k y)).2 : WithTop ℚ) =
             gridValue E G upper h (E.next x a y)
               (fun i ↦ b i - gridUnits E G upper x a y i) := by
-        have hvy : bellmanTable E G upper h (E.next x a y)
+        have hvy_tbl : bellmanTable E G upper h (E.next x a y)
             (fun i ↦ b i - gridUnits E G upper x a y i) < ⊤ :=
           (Finset.le_sup' _ hy).trans_lt (ha ▸ hv')
-        rw [bellmanTable_eq_gridValue] at hvy
-        obtain ⟨π, he, hl, hg, hvπ⟩ := ih _ _ hvy
-          ((bellmanTable_eq_gridValue E G upper h _ _).symm ▸ hvy)
+        have hbox' := child_balance_in_box E G upper h x a y b hbBox hvy_tbl
+        have hvy : gridValue E G upper h (E.next x a y)
+            (fun i ↦ b i - gridUnits E G upper x a y i) < ⊤ :=
+          (bellmanTable_eq_gridValue E G upper h _ _) ▸ hvy_tbl
+        obtain ⟨π, he, hl, hg, hvπ⟩ := ih (Nat.le_of_succ_le hh) _ _ hbox' hvy hvy_tbl
         have hk : k y = π := by simp [k, children, he]
         exact ⟨by simp [children, he], hk.symm ▸ hl, hk.symm ▸ hg, hk.symm ▸ hvπ⟩
       have hrem (y : Y) : (fun i ↦ G.mesh i * (b i : ℚ) -
@@ -1239,7 +1295,7 @@ theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p �
         ⟨ht, had.1, fun y hy ↦ ⟨(had.2 y hy).1, (had.2 y hy).2,
           (hc y hy).2.1, by rw [hrem y]; exact (hc y hy).2.2.1⟩⟩
       refine ⟨Sum.inr (a, k), ?_, hπ.1, hπ.2, ?_⟩
-      · simp only [decodePointerPolicy, ite_eq_right ht, hp]
+      · simp only [decodeSavedPointers, ite_eq_right ht, hp]
         rw [ite_eq_left (fun y hy ↦ (hc y hy).1)]
       · rw [coe_policy_loss_act, ← bellmanTable_eq_gridValue, ← ha]
         have he (y : Y) (hy : y ∈ E.support x a) :
@@ -1259,6 +1315,36 @@ theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p �
           exact Finset.le_sup' (fun y ↦
             ((policyPoint E E.cost h (E.next x a y) (k y)).2 : WithTop ℚ)) hy
 
+omit [LinearOrder A] in
+/-- Operational extraction from any valid saved pointer table: pure pointer lookup
+produces a legal, executable policy for both upper and lower roundings. -/
+theorem decodeSavedPointers_sound_and_executable (upper : Bool) (H : ℕ)
+    (ptr : SavedPointerTable X A p) (hptr : ValidPointerTable E G upper H ptr) (x : X)
+    (hv : gridValue E G upper H x (fun i ↦ G.cells i) < ⊤) :
+    ∃ π, decodeSavedPointers E G upper ptr H x (fun i ↦ G.cells i) = some π ∧
+      Legal E H x π ∧
+      ExecutableUnderBudget E H x
+        (fun i ↦ if upper then G.budget i else G.budget i + H * G.mesh i) π ∧
+      ((policyPoint E E.cost H x π).2 : WithTop ℚ) =
+        gridValue E G upper H x (fun i ↦ G.cells i) := by
+  obtain ⟨π, he, hl, hg, hvπ⟩ := decodeSavedPointers_sound E G upper H ptr hptr H le_rfl x
+    (fun i ↦ G.cells i) (fun i ↦ ⟨Int.natCast_nonneg _, le_rfl⟩) hv
+  refine ⟨π, he, hl, executable_of_resource_feasible E H x _ π hl ?_, hvπ⟩
+  cases upper with
+  | false => exact lower_replay_feasible E G H x π hg
+  | true => exact upper_replay_feasible E G H x π hg
+
+/-- Finite DP entries decode to legal, grid-feasible policies with exactly the
+saved value. The proof follows the decoder, not finite enumeration of policies. -/
+theorem decodePointerPolicy_sound (upper : Bool) (h : ℕ) (x : X) (b : Fin p → ℤ)
+    (hbBox : ∀ i, 0 ≤ b i ∧ b i ≤ G.cells i)
+    (hv : gridValue E G upper h x b < ⊤) :
+    ∃ π, decodePointerPolicy E G upper h x b = some π ∧ Legal E h x π ∧
+      gridFeasible E G upper h x b π ∧
+      ((policyPoint E E.cost h x π).2 : WithTop ℚ) = gridValue E G upper h x b :=
+  decodeSavedPointers_sound E G upper h (bellmanPointer E G upper)
+    (bellmanPointer_valid E G upper h) h le_rfl x b hbBox hv
+
 /-- J5 operational extraction: every supported prefix checks the actual rational
 fee and the exact physical peak. Lower rounding uses precisely the stated slack. -/
 theorem decodePointerPolicy_sound_and_executable (upper : Bool) (H : ℕ) (x : X)
@@ -1268,12 +1354,415 @@ theorem decodePointerPolicy_sound_and_executable (upper : Bool) (H : ℕ) (x : X
       ExecutableUnderBudget E H x
         (fun i ↦ if upper then G.budget i else G.budget i + H * G.mesh i) π ∧
       ((policyPoint E E.cost H x π).2 : WithTop ℚ) =
-        gridValue E G upper H x (fun i ↦ G.cells i) := by
-  obtain ⟨π, he, hl, hg, hvπ⟩ := decodePointerPolicy_sound E G upper H x _ hv
-  refine ⟨π, he, hl, executable_of_resource_feasible E H x _ π hl ?_, hvπ⟩
-  cases upper with
-  | false => exact lower_replay_feasible E G H x π hg
-  | true => exact upper_replay_feasible E G H x π hg
+        gridValue E G upper H x (fun i ↦ G.cells i) :=
+  decodeSavedPointers_sound_and_executable E G upper H (bellmanPointer E G upper)
+    (bellmanPointer_valid E G upper H) x hv
+
+/-- Bounded integer grid coordinates `0 ≤ b_i ≤ G.cells i`. -/
+abbrev GridBalance {p : ℕ} (G : BudgetGrid p) := ∀ i : Fin p, Fin (G.cells i + 1)
+
+def GridBalance.toInt {p : ℕ} {G : BudgetGrid p} (b : GridBalance G) : Fin p → ℤ :=
+  fun i ↦ (b i : ℤ)
+
+def GridBalance.ofInt {p : ℕ} (G : BudgetGrid p) (b : Fin p → ℤ) : Option (GridBalance G) :=
+  if h : ∀ i : Fin p, 0 ≤ b i ∧ b i ≤ G.cells i then
+    some fun i ↦ ⟨(b i).toNat, by have := h i; omega⟩
+  else none
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem GridBalance.ofInt_eq_some {p : ℕ} (G : BudgetGrid p) (b : Fin p → ℤ)
+    (h : ∀ i, 0 ≤ b i ∧ b i ≤ G.cells i) :
+    ∃ gb, GridBalance.ofInt G b = some gb ∧ gb.toInt = b := by
+  refine ⟨fun i ↦ ⟨(b i).toNat, by have := h i; omega⟩, by simp [GridBalance.ofInt, h], ?_⟩
+  funext i
+  have := (h i).1
+  simp only [GridBalance.toInt]
+  omega
+
+def allFinPi : ∀ {p : ℕ} (bound : Fin p → ℕ), List (∀ i : Fin p, Fin (bound i + 1))
+  | 0, _ => [fun i ↦ Fin.elim0 i]
+  | _ + 1, bound =>
+    (List.finRange (bound 0 + 1)).flatMap fun head ↦
+      (allFinPi (fun i ↦ bound i.succ)).map fun tail ↦ Fin.cons head tail
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem mem_allFinPi {p : ℕ} (bound : Fin p → ℕ) (f : ∀ i : Fin p, Fin (bound i + 1)) :
+    f ∈ allFinPi bound := by
+  induction p with
+  | zero =>
+    simp only [allFinPi, List.mem_singleton]
+    funext i
+    exact i.elim0
+  | succ p ih =>
+    simp only [allFinPi, List.mem_flatMap, List.mem_map]
+    refine ⟨f 0, List.mem_finRange _, fun i ↦ f i.succ, ih _ _, ?_⟩
+    funext i
+    exact Fin.cases rfl (fun _ ↦ rfl) i
+
+def assocLookup {α β : Type} [DecidableEq α] (k : α) : List (α × β) → Option β
+  | [] => none
+  | (a, v) :: rest => if k = a then some v else assocLookup k rest
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem assocLookup_map {α β : Type} [DecidableEq α]
+    (xs : List α) (f : α → β) {k : α} (hk : k ∈ xs) :
+    assocLookup k (xs.map fun a ↦ (a, f a)) = some (f k) := by
+  induction xs with
+  | nil => cases hk
+  | cons a as ih =>
+    simp only [List.map_cons, assocLookup]
+    by_cases hka : k = a
+    · subst hka; simp
+    · simp only [ite_eq_right hka]
+      exact ih (by
+        rcases List.mem_cons.mp hk with rfl | h
+        · exact (hka rfl).elim
+        · exact h)
+
+/-- Single-pass action scan computing both the minimum value and the minimizing action
+pointer from precomputed successor table lookups. -/
+def scanBestAction (f : A → WithTop ℚ) : List A → WithTop ℚ × Option A
+  | [] => (⊤, none)
+  | a :: as =>
+    let v := f a
+    let prev := scanBestAction f as
+    if v ≤ prev.1 then
+      if v < ⊤ then (v, some a) else (⊤, none)
+    else prev
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem scanBestAction_le (f : A → WithTop ℚ) (as : List A) {a : A} (ha : a ∈ as) :
+    (scanBestAction f as).1 ≤ f a := by
+  induction as with
+  | nil => cases ha
+  | cons b bs ih =>
+    simp only [scanBestAction]
+    rcases List.mem_cons.mp ha with rfl | hbs
+    · split_ifs with hle hlt
+      · exact le_rfl
+      · have htop : f a = ⊤ := eq_top_iff.mpr (not_lt.mp hlt)
+        rw [htop]
+      · exact (not_le.mp hle).le
+    · have hih := ih hbs
+      split_ifs with hle hlt
+      · exact hle.trans hih
+      · have htop : f b = ⊤ := eq_top_iff.mpr (not_lt.mp hlt)
+        rw [htop] at hle
+        exact (top_le_iff.mp hle) ▸ hih
+      · exact hih
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem le_scanBestAction (f : A → WithTop ℚ) (as : List A) {v : WithTop ℚ}
+    (hv : ∀ a ∈ as, v ≤ f a) : v ≤ (scanBestAction f as).1 := by
+  induction as with
+  | nil => simp [scanBestAction]
+  | cons b bs ih =>
+    simp only [scanBestAction]
+    have hb := hv b (List.mem_cons_self ..)
+    have hbs := ih fun a ha ↦ hv a (List.mem_cons_of_mem _ ha)
+    split_ifs with hle hlt
+    · exact hb
+    · exact le_top
+    · exact hbs
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+theorem scanBestAction_attained (f : A → WithTop ℚ) (as : List A)
+    (hlt : (scanBestAction f as).1 < ⊤) :
+    ∃ a ∈ as, (scanBestAction f as).2 = some a ∧ f a = (scanBestAction f as).1 := by
+  induction as with
+  | nil => simp [scanBestAction] at hlt
+  | cons b bs ih =>
+    simp only [scanBestAction] at hlt ⊢
+    split_ifs at hlt ⊢ with hle hltb
+    · exact ⟨b, List.mem_cons_self .., rfl, rfl⟩
+    · simp at hlt
+    · obtain ⟨a, ha, hp, hf⟩ := ih hlt
+      exact ⟨a, List.mem_cons_of_mem _ ha, hp, hf⟩
+
+/-- Concrete finite materialized DP table storing both value and action-pointer layers
+for horizons `0 .. H`. Each layer `h + 1` is computed strictly from the saved layer `h`. -/
+structure MaterializedDPTable (X A : Type) {p : ℕ} (G : BudgetGrid p) (H : ℕ) where
+  values : Fin (H + 1) → List ((X × GridBalance G) × WithTop ℚ)
+  pointers : Fin (H + 1) → List ((X × GridBalance G) × Option A)
+
+def lookupSavedValue [DecidableEq X] (G : BudgetGrid p)
+    (vals : List ((X × GridBalance G) × WithTop ℚ)) (x : X) (b : Fin p → ℤ) : WithTop ℚ :=
+  match GridBalance.ofInt G b with
+  | none => ⊤
+  | some gb => (assocLookup (x, gb) vals).getD ⊤
+
+/-- Single-pass bottom-up DP population storing concrete value and action-pointer tables. -/
+def populateDPTable [DecidableEq X] (upper : Bool) (states : List X) :
+    (H : ℕ) → MaterializedDPTable X A G H
+  | 0 =>
+    let cells := states.flatMap fun x ↦ (allFinPi G.cells).map fun gb ↦ (x, gb)
+    let val0 := cells.map fun k ↦ (k, if E.terminal k.1 then (E.loss k.1 : WithTop ℚ) else ⊤)
+    let ptr0 := cells.map fun k ↦ (k, (none : Option A))
+    ⟨fun _ ↦ val0, fun _ ↦ ptr0⟩
+  | H + 1 =>
+    let prev := populateDPTable upper states H
+    let prevVals := prev.values (Fin.last H)
+    let cells := states.flatMap fun x ↦ (allFinPi G.cells).map fun gb ↦ (x, gb)
+    let nextEntries := cells.map fun k ↦
+      (k, if E.terminal k.1 then ((E.loss k.1 : WithTop ℚ), (none : Option A))
+        else scanBestAction (fun a ↦
+          if gridActionAdmissible E G k.1 a then
+            (E.support k.1 a).sup' (E.support_nonempty k.1 a) fun y ↦
+              lookupSavedValue G prevVals (E.next k.1 a y)
+                (fun i ↦ (k.2 i : ℤ) - gridUnits E G upper k.1 a y i)
+          else ⊤) (Finset.univ.sort (· ≤ ·)))
+    let nextVals := nextEntries.map fun e ↦ (e.1, e.2.1)
+    let nextPtrs := nextEntries.map fun e ↦ (e.1, e.2.2)
+    ⟨Fin.snoc prev.values nextVals, Fin.snoc prev.pointers nextPtrs⟩
+
+/-- Pure lookup adapter over a materialized DP table: reads only the saved `pointers`
+layer without invoking Bellman value evaluation or action minimization. -/
+def MaterializedDPTable.lookupPointer [DecidableEq X] {p : ℕ} {G : BudgetGrid p} {H : ℕ}
+    (tbl : MaterializedDPTable X A G H) : SavedPointerTable X A p :=
+  fun h x b ↦
+    if hh : h ≤ H then
+      match GridBalance.ofInt G b with
+      | none => none
+      | some gb => (assocLookup (x, gb) (tbl.pointers ⟨h, Nat.lt_succ_of_le hh⟩)).join
+    else none
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+private theorem mem_state_balance_cells {states : List X} (hstates : ∀ x, x ∈ states)
+    (x : X) (gb : GridBalance G) :
+    (x, gb) ∈ states.flatMap (fun x ↦ (allFinPi G.cells).map fun gb ↦ (x, gb)) := by
+  simp only [List.mem_flatMap, List.mem_map]
+  exact ⟨x, hstates x, gb, mem_allFinPi G.cells gb, rfl⟩
+
+omit [Fintype A] [Fintype Y] [LinearOrder A] [DecidableEq Y]
+    [DecidablePred E.terminal] [∀ x, DecidablePred (E.enabled x)] in
+private theorem gridBalance_mesh_nonneg (gb : GridBalance G) (i : Fin p) :
+    0 ≤ G.mesh i * (gb.toInt i : ℚ) := by
+  apply mul_nonneg (G.mesh_nonneg i)
+  unfold GridBalance.toInt
+  exact_mod_cast Nat.cast_nonneg (gb i).val
+
+omit [LinearOrder A] in
+private theorem lookupSavedValue_eq_bellman [DecidableEq X] (upper : Bool) (h : ℕ)
+    (vals : List ((X × GridBalance G) × WithTop ℚ))
+    (hvals : ∀ (x : X) (gb : GridBalance G),
+      assocLookup (x, gb) vals = some (bellmanTable E G upper h x gb.toInt))
+    (x : X) (a : A) (y : Y) (gb : GridBalance G) :
+    lookupSavedValue G vals (E.next x a y)
+      (fun i ↦ (gb i : ℤ) - gridUnits E G upper x a y i) =
+    bellmanTable E G upper h (E.next x a y)
+      (fun i ↦ gb.toInt i - gridUnits E G upper x a y i) := by
+  let b' : Fin p → ℤ := fun i ↦ (gb i : ℤ) - gridUnits E G upper x a y i
+  change lookupSavedValue G vals (E.next x a y) b' = bellmanTable E G upper h (E.next x a y) b'
+  unfold lookupSavedValue
+  cases hof : GridBalance.ofInt G b' with
+  | some gb' =>
+    have hbox : ∀ i, 0 ≤ b' i ∧ b' i ≤ G.cells i := by
+      by_contra hneg
+      simp [GridBalance.ofInt, hneg] at hof
+    obtain ⟨gb'', hof'', hto⟩ := GridBalance.ofInt_eq_some G b' hbox
+    have hgb : gb' = gb'' := Option.some.inj (hof.symm.trans hof'')
+    subst hgb
+    dsimp only
+    rw [hvals, Option.getD_some, hto]
+  | none =>
+    have hneg : ¬ ∀ i, 0 ≤ b' i ∧ b' i ≤ G.cells i := by
+      intro hbox
+      obtain ⟨gb'', hof'', _⟩ := GridBalance.ofInt_eq_some G b' hbox
+      rw [hof''] at hof
+      cases hof
+    push Not at hneg
+    obtain ⟨i, hi⟩ := hneg
+    have hle : b' i ≤ G.cells i := by
+      dsimp only [b']
+      have hgn := gridUnits_nonneg E G upper x a y i
+      have hgb := Nat.lt_succ_iff.mp (gb i).isLt
+      omega
+    have hlt : b' i < 0 := by
+      by_contra hnn
+      exact (not_le_of_gt (hi (not_lt.mp hnn))) hle
+    have hmnz : G.mesh i ≠ 0 := by
+      intro hz
+      have hgu : gridUnits E G upper x a y i = 0 := by simp [gridUnits, hz]
+      have : 0 ≤ b' i := by dsimp only [b']; rw [hgu]; omega
+      omega
+    have hmp : 0 < G.mesh i := lt_of_le_of_ne (G.mesh_nonneg i) (Ne.symm hmnz)
+    have hneg_phys : ¬ ∀ j, 0 ≤ G.mesh j * (b' j : ℚ) := by
+      intro hall
+      have hmul := hall i
+      have hbneg : (b' i : ℚ) < 0 := by exact_mod_cast hlt
+      exact (not_lt_of_ge hmul) (mul_neg_of_pos_of_neg hmp hbneg)
+    rw [bellmanTable_eq_gridValue, gridValue_negative E G upper h _ b' hneg_phys]
+
+theorem populateDPTable_spec [DecidableEq X] (upper : Bool) (states : List X)
+    (hstates : ∀ x, x ∈ states) (H : ℕ) :
+    (∀ (h : Fin (H + 1)) (x : X) (gb : GridBalance G),
+      assocLookup (x, gb) ((populateDPTable E G upper states H).values h) =
+        some (bellmanTable E G upper h.val x gb.toInt)) ∧
+    ValidPointerTable E G upper H (populateDPTable E G upper states H).lookupPointer := by
+  induction H with
+  | zero =>
+    refine ⟨fun h x gb ↦ ?_, fun h hh ↦ (Nat.not_lt_zero h hh).elim⟩
+    have hz : h.val = 0 := Nat.lt_one_iff.mp h.isLt
+    rw [hz]
+    have hmem := mem_state_balance_cells G hstates x gb
+    have hlu := assocLookup_map
+      (states.flatMap fun x ↦ (allFinPi G.cells).map fun gb ↦ (x, gb))
+      (fun k ↦ if E.terminal k.1 then (E.loss k.1 : WithTop ℚ) else ⊤) hmem
+    simpa [populateDPTable, bellmanTable, gridBalance_mesh_nonneg G gb] using hlu
+  | succ H ih =>
+    obtain ⟨ihVals, ihValid⟩ := ih
+    let prev := populateDPTable E G upper states H
+    let cells := states.flatMap fun x ↦ (allFinPi G.cells).map fun gb ↦ (x, gb)
+    let fcell : (X × GridBalance G) → WithTop ℚ × Option A := fun k ↦
+      if E.terminal k.1 then ((E.loss k.1 : WithTop ℚ), (none : Option A))
+      else scanBestAction (fun a ↦
+        if gridActionAdmissible E G k.1 a then
+          (E.support k.1 a).sup' (E.support_nonempty k.1 a) fun y ↦
+            lookupSavedValue G (prev.values (Fin.last H)) (E.next k.1 a y)
+              (fun i ↦ (k.2 i : ℤ) - gridUnits E G upper k.1 a y i)
+        else ⊤) (Finset.univ.sort (· ≤ ·))
+    have hprev_eq (x : X) (gb : GridBalance G) :
+        assocLookup (x, gb) (prev.values (Fin.last H)) =
+          some (bellmanTable E G upper H x gb.toInt) := ihVals (Fin.last H) x gb
+    have haction_eq (x : X) (gb : GridBalance G) (a : A) :
+        (if gridActionAdmissible E G x a then
+          (E.support x a).sup' (E.support_nonempty x a) fun y ↦
+            lookupSavedValue G (prev.values (Fin.last H)) (E.next x a y)
+              (fun i ↦ (gb i : ℤ) - gridUnits E G upper x a y i)
+        else ⊤) = pointerActionValue E G upper H x gb.toInt a := by
+      unfold pointerActionValue
+      by_cases ha : gridActionAdmissible E G x a
+      · simp only [ite_eq_left ha]
+        apply Finset.sup'_congr (E.support_nonempty x a) rfl
+        intro y _
+        exact lookupSavedValue_eq_bellman E G upper H (prev.values (Fin.last H)) hprev_eq x a y gb
+      · simp only [ite_eq_right ha]
+    have hscan_val (x : X) (gb : GridBalance G) (hnt : ¬ E.terminal x) :
+        (fcell (x, gb)).1 = bellmanTable E G upper (H + 1) x gb.toInt := by
+      have hf : (fcell (x, gb)).1 =
+          (scanBestAction (pointerActionValue E G upper H x gb.toInt)
+            (Finset.univ.sort (· ≤ ·))).1 := by
+        simp only [fcell, ite_eq_right hnt]
+        congr 2
+        funext a
+        exact haction_eq x gb a
+      rw [hf, bellmanTable, ite_eq_right hnt]
+      apply le_antisymm
+      · apply Finset.le_inf
+        intro a _
+        exact scanBestAction_le _ _ ((Finset.mem_sort _).2 (Finset.mem_univ a))
+      · apply le_scanBestAction
+        intro a _
+        exact Finset.inf_le (Finset.mem_univ a)
+    have hnext_val (x : X) (gb : GridBalance G) :
+        (fcell (x, gb)).1 = bellmanTable E G upper (H + 1) x gb.toInt := by
+      by_cases ht : E.terminal x
+      · simp [fcell, bellmanTable, ht, gridBalance_mesh_nonneg G gb]
+      · exact hscan_val x gb ht
+    have hvals_succ : ∀ (h : Fin (H + 2)) (x : X) (gb : GridBalance G),
+        assocLookup (x, gb) ((populateDPTable E G upper states (H + 1)).values h) =
+          some (bellmanTable E G upper h.val x gb.toInt) := by
+      intro h x gb
+      refine Fin.lastCases ?_ (fun i ↦ ?_) h
+      · simp only [populateDPTable, Fin.snoc_last]
+        change assocLookup (x, gb)
+          ((cells.map fun k ↦ (k, fcell k)).map fun e ↦ (e.1, e.2.1)) = _
+        rw [List.map_map]
+        have hlu := assocLookup_map cells (fun k ↦ (fcell k).1)
+          (mem_state_balance_cells G hstates x gb)
+        simpa [Function.comp_def, hnext_val x gb] using hlu
+      · simpa [populateDPTable, prev, Fin.snoc_castSucc] using ihVals i x gb
+    refine ⟨hvals_succ, ?_⟩
+    intro h hh x b hbBox hnt hlt
+    obtain ⟨gb, hof, hto⟩ := GridBalance.ofInt_eq_some G b hbBox
+    by_cases hltH : h < H
+    · obtain ⟨a, hp, had, ha⟩ := ihValid h hltH x b hbBox hnt hlt
+      refine ⟨a, ?_, had, ha⟩
+      have hh' : h + 1 ≤ H + 1 := Nat.succ_le_of_lt hh
+      have hhprev : h + 1 ≤ H := Nat.succ_le_of_lt hltH
+      have hidx : (⟨h + 1, Nat.lt_succ_of_le hh'⟩ : Fin (H + 2)) =
+          (⟨h + 1, Nat.lt_succ_of_le hhprev⟩ : Fin (H + 1)).castSucc := rfl
+      have hlp : (populateDPTable E G upper states (H + 1)).lookupPointer (h + 1) x b =
+          prev.lookupPointer (h + 1) x b := by
+        simp only [MaterializedDPTable.lookupPointer, dite_eq_left hh', dite_eq_left hhprev, hof]
+        rw [hidx]
+        simp only [populateDPTable, prev, Fin.snoc_castSucc]
+      rw [hlp]
+      exact hp
+    · have heq : h = H := by omega
+      subst heq
+      have hlt_scan : (scanBestAction (pointerActionValue E G upper h x gb.toInt)
+          (Finset.univ.sort (· ≤ ·))).1 < ⊤ := by
+        have hv1 : (fcell (x, gb)).1 =
+            (scanBestAction (pointerActionValue E G upper h x gb.toInt)
+              (Finset.univ.sort (· ≤ ·))).1 := by
+          simp only [fcell, ite_eq_right hnt]
+          congr 2
+          funext a
+          exact haction_eq x gb a
+        rw [← hv1, hnext_val x gb, hto]
+        exact hlt
+      obtain ⟨a, _, hp_scan, ha_val⟩ := scanBestAction_attained _ _ hlt_scan
+      have hfv : pointerActionValue E G upper h x b a = bellmanTable E G upper (h + 1) x b := by
+        rw [← hto, ha_val]
+        have hv1 : (fcell (x, gb)).1 =
+            (scanBestAction (pointerActionValue E G upper h x gb.toInt)
+              (Finset.univ.sort (· ≤ ·))).1 := by
+          simp only [fcell, ite_eq_right hnt]
+          congr 2
+          funext a'
+          exact haction_eq x gb a'
+        rw [← hv1, hnext_val x gb]
+      have had : gridActionAdmissible E G x a := by
+        by_contra hn
+        simp [pointerActionValue, hn] at hfv
+        exact (ne_of_lt hlt) hfv.symm
+      refine ⟨a, ?_, had, by simpa [pointerActionValue, had] using hfv⟩
+      have hh' : h + 1 ≤ h + 1 := le_rfl
+      simp only [MaterializedDPTable.lookupPointer, dite_eq_left hh', hof]
+      have hlu_ptr : assocLookup (x, gb)
+          ((populateDPTable E G upper states (h + 1)).pointers (Fin.last (h + 1))) =
+            some (fcell (x, gb)).2 := by
+        simp only [populateDPTable, Fin.snoc_last]
+        change assocLookup (x, gb)
+          ((cells.map fun k ↦ (k, fcell k)).map fun e ↦ (e.1, e.2.2)) = _
+        rw [List.map_map]
+        simpa [Function.comp_def] using assocLookup_map cells (fun k ↦ (fcell k).2)
+          (mem_state_balance_cells G hstates x gb)
+      have hidx : (⟨h + 1, Nat.lt_succ_of_le hh'⟩ : Fin (h + 2)) = Fin.last (h + 1) := rfl
+      rw [hidx, hlu_ptr, Option.join_some]
+      have hp2 : (fcell (x, gb)).2 =
+          (scanBestAction (pointerActionValue E G upper h x gb.toInt)
+            (Finset.univ.sort (· ≤ ·))).2 := by
+        simp only [fcell, ite_eq_right hnt]
+        congr 2
+        funext a'
+        exact haction_eq x gb a'
+      rw [hp2, hp_scan]
+
+/-- End-to-end J5 table-materialization and pure-lookup extraction: `populateDPTable`
+computes value and pointer layers bottom-up once, and `decodeSavedPointers` reads
+only the saved pointers to reconstruct a legal, executable optimal policy. -/
+theorem decodeMaterializedDPTable_sound_and_executable [DecidableEq X]
+    (upper : Bool) (states : List X) (hstates : ∀ x, x ∈ states) (H : ℕ) (x : X)
+    (hv : gridValue E G upper H x (fun i ↦ G.cells i) < ⊤) :
+    let tbl := populateDPTable E G upper states H
+    ∃ π, decodeSavedPointers E G upper tbl.lookupPointer H x (fun i ↦ G.cells i) = some π ∧
+      Legal E H x π ∧
+      ExecutableUnderBudget E H x
+        (fun i ↦ if upper then G.budget i else G.budget i + H * G.mesh i) π ∧
+      ((policyPoint E E.cost H x π).2 : WithTop ℚ) =
+        gridValue E G upper H x (fun i ↦ G.cells i) :=
+  decodeSavedPointers_sound_and_executable E G upper H
+    (populateDPTable E G upper states H).lookupPointer
+    (populateDPTable_spec E G upper states hstates H).2 x hv
 
 end PointerTable
 

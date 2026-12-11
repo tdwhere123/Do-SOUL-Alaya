@@ -486,12 +486,17 @@ theorem downwardGridLower_le_VRel {E : CausalExecModel p} {B : Resource p}
     exact_mod_cast (WithTop.coe_le_coe.mp table)
   next => simp at entry
 
+/-- Each node occupies one slot. Reserve the larger of the resident representation
+and the declared execution peak when accounting for coexisting policies. -/
+def PolicyDAG.footprint {E : CausalExecModel p} (d : PolicyDAG E) : ℕ := max d.size d.memoryBound
+
 /-- The paid pure-planning phase followed by a verified executable DAG. -/
 def certifiedAlgorithm {E : CausalExecModel p} {C : ControlFloor p} {B : Resource p} {M : ℕ}
     (d : PolicyDAG E) (hd : verifyPolicyDAG d = true)
     (P : Resource p) (Mctrl planningPeak : ℕ) (hP : C.Covered P Mctrl planningPeak)
     (hB : ∀ i, P i + (d.node d.root).reserve i ≤ B i)
-    (hM : d.memoryBound + Mctrl ≤ M) (hPeak : planningPeak ≤ M) :
+    (_hM : d.memoryBound + Mctrl ≤ M) (hFoot : d.footprint + Mctrl ≤ planningPeak)
+    (hPeak : planningPeak ≤ M) :
     FullResourceController E C B M where
   policy := d.executable
   paid := P
@@ -502,7 +507,8 @@ def certifiedAlgorithm {E : CausalExecModel p} {C : ControlFloor p} {B : Resourc
   preserves_initial := rfl
   legal := (d.verified_executable hd).1
   budget i := le_trans (add_le_add le_rfl ((d.verified_executable hd).2.1 i)) (hB i)
-  memory := le_trans (Nat.add_le_add_right (d.verified_executable hd).2.2.1 _) hM
+  memory := le_trans (Nat.add_le_add_right ((d.verified_executable hd).2.2.1.trans (le_max_right _ _)) _)
+    (le_trans hFoot hPeak)
   planning_coexistence := hPeak
 
 /-- J6, (8.8a)--(8.8b), including the true terminal loss and additive certificate. -/
@@ -510,13 +516,14 @@ theorem thmJ6_full_resource_certified_gap {E : CausalExecModel p}
     {C : ControlFloor p} {B : Resource p} {M : ℕ} (d : PolicyDAG E) (hd : verifyPolicyDAG d = true)
     (P : Resource p) (Mctrl planningPeak : ℕ) (hP : C.Covered P Mctrl planningPeak)
     (hB : ∀ i, P i + (d.node d.root).reserve i ≤ B i)
-    (hM : d.memoryBound + Mctrl ≤ M) (hPeak : planningPeak ≤ M)
+    (hM : d.memoryBound + Mctrl ≤ M) (hFoot : d.footprint + Mctrl ≤ planningPeak)
+    (hPeak : planningPeak ≤ M)
     (n : Fin p → ℕ) (L : ℚ) (ε : ℝ) (entry : downwardGridLower E B n M = L) :
     (L : ℝ) ≤ VTot E C B M ∧ VTot E C B M ≤ (d.executable.worstLoss E.initial : ℝ) ∧
     (d.executable.worstLoss E.initial : ℝ) ≤ ((d.node d.root).upper : ℝ) ∧
     (((d.node d.root).upper : ℝ) - L ≤ ε →
       (d.executable.worstLoss E.initial : ℝ) ≤ VTot E C B M + ε) := by
-  let c := certifiedAlgorithm d hd P Mctrl planningPeak hP hB hM hPeak
+  let c := certifiedAlgorithm d hd P Mctrl planningPeak hP hB hM hFoot hPeak
   have hlo : ((L : ℝ) : EReal) ≤ VTot E C B M := le_trans (downwardGridLower_le_VRel entry) optimistic_control_free_le_total
   have hopt : VTot E C B M ≤ (d.executable.worstLoss E.initial : ℝ) :=
     VTot_le_loss c
@@ -550,10 +557,6 @@ def ChunkInvariant (E : CausalExecModel p) (C : ControlFloor p) (B abort : Resou
   (s.contractValid = true →
     verifyPolicyDAG s.incumbent = true ∧ s.incumbent.memoryBound + Mctrl ≤ M ∧
     s.lower ≤ VTot E C B M ∧ VTot E C B M ≤ s.upper)
-
-/-- Each node occupies one slot. Reserve the larger of the resident representation
-and the declared execution peak when accounting for coexisting policies. -/
-def PolicyDAG.footprint {E : CausalExecModel p} (d : PolicyDAG E) : ℕ := max d.size d.memoryBound
 
 /-- A workspace coexists with the resident incumbent and controller through the tail check. -/
 structure ChunkAdmission (E : CausalExecModel p) (B abort : Resource p)
@@ -637,7 +640,7 @@ theorem chunk_invariant_preserved {E : CausalExecModel p} {B abort : Resource p}
       intro i
       exact le_trans (add_le_add le_rfl (le_max_left _ _)) (reserve i)
     let c := certifiedAlgorithm candidate verified a.nextPaid Mctrl switchPeak
-      ⟨paid, ctrl, switch_floor⟩ budget memory switch_guard
+      ⟨paid, ctrl, switch_floor⟩ budget memory (by omega) switch_guard
     have opt := VTot_le_loss c
     have loss : (candidate.executable.worstLoss E.initial : ℝ) ≤
         ((candidate.node candidate.root).upper : ℝ) := by
@@ -690,7 +693,7 @@ theorem initial_invariant (planner : ChunkedPlanner E C B abort M Mctrl) :
   have hb (i : Fin p) : planner.Pinit i + (planner.incumbent.node planner.incumbent.root).reserve i ≤ B i :=
     (add_le_add le_rfl (le_max_left _ _)).trans (planner.initialization_reservation i)
   let c := certifiedAlgorithm planner.incumbent planner.verified planner.Pinit Mctrl planner.planningPeak
-    planner.covers hb planner.memory planner.planning
+    planner.covers hb planner.memory planner.initialization_usage planner.planning
   refine ⟨planner.covers.1, planner.initialization_reservation, fun _ =>
     ⟨planner.verified, planner.memory, planner.lower_valid, (VTot_le_loss c).trans ?_⟩⟩
   apply EReal.coe_le_coe_iff.mpr
@@ -1269,9 +1272,9 @@ theorem dag_verified (good : Bool) : verifyPolicyDAG (dag good) = true := by
   cases good <;> decide +kernel
 
 def algorithm (good : Bool) : FullResourceController model (zeroFloor 1) budget 5 :=
-  certifiedAlgorithm (dag good) (dag_verified good) (fun _ => 1) 1 3
+  certifiedAlgorithm (dag good) (dag_verified good) (fun _ => 1) 1 5
     (by decide) (by intro i; cases good <;> norm_num [dag, budget])
-    (by norm_num [dag]) (by norm_num)
+    (by norm_num [dag]) (by cases good <;> decide) (by decide)
 
 theorem zero_horizon_loss (t : CausalPolicy model) (x : model.X)
     (legal : t.Legal x 0) : t.worstLoss x = model.loss x := by
@@ -1312,8 +1315,8 @@ theorem full_resource_gap_instance :
     VTot model (zeroFloor 1) budget 5 ≤ ((dag true).executable.worstLoss model.initial : ℝ) ∧
     ((dag true).executable.worstLoss model.initial : ℝ) ≤ 2 := by
   have h := thmJ6_full_resource_certified_gap (C := zeroFloor 1) (dag true) (dag_verified true)
-    (fun _ => 1) 1 3 (by decide)
-    (by intro i; norm_num [dag, budget]) (by norm_num [dag]) (by norm_num)
+    (fun _ => 1) 1 5 (by decide)
+    (by intro i; norm_num [dag, budget]) (by norm_num [dag]) (by decide) (by decide)
     (fun _ => 2) 2 0 grid_entry
   simpa [dag] using ⟨h.1, h.2.1, h.2.2.1⟩
 
@@ -1648,10 +1651,10 @@ theorem strict_comparator_separation_witness :
     VRel model (fun _ => 2) 5 = (2 : ℝ) ∧ VTot model unitControl (fun _ => 2) 5 = (5 : ℝ) ∧
     VRel model (fun _ => 2) 5 < VTot model unitControl (fun _ => 2) 5 := by
   let cheap := certifiedAlgorithm (C := unitControl) (B := fun _ => 2) (M := 5)
-    (dag false) (dag_verified false) (fun _ => 1) 1 1 (by decide)
-    (by decide +kernel) (by decide) (by decide)
+    (dag false) (dag_verified false) (fun _ => 1) 1 5 (by decide)
+    (by decide +kernel) (by decide) (by decide) (by decide)
   let good := certifiedAlgorithm (C := zeroFloor 1) (B := fun _ => 2) (M := 5)
-    (dag true) (dag_verified true) 0 0 0 (by decide) (by decide +kernel) (by decide) (by decide)
+    (dag true) (dag_verified true) 0 0 4 (by decide) (by decide +kernel) (by decide) (by decide) (by decide)
   have rel : VRel model (fun _ => 2) 5 = (2 : ℝ) := by
     apply le_antisymm
     · exact (VRel_le_loss good.strip).trans
@@ -1676,7 +1679,7 @@ theorem strict_comparator_separation_witness :
 abbrev fractionalBudget : Resource 1 := fun _ => 3 / 2
 
 def fractionalIncumbent : FullResourceController model (zeroFloor 1) fractionalBudget 5 :=
-  certifiedAlgorithm (dag false) (dag_verified false) 0 0 0 (by decide) (by decide +kernel) (by decide) (by decide)
+  certifiedAlgorithm (dag false) (dag_verified false) 0 0 4 (by decide) (by decide +kernel) (by decide) (by decide) (by decide)
 
 theorem fractional_value : VRel model fractionalBudget 5 = (5 : ℝ) := by
   apply le_antisymm

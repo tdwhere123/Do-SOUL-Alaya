@@ -328,6 +328,23 @@ theorem solve_exact {B : Resource p} {M : ℕ} (c : RelaxedController E B M) :
     exact EReal.coe_le_coe_iff.mpr (Rat.cast_le.mpr (Finset.min'_le S _ (own_level d')))
   · exact (VRel_le_loss d).trans (EReal.coe_le_coe_iff.mpr (Rat.cast_le.mpr ht.2.2.2))
 
+theorem exists_optimal_controller {B : Resource p} {M : ℕ} (c : RelaxedController E B M) :
+    ∃ d : RelaxedController E B M, ((d.policy.worstLoss E.initial : ℝ) : EReal) = VRel E B M := by
+  let S := levels E B M
+  have ne : S.Nonempty := ⟨_, own_level c⟩
+  let u := S.min' ne
+  have hu : u ∈ levels E B M := Finset.min'_mem _ _
+  obtain ⟨t, ht⟩ := (feasible_iff E M _ _ _ _).1 (Finset.mem_filter.mp hu).2
+  let d : RelaxedController E B M := ⟨t, ht.1, ht.2.1, ht.2.2.1⟩
+  refine ⟨d, le_antisymm ?_ (VRel_le_loss d)⟩
+  calc
+    ((d.policy.worstLoss E.initial : ℝ) : EReal) ≤ ((u : ℝ) : EReal) :=
+      EReal.coe_le_coe_iff.mpr (Rat.cast_le.mpr ht.2.2.2)
+    _ ≤ VRel E B M := by
+      apply le_iInf
+      intro d'
+      exact EReal.coe_le_coe_iff.mpr (Rat.cast_le.mpr (Finset.min'_le S _ (own_level d')))
+
 /-- Terminal padding and impossible branches never enter threshold feasibility. -/
 theorem observable_feasible (E : CausalExecModel p) (M : ℕ) (u : ℚ) (h : ℕ)
     (x : E.X) (b : Resource p) :
@@ -951,7 +968,7 @@ variable {B abort : Resource p} {M Mctrl : ℕ}
 def plannerFeasible (J : ChunkedPlanner E floor B abort M Mctrl) : FullResourceController E floor B M :=
   certifiedAlgorithm J.incumbent J.verified J.Pinit Mctrl J.planningPeak J.covers
     (fun i => (add_le_add le_rfl (le_max_left _ _)).trans (J.initialization_reservation i))
-    J.memory J.planning
+    J.memory J.initialization_usage J.planning
 
 noncomputable def fissionLower {P : PartitionQuotient E.X n} (w : EndogenousSplit P)
     (B : Resource p) (M : ℕ) : ℝ := (VRel (quotientExec E w.next) B M).toReal
@@ -970,37 +987,295 @@ theorem fissionLower_exact {P : PartitionQuotient E.X n} (w : EndogenousSplit P)
   rwa [← hu]
 
 /-- The selected column disagrees at the failed node and the refined cell removes
-that failed check. Descent follows supported, aligned edges of the same replay. -/
+that failed check (either separating invalid/unsupported contamination or cutting at
+a separating threshold `τ` that repairs the violated numeric check). Descent follows
+supported, aligned edges of the same replay. -/
 inductive ReplayCause {P : PartitionQuotient E.X n} (w : EndogenousSplit P) :
     CausalPolicy (quotientExec E P) → E.X → Prop
   | halt {x} (cell : P.cls x = w.block)
       (mismatch :
         (E.terminal x = false ∧ w.feature = .terminal ∧
           (quotientExec E w.next).terminal (w.next.cls x) = false) ∨
-        (let loss := (quotientExec E P).loss (P.cls x)
-         E.terminal x = true ∧ loss < E.loss x ∧ w.feature = .loss loss ∧
-           E.loss x ≤ (quotientExec E w.next).loss (w.next.cls x))) : ReplayCause w .halt x
+        (E.terminal x = true ∧ (quotientExec E P).loss (P.cls x) < E.loss x ∧
+          ((w.feature = .terminal ∧ ∀ z, w.next.cls z = w.next.cls x → E.terminal z = true) ∨
+           (∃ τ : ℚ, (quotientExec E P).loss (P.cls x) ≤ τ ∧ τ < E.loss x ∧
+             w.feature = .loss τ ∧
+             E.loss x ≤ (quotientExec E w.next).loss (w.next.cls x))))) : ReplayCause w .halt x
   | edge {x : E.X} {a : Move P} {next : E.Y → CausalPolicy (quotientExec E P)} {y : E.Y}
       (cell : P.cls x = w.block) (supported : Supported E x a.val.1 y)
       (mismatch :
         (y ∉ (quotientExec E P).support (P.cls x) a ∧ w.feature = .support a.val.1 y ∧
           ∀ b : Move w.next, b.val.1 = a.val.1 → y ∈ (quotientExec E w.next).support (w.next.cls x) b) ∨
-        (let peak := (quotientExec E P).peak (P.cls x) a y
-         peak < E.peak x a.val.1 y ∧ w.feature = .peak a.val.1 y peak ∧
-           E.peak x a.val.1 y ≤ (quotientExec E w.next).peak (w.next.cls x) (ofState w.next x a.val.1) y) ∨
-        (∃ i, let cost := (quotientExec E P).cost (P.cls x) a y i
-              cost < E.cost x a.val.1 y i ∧ w.feature = .cost a.val.1 y i cost ∧
-                E.cost x a.val.1 y i ≤
-                  (quotientExec E w.next).cost (w.next.cls x) (ofState w.next x a.val.1) y i) ∨
+        ((quotientExec E P).peak (P.cls x) a y < E.peak x a.val.1 y ∧
+          ((w.feature = .support a.val.1 y ∧
+              ∀ z, w.next.cls z = w.next.cls x → Supported E z a.val.1 y) ∨
+           (∃ τ : ℕ, (quotientExec E P).peak (P.cls x) a y ≤ τ ∧ τ < E.peak x a.val.1 y ∧
+             w.feature = .peak a.val.1 y τ ∧
+             E.peak x a.val.1 y ≤ (quotientExec E w.next).peak (w.next.cls x) (ofState w.next x a.val.1) y))) ∨
+        (∃ i, (quotientExec E P).cost (P.cls x) a y i < E.cost x a.val.1 y i ∧
+          ((w.feature = .support a.val.1 y ∧
+              ∀ z, w.next.cls z = w.next.cls x → Supported E z a.val.1 y) ∨
+           (∃ τ : ℚ, (quotientExec E P).cost (P.cls x) a y i ≤ τ ∧ τ < E.cost x a.val.1 y i ∧
+             w.feature = .cost a.val.1 y i τ ∧
+             E.cost x a.val.1 y i ≤
+               (quotientExec E w.next).cost (w.next.cls x) (ofState w.next x a.val.1) y i))) ∨
         (let b := (quotientExec E P).successor (P.cls x) a y
-         b ≠ P.cls (E.successor x a.val.1 y) ∧ w.feature = .successor a.val.1 y b ∧
-           ∀ c : Move w.next, c.val.1 = a.val.1 → y ∈ (quotientExec E w.next).support (w.next.cls x) c →
-             (quotientExec E w.next).successor (w.next.cls x) c y = w.next.cls (E.successor x a.val.1 y))) :
+         b ≠ P.cls (E.successor x a.val.1 y) ∧
+           ((w.feature = .successor a.val.1 y (P.cls (E.successor x a.val.1 y)) ∧
+               ∀ z, w.next.cls z = w.next.cls x →
+                 Supported E z a.val.1 y ∧ P.cls (E.successor z a.val.1 y) = P.cls (E.successor x a.val.1 y)) ∨
+            (w.feature = .successor a.val.1 y b ∧
+               ∀ c : Move w.next, c.val.1 = a.val.1 → y ∈ (quotientExec E w.next).support (w.next.cls x) c →
+                 (quotientExec E w.next).successor (w.next.cls x) c y = w.next.cls (E.successor x a.val.1 y))))) :
       ReplayCause w (.act a next) x
   | child {x : E.X} {a : Move P} {next : E.Y → CausalPolicy (quotientExec E P)} {y : E.Y}
       (supported : Supported E x a.val.1 y) (covered : y ∈ (quotientExec E P).support (P.cls x) a)
       (aligned : (quotientExec E P).successor (P.cls x) a y = P.cls (E.successor x a.val.1 y))
       (cause : ReplayCause w (next y) (E.successor x a.val.1 y)) : ReplayCause w (.act a next) x
+
+/-- Completeness of replay attribution: every failed replay of a legal quotient policy
+possesses an endogenous split satisfying `ReplayCause`. -/
+theorem failed_replay_has_replay_cause (P : PartitionQuotient E.X n)
+    (t : CausalPolicy (quotientExec E P)) (x : E.X) (h : ℕ) (legal : t.Legal (P.cls x) h)
+    (failed : ¬ (ExactCellReplay.replay P t).Checks (ExactCellReplay.closure P) (P.cls x) x) :
+    ∃ w : EndogenousSplit P, ReplayCause w t x := by
+  classical
+  induction t generalizing x h with
+  | halt =>
+    obtain ⟨z₀, hz₀, hz₀t⟩ := of_decide_eq_true (show (quotientExec E P).terminal (P.cls x) = true from legal)
+    by_cases hxt : E.terminal x = true
+    · have hloss : (quotientExec E P).loss (P.cls x) < E.loss x := by
+        by_contra hle
+        exact failed ⟨by simp [ExactCellReplay.closure], rfl, hxt, not_lt.mp hle⟩
+      by_cases hnt : ∃ z₁, P.cls z₁ = P.cls x ∧ E.terminal z₁ = false
+      · obtain ⟨z₁, hz₁, hz₁f⟩ := hnt
+        let w : EndogenousSplit P := ⟨P.cls x, .terminal, ⟨x, z₁, rfl, hz₁, hxt, hz₁f⟩⟩
+        refine ⟨w, .halt rfl (Or.inr ⟨hxt, hloss, Or.inl ⟨rfl, fun z hz => ?_⟩⟩)⟩
+        have hxlast : w.next.cls x = Fin.last n :=
+          (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hxt⟩
+        have hzlast : w.next.cls z = Fin.last n := hz.trans hxlast
+        exact ((localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp hzlast).2
+      · push Not at hnt
+        have hallt : ∀ z, P.cls z = P.cls x → E.terminal z = true := fun z hz => by
+          cases hzt : E.terminal z
+          · exact False.elim (hnt z hz hzt)
+          · rfl
+        obtain ⟨zmin, hzmin_mem, hzmin_eq⟩ :=
+          Finset.exists_mem_eq_inf' (P.fiber_nonempty (P.cls x)) (haltPrice E)
+        have hzmin : P.cls zmin = P.cls x := (P.mem_fiber _ _).1 hzmin_mem
+        have hzmin_t : E.terminal zmin = true := hallt zmin hzmin
+        have hzmin_loss : E.loss zmin = (quotientExec E P).loss (P.cls x) := by
+          change E.loss zmin = P.minimum (P.cls x) (haltPrice E)
+          rw [PartitionQuotient.minimum, hzmin_eq]
+          simp [haltPrice, hzmin_t]
+        let S : Finset E.X := (P.fiber (P.cls x)).filter (fun z => E.loss z < E.loss x)
+        have hS : S.Nonempty := ⟨zmin, Finset.mem_filter.mpr ⟨hzmin_mem, hzmin_loss.symm ▸ hloss⟩⟩
+        let τ : ℚ := S.sup' hS E.loss
+        have hlo_le : (quotientExec E P).loss (P.cls x) ≤ τ :=
+          hzmin_loss ▸ Finset.le_sup' E.loss (Finset.mem_filter.mpr ⟨hzmin_mem, hzmin_loss.symm ▸ hloss⟩)
+        have hτ_lt : τ < E.loss x :=
+          (Finset.sup'_lt_iff hS).2 fun z hz => (Finset.mem_filter.mp hz).2
+        have hyes : (BehavioralFeature.loss τ).test P zmin = true :=
+          decide_eq_true ⟨hzmin_t, hzmin_loss.symm ▸ hlo_le⟩
+        have hno : (BehavioralFeature.loss τ).test P x = false :=
+          decide_eq_false (fun h => not_lt.mpr h.2 hτ_lt)
+        let w : EndogenousSplit P := ⟨P.cls x, .loss τ, ⟨zmin, x, hzmin, rfl, hyes, hno⟩⟩
+        refine ⟨w, .halt rfl (Or.inr ⟨hxt, hloss, Or.inr ⟨τ, hlo_le, hτ_lt, rfl, ?_⟩⟩)⟩
+        apply w.next.le_min
+        intro z hz
+        have hxcast : w.next.cls x = (P.cls x).castSucc :=
+          (localCellSplit_card_exact w.conflict).2.2.2.2 x |>.mpr ⟨rfl, hno⟩
+        have hzpair := (localCellSplit_card_exact w.conflict).2.2.2.2 z |>.mp (hz.trans hxcast)
+        have hzt : E.terminal z = true := hallt z hzpair.1
+        have hgt : τ < E.loss z := by
+          by_contra hle
+          have htr : (BehavioralFeature.loss τ).test P z = true :=
+            decide_eq_true ⟨hzt, not_lt.mp hle⟩
+          exact Bool.noConfusion (htr.symm.trans hzpair.2)
+        have hxle : E.loss x ≤ E.loss z := by
+          by_contra hlt
+          have hmem : z ∈ S := Finset.mem_filter.mpr ⟨(P.mem_fiber _ _).2 hzpair.1, not_le.mp hlt⟩
+          exact not_le_of_gt hgt (Finset.le_sup' E.loss hmem)
+        simpa [haltPrice, hzt] using hxle
+    · have hxf : E.terminal x = false := by cases hx : E.terminal x <;> simp_all
+      let w : EndogenousSplit P := ⟨P.cls x, .terminal, ⟨z₀, x, hz₀, rfl, hz₀t, hxf⟩⟩
+      refine ⟨w, .halt rfl (Or.inl ⟨hxf, rfl, ?_⟩)⟩
+      apply decide_eq_false
+      rintro ⟨z, hz, hzt⟩
+      have hxcast : w.next.cls x = (P.cls x).castSucc :=
+        (localCellSplit_card_exact w.conflict).2.2.2.2 x |>.mpr ⟨rfl, hxf⟩
+      have hzpair := (localCellSplit_card_exact w.conflict).2.2.2.2 z |>.mp (hz.trans hxcast)
+      exact Bool.noConfusion (hzt.symm.trans hzpair.2)
+  | act a next ih =>
+    cases h with
+    | zero => exact False.elim legal
+    | succ h =>
+      have hallf : ∀ z, P.cls z = P.cls x → E.terminal z = false := by
+        intro z hz
+        cases hzt : E.terminal z
+        · rfl
+        · have ht : (quotientExec E P).terminal (P.cls x) = true := decide_eq_true ⟨z, hz, hzt⟩
+          exact Bool.noConfusion (ht.symm.trans legal.1)
+      have hxf : E.terminal x = false := hallf x rfl
+      have hbad : ∃ y ∈ E.support x a.val.1,
+          ¬ ((y ∈ (quotientExec E P).support (P.cls x) a ∧
+              E.peak x a.val.1 y ≤ (quotientExec E P).peak (P.cls x) a y ∧
+              ∀ i, E.cost x a.val.1 y i ≤ (quotientExec E P).cost (P.cls x) a y i) ∧
+            (ExactCellReplay.replay P (next y)).Checks (ExactCellReplay.closure P)
+              ((quotientExec E P).successor (P.cls x) a y) (E.successor x a.val.1 y)) := by
+        by_contra hall
+        push Not at hall
+        exact failed ⟨⟨by simp [ExactCellReplay.closure], rfl, hxf⟩, hall⟩
+      obtain ⟨y, hy, hfail⟩ := hbad
+      have hsupx : Supported E x a.val.1 y := ⟨hxf, hy⟩
+      by_cases hcov : y ∈ (quotientExec E P).support (P.cls x) a
+      · by_cases hpeak : E.peak x a.val.1 y ≤ (quotientExec E P).peak (P.cls x) a y
+        · by_cases hcost : ∀ i, E.cost x a.val.1 y i ≤ (quotientExec E P).cost (P.cls x) a y i
+          · by_cases halign : (quotientExec E P).successor (P.cls x) a y = P.cls (E.successor x a.val.1 y)
+            · have hchild_fail : ¬ (ExactCellReplay.replay P (next y)).Checks (ExactCellReplay.closure P)
+                  (P.cls (E.successor x a.val.1 y)) (E.successor x a.val.1 y) := by
+                intro hok
+                exact hfail ⟨⟨hcov, hpeak, hcost⟩, halign ▸ hok⟩
+              obtain ⟨w, hcw⟩ := ih y (E.successor x a.val.1 y) h (halign ▸ legal.2 y hcov) hchild_fail
+              exact ⟨w, .child hsupx hcov halign hcw⟩
+            · obtain ⟨z₀, hz₀, hobs⟩ := realized P (P.cls x) a
+              have hz₀f : E.terminal z₀ = false := hallf z₀ hz₀
+              have hz₀y : y ∈ E.support z₀ a.val.1 := by
+                have h1 : y ∈ (observe P z₀ a.val.1).1 := by
+                  change y ∈ (response P (P.cls x) a).1 at hcov
+                  rwa [← hobs] at hcov
+                simpa [observe, observableExec, hz₀f] using h1
+              have hz₀s : P.cls (E.successor z₀ a.val.1 y) = (quotientExec E P).successor (P.cls x) a y := by
+                have h2 := congrFun (congrArg Prod.snd hobs) y
+                simpa [observe, observableExec, hz₀f, hz₀y] using h2
+              let bx := P.cls (E.successor x a.val.1 y)
+              have hyes : (BehavioralFeature.successor a.val.1 y bx).test P x = true :=
+                decide_eq_true ⟨hsupx, rfl⟩
+              have hno : (BehavioralFeature.successor a.val.1 y bx).test P z₀ = false :=
+                decide_eq_false (fun h => halign (hz₀s.symm.trans h.2))
+              let w : EndogenousSplit P := ⟨P.cls x, .successor a.val.1 y bx, ⟨x, z₀, rfl, hz₀, hyes, hno⟩⟩
+              refine ⟨w, .edge rfl hsupx (Or.inr (Or.inr (Or.inr ⟨halign, Or.inl ⟨rfl, fun z hz => ?_⟩⟩)))⟩
+              have hxlast : w.next.cls x = Fin.last n :=
+                (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hyes⟩
+              have hzlast := (localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp (hz.trans hxlast)
+              exact of_decide_eq_true hzlast.2
+          · push Not at hcost
+            obtain ⟨i, hci⟩ := hcost
+            by_cases hunsup : ∃ z₁, P.cls z₁ = P.cls x ∧ ¬ Supported E z₁ a.val.1 y
+            · obtain ⟨z₁, hz₁, hz₁u⟩ := hunsup
+              have hyes : (BehavioralFeature.support a.val.1 y).test P x = true := decide_eq_true hsupx
+              have hno : (BehavioralFeature.support a.val.1 y).test P z₁ = false := decide_eq_false hz₁u
+              let w : EndogenousSplit P := ⟨P.cls x, .support a.val.1 y, ⟨x, z₁, rfl, hz₁, hyes, hno⟩⟩
+              refine ⟨w, .edge rfl hsupx (Or.inr (Or.inr (Or.inl ⟨i, hci, Or.inl ⟨rfl, fun z hz => ?_⟩⟩)))⟩
+              have hxlast : w.next.cls x = Fin.last n :=
+                (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hyes⟩
+              have hzlast := (localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp (hz.trans hxlast)
+              exact of_decide_eq_true hzlast.2
+            · push Not at hunsup
+              obtain ⟨zmin, hzmin_mem, hzmin_eq⟩ :=
+                Finset.exists_mem_eq_inf' (P.fiber_nonempty (P.cls x))
+                  (fun z => (observableExec E).cost z a.val.1 y i)
+              have hzmin : P.cls zmin = P.cls x := (P.mem_fiber _ _).1 hzmin_mem
+              have hzmin_sup : Supported E zmin a.val.1 y := hunsup zmin hzmin
+              have hzmin_cost : E.cost zmin a.val.1 y i = (quotientExec E P).cost (P.cls x) a y i := by
+                change E.cost zmin a.val.1 y i = P.minimum (P.cls x) (fun z => (observableExec E).cost z a.val.1 y i)
+                rw [PartitionQuotient.minimum, hzmin_eq]
+                simp [hzmin_sup.1, hzmin_sup.2]
+              let S : Finset E.X := (P.fiber (P.cls x)).filter (fun z => E.cost z a.val.1 y i < E.cost x a.val.1 y i)
+              have hS : S.Nonempty := ⟨zmin, Finset.mem_filter.mpr ⟨hzmin_mem, hzmin_cost.symm ▸ hci⟩⟩
+              let τ : ℚ := S.sup' hS (fun z => E.cost z a.val.1 y i)
+              have hlo_le : (quotientExec E P).cost (P.cls x) a y i ≤ τ :=
+                hzmin_cost ▸ Finset.le_sup' (fun z => E.cost z a.val.1 y i)
+                  (Finset.mem_filter.mpr ⟨hzmin_mem, hzmin_cost.symm ▸ hci⟩)
+              have hτ_lt : τ < E.cost x a.val.1 y i :=
+                (Finset.sup'_lt_iff hS).2 fun z hz => (Finset.mem_filter.mp hz).2
+              have hyes : (BehavioralFeature.cost a.val.1 y i τ).test P zmin = true :=
+                decide_eq_true ⟨hzmin_sup, hzmin_cost.symm ▸ hlo_le⟩
+              have hno : (BehavioralFeature.cost a.val.1 y i τ).test P x = false :=
+                decide_eq_false (fun h => not_lt.mpr h.2 hτ_lt)
+              let w : EndogenousSplit P := ⟨P.cls x, .cost a.val.1 y i τ, ⟨zmin, x, hzmin, rfl, hyes, hno⟩⟩
+              refine ⟨w, .edge rfl hsupx (Or.inr (Or.inr (Or.inl ⟨i, hci, Or.inr ⟨τ, hlo_le, hτ_lt, rfl, ?_⟩⟩)))⟩
+              apply w.next.le_min
+              intro z hz
+              have hxcast : w.next.cls x = (P.cls x).castSucc :=
+                (localCellSplit_card_exact w.conflict).2.2.2.2 x |>.mpr ⟨rfl, hno⟩
+              have hzpair := (localCellSplit_card_exact w.conflict).2.2.2.2 z |>.mp (hz.trans hxcast)
+              have hzsup : Supported E z a.val.1 y := hunsup z hzpair.1
+              have hgt : τ < E.cost z a.val.1 y i := by
+                by_contra hle
+                have htr : (BehavioralFeature.cost a.val.1 y i τ).test P z = true :=
+                  decide_eq_true ⟨hzsup, not_lt.mp hle⟩
+                exact Bool.noConfusion (htr.symm.trans hzpair.2)
+              have hxle : E.cost x a.val.1 y i ≤ E.cost z a.val.1 y i := by
+                by_contra hlt
+                have hmem : z ∈ S := Finset.mem_filter.mpr ⟨(P.mem_fiber _ _).2 hzpair.1, not_le.mp hlt⟩
+                exact not_le_of_gt hgt (Finset.le_sup' (fun z => E.cost z a.val.1 y i) hmem)
+              change E.cost x a.val.1 y i ≤ (observableExec E).cost z a.val.1 y i
+              simpa [observableExec, hzsup.1, hzsup.2] using hxle
+        · have hpk : (quotientExec E P).peak (P.cls x) a y < E.peak x a.val.1 y := not_le.mp hpeak
+          by_cases hunsup : ∃ z₁, P.cls z₁ = P.cls x ∧ ¬ Supported E z₁ a.val.1 y
+          · obtain ⟨z₁, hz₁, hz₁u⟩ := hunsup
+            have hyes : (BehavioralFeature.support a.val.1 y).test P x = true := decide_eq_true hsupx
+            have hno : (BehavioralFeature.support a.val.1 y).test P z₁ = false := decide_eq_false hz₁u
+            let w : EndogenousSplit P := ⟨P.cls x, .support a.val.1 y, ⟨x, z₁, rfl, hz₁, hyes, hno⟩⟩
+            refine ⟨w, .edge rfl hsupx (Or.inr (Or.inl ⟨hpk, Or.inl ⟨rfl, fun z hz => ?_⟩⟩))⟩
+            have hxlast : w.next.cls x = Fin.last n :=
+              (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hyes⟩
+            have hzlast := (localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp (hz.trans hxlast)
+            exact of_decide_eq_true hzlast.2
+          · push Not at hunsup
+            obtain ⟨zmin, hzmin_mem, hzmin_eq⟩ :=
+              Finset.exists_mem_eq_inf' (P.fiber_nonempty (P.cls x))
+                (fun z => (observableExec E).peak z a.val.1 y)
+            have hzmin : P.cls zmin = P.cls x := (P.mem_fiber _ _).1 hzmin_mem
+            have hzmin_sup : Supported E zmin a.val.1 y := hunsup zmin hzmin
+            have hzmin_peak : E.peak zmin a.val.1 y = (quotientExec E P).peak (P.cls x) a y := by
+              change E.peak zmin a.val.1 y = P.minimum (P.cls x) (fun z => (observableExec E).peak z a.val.1 y)
+              rw [PartitionQuotient.minimum, hzmin_eq]
+              simp [hzmin_sup.1, hzmin_sup.2]
+            let τ : ℕ := E.peak x a.val.1 y - 1
+            have hlo_le : (quotientExec E P).peak (P.cls x) a y ≤ τ := by omega
+            have hτ_lt : τ < E.peak x a.val.1 y := by omega
+            have hyes : (BehavioralFeature.peak a.val.1 y τ).test P zmin = true :=
+              decide_eq_true ⟨hzmin_sup, hzmin_peak.symm ▸ hlo_le⟩
+            have hno : (BehavioralFeature.peak a.val.1 y τ).test P x = false :=
+              decide_eq_false (fun h => not_lt.mpr h.2 hτ_lt)
+            let w : EndogenousSplit P := ⟨P.cls x, .peak a.val.1 y τ, ⟨zmin, x, hzmin, rfl, hyes, hno⟩⟩
+            refine ⟨w, .edge rfl hsupx (Or.inr (Or.inl ⟨hpk, Or.inr ⟨τ, hlo_le, hτ_lt, rfl, ?_⟩⟩))⟩
+            apply w.next.le_min
+            intro z hz
+            have hxcast : w.next.cls x = (P.cls x).castSucc :=
+              (localCellSplit_card_exact w.conflict).2.2.2.2 x |>.mpr ⟨rfl, hno⟩
+            have hzpair := (localCellSplit_card_exact w.conflict).2.2.2.2 z |>.mp (hz.trans hxcast)
+            have hzsup : Supported E z a.val.1 y := hunsup z hzpair.1
+            have hgt : τ < E.peak z a.val.1 y := by
+              by_contra hle
+              have htr : (BehavioralFeature.peak a.val.1 y τ).test P z = true :=
+                decide_eq_true ⟨hzsup, not_lt.mp hle⟩
+              exact Bool.noConfusion (htr.symm.trans hzpair.2)
+            have hxle : E.peak x a.val.1 y ≤ E.peak z a.val.1 y := by omega
+            change E.peak x a.val.1 y ≤ (observableExec E).peak z a.val.1 y
+            simpa [observableExec, hzsup.1, hzsup.2] using hxle
+      · obtain ⟨z₀, hz₀, hobs⟩ := realized P (P.cls x) a
+        have hz₀f : E.terminal z₀ = false := hallf z₀ hz₀
+        have hz₀u : ¬ Supported E z₀ a.val.1 y := by
+          intro hsup
+          apply hcov
+          change y ∈ (response P (P.cls x) a).1
+          rw [← hobs]
+          simpa [observe, observableExec, hz₀f] using hsup.2
+        have hyes : (BehavioralFeature.support a.val.1 y).test P x = true := decide_eq_true hsupx
+        have hno : (BehavioralFeature.support a.val.1 y).test P z₀ = false := decide_eq_false hz₀u
+        let w : EndogenousSplit P := ⟨P.cls x, .support a.val.1 y, ⟨x, z₀, rfl, hz₀, hyes, hno⟩⟩
+        refine ⟨w, .edge rfl hsupx (Or.inl ⟨hcov, rfl, fun b hb => ?_⟩)⟩
+        obtain ⟨z, hz, hobs'⟩ := realized w.next (w.next.cls x) b
+        have hxlast : w.next.cls x = Fin.last n :=
+          (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hyes⟩
+        have hzlast := (localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp (hz.trans hxlast)
+        have hzsup : Supported E z a.val.1 y := of_decide_eq_true hzlast.2
+        change y ∈ (response w.next (w.next.cls x) b).1
+        rw [← hobs', hb]
+        simpa [observe, observableExec, hzsup.1] using hzsup.2
 
 def ReplayFailureWitness {P : PartitionQuotient E.X n} (w : EndogenousSplit P)
     (B : Resource p) (M : ℕ) : Prop :=
@@ -1009,10 +1284,11 @@ def ReplayFailureWitness {P : PartitionQuotient E.X n} (w : EndogenousSplit P)
     ¬ ((ExactCellReplay.replay P c.policy).Checks (ExactCellReplay.closure P) (P.cls E.initial) E.initial) ∧
     ReplayCause w c.policy E.initial
 
-/-- Every paid step carries its own optimal replay failure and identifying split. -/
+/-- Every paid step carries its own optimal replay failure and identifying split as
+data, preserving the transition choice and replacement witness. -/
 inductive FissionChunkStep (price : FissionPricing E) (floor : ControlFloor p)
     (B abort : Resource p) (M Mctrl : ℕ) (ε : ℝ) {P : PartitionQuotient E.X n}
-    (s : ChunkState E) (w : EndogenousSplit P) : ChunkState E → Prop
+    (s : ChunkState E) (w : EndogenousSplit P) : ChunkState E → Type
   | retain (failure : ReplayFailureWitness w B M) (gap : ε < s.upper - s.lower)
       (fit : (price.quote P s w).Fits B abort M Mctrl s) :
       FissionChunkStep price floor B abort M Mctrl ε s w
@@ -1047,9 +1323,11 @@ theorem FissionChunkStep.transition {P : PartitionQuotient E.X n} {s t : ChunkSt
   | replace _ _ fit d v r m o sp usage fl sg i =>
     exact ⟨.replace _ live _ d v r m o sp usage fl sg i _ valid, rfl, rfl⟩
 
+/-- Concrete data-carrying run of paid endogenous fission chunks, retaining the exact
+sequence of splits and intermediate states (not erased by proof irrelevance). -/
 inductive FissionChunkRun {E : CausalExecModel p} {B abort : Resource p} {M Mctrl : ℕ}
     (J : ChunkedPlanner E floor B abort M Mctrl) (price : FissionPricing E)
-    (ε : ℝ) : ℕ → {n : ℕ} → PartitionQuotient E.X n → ChunkState E → Prop
+    (ε : ℝ) : ℕ → {n : ℕ} → PartitionQuotient E.X n → ChunkState E → Type
   | start (published : (J.initial.lower : EReal) = VRel (quotientExec E (.one E.initial)) B M) :
       FissionChunkRun J price ε 0 (.one E.initial) J.initial
   | advance {r n} {P : PartitionQuotient E.X n} {s t : ChunkState E}
@@ -1058,6 +1336,12 @@ inductive FissionChunkRun {E : CausalExecModel p} {B abort : Resource p} {M Mctr
       FissionChunkRun J price ε (r+1) w.next t
 
 variable {J : ChunkedPlanner E floor B abort M Mctrl} {r : ℕ}
+
+def FissionChunkRun.historyStates :
+    {r n : ℕ} → {P : PartitionQuotient E.X n} → {s : ChunkState E} →
+    FissionChunkRun J price ε r P s → List (ChunkState E)
+  | _, _, _, _, .start _ => [J.initial]
+  | _, _, _, t, .advance prior _ _ => prior.historyStates ++ [t]
 
 theorem FissionChunkRun.checkpoint {P : PartitionQuotient E.X n} {s : ChunkState E}
     (run : FissionChunkRun J price ε r P s) :
@@ -1081,14 +1365,14 @@ theorem FissionChunkRun.checkpoint {P : PartitionQuotient E.X n} {s : ChunkState
 
 def FissionMaximal (price : FissionPricing E) (floor : ControlFloor p) (B abort : Resource p) (M Mctrl : ℕ) (ε : ℝ)
     (P : PartitionQuotient E.X n) (s : ChunkState E) : Prop :=
-  ¬ ∃ (w : EndogenousSplit P) (t : ChunkState E), FissionChunkStep price floor B abort M Mctrl ε s w t
+  ¬ ∃ (w : EndogenousSplit P) (t : ChunkState E), Nonempty (FissionChunkStep price floor B abort M Mctrl ε s w t)
 
 theorem no_paid_step_of_clean_optimal_replays {P : PartitionQuotient E.X n} (s : ChunkState E)
     (clean : ∀ c : RelaxedController (quotientExec E P) B M,
       ((c.policy.worstLoss (P.cls E.initial) : ℝ) : EReal) = VRel (quotientExec E P) B M →
       (ExactCellReplay.replay P c.policy).Checks (ExactCellReplay.closure P) (P.cls E.initial) E.initial) :
     FissionMaximal price floor B abort M Mctrl ε P s := by
-  rintro ⟨w, t, step⟩
+  rintro ⟨w, t, ⟨step⟩⟩
   obtain ⟨c, opt, failed, _⟩ := step.attribution
   exact failed (clean c opt)
 
@@ -1097,8 +1381,11 @@ theorem no_paid_step_of_stability {P : PartitionQuotient E.X n} (s : ChunkState 
   no_paid_step_of_clean_optimal_replays s fun c _ =>
     ExactCellReplay.checked P hs c.policy E.initial E.horizon c.legal
 
-/-- At an open maximal checkpoint every attributable split fails reservation.
-An unstable quotient can have entirely clean optimal replays. -/
+/-- Complete four-way maximality characterization: at any maximal checkpoint either
+the gap closes to `ε`, the quotient stabilizes globally, every optimal quotient replay
+already lifts faithfully (so `VRel(quotient) = VRel(E)` with zero relaxation gap), or
+there exists an explicitly witnessed failed optimal replay whose repairing split is
+blocked by J7 reservation. -/
 theorem thmOP1B_endogenous_fission_anytime_convergence {P : PartitionQuotient E.X n}
     {s : ChunkState E} (run : FissionChunkRun J price ε r P s) (C : BehaviorCongruence E k) :
     ChunkInvariant E floor B abort M Mctrl s ∧ ChunkRun J r s ∧
@@ -1111,7 +1398,13 @@ theorem thmOP1B_endogenous_fission_anytime_convergence {P : PartitionQuotient E.
       (s.upper - s.lower ≤ ε ∧
         (s.incumbent.executable.worstLoss E.initial : ℝ) ≤ VTot E floor B M + ε) ∨
       (BehaviorStable P ∧ VRel (quotientExec E P) B M = VRel E B M) ∨
-      (Nonempty (EndogenousSplit P) ∧ ∀ w : EndogenousSplit P, ReplayFailureWitness w B M → ¬ (price.quote P s w).Fits B abort M Mctrl s)) := by
+      ((∀ c : RelaxedController (quotientExec E P) B M,
+          ((c.policy.worstLoss (P.cls E.initial) : ℝ) : EReal) = VRel (quotientExec E P) B M →
+          (ExactCellReplay.replay P c.policy).Checks (ExactCellReplay.closure P) (P.cls E.initial) E.initial) ∧
+        VRel (quotientExec E P) B M = VRel E B M) ∨
+      (∃ w : EndogenousSplit P, ReplayFailureWitness w B M ∧
+        ∀ w' : EndogenousSplit P, ReplayFailureWitness w' B M → ¬ (price.quote P s w').Fits B abort M Mctrl s)) := by
+  classical
   obtain ⟨core, trace, inv, live, _, lo, hi⟩ := run.checkpoint
   obtain ⟨_, size, bound, steps⟩ := endogenous_fission_linear_size_and_step_bound trace C
   obtain ⟨safe, valid, _⟩ := thmJ7_chunked_anytime_exit_and_monotonicity J core
@@ -1128,11 +1421,32 @@ theorem thmOP1B_endogenous_fission_anytime_convergence {P : PartitionQuotient E.
       (by rw [EReal.coe_add]; exact add_le_add lower le_rfl)⟩
   · right
     by_cases has : Nonempty (EndogenousSplit P)
-    · exact Or.inr ⟨has, fun w failure fit => maximal ⟨w, _, .retain failure (lt_of_not_ge closed) fit⟩⟩
+    · right
+      by_cases hclean : ∀ c : RelaxedController (quotientExec E P) B M,
+          ((c.policy.worstLoss (P.cls E.initial) : ℝ) : EReal) = VRel (quotientExec E P) B M →
+          (ExactCellReplay.replay P c.policy).Checks (ExactCellReplay.closure P) (P.cls E.initial) E.initial
+      · left
+        refine ⟨hclean, le_antisymm (quotient_value_le P) ?_⟩
+        obtain ⟨d_obs, _⟩ := FiniteCellValue.observable_controller (plannerFeasible J).strip
+        obtain ⟨c_opt, hopt⟩ := FiniteCellValue.exists_optimal_controller
+          ((partition_simulation_from_concrete P).controller d_obs)
+        have hchk := hclean c_opt hopt
+        let a := ExactCellReplay.replay P c_opt.policy
+        let lifted := a.controller (ExactCellReplay.closure P) c_opt hchk le_rfl
+          (a.fits_zero_of_checked _ c_opt hchk)
+        have hbound := (a.checked_sound _ _ _ _ c_opt.legal hchk).2.2.2
+        exact ((VRel_le_loss lifted.strip).trans
+          (EReal.coe_le_coe_iff.mpr (Rat.cast_le.mpr hbound))).trans hopt.le
+      · right
+        push Not at hclean
+        obtain ⟨c_opt, hopt, hfailed⟩ := hclean
+        obtain ⟨w, hcause⟩ := failed_replay_has_replay_cause P c_opt.policy E.initial E.horizon c_opt.legal hfailed
+        exact ⟨w, ⟨c_opt, hopt, hfailed, hcause⟩, fun w' failure fit =>
+          maximal ⟨w', _, ⟨.retain failure (lt_of_not_ge closed) fit⟩⟩⟩
     · exact Or.inl ⟨(stable_iff_no_endogenous_split P).2 has,
         (congruence_stabilization_exact_VRel P has).2⟩
 
-/-- A suffix records only paid transitions after a particular supplied prefix. -/
+/-- A suffix records only paid transitions extending a specific concrete prefix run. -/
 inductive FissionChunkRun.Extends :
     {r n : ℕ} → {P : PartitionQuotient E.X n} → {s : ChunkState E} →
     FissionChunkRun J price ε r P s →
@@ -1146,24 +1460,36 @@ inductive FissionChunkRun.Extends :
       {last : FissionChunkRun J price ε r' Q t}
       (tail : Extends (.advance run w step) last) : Extends run last
 
+theorem FissionChunkRun.Extends.prefix_history
+    {r n r' n' : ℕ} {P : PartitionQuotient E.X n} {Q : PartitionQuotient E.X n'}
+    {s t : ChunkState E} {run : FissionChunkRun J price ε r P s}
+    {last : FissionChunkRun J price ε r' Q t} (h : run.Extends last) :
+    run.historyStates <+: last.historyStates := by
+  induction h with
+  | refl _ => exact List.prefix_refl _
+  | cons _ _ _ ih => exact (List.prefix_append _ _).trans ih
+
 /-- Bounded extension from any live prefix. Each admitted continuation consumes
-one unit of latent index slack. This proves existence of a maximal checkpoint
-even if several different paid next steps are available. -/
+one unit of latent index slack and preserves the exact prefix history as data. -/
 theorem fission_run_reaches_maximal (C : BehaviorCongruence E k) {n r : ℕ}
     {P : PartitionQuotient E.X n} {s : ChunkState E} (run : FissionChunkRun J price ε r P s) :
-    ∃ (r' n' : ℕ) (Q : PartitionQuotient E.X n') (t : ChunkState E),
-      ∃ last : FissionChunkRun J price ε r' Q t, run.Extends last ∧ r ≤ r' ∧ r' ≤ k - 1 ∧
+    ∃ (r' n' : ℕ) (Q : PartitionQuotient E.X n') (t : ChunkState E)
+      (last : FissionChunkRun J price ε r' Q t),
+      run.Extends last ∧ run.historyStates <+: last.historyStates ∧ r ≤ r' ∧ r' ≤ k - 1 ∧
       s.lower ≤ t.lower ∧ t.upper ≤ s.upper ∧ FissionMaximal price floor B abort M Mctrl ε Q t := by
   classical
   by_cases stop : FissionMaximal price floor B abort M Mctrl ε P s
-  · exact ⟨r, n, P, s, run, .refl run, le_rfl,
+  · exact ⟨r, n, P, s, run, .refl run, List.prefix_refl _, le_rfl,
       (endogenous_fission_linear_size_and_step_bound run.checkpoint.2.1 C).2.2.2, le_rfl, le_rfl, stop⟩
-  · obtain ⟨w, u, step⟩ := not_not.mp (show ¬ ¬ ∃ (w : EndogenousSplit P) (t : ChunkState E), FissionChunkStep price floor B abort M Mctrl ε s w t from stop)
-    have next := FissionChunkRun.advance run w step
+  · obtain ⟨w, u, ⟨step⟩⟩ := not_not.mp
+      (show ¬ ¬ ∃ (w : EndogenousSplit P) (t : ChunkState E),
+        Nonempty (FissionChunkStep price floor B abort M Mctrl ε s w t) from stop)
+    let next := FissionChunkRun.advance run w step
     have bound := (endogenous_fission_linear_size_and_step_bound next.checkpoint.2.1 C).2.2.1
     have mono := chunk_bounds_monotone (step.transition run.checkpoint.2.2.2.1 (plannerFeasible J)).1
-    obtain ⟨r', n', Q, t, path, suffix, hr, hk, hl, hu, done⟩ := fission_run_reaches_maximal C next
-    exact ⟨r', n', Q, t, path, .cons w step suffix, by omega, hk, mono.1.trans hl, hu.trans mono.2, done⟩
+    obtain ⟨r', n', Q, t, path, suffix, _, hr, hk, hl, hu, done⟩ := fission_run_reaches_maximal C next
+    have hext : run.Extends path := .cons w step suffix
+    exact ⟨r', n', Q, t, path, hext, hext.prefix_history, by omega, hk, mono.1.trans hl, hu.trans mono.2, done⟩
 termination_by k - n
 decreasing_by omega
 
@@ -1248,7 +1574,8 @@ theorem exit_verified (bits : ℕ) (tight : Bool) : verifyPolicyDAG (exitDAG bit
 
 def controller (bits : ℕ) : FullResourceController (model bits) (zeroFloor 1) budget 5 :=
   certifiedAlgorithm (exitDAG bits true) (exit_verified _ _) (fun _ => 1) 1 3
-    (by decide) (by intro i; change (1 : ℚ) + 1 ≤ 10; norm_num) (by change 1 + 1 ≤ 5; decide) (by decide)
+    (by decide) (by intro i; change (1 : ℚ) + 1 ≤ 10; norm_num) (by change 1 + 1 ≤ 5; decide)
+    (by change 2 + 1 ≤ 3; decide) (by decide)
 
 theorem concrete_value (bits : ℕ) : VRel (model bits) budget 5 = (2 : ℝ) := by
   have loss (t : CausalPolicy (model bits)) : t.worstLoss (point bits 2) = 2 := by
@@ -1411,13 +1738,14 @@ theorem middle_peak_conflict (bits : ℕ) : ReplayFailureWitness (second bits) b
     omega
   · apply ReplayCause.edge (y := ()) rfl ⟨rfl, Finset.mem_singleton_self _⟩
     right; left
-    change (middleModel bits).peak (middleModel bits).initial (riskyMove bits) () < 6 ∧
-      (second bits).feature = .peak false () ((middleModel bits).peak (middleModel bits).initial (riskyMove bits) ()) ∧ _
-    rw [middle_peak]
-    refine ⟨by decide, rfl, ?_⟩
-    let Q := (second bits).next
-    exact (ExactCellReplay.peak_eq Q (point bits 2) (ExactCellReplay.stable_agrees Q (final_stable bits) _)
-      (ofState Q (point bits 2) false) () ⟨rfl, Finset.mem_singleton_self _⟩).ge
+    refine ⟨?_, Or.inr ⟨1, ?_, by change 1 < 6; decide, rfl, ?_⟩⟩
+    · change (middleModel bits).peak (middleModel bits).initial (riskyMove bits) () < 6
+      rw [middle_peak]; decide
+    · change (middleModel bits).peak (middleModel bits).initial (riskyMove bits) () ≤ 1
+      rw [middle_peak]
+    · let Q := (second bits).next
+      exact (ExactCellReplay.peak_eq Q (point bits 2) (ExactCellReplay.stable_agrees Q (final_stable bits) _)
+        (ofState Q (point bits 2) false) () ⟨rfl, Finset.mem_singleton_self _⟩).ge
 
 theorem final_value (bits : ℕ) : VRel (quotientExec (model bits) (second bits).next) budget 5 = (2 : ℝ) :=
   (congruence_stabilization_exact_VRel _ ((stable_iff_no_endogenous_split _).1 (final_stable bits))).2.trans
@@ -1439,47 +1767,140 @@ abbrev initial (bits : ℕ) := (planner bits).initial
 def middle (bits : ℕ) : ChunkState (model bits) := ⟨fun _ => 3, exitDAG bits false, 2, true⟩
 def finalState (bits : ℕ) : ChunkState (model bits) := ⟨fun _ => 5, exitDAG bits true, 2, true⟩
 
-theorem two_paid_splits (bits : ℕ) :
-    FissionChunkRun (planner bits) (priceFor bits) 0 2 (second bits).next (finalState bits) := by
-  have start : FissionChunkRun (planner bits) (priceFor bits) 0 0 (coarse bits) (initial bits) :=
+noncomputable def two_paid_splits (bits : ℕ) :
+    FissionChunkRun (planner bits) (priceFor bits) 0 2 (second bits).next (finalState bits) :=
+  let start : FissionChunkRun (planner bits) (priceFor bits) 0 0 (coarse bits) (initial bits) :=
     .start (by rw [coarse_value]; norm_num [initial, planner, ChunkedPlanner.initial])
   have f₁ : ((priceFor bits).quote _ (initial bits) (first bits)).Fits budget abortCost 5 1 (initial bits) :=
     ⟨fun _ => by change (1 : ℚ) + 2 + max 1 3 ≤ 10; norm_num, by change 2 + 1 + 1 ≤ 5; decide⟩
-  have s₁ := FissionChunkStep.retain (price := priceFor bits) (floor := zeroFloor 1) (ε := 0)
+  let s₁Raw := FissionChunkStep.retain (price := priceFor bits) (floor := zeroFloor 1) (ε := 0)
     (s := initial bits) (w := first bits) (coarse_halt_conflict bits)
     (by change (0 : ℝ) < ((5 : ℚ) : ℝ) - 0; norm_num) f₁
-  have q₁ : fissionLower (first bits) budget 5 = 2 := by
-    change (VRel (middleModel bits) budget 5).toReal = 2
-    rw [first_value]
-    norm_num
-  rw [q₁] at s₁
-  have mid : FissionChunkRun (planner bits) (priceFor bits) 0 1 (first bits).next (middle bits) := by
-    apply FissionChunkRun.advance start (first bits)
-    convert s₁ using 1
-    norm_num [middle, initial, ChunkedPlanner.initial, planner, ChunkQuote.admit, priceFor]
+  have hmidEq :
+      (⟨(((priceFor bits).quote _ (initial bits) (first bits)).admit f₁).nextPaid,
+        (initial bits).incumbent, max (initial bits).lower (fissionLower (first bits) budget 5), true⟩ :
+        ChunkState (model bits)) = middle bits := by
+    have q₁ : fissionLower (first bits) budget 5 = 2 := by
+      change (VRel (middleModel bits) budget 5).toReal = 2
+      rw [first_value]; norm_num
+    rw [q₁]
+    simp only [middle, initial, ChunkedPlanner.initial, planner, ChunkQuote.admit, priceFor,
+      ChunkState.mk.injEq, and_true, true_and]
+    refine ⟨?_, by norm_num⟩
     funext i
-    change (3 : ℚ) = 1 + (1 + 1)
+    change (1 : ℚ) + (1 + 1) = 3
     norm_num
+  let mid : FissionChunkRun (planner bits) (priceFor bits) 0 1 (first bits).next (middle bits) :=
+    FissionChunkRun.advance start (first bits) (hmidEq ▸ s₁Raw)
   have f₂ : ((priceFor bits).quote _ (middle bits) (second bits)).Fits budget abortCost 5 1 (middle bits) :=
     ⟨fun _ => by change (3 : ℚ) + 2 + max 1 3 ≤ 10; norm_num, by change 2 + 1 + 1 ≤ 5; decide⟩
-  have s₂ := FissionChunkStep.replace (price := priceFor bits) (floor := zeroFloor 1) (ε := 0)
+  let s₂Raw := FissionChunkStep.replace (price := priceFor bits) (floor := zeroFloor 1) (ε := 0)
     (s := middle bits) (w := second bits) (middle_peak_conflict bits)
     (by change (0 : ℝ) < ((5 : ℚ) : ℝ) - 2; norm_num) f₂
     (exitDAG bits true) (exit_verified _ _)
     (by intro i; change (3 : ℚ) + (1 + 1) + max 1 3 ≤ 10; norm_num)
     (by change 1 + 1 ≤ 5; decide) 0 5 (by change 2 + 2 + 1 + 0 ≤ 5; decide)
     (by decide) (by decide) (by change ((2 : ℚ) : ℝ) ≤ (5 : ℚ); norm_num)
-  have q₂ : fissionLower (second bits) budget 5 = 2 := by
-    unfold fissionLower
-    rw [final_value]
+  have hfinEq :
+      (⟨(((priceFor bits).quote _ (middle bits) (second bits)).admit f₂).nextPaid,
+        exitDAG bits true, max (middle bits).lower (fissionLower (second bits) budget 5), true⟩ :
+        ChunkState (model bits)) = finalState bits := by
+    have q₂ : fissionLower (second bits) budget 5 = 2 := by
+      unfold fissionLower; rw [final_value]; norm_num
+    rw [q₂]
+    simp only [finalState, middle, ChunkQuote.admit, priceFor,
+      ChunkState.mk.injEq, and_true, true_and]
+    refine ⟨?_, by norm_num⟩
+    funext i
+    change (3 : ℚ) + (1 + 1) = 5
     norm_num
-  rw [q₂] at s₂
-  apply FissionChunkRun.advance mid (second bits)
-  convert s₂ using 1
-  norm_num [finalState, middle, ChunkQuote.admit, priceFor]
-  funext i
-  change (5 : ℚ) = 3 + (1 + 1)
-  norm_num
+  FissionChunkRun.advance mid (second bits) (hfinEq ▸ s₂Raw)
+
+/-- Concrete three-loss terminal cell `{0, 1, 2}` starting at loss `2`: splitting at
+the observed middle threshold `.loss 1` repairs the failed optimal halt replay,
+whereas cutting at the old minimum `.loss 0` leaves `{1, 2}` merged and fails repair. -/
+abbrev threeLossModel : CausalExecModel 1 where
+  X := Fin 3
+  A := Unit
+  Y := Unit
+  finiteX := inferInstance
+  finiteA := inferInstance
+  finiteY := inferInstance
+  eqX := inferInstance
+  eqA := inferInstance
+  eqY := inferInstance
+  initial := 2
+  support _ _ := {()}
+  support_nonempty _ _ := Finset.singleton_nonempty _
+  successor x _ _ := x
+  cost _ _ _ _ := 0
+  cost_nonneg _ _ _ _ := le_rfl
+  peak _ _ _ := 0
+  terminal _ := true
+  loss x := (x.val : ℚ)
+  loss_nonneg _ := Nat.cast_nonneg _
+  horizon := 0
+
+def threeLossCoarse : PartitionQuotient threeLossModel.X 1 := PartitionQuotient.one 2
+
+def threeLossMidSplit : EndogenousSplit (E := threeLossModel) threeLossCoarse where
+  block := 0
+  feature := .loss 1
+  conflict := ⟨0, 2, rfl, rfl, by decide, by decide⟩
+
+def threeLossMinSplit : EndogenousSplit (E := threeLossModel) threeLossCoarse where
+  block := 0
+  feature := .loss 0
+  conflict := ⟨0, 2, rfl, rfl, by decide, by decide⟩
+
+theorem three_loss_cell_middle_threshold_repaired :
+    ReplayFailureWitness threeLossMidSplit budget 5 ∧
+    ¬ ReplayCause threeLossMinSplit .halt (2 : Fin 3) := by
+  have hq0 : (quotientExec threeLossModel threeLossCoarse).loss 0 = 0 := by
+    apply le_antisymm
+    · exact threeLossCoarse.min_le (haltPrice threeLossModel) (x := (0 : Fin 3)) rfl
+    · exact (quotientExec threeLossModel threeLossCoarse).loss_nonneg 0
+  have hval : VRel (quotientExec threeLossModel threeLossCoarse) budget 5 = 0 := by
+    let c : RelaxedController (quotientExec threeLossModel threeLossCoarse) budget 5 :=
+      ⟨.halt, decide_eq_true ⟨2, rfl, rfl⟩, fun _ => by change (0 : ℚ) ≤ 10; norm_num, Nat.zero_le _⟩
+    have hi := VRel_le_loss c
+    change _ ≤ (((quotientExec threeLossModel threeLossCoarse).loss 0 : ℝ) : EReal) at hi
+    rw [hq0] at hi
+    exact le_antisymm (by simpa using hi) zero_lower_bound
+  refine ⟨?_, ?_⟩
+  · let c : RelaxedController (quotientExec threeLossModel threeLossCoarse) budget 5 :=
+      ⟨.halt, decide_eq_true ⟨2, rfl, rfl⟩, fun _ => by change (0 : ℚ) ≤ 10; norm_num, Nat.zero_le _⟩
+    refine ⟨c, ?_, ?_, .halt rfl (Or.inr ⟨rfl, ?_, Or.inr ⟨1, ?_, by decide, rfl, ?_⟩⟩)⟩
+    · change (((quotientExec threeLossModel threeLossCoarse).loss 0 : ℝ) : EReal) = _
+      rw [hq0, hval]; norm_num
+    · intro hchk
+      have hle : (2 : ℚ) ≤ (quotientExec threeLossModel threeLossCoarse).loss 0 := hchk.2.2.2
+      rw [hq0] at hle
+      norm_num at hle
+    · change (quotientExec threeLossModel threeLossCoarse).loss 0 < 2
+      rw [hq0]; decide
+    · change (quotientExec threeLossModel threeLossCoarse).loss 0 ≤ 1
+      rw [hq0]; decide
+    · change (2 : ℚ) ≤ threeLossMidSplit.next.minimum (threeLossMidSplit.next.cls 2) (haltPrice threeLossModel)
+      apply threeLossMidSplit.next.le_min
+      intro z hz
+      fin_cases z
+      · exfalso; exact absurd hz (by decide)
+      · exfalso; exact absurd hz (by decide)
+      · decide
+  · intro hc
+    cases hc with
+    | halt _ hm =>
+      rcases hm with ⟨hnt, _, _⟩ | ⟨_, _, ⟨hfeat, _⟩ | ⟨τ, _, hτlt, hfeat, hrep⟩⟩
+      · exact Bool.noConfusion hnt
+      · cases hfeat
+      · have hτ0 : τ = 0 := BehavioralFeature.loss.inj hfeat.symm
+        subst hτ0
+        have hle1 : (quotientExec threeLossModel threeLossMinSplit.next).loss
+            (threeLossMinSplit.next.cls 2) ≤ 1 :=
+          threeLossMinSplit.next.min_le (haltPrice threeLossModel) (x := (1 : Fin 3)) (by decide)
+        have h21 : (2 : ℚ) ≤ 1 := hrep.trans hle1
+        norm_num at h21
 
 end FissionWitness
 
@@ -1494,13 +1915,14 @@ theorem op1b_exponential_irrelevant_avoidance_witness (bits : ℕ) :
     VRel (quotientExec (model bits) (second bits).next) budget 5 = (2 : ℝ) ∧
     VRel (model bits) budget 5 = (2 : ℝ) ∧ VTot (model bits) (zeroFloor 1) budget 5 = (2 : ℝ) ∧
     (finalState bits).lower = 2 ∧ (finalState bits).upper = 2 ∧
-    FissionChunkRun (planner bits) (priceFor bits) 0 2 (second bits).next (finalState bits) ∧
+    (∃ run : FissionChunkRun (planner bits) (priceFor bits) 0 2 (second bits).next (finalState bits),
+      run.historyStates = [initial bits, middle bits, finalState bits]) ∧
     ChunkRun (planner bits) 2 (finalState bits) ∧
     ChunkInvariant (model bits) (zeroFloor 1) budget abortCost 5 1 (finalState bits) := by
-  have run := two_paid_splits bits
+  let run := two_paid_splits bits
   exact ⟨by simp [model, Point, Fintype.card_prod], ⟨congruence bits⟩,
     fun _ => three_classes_necessary bits, coarse_value bits, by change ((5 : ℚ) : ℝ) = 5; norm_num, first_value bits,
     final_stable bits, final_value bits, concrete_value bits, total_value bits, rfl,
-    by change ((2 : ℚ) : ℝ) = 2; norm_num, run, run.checkpoint.1, run.checkpoint.2.2.1⟩
+    by change ((2 : ℚ) : ℝ) = 2; norm_num, ⟨run, rfl⟩, run.checkpoint.1, run.checkpoint.2.2.1⟩
 
 end AlayaFormal.JointExecution
