@@ -28,7 +28,7 @@ All Lean 4 proof modules are compiled and audited against the **full transitive 
 
 ## 2. Mechanization Scope & Explicit Modeling Boundaries
 
-`AlayaFormal` provides complete, zero-`sorry`, zero-custom-axiom Lean 4 proofs for the **algebraic, order-theoretic, combinatorial, projective-geometric, online-state, space–observation–time, sequential-observation, unified-memory closed-loop, and joint relational execution / decomposability / minimal-repair core** of the Alaya mathematical specification (**Volume I §0.3–§6**, **Volume II §3.3 Theorem 5C(2)/(4)**, **Volume III Parts I–III**, and **Volume IV §2.9–§2.11 Propositions S.11–S.15 & Counterexamples C01–C84**), spanning **27 domain proof modules** (`73,645` lines of domain Lean 4 proof source, `74,409` total Lean lines including `AlayaFormal.lean` and `AuditAxioms.lean`, `2,363` explicit `theorem`/`lemma` declarations; `8,602` kernel `TheoremInfo` declarations, `16,047` project constants, and `69,563` transitive kernel DAG constants audited):
+`AlayaFormal` provides complete, zero-`sorry`, zero-custom-axiom Lean 4 proofs for the **algebraic, order-theoretic, combinatorial, projective-geometric, online-state, space–observation–time, sequential-observation, unified-memory closed-loop, and joint relational execution / decomposability / minimal-repair core** of the Alaya mathematical specification (**Volume I §0.3–§6**, **Volume II §3.3 Theorem 5C(2)/(4)**, **Volume III Parts I–III**, and **Volume IV §2.9–§2.11 Propositions S.11–S.15 & Counterexamples C01–C84**), spanning **27 domain proof modules** (`73,647` lines of domain Lean 4 proof source, `74,411` total Lean lines including `AlayaFormal.lean` and `AuditAxioms.lean`, `2,363` explicit `theorem`/`lemma` declarations; `8,602` kernel `TheoremInfo` declarations, `16,047` project constants, and `69,563` transitive kernel DAG constants audited):
 
 1. **Epistemic Semantics, Policy-Independent Sufficiency, Chromatic Quotient Bounds, & Guarded Rule Generalization (`AlayaFormal/Epistemic/`, 4 modules)**
    - Antitone evidence–world Galois connection, Belnap four-valued bilattice `FOUR₂`, outer-envelope evolution soundness, arbitrary complete-lattice derivation-tree `lfp` sandwich, and certificate non-interference (**Propositions E1–E2, Lemma 2.1a, Corollary 1a, Counterexamples C33–C34, C79(b)**);
@@ -161,13 +161,13 @@ Verified on Google Colab High-RAM CPU (`8` vCPUs, `50.99 GiB` RAM):
 ```text
 Lean toolchain         : leanprover/lean4:v4.36.0 (commit 611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9)
 Mathlib4 revision      : v4.36.0 (commit fc4f59e577feb1a4956671bc04ac18aaaf8cd842)
-Source manifest SHA-256: a332f117b50834bb844b89f55869c33516561b296ce6c72e7380b760080dd32e
+Source manifest SHA-256: 32ec7f3d760021f06c1d8a86298966355307d352a8d58aca9078d267ff771175
 Tracked package files  : 32 (AlayaFormal.lean + AuditAxioms.lean + 27 domain proof modules + 3 Lake configs)
 Lake build exit code   : 0 (18,310 jobs, 0 warnings)
 Axiom audit exit code  : 0 (PASS, exact_per_declaration provenance)
 Audited Lean modules   : 28 (27 domain proof modules + root AlayaFormal)
 Total constants audited: 16,047
-Total theorems audited : 8,602 (2,363 explicit theorem/lemma declarations across 73,645 domain lines)
+Total theorems audited : 8,602 (2,363 explicit theorem/lemma declarations across 73,647 domain lines)
 Transitive kernel DAG  : 69,563 constants
 Observed kernel axioms : [propext, Classical.choice, Quot.sound]
 Zero sorryAx           : true

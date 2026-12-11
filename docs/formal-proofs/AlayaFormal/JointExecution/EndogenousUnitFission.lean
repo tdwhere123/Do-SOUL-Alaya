@@ -986,10 +986,11 @@ theorem fissionLower_exact {P : PartitionQuotient E.X n} (w : EndogenousSplit P)
   obtain ⟨u, _, hu, hv⟩ := fissionLower_computed w c
   rwa [← hu]
 
-/-- The selected column disagrees at the failed node and the refined cell removes
-that failed check (either separating invalid/unsupported contamination or cutting at
-a separating threshold `τ` that repairs the violated numeric check). Descent follows
-supported, aligned edges of the same replay. -/
+/-- The selected column disagrees at the failed node: either a direct repair of the
+violated check (removing invalid halt, uncovered support, wrong covered successor, or
+cutting at a separating threshold `τ` that restores the numeric bound) or an intermediate
+refinement separating nonterminal/unsupported contamination that prevents a single-step
+numeric cut. Descent follows supported, covered, aligned edges of the same replay. -/
 inductive ReplayCause {P : PartitionQuotient E.X n} (w : EndogenousSplit P) :
     CausalPolicy (quotientExec E P) → E.X → Prop
   | halt {x} (cell : P.cls x = w.block)
@@ -1019,14 +1020,15 @@ inductive ReplayCause {P : PartitionQuotient E.X n} (w : EndogenousSplit P) :
              w.feature = .cost a.val.1 y i τ ∧
              E.cost x a.val.1 y i ≤
                (quotientExec E w.next).cost (w.next.cls x) (ofState w.next x a.val.1) y i))) ∨
-        (let b := (quotientExec E P).successor (P.cls x) a y
-         b ≠ P.cls (E.successor x a.val.1 y) ∧
-           ((w.feature = .successor a.val.1 y (P.cls (E.successor x a.val.1 y)) ∧
-               ∀ z, w.next.cls z = w.next.cls x →
-                 Supported E z a.val.1 y ∧ P.cls (E.successor z a.val.1 y) = P.cls (E.successor x a.val.1 y)) ∨
-            (w.feature = .successor a.val.1 y b ∧
-               ∀ c : Move w.next, c.val.1 = a.val.1 → y ∈ (quotientExec E w.next).support (w.next.cls x) c →
-                 (quotientExec E w.next).successor (w.next.cls x) c y = w.next.cls (E.successor x a.val.1 y))))) :
+        (y ∈ (quotientExec E P).support (P.cls x) a ∧
+          let b := (quotientExec E P).successor (P.cls x) a y
+          b ≠ P.cls (E.successor x a.val.1 y) ∧
+            ((w.feature = .successor a.val.1 y (P.cls (E.successor x a.val.1 y)) ∧
+                ∀ z, w.next.cls z = w.next.cls x →
+                  Supported E z a.val.1 y ∧ P.cls (E.successor z a.val.1 y) = P.cls (E.successor x a.val.1 y)) ∨
+             (w.feature = .successor a.val.1 y b ∧
+                ∀ c : Move w.next, c.val.1 = a.val.1 → y ∈ (quotientExec E w.next).support (w.next.cls x) c →
+                  (quotientExec E w.next).successor (w.next.cls x) c y = w.next.cls (E.successor x a.val.1 y))))) :
       ReplayCause w (.act a next) x
   | child {x : E.X} {a : Move P} {next : E.Y → CausalPolicy (quotientExec E P)} {y : E.Y}
       (supported : Supported E x a.val.1 y) (covered : y ∈ (quotientExec E P).support (P.cls x) a)
@@ -1154,7 +1156,7 @@ theorem failed_replay_has_replay_cause (P : PartitionQuotient E.X n)
               have hno : (BehavioralFeature.successor a.val.1 y bx).test P z₀ = false :=
                 decide_eq_false (fun h => halign (hz₀s.symm.trans h.2))
               let w : EndogenousSplit P := ⟨P.cls x, .successor a.val.1 y bx, ⟨x, z₀, rfl, hz₀, hyes, hno⟩⟩
-              refine ⟨w, .edge rfl hsupx (Or.inr (Or.inr (Or.inr ⟨halign, Or.inl ⟨rfl, fun z hz => ?_⟩⟩)))⟩
+              refine ⟨w, .edge rfl hsupx (Or.inr (Or.inr (Or.inr ⟨hcov, halign, Or.inl ⟨rfl, fun z hz => ?_⟩⟩)))⟩
               have hxlast : w.next.cls x = Fin.last n :=
                 (localCellSplit_card_exact w.conflict).2.2.2.1 x |>.mpr ⟨rfl, hyes⟩
               have hzlast := (localCellSplit_card_exact w.conflict).2.2.2.1 z |>.mp (hz.trans hxlast)
