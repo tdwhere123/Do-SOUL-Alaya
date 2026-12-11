@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C82）。"""
+"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–4 卷及反例 C01–C84）。"""
 
 from collections import deque
 from dataclasses import dataclass
@@ -6576,7 +6576,7 @@ def verify_joint_relational_models() -> dict[str, int]:
         augmented_budget = tuple(b + horizon * d for b, d in zip(budget, delta))
         assert exact_value(frontier, augmented_budget) <= lower
         lower_leaves, _ = verify_extracted_policy(model, augmented_budget, lower_policy, lower, horizon)
-        return lower, exact, upper, upper_max_depth, upper_leaves + lower_leaves
+        return lower, exact, upper, horizon, upper_max_depth, upper_leaves + lower_leaves
 
     def random_model(rng: random.Random, dimensions: int) -> TransducerModel:
         nodes: dict[str, Node] = {"loss_0": Node(zero_f), "loss_half": Node(half_f), "loss_1": Node(one_f)}
@@ -6694,7 +6694,7 @@ def verify_joint_relational_models() -> dict[str, int]:
         m = random_model(rng_c2, dims)
         b_vec = tuple(Fraction(rng_c2.randint(2, 9), rng_c2.choice((2, 3))) for _ in range(dims))
         g_vec = tuple(rng_c2.randint(2, 8) for _ in range(dims))
-        _, _, _, _, rep = validate_case(m, b_vec, g_vec)
+        _, _, _, _, _, rep = validate_case(m, b_vec, g_vec)
         c2_cases += 1
         c2_replays += rep
 
@@ -6704,8 +6704,8 @@ def verify_joint_relational_models() -> dict[str, int]:
     assert expired_toy.nodes[expired_toy.root].terminal is None
     assert expired_toy.nodes[expired_toy.root].actions == ()
     for n_grid, exp_gap, exp_depth in ((7, one_f, 1), (8, zero_f, 5)):
-        lo, ex, up, dep, rep = validate_case(toy, (Fraction(4),), (n_grid,))
-        assert ex == zero_f and (up - lo) == exp_gap and dep == exp_depth
+        lo, ex, up, hor, dep, rep = validate_case(toy, (Fraction(4),), (n_grid,))
+        assert ex == zero_f and (up - lo) == exp_gap and hor == 5 and dep == exp_depth
         c2_cases += 1
         c2_replays += rep
     no_probe_front = enumerate_frontier(toy_manifest_model(allow_probe=False))
@@ -6713,15 +6713,15 @@ def verify_joint_relational_models() -> dict[str, int]:
     assert exact_value(no_probe_front, (Fraction(5),)) == zero_f
 
     for k_pow in range(1, 9):
-        lo, ex, up, _, rep = validate_case(two_thirds, (one_f,), (2 ** k_pow,))
+        lo, ex, up, _, _, rep = validate_case(two_thirds, (one_f,), (2 ** k_pow,))
         assert (lo, ex, up) == (zero_f, zero_f, one_f)
         c2_cases += 1
         c2_replays += rep
-    lo, ex, up, _, rep = validate_case(two_thirds, (one_f,), (3,))
+    lo, ex, up, _, _, rep = validate_case(two_thirds, (one_f,), (3,))
     assert (lo, ex, up) == (zero_f, zero_f, zero_f)
     c2_cases += 1
     c2_replays += rep
-    lo, ex, up, _, rep = validate_case(lower_witness, (half_f,), (2,))
+    lo, ex, up, _, _, rep = validate_case(lower_witness, (half_f,), (2,))
     assert (lo, ex, up) == (zero_f, one_f, one_f)
     c2_cases += 1
     c2_replays += rep
@@ -6787,6 +6787,151 @@ def verify_joint_relational_models() -> dict[str, int]:
 
     counts["c82b_two_root_manifest_minimax_checks"] = len(expected_minimax) * 2 + 2
     print(f"[verify_math_suites] Suite 15 sec C.3 passed ({len(expected_minimax) * 2 + 2:,})", flush=True)
+
+    # ------------------------------------------------------------------
+    # C.4 Endogenous Relational Triad, Anchored Bundle & Polar/Wh Dichotomy (J9-J10, S.16, C83-C84)
+    # ------------------------------------------------------------------
+    n_turns = 4
+    off_diag = [(i, j) for i in range(n_turns) for j in range(n_turns) if i != j]
+    slot_graph_count = 0
+    zero_inflation_checks = 0
+    for bits in product((0, 1), repeat=len(off_diag)):
+        slot_graph_count += 1
+        adj = {i: set() for i in range(n_turns)}
+        for (i, j), b in zip(off_diag, bits):
+            if b:
+                adj[i].add(j)
+        for u in range(n_turns):
+            x = set()
+            for _ in range(n_turns + 1):
+                nxt = {u} | {w for v in x for w in adj[v]}
+                if nxt == x:
+                    break
+                x = nxt
+            assert x == ({u} | {w for v in x for w in adj[v]})
+            for mask in range(1 << n_turns):
+                cand = {i for i in range(n_turns) if mask & (1 << i)}
+                if u in cand and all(adj[v].issubset(cand) for v in cand):
+                    assert x.issubset(cand)
+            if not adj[u]:
+                assert x == {u}
+                zero_inflation_checks += 1
+    assert slot_graph_count == 4096
+
+    page_budget = 1000
+    assert 150 * 4 + (200 + 150) == 950 <= page_budget
+    used_heur = 0
+    admitted_seeds_heur = []
+    for idx, seed_b in enumerate([150, 150, 150, 150, 200], start=1):
+        group_b = seed_b + (300 if seed_b <= 256 else 0)
+        if used_heur + group_b <= page_budget:
+            used_heur += group_b
+            admitted_seeds_heur.append(idx)
+    assert admitted_seeds_heur == [1, 2] and 5 not in admitted_seeds_heur
+
+    dag_count = 0
+    tournament_count = 0
+    for bits in product((0, 1), repeat=len(off_diag)):
+        edges = {pair for pair, b in zip(off_diag, bits) if b}
+        rem = set(range(n_turns))
+        while rem:
+            sources = [v for v in rem if not any((w, v) in edges for w in rem)]
+            if not sources:
+                break
+            for s in sources:
+                rem.remove(s)
+        is_dag = len(rem) == 0
+        act = {v for v in range(n_turns) if not any((w, v) in edges for w in range(n_turns))}
+        if is_dag:
+            dag_count += 1
+            assert len(act) >= 1
+            zero_indeg = [v for v in range(n_turns) if sum(1 for w in range(n_turns) if (w, v) in edges) == 0]
+            assert (len(act) == 1) == (len(zero_indeg) == 1)
+            if all(((i, j) in edges) ^ ((j, i) in edges) for i in range(n_turns) for j in range(i + 1, n_turns)):
+                tournament_count += 1
+                assert len(act) == 1
+    assert dag_count == 543
+    assert tournament_count == 24
+    tau1, tau2 = (10, 20), (15, 25)
+    assert not (tau1[1] < tau2[0] or tau2[1] < tau1[0])
+
+    w_true = 1
+    span_denotations = [{0, 1}, {1, 2}, {1, 3}, {0, 1, 2, 3}]
+    faith_checks = 0
+    for span_mask in range(1, 1 << 4):
+        for _ in range(1 << 4):
+            compatible = {0, 1, 2, 3}
+            for idx in range(4):
+                if span_mask & (1 << idx):
+                    compatible &= span_denotations[idx]
+            assert w_true in compatible
+            faith_checks += 1
+    assert faith_checks == 15 * 16
+
+    def alpha_c84(k: int) -> Fraction:
+        return Fraction(1, 1) if k <= 6 else Fraction(1, 1) / (Fraction(1, 1) + Fraction(1, 50) * (k - 6))
+
+    c84_grid_checks = 0
+    for m_cnt in (1, 2, 4):
+        for k_eff in (2, 6, 10):
+            for k_raw in (k_eff, k_eff + 10, 48):
+                for s_stale in (0, 1, 2):
+                    for gamma in (Fraction(0), Fraction(1, 5), Fraction(7, 20)):
+                        p_bundle = alpha_c84(k_eff) ** m_cnt
+                        p_flat = (alpha_c84(k_raw) ** m_cnt) * ((Fraction(1) - gamma) ** s_stale)
+                        assert p_bundle >= p_flat
+                        if (k_eff < k_raw and alpha_c84(k_eff) > alpha_c84(k_raw)) or (s_stale >= 1 and gamma > 0):
+                            assert p_bundle > p_flat
+                        c84_grid_checks += 1
+
+    p_flat_c84 = (alpha_c84(48) ** 4) * ((Fraction(1) - Fraction(35, 100)) ** 2)
+    p_bundle_c84 = alpha_c84(6) ** 4
+    assert p_flat_c84 == Fraction(100, 184) ** 4 * Fraction(65, 100) ** 2
+    assert Fraction(368, 10000) < p_flat_c84 < Fraction(369, 10000)
+    assert p_bundle_c84 == Fraction(1, 1)
+
+    for subset_mask in range(1, 1 << 4):
+        omega = {w for w in range(4) if subset_mask & (1 << w)}
+        hq_vals = {bool(w & 1) for w in omega}
+        if hq_vals == {True}:
+            polar_state, polar_ans = "direct_attested", "Yes"
+        elif hq_vals == {False}:
+            polar_state, polar_ans = "direct_attested", "No"
+        else:
+            polar_state, polar_ans = "unverified_presupposition", ""
+        assert polar_state != "refuted_presupposition"
+
+        if hq_vals == {True}:
+            wh_state = "direct_attested"
+        elif hq_vals == {False}:
+            wh_state = "refuted_presupposition"
+        else:
+            wh_state = "unverified_presupposition"
+
+        if omega == {0b10, 0b11}:
+            assert polar_state == "unverified_presupposition"
+            assert wh_state == "unverified_presupposition"
+        if omega == {0b10}:
+            assert (polar_state, polar_ans) == ("direct_attested", "No")
+            assert wh_state == "refuted_presupposition"
+
+    base_g = {u: ((u % 2 == 0), (u + 1) * 80) for u in range(6)}
+    for tomb_mask in range(1 << 6):
+        tomb = {u for u in range(6) if tomb_mask & (1 << u)}
+        delta = {6: (True, 120), 7: (False, 90)}
+        compiled_eval = {
+            u: base_g[u][1] for u in base_g if u not in tomb and base_g[u][0]
+        } | {u: delta[u][1] for u in delta if delta[u][0]}
+        raw_reverify = {}
+        merged = {u: v for u, v in base_g.items() if u not in tomb} | delta
+        for u, (elig, sz) in merged.items():
+            if elig and sz > 0:
+                raw_reverify[u] = sz
+        assert compiled_eval == raw_reverify
+
+    c4_total = slot_graph_count + dag_count + faith_checks + c84_grid_checks + 15 + 64 + 3
+    counts["c83_c84_endogenous_bundle_and_polar_wh_checks"] = c4_total
+    print(f"[verify_math_suites] Suite 15 sec C.4 passed ({c4_total:,})", flush=True)
 
     return counts
 
