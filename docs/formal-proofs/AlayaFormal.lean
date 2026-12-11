@@ -20,3 +20,10 @@ public import AlayaFormal.OnlineState.UnifiedMemoryLoop
 public import AlayaFormal.Sequential.PersistentCostBridge
 public import AlayaFormal.Sequential.TreeBindingApprox
 public import AlayaFormal.Sequential.MinimaxExperimentTree
+public import AlayaFormal.JointExecution.ExecutableSemanticKernel
+public import AlayaFormal.JointExecution.DirectedConfigTaskSystem
+public import AlayaFormal.JointExecution.BudgetQuantizedTransducer
+public import AlayaFormal.JointExecution.FullResourceCertifiedPlanning
+public import AlayaFormal.JointExecution.HierarchicalClusterCompression
+public import AlayaFormal.JointExecution.EndogenousUnitFission
+public import AlayaFormal.JointExecution.DecomposabilityAndGapAttribution
