@@ -14,6 +14,10 @@ public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.Ring
 public import Mathlib.Tactic.FieldSimp
 public import Mathlib.Tactic.Positivity
+public import Mathlib.Probability.Moments.SubGaussian
+public import Mathlib.Probability.Independence.Basic
+public import Mathlib.Data.Finset.Lattice.Fold
+public import Mathlib.Tactic.FinCases
 
 @[expose] public section
 
@@ -22,6 +26,10 @@ public import Mathlib.Tactic.Positivity
 
 Formalizes Volume IV §2.9 (**Proposition S.11(1)–(3)**, Eqs. S.8–S.9) and Volume III Part III
 §H.5 (**Counterexamples C68(a)–(d)**):
+
+The adaptive pathwise coverage-to-issuance theorem also proves Volume I Eq. (0.20).
+Authorized syntactic certificates are separated from semantic countermodels; active refuters
+are keyed by `(ScopeKey × RuleId)` and preserve surviving item identities under revocation.
 
 1. **Proposition S.11(1) (Assumption-Disclosure Obligation, Deterministic Refutation Zero-Mask vs.
    Noisy Likelihood Retention, and Fourfold Single-Rule MDL Counterexamples C68(a)–(d))**:
@@ -41,16 +49,54 @@ Formalizes Volume IV §2.9 (**Proposition S.11(1)–(3)**, Eqs. S.8–S.9) and V
    - Trigger-domain conditional error identity `P(¬ ψ | G) = R / ρ = min 1 (R / ρ) ≤ min 1 (R_ub / ρ)`
      (Eq. S.9) and **Counterexample C68(d)** (`R = ρ < ε` with `P(¬ ψ | G) = 1`).
 3. **Proposition S.11(3) (Hard Safety Feasibility Separation from Weighted Penalty Objective)**:
-   - For every finite false-issuance penalty `0 ≤ μ < ∞` in `J(π) = codeLen(π) + λ · cost(π) +
-     μ · falseIssue(π)`, explicit safe policy `π_safe` and short fabricated policy `π_bad` satisfy
-     `J(π_bad) < J(π_safe)`, proving `(I-Faith)` cannot be relaxed into a finite additive penalty.
+   - Pairwise penalty separation is accompanied by C70(d)'s safe zero-cost unknown decision,
+     the exact finite global safe-infimum equivalence, and the bounded-gap/risk-floor sufficient
+     penalty for safety. A pairwise comparison alone makes no global-optimality claim.
+   - IID product-law theorems derive both zero-error S.8 and the nonzero-error one-sided
+     Hoeffding/Kraft bound, including the empirical positive-guard lower-confidence consequence.
 (Cohesive end-to-end formalization of Proposition S.11(1)–(3) and Counterexamples C68(a)–(d) in one
 isolated namespace accounts for >500 lines.)
 -/
 
 namespace AlayaFormal.Epistemic.GuardedRuleGeneralization
 
-open scoped BigOperators
+open scoped BigOperators NNReal
+
+/-- Eq. (0.20), pathwise. All inputs may depend on the entire sampled adaptive history;
+no independence or nonadaptive-query assumption is hidden in the event inclusion. -/
+theorem coverage_false_issuance_subset {Sample World : Type*}
+    (T : ℕ) (truth : Sample → World) (Ω envelope : Sample → ℕ → Set World)
+    (query : Sample → ℕ → World → Prop) (issued : Sample → ℕ → Prop)
+    (outer : ∀ s t, t ≤ T → Ω s t ⊆ envelope s t)
+    (gate : ∀ s t, t ≤ T → issued s t →
+      (envelope s t).Nonempty ∧ ∀ w ∈ envelope s t, query s t w) :
+    {s | ∃ t ≤ T, issued s t ∧ ¬ query s t (truth s)} ⊆
+      {s | ∃ t ≤ T, truth s ∉ Ω s t} := by
+  rintro s ⟨t, ht, hi, hfalse⟩
+  exact ⟨t, ht, fun hw ↦ hfalse ((gate s t ht hi).2 _ (outer s t ht hw))⟩
+
+/-- Eq. (0.20), probability risk transfer, directly from the actual trajectory events. -/
+theorem coverage_to_issuance_risk_transfer {Sample World : Type*} [MeasurableSpace Sample]
+    (P : MeasureTheory.Measure Sample) (T : ℕ) (truth : Sample → World)
+    (Ω envelope : Sample → ℕ → Set World) (query : Sample → ℕ → World → Prop)
+    (issued : Sample → ℕ → Prop)
+    (outer : ∀ s t, t ≤ T → Ω s t ⊆ envelope s t)
+    (gate : ∀ s t, t ≤ T → issued s t →
+      (envelope s t).Nonempty ∧ ∀ w ∈ envelope s t, query s t w) :
+    P {s | ∃ t ≤ T, issued s t ∧ ¬ query s t (truth s)} ≤
+      P {s | ∃ t ≤ T, truth s ∉ Ω s t} :=
+  MeasureTheory.measure_mono (coverage_false_issuance_subset T truth Ω envelope query issued outer gate)
+
+/-- Nonempty outer domains do not establish true-world coverage: for the singleton
+envelope `{false}`, issuing `w=false` fails exactly on the lost true-world outcome `true`.
+Thus Eq. (0.20) can be tight, even though its universal issuance gate is satisfied. -/
+theorem coverage_transfer_tight_boolean_witness :
+    ({false} : Set Bool).Nonempty ∧
+      (∀ w ∈ ({false} : Set Bool), w = false) ∧
+      {s : Bool | ¬ s = false} = {true} ∧
+      {s : Bool | s ∉ ({false} : Set Bool)} = {true} := by
+  refine ⟨⟨false, rfl⟩, fun _ h ↦ h, ?_, ?_⟩ <;>
+    ext s <;> cases s <;> simp
 
 /-! ## Part 1A: Proposition S.11(1) — Guarded Rule Assumption Disclosure vs. Unconditional Issuance -/
 
@@ -67,10 +113,59 @@ structure GuardedCandidateRule (Ω X : Type*) where
 def GuardedCandidateRule.holdsAt {Ω X : Type*} (θ : GuardedCandidateRule Ω X) (ω : Ω) : Prop :=
   ∀ x : X, θ.guard ω x → θ.consequent ω x
 
-/-- `θ` is certified across compatible world domain `Ω_K` iff every `ω ∈ Ω_K` satisfies `θ`. -/
+/-- Semantic validity on the compatible domain. This legacy predicate name does not
+assert availability of an authorized syntactic certificate; that has its own structure below. -/
 def GuardedCandidateRule.CertifiedOn {Ω X : Type*} (θ : GuardedCandidateRule Ω X)
     (Ω_K : Set Ω) : Prop :=
   ∀ ω ∈ Ω_K, θ.holdsAt ω
+
+/-- Syntactic authorization is additional evidence, not the negation of semantic validity. -/
+structure AuthorizedRuleCertificate {Ω X : Type*} (θ : GuardedCandidateRule Ω X)
+    (Ω_K : Set Ω) (Certificate : Type*) where
+  authorized : Certificate → Prop
+  sound : ∀ c, authorized c → θ.CertifiedOn Ω_K
+
+theorem semantic_countermodel_excludes_authorized_certificate {Ω X Certificate : Type*}
+    (θ : GuardedCandidateRule Ω X) (Ω_K : Set Ω)
+    (cert : AuthorizedRuleCertificate θ Ω_K Certificate)
+    (countermodel : ∃ w ∈ Ω_K, ∃ x, θ.guard w x ∧ ¬ θ.consequent w x) :
+    ¬ ∃ c, cert.authorized c := by
+  rintro ⟨c, hc⟩
+  obtain ⟨w, hw, x, hg, hp⟩ := countermodel
+  exact hp (cert.sound c hc w hw x hg)
+
+/-- Non-vacuous separation: a semantically true guarded rule can lack any authorized
+syntactic certificate. Both its world domain and its guard are inhabited. -/
+theorem absent_certificate_does_not_imply_countermodel :
+    ∃ (θ : GuardedCandidateRule Bool Unit) (C : Set Bool)
+      (cert : AuthorizedRuleCertificate θ C Unit),
+      C.Nonempty ∧ (∃ w ∈ C, ∃ x, θ.guard w x) ∧
+      (¬ ∃ c, cert.authorized c) ∧ θ.CertifiedOn C := by
+  let θ : GuardedCandidateRule Bool Unit := ⟨fun _ _ ↦ True, fun w _ ↦ w = true⟩
+  exact ⟨θ, {true}, ⟨fun _ ↦ False, fun _ h ↦ h.elim⟩,
+    ⟨true, rfl⟩, ⟨true, rfl, (), trivial⟩, by simp, fun _ hw _ _ ↦ hw⟩
+
+/-- Scope and rule identity jointly own the active item set. An item may refute several
+overlapping scopes; revocation removes that item, never a whole rule or scope bucket. -/
+def activeRefuters {ScopeKey RuleId Item : Type*}
+    (active : Set Item) (refutes : ScopeKey × RuleId → Item → Prop)
+    (key : ScopeKey × RuleId) : Set Item := {i | i ∈ active ∧ refutes key i}
+
+theorem refuter_revocation_preserves_distinct_items {ScopeKey RuleId Item : Type*}
+    (active : Set Item) (refutes : ScopeKey × RuleId → Item → Prop)
+    (key : ScopeKey × RuleId) (revoked survivor : Item)
+    (hneq : survivor ≠ revoked) (hsurv : survivor ∈ activeRefuters active refutes key) :
+    survivor ∈ activeRefuters (active \ {revoked}) refutes key :=
+  ⟨⟨hsurv.1, hneq⟩, hsurv.2⟩
+
+theorem overlapping_scopes_keep_surviving_refuter :
+    let active : Set Bool := Set.univ
+    let refutes : Bool × Unit → Bool → Prop := fun _ _ ↦ True
+    false ∈ activeRefuters active refutes (false, ()) ∧
+      false ∈ activeRefuters active refutes (true, ()) ∧
+      true ∈ activeRefuters (active \ {false}) refutes (false, ()) ∧
+      true ∈ activeRefuters (active \ {false}) refutes (true, ()) := by
+  simp [activeRefuters]
 
 /-- Assumption-disclosed conditional claim `(θ_holds ω ∧ G(ω, x)) → ψ(ω, x)` at instance `x`. -/
 def GuardedCandidateRule.disclosedClaim {Ω X : Type*} (θ : GuardedCandidateRule Ω X)
@@ -88,8 +183,9 @@ theorem prop_s11_1_disclosed_claim_sound {Ω X : Type*} (θ : GuardedCandidateRu
         SoundOn Ω_K (fun ω ↦ θ.consequent ω x)) := by
   refine ⟨fun ω _ h ↦ h.1 x h.2, fun hcert hguard ω hω ↦ hcert ω hω x (hguard ω hω)⟩
 
-/-- **Proposition S.11(1a-ii)**: If candidate rule `θ` is uncertified on `Ω_K`
-(`¬ θ.CertifiedOn Ω_K`), there exist a compatible world `ω ∈ Ω_K` and an instance `x : X` where
+/-- **Proposition S.11(1a-ii)**: If candidate rule `θ` is semantically invalid on `Ω_K`
+(`¬ θ.CertifiedOn Ω_K`, stronger than lacking a syntactic certificate), there exist
+a compatible world `ω ∈ Ω_K` and an instance `x : X` where
 the guard fires (`θ.guard ω x`) while `θ.consequent ω x` is false; hence issuing unconditional
 `ψ` upon observing `G` violates `(I-Faith)` on the nonempty guard-verified fiber
 `{ω' ∈ Ω_K | θ.guard ω' x}` and excludes `ω` from every `ψ`-stamped domain `Ω_stamped`. -/
@@ -795,5 +891,418 @@ theorem prop_s11_3_no_universal_finite_safety_weight (lam : ℝ) (hlam : 0 ≤ l
   have hle := hall (c68SafePolicy 0 mu) (c68BadPolicy 0)
     hsep.2.2.1 hsep.2.2.2.1 le_rfl le_rfl hsep.1 rfl
   linarith [hsep.2.2.2.2.2.2.1]
+
+/-! ## IID product-law bridges: zero error (S.8) and nonzero empirical errors (Hoeffding)
+
+These results instantiate the sampling law and derive the tail bound. In particular, a
+caller never supplies an unexplained per-rule bad-event probability hypothesis.
+-/
+
+open MeasureTheory ProbabilityTheory
+
+/-- The actual `n`-sample IID law; coordinates are independent draws from `D`. -/
+noncomputable def iidLaw {Z : Type*} [MeasurableSpace Z] (D : Measure Z) (n : ℕ) :
+    Measure (Fin n → Z) := Measure.pi (fun _ ↦ D)
+
+theorem iid_law_zero_error_probability {Z : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (E : Set Z) (hE : MeasurableSet E) (n : ℕ) :
+    (iidLaw D n).real {xs | ∀ i, xs i ∉ E} = (1 - D.real E) ^ n := by
+  have hset : {xs : Fin n → Z | ∀ i, xs i ∉ E} = Set.univ.pi (fun _ ↦ Eᶜ) := by
+    ext xs
+    simp [Set.mem_pi]
+  rw [measureReal_def, hset, iidLaw, Measure.pi_pi]
+  simp only [Finset.prod_const, Finset.card_univ, Fintype.card_fin, ENNReal.toReal_pow]
+  rw [← measureReal_def, probReal_compl_eq_one_sub hE]
+
+theorem iid_zero_error_event_measurable {Z : Type*} [MeasurableSpace Z]
+    (E : Set Z) (hE : MeasurableSet E) (n : ℕ) :
+    MeasurableSet {xs : Fin n → Z | ∀ i, xs i ∉ E} := by
+  have heq : {xs : Fin n → Z | ∀ i, xs i ∉ E} =
+      ⋂ i : Fin n, (fun xs : Fin n → Z ↦ xs i) ⁻¹' Eᶜ := by
+    ext xs
+    simp
+  rw [heq]
+  exact MeasurableSet.iInter (fun (i : Fin n) ↦ hE.compl.preimage (measurable_pi_apply i))
+
+/-- S.8 on `D^n` itself, for any finite pre-data Kraft family. The zero-training-error
+probability is derived from product independence in the preceding theorem. -/
+theorem iid_product_kraft_zero_error {Z Θ : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (H : Finset Θ)
+    (E : Θ → Set Z) (hE : ∀ θ ∈ H, MeasurableSet (E θ)) (L : Θ → ℝ)
+    (hL : ∀ θ ∈ H, 0 < L θ) (hkraft : ∑ θ ∈ H, (2 : ℝ) ^ (-L θ) ≤ 1)
+    {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    1 - δ ≤ (iidLaw D n).real {xs | ∀ θ ∈ H, (∀ i, xs i ∉ E θ) →
+      D.real (E θ) ≤ kraftGeneralizationBound (L θ) δ n} := by
+  let : IsProbabilityMeasure (iidLaw D n) := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  apply prop_s11_2_kraft_finset_eq_s8 (iidLaw D n) H L (fun θ ↦ D.real (E θ))
+    hL hkraft (fun _ _ ↦ ⟨measureReal_nonneg, by simp⟩) hn hδ hδ₁
+    (fun θ ↦ {xs | ∀ i, xs i ∉ E θ})
+  · intro θ hθ
+    exact iid_zero_error_event_measurable (E θ) (hE θ hθ) n
+  · intro θ hθ
+    exact (iid_law_zero_error_probability D (E θ) (hE θ hθ) n).le
+
+/-- Countable S.8 on the same product law; the codebook is fixed before the sample. -/
+theorem iid_product_countable_kraft_zero_error {Z : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (E : ℕ → Set Z)
+    (hE : ∀ k, MeasurableSet (E k)) (L : ℕ → ℝ) (hL : ∀ k, 0 < L k)
+    (hsum : Summable (fun k ↦ (2 : ℝ) ^ (-L k)))
+    (hkraft : (∑' k, (2 : ℝ) ^ (-L k)) ≤ 1)
+    {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    1 - δ ≤ (iidLaw D n).real {xs | ∀ k, (∀ i, xs i ∉ E k) →
+      D.real (E k) ≤ kraftGeneralizationBound (L k) δ n} := by
+  let : IsProbabilityMeasure (iidLaw D n) := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  apply prop_s11_2_kraft_countable_eq_s8 (iidLaw D n) L (fun k ↦ D.real (E k))
+    hL hsum hkraft (fun _ ↦ ⟨measureReal_nonneg, by simp⟩) hn hδ hδ₁
+    (fun k ↦ {xs | ∀ i, xs i ∉ E k})
+  · intro k
+    exact iid_zero_error_event_measurable (E k) (hE k) n
+  · intro k
+    exact (iid_law_zero_error_probability D (E k) (hE k) n).le
+
+/-- Empirical mean of a bounded loss, including Boolean error/guard indicators. -/
+noncomputable def empiricalMean {Z : Type*} (loss : Z → ℝ) {n : ℕ} (xs : Fin n → Z) : ℝ :=
+  (∑ i, loss (xs i)) / n
+
+/-- One-sided Hoeffding under the specified product law, proved from bounded IID losses,
+not from an outsourced tail assumption. Taking `loss = 1_error` gives `p_true - p̂_n`. -/
+theorem iid_product_one_sided_hoeffding {Z : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (loss : Z → ℝ)
+    (hm : Measurable loss) (hb : ∀ z, loss z ∈ Set.Icc (0 : ℝ) 1)
+    {n : ℕ} (hn : 1 ≤ n) {ε : ℝ} (hε : 0 ≤ ε) :
+    (iidLaw D n).real {xs | (∫ z, loss z ∂D) - empiricalMean loss xs > ε} ≤
+      Real.exp (-2 * (n : ℝ) * ε ^ 2) := by
+  let P := iidLaw D n
+  let m := ∫ z, loss z ∂D
+  let X : Fin n → (Fin n → Z) → ℝ := fun i xs ↦ m - loss (xs i)
+  let : IsProbabilityMeasure P := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  have hsg : HasSubgaussianMGF (fun z ↦ m - loss z) (1 / 4 : ℝ≥0) D := by
+    have h := hasSubgaussianMGF_of_mem_Icc (a := (-1 : ℝ)) (b := 0)
+      hm.neg.aemeasurable (ae_of_all D (fun z ↦ by
+        change (-1 : ℝ) ≤ -loss z ∧ -loss z ≤ 0
+        exact ⟨neg_le_neg (hb z).2, neg_nonpos.mpr (hb z).1⟩))
+    convert h using 1
+    · ext z
+      simp only [Pi.neg_apply, integral_neg]
+      dsimp [m]
+      ring
+    · norm_num
+  have hind : iIndepFun X P :=
+    iIndepFun_pi (fun _ ↦ (measurable_const.sub hm).aemeasurable)
+  have hsgi : ∀ i : Fin n, HasSubgaussianMGF (X i) (1 / 4 : ℝ≥0) P := by
+    intro i
+    have hmap : P.map (fun xs : Fin n → Z ↦ xs i) = D :=
+      (measurePreserving_eval (fun _ : Fin n ↦ D) i).map_eq
+    have hmapsg : HasSubgaussianMGF (fun z ↦ m - loss z) (1 / 4 : ℝ≥0)
+        (P.map (fun xs : Fin n → Z ↦ xs i)) := by
+      rw [hmap]
+      exact hsg
+    simpa only [Function.comp_def, X] using HasSubgaussianMGF.of_map
+      (μ := P) (Y := fun xs : Fin n → Z ↦ xs i)
+      (measurable_pi_apply i).aemeasurable hmapsg
+  have hnpos : (0 : ℝ) < n := by exact_mod_cast (Nat.lt_of_lt_of_le Nat.zero_lt_one hn)
+  have htail := HasSubgaussianMGF.measure_sum_ge_le_of_iIndepFun hind (s := Finset.univ)
+    (c := fun _ ↦ (1 / 4 : ℝ≥0)) (fun i _ ↦ hsgi i) (mul_nonneg hnpos.le hε)
+  have hsub : {xs | m - empiricalMean loss xs > ε} ⊆
+      {xs | (n : ℝ) * ε ≤ ∑ i, X i xs} := by
+    intro xs hxs
+    have hsum : ∑ i, X i xs = (n : ℝ) * m - ∑ i, loss (xs i) := by
+      simp [X, Finset.sum_sub_distrib, mul_comm]
+    change (n : ℝ) * ε ≤ ∑ i, X i xs
+    rw [hsum]
+    have hmul := (lt_div_iff₀ hnpos).mp
+      (show ε < ((n : ℝ) * m - ∑ i, loss (xs i)) / n by
+        rw [sub_div, mul_div_cancel_left₀ m hnpos.ne']
+        exact hxs)
+    linarith
+  calc P.real {xs | m - empiricalMean loss xs > ε}
+      ≤ P.real {xs | (n : ℝ) * ε ≤ ∑ i, X i xs} := measureReal_mono hsub
+    _ ≤ Real.exp (-((n : ℝ) * ε) ^ 2 / (2 * ∑ _ : Fin n, ((1 / 4 : ℝ≥0) : ℝ))) := by
+      simpa only [NNReal.coe_sum] using htail
+    _ = Real.exp (-2 * (n : ℝ) * ε ^ 2) := by
+      congr 1
+      simp only [Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+      norm_num
+      field_simp [hnpos.ne']
+      ring
+
+/-- Hoeffding threshold for a data-independent Kraft code. -/
+noncomputable def hoeffdingKraftThreshold (L δ : ℝ) (n : ℕ) : ℝ :=
+  Real.sqrt (kraftThreshold L δ n / 2)
+
+/-- The derived one-rule IID tail, allocated its pre-data Kraft weight. -/
+theorem iid_product_hoeffding_kraft_tail {Z : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (loss : Z → ℝ)
+    (hm : Measurable loss) (hb : ∀ z, loss z ∈ Set.Icc (0 : ℝ) 1)
+    (L : ℝ) (hL : 0 < L) {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    (iidLaw D n).real {xs | (∫ z, loss z ∂D) - empiricalMean loss xs >
+      hoeffdingKraftThreshold L δ n} ≤ δ * (2 : ℝ) ^ (-L) := by
+  have hlog : 0 ≤ Real.log (1 / δ) := Real.log_nonneg ((one_le_div hδ).mpr hδ₁.le)
+  have hthreshold : 0 ≤ kraftThreshold L δ n := by
+    unfold kraftThreshold
+    exact div_nonneg (add_nonneg (mul_nonneg hL.le
+      (Real.log_nonneg (by norm_num))) hlog) (Nat.cast_nonneg n)
+  have hsquare : hoeffdingKraftThreshold L δ n ^ 2 = kraftThreshold L δ n / 2 :=
+    Real.sq_sqrt (div_nonneg hthreshold (by norm_num))
+  have hexp : Real.exp (-2 * (n : ℝ) * hoeffdingKraftThreshold L δ n ^ 2) =
+      δ * (2 : ℝ) ^ (-L) := by
+    rw [hsquare]
+    convert exp_neg_mul_kraftThreshold L hδ hn using 1
+    congr 1
+    ring
+  exact hexp ▸ iid_product_one_sided_hoeffding D loss hm hb hn (Real.sqrt_nonneg _)
+
+/-- Simultaneous `p_true - p̂_n ≤ ε_n` under the actual IID product law, allowing nonzero
+empirical errors. The per-rule exponential tail and Kraft union bound are both derived. -/
+theorem iid_product_simultaneous_generalization {Z Θ : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (H : Finset Θ) (loss : Θ → Z → ℝ)
+    (hm : ∀ θ ∈ H, Measurable (loss θ))
+    (hb : ∀ θ ∈ H, ∀ z, loss θ z ∈ Set.Icc (0 : ℝ) 1)
+    (L : Θ → ℝ) (hL : ∀ θ ∈ H, 0 < L θ)
+    (hkraft : ∑ θ ∈ H, (2 : ℝ) ^ (-L θ) ≤ 1)
+    {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    (iidLaw D n).real {xs | ∃ θ ∈ H,
+      (∫ z, loss θ z ∂D) - empiricalMean (loss θ) xs > hoeffdingKraftThreshold (L θ) δ n} ≤ δ := by
+  let : IsProbabilityMeasure (iidLaw D n) := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  let bad := fun θ ↦ {xs : Fin n → Z |
+    (∫ z, loss θ z ∂D) - empiricalMean (loss θ) xs > hoeffdingKraftThreshold (L θ) δ n}
+  have htail : ∀ θ ∈ H, (iidLaw D n).real (bad θ) ≤ δ * (2 : ℝ) ^ (-L θ) := by
+    intro θ hθ
+    exact iid_product_hoeffding_kraft_tail D (loss θ) (hm θ hθ) (hb θ hθ)
+      (L θ) (hL θ hθ) hn hδ hδ₁
+  have hevent : {xs | ∃ θ ∈ H,
+      (∫ z, loss θ z ∂D) - empiricalMean (loss θ) xs > hoeffdingKraftThreshold (L θ) δ n} =
+      ⋃ θ ∈ H, bad θ := by ext xs; simp [bad]
+  rw [hevent]
+  calc (iidLaw D n).real (⋃ θ ∈ H, bad θ)
+      ≤ ∑ θ ∈ H, (iidLaw D n).real (bad θ) :=
+        measure_toReal_biUnion_finset_le (iidLaw D n) H bad
+    _ ≤ ∑ θ ∈ H, δ * (2 : ℝ) ^ (-L θ) := Finset.sum_le_sum htail
+    _ = δ * ∑ θ ∈ H, (2 : ℝ) ^ (-L θ) := (Finset.mul_sum _ _ _).symm
+    _ ≤ δ := by nlinarith
+
+/-- Countably many nonzero-empirical-error rules under `D^n`, with the same fixed Kraft
+codebook. Countable subadditivity is applied to the derived Hoeffding tails. -/
+theorem iid_product_countable_simultaneous_generalization {Z : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (loss : ℕ → Z → ℝ)
+    (hm : ∀ k, Measurable (loss k)) (hb : ∀ k z, loss k z ∈ Set.Icc (0 : ℝ) 1)
+    (L : ℕ → ℝ) (hL : ∀ k, 0 < L k)
+    (hsum : Summable (fun k ↦ (2 : ℝ) ^ (-L k)))
+    (hkraft : (∑' k, (2 : ℝ) ^ (-L k)) ≤ 1)
+    {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    (iidLaw D n).real {xs | ∃ k,
+      (∫ z, loss k z ∂D) - empiricalMean (loss k) xs > hoeffdingKraftThreshold (L k) δ n} ≤ δ := by
+  let P := iidLaw D n
+  let : IsProbabilityMeasure P := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  let bad := fun k ↦ {xs : Fin n → Z |
+    (∫ z, loss k z ∂D) - empiricalMean (loss k) xs > hoeffdingKraftThreshold (L k) δ n}
+  have htail : ∀ k, P (bad k) ≤ ENNReal.ofReal (δ * (2 : ℝ) ^ (-L k)) := by
+    intro k
+    rw [← ENNReal.ofReal_toReal (measure_ne_top P (bad k))]
+    exact ENNReal.ofReal_le_ofReal
+      (iid_product_hoeffding_kraft_tail D (loss k) (hm k) (hb k) (L k) (hL k) hn hδ hδ₁)
+  have hmass : (∑' k, δ * (2 : ℝ) ^ (-L k)) ≤ δ := by
+    rw [tsum_mul_left]
+    nlinarith
+  have hprob : P (⋃ k, bad k) ≤ ENNReal.ofReal δ := by
+    calc P (⋃ k, bad k) ≤ ∑' k, P (bad k) := measure_iUnion_le bad
+      _ ≤ ∑' k, ENNReal.ofReal (δ * (2 : ℝ) ^ (-L k)) := tsum_le_tsum htail
+      _ = ENNReal.ofReal (∑' k, δ * (2 : ℝ) ^ (-L k)) :=
+        (ENNReal.ofReal_tsum_of_nonneg
+          (fun k ↦ mul_nonneg hδ.le (Real.rpow_nonneg (by norm_num) _))
+          (hsum.mul_left δ)).symm
+      _ ≤ ENNReal.ofReal δ := ENNReal.ofReal_le_ofReal hmass
+  have hevent : {xs | ∃ k,
+      (∫ z, loss k z ∂D) - empiricalMean (loss k) xs > hoeffdingKraftThreshold (L k) δ n} =
+      ⋃ k, bad k := by ext xs; simp [bad]
+  rw [hevent]
+  exact (ENNReal.toReal_mono ENNReal.ofReal_ne_top hprob).trans_eq
+    (ENNReal.toReal_ofReal hδ.le)
+
+/-- Eq. S.9 with an empirically certified positive guard lower bound. The joint-error
+upper bound and guard lower bound may be obtained simultaneously from the IID theorem
+by including error indicators and complemented guard indicators in the same Kraft family. -/
+theorem empirical_guard_lower_confidence_bound (joint coverage jointUpper guardLower : ℝ)
+    (hjoint : 0 ≤ joint) (hupper : joint ≤ jointUpper)
+    (hcover : joint ≤ coverage) (hlower : guardLower ≤ coverage) (hpos : 0 < guardLower) :
+    joint / coverage ≤ min 1 (jointUpper / guardLower) := by
+  have hcovpos : 0 < coverage := lt_of_lt_of_le hpos hlower
+  apply le_min ((div_le_one hcovpos).mpr hcover)
+  exact (div_le_div_of_nonneg_right hupper hcovpos.le).trans
+    (div_le_div_of_nonneg_left (hjoint.trans hupper) hpos hlower)
+
+/-- Boolean-event loss, used for joint guarded errors and complemented guard indicators. -/
+noncomputable def eventLoss {Z : Type*} (E : Set Z) : Z → ℝ := E.indicator (fun _ ↦ 1)
+
+theorem event_loss_mean {Z : Type*} [MeasurableSpace Z] (D : Measure Z)
+    (E : Set Z) (hE : MeasurableSet E) :
+    (∫ z, eventLoss E z ∂D) = D.real E := by
+  simp [eventLoss, integral_indicator hE, measureReal_def]
+
+/-- A fully sampled guard-confidence statement. The pre-data family contains both joint
+error and complemented guard events, under one Kraft budget. A false conditional bound
+with a positive empirical guard lower bound is contained in that family's Hoeffding bad
+event, so its actual `D^n` probability is at most `δ`. -/
+theorem iid_guard_lower_confidence_conditional_error {Z Θ : Type*} [MeasurableSpace Z]
+    (D : Measure Z) [IsProbabilityMeasure D] (H : Finset Θ)
+    (events : Θ → Set Z) (hevents : ∀ θ ∈ H, MeasurableSet (events θ))
+    (jointIndex guardComplementIndex : Θ) (hj : jointIndex ∈ H) (hg : guardComplementIndex ∈ H)
+    (G ψ : Set Z) (hG : MeasurableSet G)
+    (jointDef : events jointIndex = G ∩ ψᶜ) (guardDef : events guardComplementIndex = Gᶜ)
+    (L : Θ → ℝ) (hL : ∀ θ ∈ H, 0 < L θ)
+    (hkraft : ∑ θ ∈ H, (2 : ℝ) ^ (-L θ) ≤ 1)
+    {n : ℕ} (hn : 1 ≤ n) {δ : ℝ} (hδ : 0 < δ) (hδ₁ : δ < 1) :
+    (iidLaw D n).real {xs |
+      let lower := 1 - empiricalMean (eventLoss (events guardComplementIndex)) xs -
+        hoeffdingKraftThreshold (L guardComplementIndex) δ n
+      let upper := empiricalMean (eventLoss (events jointIndex)) xs +
+        hoeffdingKraftThreshold (L jointIndex) δ n
+      0 < lower ∧ condTriggerError D G ψ > min 1 (upper / lower)} ≤ δ := by
+  let : IsProbabilityMeasure (iidLaw D n) := inferInstanceAs
+    (IsProbabilityMeasure (Measure.pi (fun _ : Fin n ↦ D)))
+  have hbounded : ∀ θ ∈ H, ∀ z, eventLoss (events θ) z ∈ Set.Icc (0 : ℝ) 1 := by
+    intro θ _ z
+    by_cases hz : z ∈ events θ <;> simp [eventLoss, Set.indicator, hz]
+  have hsampled := iid_product_simultaneous_generalization D H
+    (fun θ ↦ eventLoss (events θ))
+    (fun θ hθ ↦ measurable_const.indicator (hevents θ hθ)) hbounded L hL hkraft hn hδ hδ₁
+  apply le_trans (measureReal_mono (s₂ := {xs | ∃ θ ∈ H,
+    (∫ z, eventLoss (events θ) z ∂D) - empiricalMean (eventLoss (events θ)) xs >
+      hoeffdingKraftThreshold (L θ) δ n}) ?_) hsampled
+  intro xs hfalse
+  by_contra hno
+  have hjoint : D.real (G ∩ ψᶜ) ≤ empiricalMean (eventLoss (events jointIndex)) xs +
+      hoeffdingKraftThreshold (L jointIndex) δ n := by
+    have hnot := not_lt.mp (fun h ↦ hno ⟨jointIndex, hj, h⟩)
+    rw [event_loss_mean D _ (hevents _ hj), jointDef] at hnot
+    rw [jointDef]
+    linarith
+  have hguard : 1 - empiricalMean (eventLoss (events guardComplementIndex)) xs -
+      hoeffdingKraftThreshold (L guardComplementIndex) δ n ≤ D.real G := by
+    have hnot := not_lt.mp (fun h ↦ hno ⟨guardComplementIndex, hg, h⟩)
+    rw [event_loss_mean D _ (hevents _ hg), guardDef,
+      probReal_compl_eq_one_sub hG] at hnot
+    rw [guardDef]
+    linarith
+  exact (not_lt_of_ge (empirical_guard_lower_confidence_bound _ _ _ _ measureReal_nonneg
+    hjoint (measureReal_mono Set.inter_subset_left) hguard hfalse.1)) hfalse.2
+
+/-- Positive sampling witness: under the deterministic one-point distribution, every IID
+coordinate is genuinely the supported point with probability one, for any positive `n`. -/
+theorem iid_supported_world_positive_witness (n : ℕ) :
+    (iidLaw (Measure.dirac true) n).real {xs | ∀ i, xs i = true} = 1 := by
+  have h := iid_law_zero_error_probability (Measure.dirac true)
+    ({false} : Set Bool) (by trivial) n
+  have hset : {xs : Fin n → Bool | ∀ i, xs i ∉ ({false} : Set Bool)} =
+      {xs | ∀ i, xs i = true} := by
+    ext xs
+    simp only [Set.mem_ofPred_eq, Set.mem_singleton_iff, Bool.not_eq_false]
+  rw [hset] at h
+  simpa using h
+
+/-- Finite, attained minimization supplies the existence missing from pairwise comparisons. -/
+theorem finite_objective_minimum {D : Type*} (choices : Finset D) (hne : choices.Nonempty)
+    (J : D → ℝ) : ∃ d ∈ choices, ∀ e ∈ choices, J d ≤ J e := by
+  classical
+  let values := choices.image J
+  have hv : values.Nonempty := hne.image J
+  obtain ⟨d, hd, heq⟩ := Finset.mem_image.mp (Finset.min'_mem values hv)
+  refine ⟨d, hd, fun e he ↦ ?_⟩
+  rw [heq]
+  exact Finset.min'_le values (J e) (Finset.mem_image_of_mem J he)
+
+/-- The safe infimum is a real infimum over the finite nonempty safe feasible set. -/
+noncomputable def safeInfimum {D : Type*} (choices : Finset D) (J₀ risk : D → ℝ) : ℝ :=
+  sInf (J₀ '' {d | d ∈ choices ∧ risk d = 0})
+
+theorem safe_infimum_attained {D : Type*} (choices : Finset D) (J₀ risk : D → ℝ)
+    (hsafe : ∃ d ∈ choices, risk d = 0) :
+    ∃ a ∈ choices, risk a = 0 ∧ J₀ a = safeInfimum choices J₀ risk ∧
+      ∀ b ∈ choices, risk b = 0 → J₀ a ≤ J₀ b := by
+  classical
+  let S := choices.filter (fun d ↦ risk d = 0)
+  have hS : S.Nonempty := by
+    obtain ⟨a, ha, hra⟩ := hsafe
+    exact ⟨a, Finset.mem_filter.mpr ⟨ha, hra⟩⟩
+  obtain ⟨a, ha, hmin⟩ := finite_objective_minimum S hS J₀
+  have ha' := Finset.mem_filter.mp ha
+  have hb : BddBelow (J₀ '' {d | d ∈ choices ∧ risk d = 0}) :=
+    ⟨J₀ a, by rintro _ ⟨b, hb, rfl⟩; exact hmin b (Finset.mem_filter.mpr hb)⟩
+  have heq : safeInfimum choices J₀ risk = J₀ a := by
+    apply le_antisymm (csInf_le hb ⟨a, ha', rfl⟩)
+    exact le_csInf ⟨J₀ a, a, ha', rfl⟩
+      (by rintro _ ⟨b, hb', rfl⟩; exact hmin b (Finset.mem_filter.mpr hb'))
+  exact ⟨a, ha'.1, ha'.2, heq.symm,
+    fun b hb hr ↦ hmin b (Finset.mem_filter.mpr ⟨hb, hr⟩)⟩
+
+/-- S.11(3), exact global criterion. The left side excludes ALL safe global minimizers;
+the right side compares one unsafe decision against the attained safe infimum. -/
+theorem global_safe_infimum_iff {D : Type*} (choices : Finset D) (J₀ risk : D → ℝ)
+    (hsafe : ∃ d ∈ choices, risk d = 0) (μ : ℝ) :
+    (∀ d ∈ choices, (∀ e ∈ choices, J₀ d + μ * risk d ≤ J₀ e + μ * risk e) →
+      risk d ≠ 0) ↔
+    ∃ d ∈ choices, risk d ≠ 0 ∧ J₀ d + μ * risk d < safeInfimum choices J₀ risk := by
+  obtain ⟨a, ha, hra, heq, hamin⟩ := safe_infimum_attained choices J₀ risk hsafe
+  constructor
+  · intro hexcludes
+    obtain ⟨d, hd, hmin⟩ := finite_objective_minimum choices ⟨a, ha⟩
+      (fun d ↦ J₀ d + μ * risk d)
+    have hrd := hexcludes d hd hmin
+    refine ⟨d, hd, hrd, lt_of_le_of_ne ?_ ?_⟩
+    · simpa [hra, heq] using hmin a ha
+    · intro hsame
+      have hamin' : ∀ e ∈ choices, J₀ a + μ * risk a ≤ J₀ e + μ * risk e := by
+        intro e he
+        simpa [hra, heq, ← hsame] using hmin e he
+      exact hexcludes a ha hamin' hra
+  · rintro ⟨d, hd, _, hlt⟩ a' ha' hmin hra'
+    have hsafe_le := hamin a' ha' hra'
+    have hle := hmin d hd
+    rw [hra', mul_zero, add_zero] at hle
+    linarith
+
+/-- C68(d)/S.11(3): bounded safe cost advantage plus a positive unsafe risk floor
+makes every global minimizer safe once `μ > B/ρ_min`. -/
+theorem finite_penalty_preserves_safety {D : Type*} (choices : Finset D) (J₀ risk : D → ℝ)
+    (hsafe : ∃ d ∈ choices, risk d = 0) (B ρ μ : ℝ)
+    (hμ₀ : 0 ≤ μ) (hρ : 0 < ρ) (hμ : B / ρ < μ)
+    (risk_floor : ∀ d ∈ choices, risk d ≠ 0 → ρ ≤ risk d)
+    (cost_gap : ∀ d ∈ choices, risk d ≠ 0 → safeInfimum choices J₀ risk - J₀ d ≤ B) :
+    ∀ d ∈ choices, (∀ e ∈ choices, J₀ d + μ * risk d ≤ J₀ e + μ * risk e) →
+      risk d = 0 := by
+  obtain ⟨a, ha, hra, heq, _⟩ := safe_infimum_attained choices J₀ risk hsafe
+  have hμρ : B < μ * ρ := (div_lt_iff₀ hρ).mp hμ
+  intro d hd hmin
+  by_contra hr
+  have hfloor := mul_le_mul_of_nonneg_left (risk_floor d hd hr) hμ₀
+  have hgap := cost_gap d hd hr
+  have hle := hmin a ha
+  rw [hra, mul_zero, add_zero, heq] at hle
+  linarith
+
+/-- C70(d): risky guessing beats costly rereading, yet the third, safe zero-cost unknown
+decision is the unique global minimizer. Actions are 0=guess, 1=reread, 2=unknown. -/
+theorem safe_unknown_defeats_pairwise_penalty_argument :
+    let J₀ : Fin 3 → ℝ := fun d ↦ if d = 1 then 6 else 0
+    let risk : Fin 3 → ℝ := fun d ↦ if d = 0 then 1 else 0
+    (J₀ 0 + 5 * risk 0 < J₀ 1 + 5 * risk 1) ∧
+      risk 2 = 0 ∧
+      (∀ d, J₀ 2 + 5 * risk 2 ≤ J₀ d + 5 * risk d) ∧
+      (∀ d, (∀ e, J₀ d + 5 * risk d ≤ J₀ e + 5 * risk e) → d = 2) := by
+  dsimp only
+  refine ⟨by norm_num, by norm_num, ?_, ?_⟩
+  · intro d
+    fin_cases d <;> norm_num
+  · intro d hmin
+    have h := hmin 2
+    fin_cases d
+    · norm_num at h
+    · norm_num at h
+    · rfl
 
 end AlayaFormal.Epistemic.GuardedRuleGeneralization

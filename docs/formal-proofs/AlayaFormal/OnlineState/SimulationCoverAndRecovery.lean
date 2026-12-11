@@ -1,16 +1,20 @@
 module
 
 public import AlayaFormal.SharedCost.DynamicSupportCache
+public import Mathlib.Analysis.SpecialFunctions.ExpDeriv
 public import Mathlib.Data.Fintype.Pi
 public import Mathlib.Data.Fintype.Powerset
+public import Mathlib.Data.Fintype.Sigma
 public import Mathlib.Data.Fintype.Card
 public import Mathlib.Data.Finset.Card
 public import Mathlib.Data.Finset.Lattice.Fold
+public import Mathlib.Data.Nat.Log
 public import Mathlib.Order.Interval.Finset.Nat
 public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.FieldSimp
 public import Mathlib.Tactic.Ring
 public import Mathlib.Tactic.Positivity
+public import Mathlib.Tactic.FunProp
 
 @[expose] public section
 
@@ -19,7 +23,7 @@ public import Mathlib.Tactic.Positivity
 
 Formalizes Volume I §3.4 (**Theorem 2F(1)–(3)** and **Theorem 2G(1)–(3)**, Eqs. 4.1n–4.1s),
 Volume III Part I §C.7 complete proofs, and Volume IV Counterexamples **C63, C64, C65(a),
-C66(a)–(b), C67**:
+C66(a)–(b), C67, C70(a)–(c), C71(a)**:
 
 - **Theorem 2F(1) & Counterexample C63 (Eq. 4.1n)**:
   Zero-false-issuance no-reread definite-answer rate tight upper bound `min(1, M / n)` on `n`
@@ -31,30 +35,37 @@ C66(a)–(b), C67**:
 - **Theorem 2F(2) & Counterexample C64 (Eq. 4.1o)**:
   Actionability without unique model identification
   `(∃ a ∈ A, ∀ θ ∈ V, r θ a ≤ ε) ↔ (⋂ θ ∈ V, A_ε(θ)).Nonempty ↔ min_{a ∈ A} max_{θ ∈ V} r θ a ≤ ε`,
-  randomized terminal LP epigraph equivalence, suboptimal-value mergeability (C64(a)),
-  non-transitivity (`{a}, {a,b}, {b}`) and non-Helly property (`{a,b}, {b,c}, {a,c}`) of binary
-  action compatibility (C64(b)), and exact equivalence between `k`-message zero-error one-shot
-  codes and `k`-action winning-set covers (`k*`, Eq. 4.1o, plus pre-query response-family cover).
-- **Theorem 2F(3) & Counterexample C65(a) (Eq. 4.1p)**:
-  Exact bidirectional (`↔`) characterization of `K`-state no-reread deterministic online summary
-  automata over arbitrary valid update sequences `w ∈ Σ*` via overlapping relational simulation
-  covers `(B_1, ..., B_K)`, bounded-horizon pullback mergeability, explicit `2^d`-state overlapping
-  cover `∏_i J_{m_i}` (`J_false = {0, 1}, J_true = {1, 2}`) on the `d`-dimensional 3-level
-  saturating ladder `Fin d → Fin 3`, and proof that every valid disjoint-partition congruence
-  collapses to `x ≈ y → x = y` and forces `≥ 3^d` states (`2^d < 3^d` for all `d ≥ 1`).
-- **Theorem 2G(1)–(3) & Counterexamples C66(a)–(b), C67 (Eqs. 4.1q–4.1s)**:
-  - **2G(1)**: Boolean existence sufficiency vs non-idempotent cost jump `1 → 100` and `2^c`
-    posterior odds (C66(a)), existential separator projection law, and shared-cost sealing
-    inclusion equivalence `(∀ U ⊆ J, c(T \ U) ≤ c(S \ U)) ↔ T ⊆ S` under `w > 0` (Eq. 4.1q + C66(b)).
+  probability-simplex randomized terminal LP epigraph equivalence (`IsSimplexDist`, rejecting
+  `lam ≡ 0`) and exact attainment of optimal simplex weights on nonempty finite `A, V`,
+  suboptimal-value mergeability (C64(a)), non-transitivity (`{a}, {a,b}, {b}`) and non-Helly
+  property (`{a,b}, {b,c}, {a,c}`) of binary action compatibility (C64(b)), and exact equivalence
+  between `k`-message zero-error one-shot codes and `k`-action winning-set covers (`k*`, Eq. 4.1o,
+  plus pre-query response-family cover).
+- **Theorem 2F(3) & Counterexamples C65(a), C70(a)–(c) (Eq. 4.1p)**:
+  Given-controller reachable-domain relational simulation `↔` over partial transitions
+  `τ : E → S → Option S` (Eq. 4.1p) and existential-decoder corollary, Counterexamples C70(a)–(c)
+  (wrong given decoder, unreachable state outside `S_reach`, and parity toggle unfolded word-tree
+  `∑_{j=0}^H |Σ|^j` vs `K = 1` impossibility), `{0, 2}^d` corner lower bound `K_cov ≥ 2^d` and
+  exact minimum equality `K_cov = 2^d` vs `K_part = 3^d` on `{0, 1, 2}^d`, `K_cov ≤ K_part ≤ K_resp`
+  with `K_part = 1 < 2^d = K_resp` suboptimal-loss separation family, and fixed-width register
+  bit-width identity `Nat.clog 2 (2^d) = d` vs `Nat.clog 2 (3^d) = ⌈d log₂ 3⌉₊`.
+- **Theorem 2G(1)–(3) & Counterexamples C66(a)–(b), C67, C71(a) (Eqs. 4.1q–4.1s)**:
+  - **2G(1)**: Boolean existence sufficiency vs non-idempotent cost jump `1 → 100`, explicit
+    Bayesian same-count (`c = 2`) independent-vs-duplicate provenance posterior-odds separation
+    (`4` vs `2`, C66(a)), existential separator projection law, and shared-cost sealing inclusion
+    equivalence `(∀ U ⊆ J, c(T \ U) ≤ c(S \ U)) ↔ T ⊆ S` under `w > 0` (Eq. 4.1q + C66(b)).
   - **2G(2)**: Unforgetting CEGAR termination in `≤ (A₀ \ Ω).card` steps, `3`-world `2`-source
     unpinned 1-clause recompression infinite oscillation `A_{2k+1} = D₁, A_{2k+2} = D₂` (`R = ∞`,
-    C67), and dual-zone pinned no-resurrection law terminating in `≤ min((A₀ \ Ω).card, M_pin)`.
-  - **2G(3)**: Immutable versioned provenance-pin soundness and single-parse bound, dual-watermark
-    hysteresis bound `N_comp ≤ ⌊(A_tot - M_low) / (M_max - M_low)⌋₊` (Eq. 4.1r), arbitrary-retraction
-    competitive LRU clause-reload bound `Loads_LRU ≤ (k / (k - k_opt + 1)) * Loads_OPT + k` via
-    greedy `k`-distinct phase partitioning and shifted `OPT` intervals (Eq. 4.1s, `2`-competitive
-    at `k = 2 k_opt - 1`), and piecewise-monotone support cache recovery bound
-    `≤ (R_ret + 1) * RStar τ ε`.
+    C67), and explicit Dual-Zone Pinned CEGAR transition machine proving no-resurrection, valid
+    three-outcome termination, `N_exclude ≤ min((A₀ \ Ω).card, M_pin)`, and
+    `N_verify ≤ min((A₀ \ Ω).card, M_pin) + 1` with tight `+ 1` witness `A₀ = Ω = {w}, Q = ∅`.
+  - **2G(3)**: Contract-revision transfer criterion and failure witness, capacity-respecting
+    dual-watermark transition machine enforcing occupancy `≤ M_max` and deriving Eq. (4.1r),
+    cumulative-revocation strict offline cache semantics `ValidStrictOfflineExec`, Counterexample
+    C71(a) (`7 > 6` without `+ E`), extended competitive LRU reload bound with `+ E` extra live
+    deletions `(onLoads : ℚ) ≤ (k / (k - k_opt + 1)) * optLoads + k + E` (Eq. 4.1s) and `E = 0`
+    physical-isolation corollary, and structured fixed-`(ℱ, c)` + monotone-`V_t` segmented support
+    recovery bound alongside `DynamicSupportCache` projective-drift bridge.
 -/
 
 namespace AlayaFormal.OnlineState.SimulationCoverAndRecovery
@@ -839,6 +850,195 @@ theorem thm2F_2_randomized_terminal_lp_iff {Θ Act : Type*}
       ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ :=
   Finset.sup'_le_iff hV fun θ ↦ ∑ a ∈ A, lam a * r θ a
 
+/-- Probability-simplex constraint `λ ∈ Δ_A` over a finite action set `A`:
+nonnegative weights summing to `1` (Vol. I §3.4 Theorem 2F(2)). -/
+def IsSimplexDist {Act : Type*} (A : Finset Act) (lam : Act → ℝ) : Prop :=
+  (∀ a ∈ A, 0 ≤ lam a) ∧ ∑ a ∈ A, lam a = 1
+
+/-- `IsSimplexDist` strictly rejects the degenerate all-zero weight vector `lam ≡ 0`. -/
+theorem not_isSimplexDist_zero {Act : Type*} (A : Finset Act) :
+    ¬ IsSimplexDist A (fun _ ↦ 0) := by
+  rintro ⟨_, hsum⟩
+  simp at hsum
+
+/-- Point-mass (Dirac) simplex distribution putting weight `1` on action `a₀`. -/
+def diracSimplexDist {Act : Type*} [DecidableEq Act] (a₀ : Act) (a : Act) : ℝ :=
+  if a = a₀ then 1 else 0
+
+theorem isSimplexDist_dirac {Act : Type*} [DecidableEq Act]
+    {A : Finset Act} {a₀ : Act} (ha₀ : a₀ ∈ A) :
+    IsSimplexDist A (diracSimplexDist a₀) := by
+  refine ⟨fun a _ ↦ by dsimp [diracSimplexDist]; split_ifs <;> norm_num, ?_⟩
+  simp [diracSimplexDist, ha₀]
+
+theorem exists_isSimplexDist_iff_nonempty {Act : Type*} (A : Finset Act) :
+    (∃ lam, IsSimplexDist A lam) ↔ A.Nonempty := by
+  constructor
+  · rintro ⟨lam, _, hsum⟩
+    by_contra hemp
+    rw [Finset.not_nonempty_iff_eq_empty] at hemp
+    subst hemp
+    simp at hsum
+  · rintro ⟨a₀, ha₀⟩
+    classical
+    exact ⟨diracSimplexDist a₀, isSimplexDist_dirac ha₀⟩
+
+/-- **Theorem 2F(2a-Simplex) (Simplex-Constrained Randomized Stopping LP Epigraph & Zero-Rejection,
+Vol. I §3.4 & Vol. III §C.7)**:
+1. A randomized action policy `λ ∈ Δ_A` achieves worst-case expected regret `≤ ρ` across `V` iff
+   `λ` satisfies the finite LP system `∀ a ∈ A, 0 ≤ λ_a`, `∑_{a ∈ A} λ_a = 1`, and
+   `∀ θ ∈ V, ∑_{a ∈ A} λ_a r_θ(a) ≤ ρ`;
+2. Every simplex distribution preserves uniform lower bounds `c ≤ r_{θ₀}(a)` across `a ∈ A`
+   (preventing the unconstrained `λ ≡ 0` collapse to `0` when `r ≡ 1`). -/
+theorem thm2F_2_simplex_randomized_lp_epigraph_iff {Θ Act : Type*}
+    (V : Finset Θ) (hV : V.Nonempty) (A : Finset Act)
+    (r : Θ → Act → ℝ) (ρ : ℝ) :
+    ((∀ lam : Act → ℝ,
+        (IsSimplexDist A lam ∧ (V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a) ≤ ρ) ↔
+          ((∀ a ∈ A, 0 ≤ lam a) ∧ (∑ a ∈ A, lam a = 1) ∧
+            ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ)) ∧
+      ((∃ lam : Act → ℝ,
+          IsSimplexDist A lam ∧ (V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a) ≤ ρ) ↔
+        (∃ lam : Act → ℝ,
+          (∀ a ∈ A, 0 ≤ lam a) ∧ (∑ a ∈ A, lam a = 1) ∧
+            ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ)) ∧
+      (∀ {θ₀ : Θ} {c : ℝ} {lam : Act → ℝ},
+        θ₀ ∈ V → (∀ a ∈ A, c ≤ r θ₀ a) → IsSimplexDist A lam →
+        c ≤ (V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a))) := by
+  refine ⟨fun lam ↦ ?_, ?_, ?_⟩
+  · unfold IsSimplexDist
+    rw [thm2F_2_randomized_terminal_lp_iff V hV A r lam ρ, and_assoc]
+  · constructor
+    · rintro ⟨lam, ⟨hnn, hsum⟩, hsup⟩
+      exact ⟨lam, hnn, hsum, (thm2F_2_randomized_terminal_lp_iff V hV A r lam ρ).mp hsup⟩
+    · rintro ⟨lam, hnn, hsum, hall⟩
+      exact ⟨lam, ⟨hnn, hsum⟩, (thm2F_2_randomized_terminal_lp_iff V hV A r lam ρ).mpr hall⟩
+  · intro θ₀ c lam hθ₀ hlow ⟨hnn, hsum⟩
+    have hc_eq : c = ∑ a ∈ A, lam a * c := by
+      rw [← Finset.sum_mul, hsum, one_mul]
+    have hle_θ₀ : c ≤ ∑ a ∈ A, lam a * r θ₀ a := by
+      rw [hc_eq]
+      exact Finset.sum_le_sum fun a ha ↦ mul_le_mul_of_nonneg_left (hlow a ha) (hnn a ha)
+    exact le_trans hle_θ₀ (Finset.le_sup' (fun θ ↦ ∑ a ∈ A, lam a * r θ a) hθ₀)
+
+lemma continuous_finset_sup' {Θ X : Type*} [TopologicalSpace X]
+    (V : Finset Θ) (hV : V.Nonempty) (F : Θ → X → ℝ)
+    (hcont : ∀ θ ∈ V, Continuous (F θ)) :
+    Continuous (fun x ↦ V.sup' hV fun θ ↦ F θ x) := by
+  classical
+  induction V using Finset.induction_on with
+  | empty => exact absurd hV Finset.not_nonempty_empty
+  | @insert θ₀ S _ ih =>
+    by_cases hS : S.Nonempty
+    · simp_rw [Finset.sup'_insert hS]
+      exact (hcont θ₀ (Finset.mem_insert_self θ₀ S)).sup
+        (ih hS fun θ hθ ↦ hcont θ (Finset.mem_insert_of_mem hθ))
+    · rw [Finset.not_nonempty_iff_eq_empty] at hS
+      subst hS
+      change Continuous (F θ₀)
+      exact hcont θ₀ (Finset.mem_singleton_self θ₀)
+
+/-- **Theorem 2F(2a-Attainment) (Existence and Attainment of Optimal Simplex Stopping Weights &
+Finite LP Value Equivalence, Vol. I §3.4 & Vol. III §C.7)**:
+On any nonempty finite candidate set `V` and nonempty finite action set `A`, there exists an optimal
+simplex distribution `lam_star ∈ Δ_A` minimizing `max_{θ ∈ V} ∑_{a ∈ A} λ_a r_θ(a)` over `Δ_A`,
+bounded above by deterministic `minimaxStopRegret V hV A hA r`, and characterizing the exact
+optimal value of the finite LP across all thresholds `ρ : ℝ`. -/
+theorem thm2F_2_simplex_optimal_weights_attainment {Θ Act : Type*}
+    (V : Finset Θ) (hV : V.Nonempty) (A : Finset Act) (hA : A.Nonempty)
+    (r : Θ → Act → ℝ) :
+    ∃ lam_star : Act → ℝ,
+      IsSimplexDist A lam_star ∧
+      (∀ lam : Act → ℝ, IsSimplexDist A lam →
+        (V.sup' hV fun θ ↦ ∑ a ∈ A, lam_star a * r θ a) ≤
+          (V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a)) ∧
+      (V.sup' hV fun θ ↦ ∑ a ∈ A, lam_star a * r θ a) ≤ minimaxStopRegret V hV A hA r ∧
+      (∀ ρ : ℝ,
+        (V.sup' hV fun θ ↦ ∑ a ∈ A, lam_star a * r θ a) ≤ ρ ↔
+          ∃ lam : Act → ℝ,
+            (∀ a ∈ A, 0 ≤ lam a) ∧ (∑ a ∈ A, lam a = 1) ∧
+              ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ) := by
+  classical
+  have huniv_att : (Finset.univ : Finset ↥A) = A.attach := by
+    ext x; simp
+  let Box : Set (↥A → ℝ) := Set.pi Set.univ (fun _ ↦ Set.Icc (0 : ℝ) 1)
+  let Hyp : Set (↥A → ℝ) := {u : ↥A → ℝ | ∑ a : ↥A, u a = 1}
+  let Δ : Set (↥A → ℝ) := Box ∩ Hyp
+  have hBox_comp : IsCompact Box := isCompact_univ_pi fun _ ↦ isCompact_Icc
+  have hHyp_closed : IsClosed Hyp :=
+    isClosed_eq (by fun_prop : Continuous (fun u : ↥A → ℝ ↦ ∑ a : ↥A, u a)) continuous_const
+  have hΔ_comp : IsCompact Δ := hBox_comp.inter_right hHyp_closed
+  rcases hA with ⟨a₀, ha₀⟩
+  let x₀ : ↥A := ⟨a₀, ha₀⟩
+  let u₀ : ↥A → ℝ := fun x ↦ if x = x₀ then 1 else 0
+  have hu₀_mem : u₀ ∈ Δ := by
+    refine ⟨fun x _ ↦ ?_, ?_⟩
+    · dsimp [u₀]; split_ifs <;> norm_num
+    · change (∑ x : ↥A, if x = x₀ then (1 : ℝ) else 0) = 1
+      simp
+  let obj : (↥A → ℝ) → ℝ := fun u ↦ V.sup' hV fun θ ↦ ∑ x : ↥A, u x * r θ x.1
+  have hobj_cont : Continuous obj :=
+    continuous_finset_sup' V hV (fun θ (u : ↥A → ℝ) ↦ ∑ x : ↥A, u x * r θ x.1)
+      (fun _ _ ↦ by fun_prop)
+  rcases hΔ_comp.exists_isMinOn ⟨u₀, hu₀_mem⟩ hobj_cont.continuousOn with
+    ⟨u_star, hu_star_mem, hu_star_min⟩
+  let lam_star : Act → ℝ := fun a ↦ if ha : a ∈ A then u_star ⟨a, ha⟩ else 0
+  have hsum_star_eq : ∀ f : Act → ℝ,
+      (∑ x : ↥A, u_star x * f x.1) = ∑ a ∈ A, lam_star a * f a := by
+    intro f
+    rw [huniv_att, ← Finset.sum_attach A (fun a ↦ lam_star a * f a)]
+    refine Finset.sum_congr rfl fun x _ ↦ ?_
+    simp [lam_star, x.2]
+  have hlam_star_simp : IsSimplexDist A lam_star := by
+    refine ⟨fun a ha ↦ ?_, ?_⟩
+    · dsimp [lam_star]
+      rw [dite_eq_left ha]
+      exact (hu_star_mem.1 ⟨a, ha⟩ trivial).1
+    · have h1 := hsum_star_eq (fun _ ↦ 1)
+      simp only [mul_one] at h1
+      rw [← h1]
+      exact hu_star_mem.2
+  have hobj_star : obj u_star = V.sup' hV fun θ ↦ ∑ a ∈ A, lam_star a * r θ a := by
+    exact congrArg (fun g : Θ → ℝ ↦ V.sup' hV g) (funext fun θ ↦ hsum_star_eq (r θ))
+  have hmin_all : ∀ lam : Act → ℝ, IsSimplexDist A lam →
+      (V.sup' hV fun θ ↦ ∑ a ∈ A, lam_star a * r θ a) ≤
+        (V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a) := by
+    intro lam ⟨hnn, hsum⟩
+    let u : ↥A → ℝ := fun x ↦ lam x.1
+    have hu_sum : (∑ x : ↥A, u x) = ∑ a ∈ A, lam a := by
+      rw [huniv_att, Finset.sum_attach A lam]
+    have hu_mem : u ∈ Δ := by
+      refine ⟨fun x _ ↦ ⟨hnn x.1 x.2, ?_⟩, hu_sum.trans hsum⟩
+      calc lam x.1
+          ≤ ∑ a ∈ A, lam a := Finset.single_le_sum (fun a ha ↦ hnn a ha) x.2
+        _ = 1 := hsum
+    have hle := isMinOn_iff.mp hu_star_min u hu_mem
+    have hobj_u : obj u = V.sup' hV fun θ ↦ ∑ a ∈ A, lam a * r θ a := by
+      have hpt : ∀ θ : Θ, (∑ x : ↥A, lam x.1 * r θ x.1) = ∑ a ∈ A, lam a * r θ a := fun θ ↦ by
+        rw [huniv_att, Finset.sum_attach A (fun a ↦ lam a * r θ a)]
+      exact congrArg (fun g : Θ → ℝ ↦ V.sup' hV g) (funext hpt)
+    rwa [hobj_star, hobj_u] at hle
+  refine ⟨lam_star, hlam_star_simp, hmin_all, ?_, ?_⟩
+  · unfold minimaxStopRegret
+    rcases exists_mem_eq_finset_inf' A ⟨a₀, ha₀⟩ (fun a ↦ V.sup' hV fun θ ↦ r θ a) with
+      ⟨a_best, ha_best, hbest_eq⟩
+    rw [hbest_eq]
+    have hdir := hmin_all (diracSimplexDist a_best) (isSimplexDist_dirac ha_best)
+    have hdir_val :
+        (V.sup' hV fun θ ↦ ∑ a ∈ A, diracSimplexDist a_best a * r θ a) =
+          V.sup' hV fun θ ↦ r θ a_best := by
+      have hpt : ∀ θ : Θ, (∑ a ∈ A, diracSimplexDist a_best a * r θ a) = r θ a_best := fun θ ↦ by
+        simp [diracSimplexDist, ha_best]
+      simp_rw [hpt]
+    rwa [hdir_val] at hdir
+  · intro ρ
+    rw [← (thm2F_2_simplex_randomized_lp_epigraph_iff V hV A r ρ).2.1]
+    constructor
+    · intro hle
+      exact ⟨lam_star, hlam_star_simp, hle⟩
+    · rintro ⟨lam, hsimp, hle⟩
+      exact le_trans (hmin_all lam hsimp) hle
+
 /-- Counterexample C64(a) (Vol. IV Table C64(a)): two models `θ₀ ≠ θ₁` with differing suboptimal
 payoffs `(1, 0)` vs `(1, 1 / 2)` (hence losses `(0, 1)` vs `(0, 1 / 2)`) share optimal action `0`
 and merge at zero stopping regret (`minimaxStopRegret = 0`) without identifying `θ` or preserving
@@ -1236,6 +1436,531 @@ theorem thm2F_3_bounded_horizon_merge_iff {S Ev Q Act : Type*} [Nonempty Act]
     have hspec := Classical.choose_spec (hall w hw q)
     exact Set.mem_iInter₂.mp hspec (runUpdates τ s w) ⟨s, hsB, hval, rfl⟩
 
+/-! ### Given-Controller Reachable-Domain Relational Simulation (Eq. 4.1p) & Counterexamples C70(a)–(c) -/
+
+/-- Multi-step concrete evolution along an update word `w : List E` under partial transitions
+`τ : E → S → Option S`. Returns `some s'` iff every step in `w` is legal (`τ e s ≠ none`). -/
+def runPartialUpdates {S E : Type*} (τ : E → S → Option S) : S → List E → Option S
+  | s, [] => some s
+  | s, e :: w =>
+    match τ e s with
+    | none => none
+    | some s' => runPartialUpdates τ s' w
+
+@[simp]
+lemma runPartialUpdates_nil {S E : Type*} (τ : E → S → Option S) (s : S) :
+    runPartialUpdates τ s [] = some s := rfl
+
+lemma runPartialUpdates_append {S E : Type*} (τ : E → S → Option S)
+    (s : S) (w₁ w₂ : List E) :
+    runPartialUpdates τ s (w₁ ++ w₂) =
+      match runPartialUpdates τ s w₁ with
+      | none => none
+      | some s₁ => runPartialUpdates τ s₁ w₂ := by
+  induction w₁ generalizing s with
+  | nil => rfl
+  | cons e w₁ ih =>
+    dsimp only [List.cons_append, runPartialUpdates]
+    cases τ e s with
+    | none => rfl
+    | some s' => exact ih s'
+
+/-- Reachable concrete state domain `S_reach ⊆ S` from initial states `S₀` under legal finite update
+sequences of `τ : E → S → Option S` (Vol. I §3.4 Theorem 2F(3), Eq. 4.1p). -/
+def reachableDomain {S E : Type*} (S₀ : Set S) (τ : E → S → Option S) : Set S :=
+  {s : S | ∃ s₀ ∈ S₀, ∃ w : List E, runPartialUpdates τ s₀ w = some s}
+
+lemma mem_reachableDomain_of_init {S E : Type*} {S₀ : Set S} {τ : E → S → Option S}
+    {s₀ : S} (hs₀ : s₀ ∈ S₀) :
+    s₀ ∈ reachableDomain S₀ τ :=
+  ⟨s₀, hs₀, [], rfl⟩
+
+lemma reachableDomain_step_closed {S E : Type*} {S₀ : Set S} {τ : E → S → Option S}
+    {s s' : S} {e : E} (hs : s ∈ reachableDomain S₀ τ) (hstep : τ e s = some s') :
+    s' ∈ reachableDomain S₀ τ := by
+  rcases hs with ⟨s₀, hs₀, w, hw⟩
+  refine ⟨s₀, hs₀, w ++ [e], ?_⟩
+  rw [runPartialUpdates_append, hw]
+  dsimp only [runPartialUpdates]
+  rw [hstep]
+
+/-- Given deterministic `K`-state no-reread partial online controller
+`𝒞 = (K, m₀ : S → Fin K, δ : Fin K → E → Option (Fin K), d : Fin K → Q → Act)`
+(Vol. I §3.4 Eq. 4.1p). -/
+structure PartialOnlineController (S E Q Act : Type*) (K : ℕ) where
+  m₀ : S → Fin K
+  δ  : Fin K → E → Option (Fin K)
+  d  : Fin K → Q → Act
+
+/-- Multi-step partial controller transition `δ*(m, w)`. -/
+def runPartialController {E : Type*} {K : ℕ} (δ : Fin K → E → Option (Fin K)) :
+    Fin K → List E → Option (Fin K)
+  | m, [] => some m
+  | m, e :: w =>
+    match δ m e with
+    | none => none
+    | some m' => runPartialController δ m' w
+
+@[simp]
+lemma runPartialController_nil {E : Type*} {K : ℕ} (δ : Fin K → E → Option (Fin K)) (m : Fin K) :
+    runPartialController δ m [] = some m := rfl
+
+lemma runPartialController_append {E : Type*} {K : ℕ} (δ : Fin K → E → Option (Fin K))
+    (m : Fin K) (w₁ w₂ : List E) :
+    runPartialController δ m (w₁ ++ w₂) =
+      match runPartialController δ m w₁ with
+      | none => none
+      | some m₁ => runPartialController δ m₁ w₂ := by
+  induction w₁ generalizing m with
+  | nil => rfl
+  | cons e w₁ ih =>
+    dsimp only [List.cons_append, runPartialController]
+    cases δ m e with
+    | none => rfl
+    | some m' => exact ih m'
+
+/-- Operational validity of a given partial controller `𝒞`: along every legal finite update sequence
+`w` from `s₀ ∈ S₀` reaching concrete state `s`, `𝒞` transitions without undefinedness to some
+summary code `m` whose decoded action `𝒞.d m q` lies in `C_q q s` for every query `q : Q`. -/
+def IsValidPartialController {S E Q Act : Type*} {K : ℕ}
+    (S₀ : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (𝒞 : PartialOnlineController S E Q Act K) : Prop :=
+  ∀ s₀ ∈ S₀, ∀ (w : List E) (s : S),
+    runPartialUpdates τ s₀ w = some s →
+    ∃ m : Fin K,
+      runPartialController 𝒞.δ (𝒞.m₀ s₀) w = some m ∧
+      ∀ q : Q, 𝒞.d m q ∈ C_q q s
+
+/-- Bounded-horizon `H` operational validity of a given partial controller `𝒞`. -/
+def IsHorizonValidPartialController {S E Q Act : Type*} {K : ℕ} (H : ℕ)
+    (S₀ : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (𝒞 : PartialOnlineController S E Q Act K) : Prop :=
+  ∀ s₀ ∈ S₀, ∀ (w : List E) (s : S),
+    w.length ≤ H →
+    runPartialUpdates τ s₀ w = some s →
+    ∃ m : Fin K,
+      runPartialController 𝒞.δ (𝒞.m₀ s₀) w = some m ∧
+      ∀ q : Q, 𝒞.d m q ∈ C_q q s
+
+/-- Reachable-domain relational simulation predicate `ℛ ⊆ S_reach × Fin K` for a **given**
+controller `𝒞 = (K, m₀, δ, d)` (Vol. I Eq. 4.1p (i)–(iii)). -/
+def IsGivenControllerReachableSim {S E Q Act : Type*} {K : ℕ}
+    (S_reach S₀ : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (𝒞 : PartialOnlineController S E Q Act K) (ℛ : S → Fin K → Prop) : Prop :=
+  (∀ s m, ℛ s m → s ∈ S_reach) ∧
+  (∀ s ∈ S₀, ℛ s (𝒞.m₀ s)) ∧
+  (∀ m q, ∀ s, ℛ s m → 𝒞.d m q ∈ C_q q s) ∧
+  (∀ s m e s', ℛ s m → τ e s = some s' → ∃ m', 𝒞.δ m e = some m' ∧ ℛ s' m')
+
+/-- Equivalence of pointwise condition (ii) and block-intersection membership
+`d(m, q) ∈ ⋂_{s ∈ B_m} C_q(s)` where `B_m = {s | ℛ s m}`. -/
+theorem given_decoder_lands_in_iInter_iff {S Q Act : Type*} {K : ℕ}
+    (C_q : Q → S → Set Act) (d : Fin K → Q → Act) (ℛ : S → Fin K → Prop) :
+    (∀ m q, ∀ s, ℛ s m → d m q ∈ C_q q s) ↔
+      (∀ m q, d m q ∈ ⋂ s ∈ {s : S | ℛ s m}, C_q q s) := by
+  constructor
+  · intro h m q
+    exact Set.mem_iInter₂.mpr fun s hs ↦ h m q s hs
+  · intro h m q s hs
+    exact Set.mem_iInter₂.mp (h m q) s hs
+
+/-- **Theorem 2F(3a-Given) (Given-Controller Reachable-Domain Relational Simulation Iff,
+Vol. I Eq. 4.1p & Vol. III §C.7)**:
+For any partial transition system `(S₀, τ)` with reachable domain `S_reach` (`reachableDomain S₀ τ ⊆ S_reach`,
+in particular `S_reach = reachableDomain S₀ τ`), a **given** deterministic partial controller
+`𝒞 = (K, m₀, δ, d)` is valid and outputs an acceptable action on every legal finite update sequence
+from `S₀` and every query `q : Q` **if and only if** there exists a simulation relation
+`ℛ : S → Fin K → Prop` supported on `S_reach` satisfying initial cover (i), given-decoder
+intersection landing (ii), and partial update pushforward closure (iii). -/
+theorem thm2F_3_given_controller_reachable_sim_iff_of_subset {S E Q Act : Type*} {K : ℕ}
+    (S₀ S_reach : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (hreach : reachableDomain S₀ τ ⊆ S_reach)
+    (𝒞 : PartialOnlineController S E Q Act K) :
+    IsValidPartialController S₀ τ C_q 𝒞 ↔
+      ∃ ℛ : S → Fin K → Prop, IsGivenControllerReachableSim S_reach S₀ τ C_q 𝒞 ℛ := by
+  constructor
+  · intro hvalid
+    let ℛ : S → Fin K → Prop := fun s m ↦
+      ∃ s₀ ∈ S₀, ∃ w : List E,
+        runPartialUpdates τ s₀ w = some s ∧
+        runPartialController 𝒞.δ (𝒞.m₀ s₀) w = some m
+    refine ⟨ℛ, ?_, ?_, ?_, ?_⟩
+    · rintro s _ ⟨s₀, hs₀, w, hrun_s, _⟩
+      exact hreach ⟨s₀, hs₀, w, hrun_s⟩
+    · intro s₀ hs₀
+      exact ⟨s₀, hs₀, [], rfl, rfl⟩
+    · rintro m q s ⟨s₀, hs₀, w, hrun_s, hrun_m⟩
+      rcases hvalid s₀ hs₀ w s hrun_s with ⟨m_val, hm_val, hdec⟩
+      rw [hrun_m] at hm_val
+      cases hm_val
+      exact hdec q
+    · rintro s m e s' ⟨s₀, hs₀, w, hrun_s, hrun_m⟩ hstep
+      have hrun_s' : runPartialUpdates τ s₀ (w ++ [e]) = some s' := by
+        rw [runPartialUpdates_append, hrun_s]
+        dsimp only [runPartialUpdates]
+        rw [hstep]
+      rcases hvalid s₀ hs₀ (w ++ [e]) s' hrun_s' with ⟨m', hm_ext, _⟩
+      rw [runPartialController_append, hrun_m] at hm_ext
+      dsimp only [runPartialController] at hm_ext
+      cases hδ : 𝒞.δ m e with
+      | none =>
+        rw [hδ] at hm_ext
+        simp at hm_ext
+      | some m_nxt =>
+        rw [hδ] at hm_ext
+        simp only [Option.some.injEq] at hm_ext
+        subst hm_ext
+        refine ⟨m_nxt, rfl, s₀, hs₀, w ++ [e], hrun_s', ?_⟩
+        rw [runPartialController_append, hrun_m]
+        dsimp only [runPartialController]
+        rw [hδ]
+  · rintro ⟨ℛ, _, hinit, hdec, hpush⟩
+    have hsim : ∀ (w : List E) (s s_end : S) (m : Fin K),
+        ℛ s m → runPartialUpdates τ s w = some s_end →
+        ∃ m_end : Fin K, runPartialController 𝒞.δ m w = some m_end ∧ ℛ s_end m_end := by
+      intro w
+      induction w with
+      | nil =>
+        intro s s_end m hR hrun
+        simp only [runPartialUpdates_nil, Option.some.injEq] at hrun
+        subst hrun
+        exact ⟨m, rfl, hR⟩
+      | cons e w ih =>
+        intro s s_end m hR hrun
+        dsimp only [runPartialUpdates] at hrun
+        cases hstep : τ e s with
+        | none =>
+          rw [hstep] at hrun
+          simp at hrun
+        | some s' =>
+          rw [hstep] at hrun
+          rcases hpush s m e s' hR hstep with ⟨m', hδ, hR'⟩
+          rcases ih s' s_end m' hR' hrun with ⟨m_end, hctrl, hR_end⟩
+          refine ⟨m_end, ?_, hR_end⟩
+          dsimp only [runPartialController]
+          rw [hδ]
+          exact hctrl
+    intro s₀ hs₀ w s hrun
+    rcases hsim w s₀ s (𝒞.m₀ s₀) (hinit s₀ hs₀) hrun with ⟨m, hctrl, hR_end⟩
+    exact ⟨m, hctrl, fun q ↦ hdec m q s hR_end⟩
+
+/-- Exact reachable-domain specialization (`S_reach = reachableDomain S₀ τ`) of Eq. (4.1p). -/
+theorem thm2F_3_given_controller_reachable_sim_iff {S E Q Act : Type*} {K : ℕ}
+    (S₀ : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (𝒞 : PartialOnlineController S E Q Act K) :
+    IsValidPartialController S₀ τ C_q 𝒞 ↔
+      ∃ ℛ : S → Fin K → Prop,
+        IsGivenControllerReachableSim (reachableDomain S₀ τ) S₀ τ C_q 𝒞 ℛ :=
+  thm2F_3_given_controller_reachable_sim_iff_of_subset S₀ (reachableDomain S₀ τ) τ C_q
+    Set.Subset.rfl 𝒞
+
+/-- **Theorem 2F(3a-ExistentialDecoder) (Existential-Decoder Reachable-Domain Simulation Corollary,
+Vol. I §3.4 below Eq. 4.1p & Vol. III §C.7)**:
+Given `(K, m₀, δ)` (with `[Nonempty Act]`), there exists a decoder `d : Fin K → Q → Act` making
+`(K, m₀, δ, d)` valid iff there exists `ℛ ⊆ S_reach × Fin K` satisfying initial cover (i),
+pushforward closure (iii), and nonempty acceptable-action intersection on every inhabited block
+`{s | ℛ s m}`. -/
+theorem thm2F_3_existential_decoder_reachable_sim_iff {S E Q Act : Type*} [Nonempty Act] {K : ℕ}
+    (S₀ : Set S) (τ : E → S → Option S) (C_q : Q → S → Set Act)
+    (m₀ : S → Fin K) (δ : Fin K → E → Option (Fin K)) :
+    (∃ d : Fin K → Q → Act, IsValidPartialController S₀ τ C_q ⟨m₀, δ, d⟩) ↔
+      (∃ ℛ : S → Fin K → Prop,
+        (∀ s m, ℛ s m → s ∈ reachableDomain S₀ τ) ∧
+        (∀ s ∈ S₀, ℛ s (m₀ s)) ∧
+        (∀ m q, (∃ s, ℛ s m) → (⋂ s ∈ {s : S | ℛ s m}, C_q q s).Nonempty) ∧
+        (∀ s m e s', ℛ s m → τ e s = some s' → ∃ m', δ m e = some m' ∧ ℛ s' m')) := by
+  constructor
+  · rintro ⟨d, hvalid⟩
+    rcases (thm2F_3_given_controller_reachable_sim_iff S₀ τ C_q ⟨m₀, δ, d⟩).mp hvalid with
+      ⟨ℛ, hsup, hinit, hdec, hpush⟩
+    refine ⟨ℛ, hsup, hinit, fun m q _ ↦ ?_, hpush⟩
+    exact ⟨d m q, Set.mem_iInter₂.mpr fun s hs ↦ hdec m q s hs⟩
+  · rintro ⟨ℛ, hsup, hinit, hact, hpush⟩
+    classical
+    let d_def : Act := Classical.arbitrary Act
+    let d : Fin K → Q → Act := fun m q ↦
+      if hex : ∃ s, ℛ s m then Classical.choose (hact m q hex) else d_def
+    refine ⟨d, (thm2F_3_given_controller_reachable_sim_iff S₀ τ C_q ⟨m₀, δ, d⟩).mpr ?_⟩
+    refine ⟨ℛ, hsup, hinit, fun m q s hR ↦ ?_, hpush⟩
+    have hex : ∃ s', ℛ s' m := ⟨s, hR⟩
+    dsimp only [d]
+    rw [dite_eq_left hex]
+    exact Set.mem_iInter₂.mp (Classical.choose_spec (hact m q hex)) s hR
+
+/-- **Counterexample C70(a) (Given Wrong Decoder Fails Despite Nonempty Intersection,
+Vol. I §3.4 & Vol. IV Table C70(a))**:
+On single state `S = S₀ = {()}` with `C_q(()) = {false}` and `B_0 = {()}`, initial cover, nonempty
+block action intersection, pushforward closure, and existential-decoder validity all hold, yet the
+**given** controller with wrong decoder `d(0, q) = true ≠ false` fails operational validity. -/
+theorem c70a_given_wrong_decoder_fails :
+    let S₀ : Set Unit := {()}
+    let τ : Unit → Unit → Option Unit := fun _ _ ↦ some ()
+    let C_q : Unit → Unit → Set Bool := fun _ _ ↦ {false}
+    let ℛ : Unit → Fin 1 → Prop := fun _ _ ↦ True
+    let 𝒞_wrong : PartialOnlineController Unit Unit Unit Bool 1 :=
+      ⟨fun _ ↦ 0, fun _ _ ↦ some 0, fun _ _ ↦ true⟩
+    (∀ s m, ℛ s m → s ∈ reachableDomain S₀ τ) ∧
+      (∀ s ∈ S₀, ℛ s (𝒞_wrong.m₀ s)) ∧
+      (∀ m q, (⋂ s ∈ {s : Unit | ℛ s m}, C_q q s).Nonempty) ∧
+      (∀ s m e s', ℛ s m → τ e s = some s' → ∃ m', 𝒞_wrong.δ m e = some m' ∧ ℛ s' m') ∧
+      (∃ d_good, IsValidPartialController S₀ τ C_q ⟨𝒞_wrong.m₀, 𝒞_wrong.δ, d_good⟩) ∧
+      ¬ IsValidPartialController S₀ τ C_q 𝒞_wrong := by
+  intro S₀ τ C_q ℛ 𝒞_wrong
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro _ _ _
+    exact ⟨(), Set.mem_singleton (), [], rfl⟩
+  · intro _ _; trivial
+  · intro _ _
+    exact ⟨false, Set.mem_iInter₂.mpr fun _ _ ↦ Set.mem_singleton false⟩
+  · intro _ _ _ _ _ _
+    exact ⟨0, rfl, trivial⟩
+  · refine ⟨fun _ _ ↦ false, ?_⟩
+    intro s₀ _ w s hrun
+    clear hrun
+    have hw : runPartialController 𝒞_wrong.δ 0 w = some 0 := by
+      induction w with
+      | nil => rfl
+      | cons _ w ih => exact ih
+    exact ⟨0, hw, fun _ ↦ Set.mem_singleton false⟩
+  · intro hval
+    rcases hval () (Set.mem_singleton ()) [] () rfl with ⟨m, _, hdec⟩
+    have hm : m = 0 := Subsingleton.elim m 0
+    subst hm
+    have hbad := hdec ()
+    simp [𝒞_wrong, C_q] at hbad
+
+/-- **Counterexample C70(b) (Unreachable Incompatible State Outside `S_reach`,
+Vol. I §3.4 & Vol. IV Table C70(b))**:
+On `S = {false, true}` with `S₀ = {false}`, identity transitions (`true` unreachable),
+`C_q(false) = {false}` and `C_q(true) = {true}`:
+1. `reachableDomain S₀ τ = {false}` (`true ∉ S_reach`);
+2. The `1`-state controller constantly outputting `false` is valid on all legal runs and admits a
+   simulation relation `ℛ` on `S_reach = {false}`;
+3. Yet no `1`-block relation covering all of `S` has nonempty acceptable-action intersection. -/
+theorem c70b_unreachable_state_separation :
+    let S₀ : Set Bool := {false}
+    let τ : Unit → Bool → Option Bool := fun _ s ↦ some s
+    let C_q : Unit → Bool → Set Bool := fun _ s ↦ {s}
+    let 𝒞₁ : PartialOnlineController Bool Unit Unit Bool 1 :=
+      ⟨fun _ ↦ 0, fun _ _ ↦ some 0, fun _ _ ↦ false⟩
+    reachableDomain S₀ τ = {false} ∧
+      true ∉ reachableDomain S₀ τ ∧
+      IsValidPartialController S₀ τ C_q 𝒞₁ ∧
+      (∃ ℛ : Bool → Fin 1 → Prop,
+        IsGivenControllerReachableSim (reachableDomain S₀ τ) S₀ τ C_q 𝒞₁ ℛ) ∧
+      (∀ ℛ_all : Bool → Fin 1 → Prop,
+        (∀ s : Bool, ℛ_all s 0) →
+        (⋂ s ∈ {s : Bool | ℛ_all s 0}, C_q () s) = ∅) := by
+  intro S₀ τ C_q 𝒞₁
+  have hrun_id : ∀ (s : Bool) (w : List Unit), runPartialUpdates τ s w = some s := by
+    intro s w
+    induction w with
+    | nil => rfl
+    | cons _ w ih => exact ih
+  have hctrl_id : ∀ w : List Unit, runPartialController 𝒞₁.δ 0 w = some 0 := by
+    intro w
+    induction w with
+    | nil => rfl
+    | cons _ w ih => exact ih
+  have hreach_eq : reachableDomain S₀ τ = {false} := by
+    ext s
+    simp only [reachableDomain, S₀, Set.mem_ofPred_eq, Set.mem_singleton_iff]
+    constructor
+    · rintro ⟨s₀, rfl, w, hw⟩
+      rw [hrun_id false w] at hw
+      cases hw
+      rfl
+    · rintro rfl
+      exact ⟨false, rfl, [], rfl⟩
+  have hvalid : IsValidPartialController S₀ τ C_q 𝒞₁ := by
+    intro s₀ hs₀ w s hw
+    rw [Set.mem_singleton_iff] at hs₀
+    subst hs₀
+    rw [hrun_id false w] at hw
+    cases hw
+    exact ⟨0, hctrl_id w, fun _ ↦ Set.mem_singleton false⟩
+  refine ⟨hreach_eq, by simp [hreach_eq], hvalid,
+    (thm2F_3_given_controller_reachable_sim_iff S₀ τ C_q 𝒞₁).mp hvalid, ?_⟩
+  intro ℛ_all hall
+  ext act
+  simp only [Set.mem_iInter, Set.mem_ofPred_eq, Set.mem_empty_iff_false, iff_false]
+  intro hmem
+  have hf : act = false := hmem false (hall false)
+  have ht : act = true := hmem true (hall true)
+  rw [hf] at ht
+  exact Bool.false_ne_true ht
+
+/-- Parity toggle transition on `Bool` over an alphabet `Fin σ`: every event flips `!s`. -/
+def c70cToggleStep {σ : ℕ} (_ : Fin σ) (s : Bool) : Option Bool :=
+  some (!s)
+
+lemma runPartialUpdates_c70cToggleStep {σ : ℕ} (s : Bool) (w : List (Fin σ)) :
+    runPartialUpdates c70cToggleStep s w =
+      some (if w.length % 2 = 0 then s else !s) := by
+  induction w generalizing s with
+  | nil => simp
+  | cons _ w ih =>
+    dsimp only [runPartialUpdates, c70cToggleStep]
+    rw [ih (!s)]
+    congr 1
+    simp only [List.length_cons]
+    by_cases hev : w.length % 2 = 0
+    · have hodd : (w.length + 1) % 2 ≠ 0 := by omega
+      simp [hev, hodd]
+    · have heven : (w.length + 1) % 2 = 0 := by omega
+      simp [hev, heven]
+
+/-- Unfolded word-tree state type for alphabet `Fin σ` and horizon `H`: pairs `(j, f)` with
+`j ≤ H` (`j : Fin (H + 1)`) and word `f : Fin j.1 → Fin σ`. -/
+abbrev WordTreeCode (σ H : ℕ) : Type :=
+  Σ j : Fin (H + 1), (Fin j.1 → Fin σ)
+
+theorem card_wordTreeCode (σ H : ℕ) :
+    Fintype.card (WordTreeCode σ H) = ∑ j ∈ Finset.range (H + 1), σ ^ j := by
+  rw [Fintype.card_sigma]
+  have hpt : ∀ j : Fin (H + 1), Fintype.card (Fin j.1 → Fin σ) = σ ^ j.1 := fun j ↦ by
+    simp
+  simp_rw [hpt]
+  exact Fin.sum_univ_eq_sum_range (fun j ↦ σ ^ j) (H + 1)
+
+/-- Append an event only when the resulting word remains within horizon `H`. -/
+def wordTreeStep {σ H : ℕ} : WordTreeCode σ H → Fin σ → Option (WordTreeCode σ H)
+  | ⟨⟨j, _⟩, f⟩, e =>
+    if hlt : j + 1 < H + 1 then
+      some ⟨⟨j + 1, hlt⟩, fun k ↦ if hk : k.1 < j then f ⟨k.1, hk⟩ else e⟩
+    else none
+
+/-- Horizon-`H` unfolded word-tree controller of exact size `∑_{j=0}^H σ^j` for the parity toggle
+system over alphabet `Fin σ`. -/
+noncomputable def c70cWordTreeController (σ H : ℕ) :
+    PartialOnlineController Bool (Fin σ) Unit Bool (∑ j ∈ Finset.range (H + 1), σ ^ j) :=
+  let eqv : WordTreeCode σ H ≃ Fin (∑ j ∈ Finset.range (H + 1), σ ^ j) :=
+    (Fintype.equivFin (WordTreeCode σ H)).trans (finCongr (card_wordTreeCode σ H))
+  let initCode : WordTreeCode σ H := ⟨⟨0, Nat.zero_lt_succ H⟩, Fin.elim0⟩
+  { m₀ := fun _ ↦ eqv initCode
+    δ  := fun m e ↦ (wordTreeStep (eqv.symm m) e).map eqv
+    d  := fun m _ ↦ decide ((eqv.symm m).1.1 % 2 = 1) }
+
+/-- **Counterexample C70(c) (2-State Parity Toggle: Singleton Word Pushforwards &
+`∑_{j=0}^H |Σ|^j` Unfolded Word-Tree Controller vs `K = 1` Impossibility,
+Vol. I §3.4 & Vol. IV Table C70(c))**:
+For every alphabet size `σ ≥ 1` and horizon `H ≥ 1` on the 2-state parity toggle from `S₀ = {false}`:
+1. Every word `w ∈ (Fin σ)*` has a singleton pushforward `{decide (w.length % 2 = 1)}` and hence
+   nonempty per-word acceptable-action intersection;
+2. The unfolded word-tree controller with `∑_{j=0}^H σ^j` states is valid on all words of length
+   `≤ H`;
+3. Yet NO `K = 1` controller is valid on horizon `H` (nor over all words). -/
+theorem c70c_parity_toggle_unfolded_word_tree_vs_k1 {σ H : ℕ} (hσ : 1 ≤ σ) (hH : 1 ≤ H) :
+    let S₀ : Set Bool := {false}
+    let C_q : Unit → Bool → Set Bool := fun _ s ↦ {s}
+    (∀ w : List (Fin σ),
+      {s' : Bool | ∃ s₀ ∈ S₀, runPartialUpdates c70cToggleStep s₀ w = some s'} =
+        {decide (w.length % 2 = 1)} ∧
+      (⋂ s' ∈ {s' : Bool | ∃ s₀ ∈ S₀, runPartialUpdates c70cToggleStep s₀ w = some s'},
+        C_q () s').Nonempty) ∧
+    IsHorizonValidPartialController H S₀ c70cToggleStep C_q (c70cWordTreeController σ H) ∧
+    (¬ ∃ 𝒞 : PartialOnlineController Bool (Fin σ) Unit Bool 1,
+      IsHorizonValidPartialController H S₀ c70cToggleStep C_q 𝒞) ∧
+    (¬ ∃ 𝒞 : PartialOnlineController Bool (Fin σ) Unit Bool 1,
+      IsValidPartialController S₀ c70cToggleStep C_q 𝒞) := by
+  intro S₀ C_q
+  have hpush_sing : ∀ w : List (Fin σ),
+      {s' : Bool | ∃ s₀ ∈ S₀, runPartialUpdates c70cToggleStep s₀ w = some s'} =
+        {decide (w.length % 2 = 1)} := by
+    intro w
+    ext s'
+    simp only [S₀, Set.mem_ofPred_eq, Set.mem_singleton_iff, exists_eq_left]
+    rw [runPartialUpdates_c70cToggleStep false w, Option.some.injEq]
+    by_cases hev : w.length % 2 = 0
+    · simp [hev, eq_comm]
+    · have h1 : w.length % 2 = 1 := by omega
+      simp [h1, eq_comm]
+  have htree_ok :
+      IsHorizonValidPartialController H S₀ c70cToggleStep C_q (c70cWordTreeController σ H) := by
+    let eqv : WordTreeCode σ H ≃ Fin (∑ j ∈ Finset.range (H + 1), σ ^ j) :=
+      (Fintype.equivFin (WordTreeCode σ H)).trans (finCongr (card_wordTreeCode σ H))
+    have htrack : ∀ (w : List (Fin σ)) (code : WordTreeCode σ H),
+        code.1.1 + w.length ≤ H →
+        ∃ code_end : WordTreeCode σ H,
+          runPartialController (c70cWordTreeController σ H).δ (eqv code) w = some (eqv code_end) ∧
+          code_end.1.1 = code.1.1 + w.length := by
+      intro w
+      induction w with
+      | nil =>
+        intro code _
+        exact ⟨code, rfl, by simp⟩
+      | cons e w ih =>
+        intro code hlen
+        rcases code with ⟨⟨j, hj⟩, f⟩
+        dsimp only at hlen
+        simp only [List.length_cons] at hlen
+        have hlt : j + 1 < H + 1 := by omega
+        let code' : WordTreeCode σ H :=
+          ⟨⟨j + 1, hlt⟩, fun k ↦ if hk : k.1 < j then f ⟨k.1, hk⟩ else e⟩
+        have hδ : (c70cWordTreeController σ H).δ (eqv ⟨⟨j, hj⟩, f⟩) e = some (eqv code') := by
+          change (wordTreeStep (eqv.symm (eqv ⟨⟨j, hj⟩, f⟩)) e).map eqv = some (eqv code')
+          rw [Equiv.symm_apply_apply]
+          simp [wordTreeStep, hlt, code']
+        have hlen' : code'.1.1 + w.length ≤ H := by
+          dsimp only [code']
+          omega
+        rcases ih code' hlen' with ⟨code_end, hrun, hsum⟩
+        refine ⟨code_end, ?_, ?_⟩
+        · dsimp only [runPartialController]
+          rw [hδ]
+          exact hrun
+        · dsimp only [code'] at hsum
+          simp only [List.length_cons]
+          omega
+    intro s₀ hs₀ w s hw_len hrun_s
+    rw [Set.mem_singleton_iff] at hs₀
+    subst hs₀
+    rw [runPartialUpdates_c70cToggleStep false w, Option.some.injEq] at hrun_s
+    let initCode : WordTreeCode σ H := ⟨⟨0, Nat.zero_lt_succ H⟩, Fin.elim0⟩
+    have h0_eq : (c70cWordTreeController σ H).m₀ false = eqv initCode := rfl
+    rcases htrack w initCode (by simpa [initCode] using hw_len) with ⟨code_end, hctrl, hlen_eq⟩
+    dsimp only [initCode] at hlen_eq
+    rw [Nat.zero_add] at hlen_eq
+    refine ⟨eqv code_end, ?_, ?_⟩
+    · rw [h0_eq]
+      exact hctrl
+    · intro _
+      have hd_eq : (c70cWordTreeController σ H).d (eqv code_end) () =
+          decide (code_end.1.1 % 2 = 1) := by
+        change decide ((eqv.symm (eqv code_end)).1.1 % 2 = 1) = decide (code_end.1.1 % 2 = 1)
+        rw [Equiv.symm_apply_apply]
+      rw [hd_eq, hlen_eq, ← hrun_s]
+      by_cases hev : w.length % 2 = 0
+      · simp [C_q, hev]
+      · have h1 : w.length % 2 = 1 := by omega
+        simp [C_q, h1]
+  have hno_k1_hor :
+      ¬ ∃ 𝒞 : PartialOnlineController Bool (Fin σ) Unit Bool 1,
+        IsHorizonValidPartialController H S₀ c70cToggleStep C_q 𝒞 := by
+    rintro ⟨𝒞, hval⟩
+    have h0 := hval false (Set.mem_singleton false) [] false (Nat.zero_le H) rfl
+    rcases h0 with ⟨m0, _, hdec0⟩
+    have hm0 : m0 = 0 := Subsingleton.elim m0 0
+    subst hm0
+    have hd0 : 𝒞.d 0 () = false := hdec0 ()
+    let e₀ : Fin σ := ⟨0, hσ⟩
+    have h1 := hval false (Set.mem_singleton false) [e₀] true (by simpa using hH) rfl
+    rcases h1 with ⟨m1, _, hdec1⟩
+    have hm1 : m1 = 0 := Subsingleton.elim m1 0
+    subst hm1
+    have hd1 : 𝒞.d 0 () = true := hdec1 ()
+    rw [hd0] at hd1
+    exact Bool.false_ne_true hd1
+  refine ⟨fun w ↦ ⟨hpush_sing w, ?_⟩, htree_ok, hno_k1_hor, ?_⟩
+  · rw [hpush_sing w]
+    exact ⟨decide (w.length % 2 = 1),
+      Set.mem_iInter₂.mpr fun s' hs' ↦ by
+        rw [Set.mem_singleton_iff] at hs'
+        subst hs'
+        exact Set.mem_singleton _⟩
+  · rintro ⟨𝒞, hfull⟩
+    exact hno_k1_hor ⟨𝒞, fun s₀ hs₀ w s _ hrun ↦ hfull s₀ hs₀ w s hrun⟩
+
 /-! ### Counterexample C65(a): `2^d` Overlapping Simulation Cover vs `3^d` Disjoint Partition Congruence -/
 
 /-- `d`-dimensional 3-level saturating ladder state space `{0, 1, 2}^d`. -/
@@ -1268,7 +1993,7 @@ def ladderAccept {d : ℕ} (x : LadderState d) : Set (LadderAction d) :=
 inductive LadderEvent (d : ℕ) : Type
   | shiftLeft  (i : Fin d) : LadderEvent d
   | shiftRight (i : Fin d) : LadderEvent d
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- 1D saturating left shift `max(0, z - 1)` on `Fin 3`. -/
 def satLeft (z : Fin 3) : Fin 3 :=
@@ -1575,11 +2300,560 @@ theorem c65a_exponential_gap_two_pow_lt_three_pow {d : ℕ} (hd : 1 ≤ d) :
     2 ^ d < 3 ^ d :=
   Nat.pow_lt_pow_left (by decide) (by omega)
 
+/-! ### Exact `K_cov = 2^d` Corner Lower Bound, `K_part = 1 < 2^d = K_resp`, and Register Bit-Width -/
+
+/-- `{0, 2}^d` corner-state embedding into `LadderState d = Fin d → Fin 3`. -/
+def cornerLadder {d : ℕ} (c : LadderAction d) : LadderState d :=
+  fun i ↦ if c i then 2 else 0
+
+lemma cornerLadder_unique_accept {d : ℕ} (c act : LadderAction d) :
+    act ∈ ladderAccept (cornerLadder c) ↔ act = c := by
+  constructor
+  · intro hact
+    funext i
+    have hi := hact i
+    dsimp only [cornerLadder] at hi
+    cases hci : c i
+    · rw [hci] at hi
+      simpa [ladderAccept1] using hi
+    · rw [hci] at hi
+      simpa [ladderAccept1] using hi
+  · intro hEq
+    subst act
+    intro i
+    dsimp only [cornerLadder]
+    cases c i <;> simp [ladderAccept1]
+
+/-- **Counterexample C65(a), Part 3 (`{0, 2}^d` Corner Lower Bound `K_cov ≥ 2^d`,
+Vol. I §3.4 & Vol. III §C.7)**:
+Because the `2^d` corners `{0, 2}^d` have pairwise distinct singleton acceptable-action sets:
+1. Any `K`-block overlapping cover `B : Fin K → Set (LadderState d)` covering `{0, 2}^d` whose
+   inhabited blocks have nonempty acceptable-action intersections satisfies `2 ^ d ≤ K`;
+2. Every valid `K`-state `OnlineSummaryAutomaton` and every valid `K`-state
+   `PartialOnlineController` on `LadderState d` satisfies `2 ^ d ≤ K`. -/
+theorem c65a_corner_lower_bound_two_pow_d (d K : ℕ) :
+    ((∀ B : Fin K → Set (LadderState d),
+        (∀ c : LadderAction d, ∃ m : Fin K, cornerLadder c ∈ B m) →
+        (∀ m : Fin K, (B m).Nonempty → (⋂ x ∈ B m, ladderAccept x).Nonempty) →
+        2 ^ d ≤ K) ∧
+      (∀ aut : OnlineSummaryAutomaton (LadderState d) (LadderEvent d) Unit (LadderAction d) K,
+        IsValidSummaryAutomaton Set.univ (fun _ ↦ Set.univ) ladderStep (fun _ ↦ ladderAccept) aut →
+        2 ^ d ≤ K) ∧
+      (∀ 𝒞 : PartialOnlineController (LadderState d) (LadderEvent d) Unit (LadderAction d) K,
+        IsValidPartialController Set.univ (fun e x ↦ some (ladderStep e x))
+          (fun _ ↦ ladderAccept) 𝒞 →
+        2 ^ d ≤ K)) := by
+  have hcov_lb :
+      ∀ B : Fin K → Set (LadderState d),
+        (∀ c : LadderAction d, ∃ m : Fin K, cornerLadder c ∈ B m) →
+        (∀ m : Fin K, (B m).Nonempty → (⋂ x ∈ B m, ladderAccept x).Nonempty) →
+        2 ^ d ≤ K := by
+    intro B hcov hact
+    let pick : LadderAction d → Fin K := fun c ↦ Classical.choose (hcov c)
+    have hinj : Function.Injective pick := by
+      intro c₁ c₂ hEq
+      have h1 : cornerLadder c₁ ∈ B (pick c₁) := Classical.choose_spec (hcov c₁)
+      have h2 : cornerLadder c₂ ∈ B (pick c₁) := hEq ▸ Classical.choose_spec (hcov c₂)
+      rcases hact (pick c₁) ⟨cornerLadder c₁, h1⟩ with ⟨act, hact_mem⟩
+      have ha1 := (cornerLadder_unique_accept c₁ act).mp (Set.mem_iInter₂.mp hact_mem _ h1)
+      have ha2 := (cornerLadder_unique_accept c₂ act).mp (Set.mem_iInter₂.mp hact_mem _ h2)
+      exact ha1.symm.trans ha2
+    calc 2 ^ d
+        = Fintype.card (LadderAction d) := by simp
+      _ ≤ Fintype.card (Fin K) := Fintype.card_le_of_injective pick hinj
+      _ = K := Fintype.card_fin K
+  refine ⟨hcov_lb, ?_, ?_⟩
+  · intro aut hval
+    have hinj : Function.Injective (fun c : LadderAction d ↦ aut.init (cornerLadder c)) := by
+      intro c₁ c₂ hEq
+      have ha1 := (cornerLadder_unique_accept c₁ (aut.dec (aut.init (cornerLadder c₁)) ())).mp
+        (hval (cornerLadder c₁) trivial [] trivial ())
+      have ha2 := (cornerLadder_unique_accept c₂ (aut.dec (aut.init (cornerLadder c₂)) ())).mp
+        (hval (cornerLadder c₂) trivial [] trivial ())
+      dsimp only at hEq
+      rw [hEq] at ha1
+      exact ha1.symm.trans ha2
+    calc 2 ^ d
+        = Fintype.card (LadderAction d) := by simp
+      _ ≤ Fintype.card (Fin K) := Fintype.card_le_of_injective _ hinj
+      _ = K := Fintype.card_fin K
+  · intro 𝒞 hval
+    have hinj : Function.Injective (fun c : LadderAction d ↦ 𝒞.m₀ (cornerLadder c)) := by
+      intro c₁ c₂ hEq
+      rcases hval (cornerLadder c₁) trivial [] (cornerLadder c₁) rfl with ⟨m₁, hm₁, hd₁⟩
+      rcases hval (cornerLadder c₂) trivial [] (cornerLadder c₂) rfl with ⟨m₂, hm₂, hd₂⟩
+      simp only [runPartialController_nil, Option.some.injEq] at hm₁ hm₂
+      subst hm₁; subst hm₂
+      have ha1 := (cornerLadder_unique_accept c₁ (𝒞.d (𝒞.m₀ (cornerLadder c₁)) ())).mp (hd₁ ())
+      have ha2 := (cornerLadder_unique_accept c₂ (𝒞.d (𝒞.m₀ (cornerLadder c₂)) ())).mp (hd₂ ())
+      dsimp only at hEq
+      rw [hEq] at ha1
+      exact ha1.symm.trans ha2
+    calc 2 ^ d
+        = Fintype.card (LadderAction d) := by simp
+      _ ≤ Fintype.card (Fin K) := Fintype.card_le_of_injective _ hinj
+      _ = K := Fintype.card_fin K
+
+lemma exists_valid_ladder_controller (d : ℕ) :
+    ∃ K : ℕ, ∃ 𝒞 : PartialOnlineController (LadderState d) (LadderEvent d) Unit (LadderAction d) K,
+      IsValidPartialController Set.univ (fun e x ↦ some (ladderStep e x))
+        (fun _ ↦ ladderAccept) 𝒞 := by
+  rcases (c65a_overlapping_cover_two_pow_d d).2.2.2 with ⟨aut, hval⟩
+  refine ⟨2 ^ d, ⟨aut.init, fun m e ↦ some (aut.step m e), aut.dec⟩, ?_⟩
+  have hrun_eq : ∀ (w : List (LadderEvent d)) (x : LadderState d) (m : Fin (2 ^ d)),
+      runPartialUpdates (fun e y ↦ some (ladderStep e y)) x w = some (runUpdates ladderStep x w) ∧
+      runPartialController (fun k e ↦ some (aut.step k e)) m w =
+        some (runSummary aut.step m w) ∧
+      ValidUpdateSeq (fun _ ↦ Set.univ) ladderStep x w := by
+    intro w
+    induction w with
+    | nil =>
+      intro x m
+      exact ⟨rfl, rfl, trivial⟩
+    | cons e w ih =>
+      intro x m
+      rcases ih (ladderStep e x) (aut.step m e) with ⟨h1, h2, h3⟩
+      exact ⟨h1, h2, trivial, h3⟩
+  intro s₀ hs₀ w s hrun
+  rcases hrun_eq w s₀ (aut.init s₀) with ⟨hs_eq, hm_eq, hval_w⟩
+  rw [hs_eq, Option.some.injEq] at hrun
+  subst hrun
+  exact ⟨runSummary aut.step (aut.init s₀) w, hm_eq, fun q ↦ hval s₀ hs₀ w hval_w q⟩
+
+/-- Valid `K`-block disjoint-partition congruence predicate on `(S, τ, C_q)`. -/
+def IsDisjointPartitionCongruence {S E Q Act : Type*} (K : ℕ)
+    (τ : E → S → S) (C_q : Q → S → Set Act) (P : Fin K → Set S) : Prop :=
+  (⋃ m : Fin K, P m) = Set.univ ∧
+  (∀ m₁ m₂ : Fin K, m₁ ≠ m₂ → Disjoint (P m₁) (P m₂)) ∧
+  (∀ m : Fin K, ∀ q : Q, (P m).Nonempty → (⋂ x ∈ P m, C_q q x).Nonempty) ∧
+  (∀ m : Fin K, ∀ e : E, ∃ m' : Fin K, τ e '' P m ⊆ P m')
+
+lemma exists_valid_ladder_partition (d : ℕ) :
+    ∃ K : ℕ, ∃ P : Fin K → Set (LadderState d),
+      IsDisjointPartitionCongruence K ladderStep (fun _ : Unit ↦ ladderAccept) P := by
+  let eqv : LadderState d ≃ Fin (3 ^ d) :=
+    (Fintype.equivFin (LadderState d)).trans (finCongr (card_ladderState d))
+  refine ⟨3 ^ d, fun m ↦ {eqv.symm m}, ?_, ?_, ?_, ?_⟩
+  · ext x
+    simp only [Set.mem_iUnion, Set.mem_singleton_iff, Set.mem_univ, iff_true]
+    exact ⟨eqv x, (Equiv.symm_apply_apply eqv x).symm⟩
+  · intro m₁ m₂ hne
+    rw [Set.disjoint_singleton]
+    intro hEq
+    exact hne (eqv.symm.injective hEq)
+  · intro m _ _
+    refine ⟨fun i ↦ decide ((eqv.symm m) i = 2), Set.mem_iInter₂.mpr fun x hx i ↦ ?_⟩
+    rw [Set.mem_singleton_iff] at hx
+    subst hx
+    match (eqv.symm m) i with
+    | ⟨0, _⟩ => simp [ladderAccept1]
+    | ⟨1, _⟩ => simp [ladderAccept1]
+    | ⟨2, _⟩ => simp [ladderAccept1]
+    | ⟨_ + 3, hz⟩ => omega
+  · intro m e
+    refine ⟨eqv (ladderStep e (eqv.symm m)), ?_⟩
+    rintro y ⟨x, hx, rfl⟩
+    rw [Set.mem_singleton_iff] at hx ⊢
+    subst hx
+    exact (Equiv.symm_apply_apply eqv _).symm
+
+/-- Exact minimum state count `K_cov` of a valid overlapping controller on `LadderState d`. -/
+noncomputable def minLadderCovStates (d : ℕ) : ℕ :=
+  open Classical in
+  Nat.find (exists_valid_ladder_controller d)
+
+/-- Exact minimum block count `K_part` of a valid disjoint-partition congruence on `LadderState d`. -/
+noncomputable def minLadderPartStates (d : ℕ) : ℕ :=
+  open Classical in
+  Nat.find (exists_valid_ladder_partition d)
+
+/-- **Counterexample C65(a), Part 4 (Exact Minimum Equalities `K_cov = 2^d` and `K_part = 3^d`,
+Vol. I §3.4 & Vol. III §C.7)**:
+On `{0, 1, 2}^d`, the exact minimum valid overlapping controller size is `K_cov = 2^d` and the
+exact minimum valid disjoint-partition congruence size is `K_part = 3^d`. -/
+theorem c65a_exact_min_cov_and_part_states (d : ℕ) :
+    minLadderCovStates d = 2 ^ d ∧ minLadderPartStates d = 3 ^ d := by
+  classical
+  refine ⟨le_antisymm ?_ ?_, le_antisymm ?_ ?_⟩
+  · exact Nat.find_min' (exists_valid_ladder_controller d)
+      (let ⟨_, ⟨aut, hval⟩⟩ := (c65a_overlapping_cover_two_pow_d d).2.2
+       by
+         have hex := exists_valid_ladder_controller d
+         -- Witness at `K = 2^d` directly:
+         let _ := hex
+         refine ⟨⟨aut.init, fun m e ↦ some (aut.step m e), aut.dec⟩, ?_⟩
+         have hrun_eq : ∀ (w : List (LadderEvent d)) (x : LadderState d) (m : Fin (2 ^ d)),
+             runPartialUpdates (fun e y ↦ some (ladderStep e y)) x w =
+               some (runUpdates ladderStep x w) ∧
+             runPartialController (fun k e ↦ some (aut.step k e)) m w =
+               some (runSummary aut.step m w) ∧
+             ValidUpdateSeq (fun _ ↦ Set.univ) ladderStep x w := by
+           intro w
+           induction w with
+           | nil => intro _ _; exact ⟨rfl, rfl, trivial⟩
+           | cons e w ih =>
+             intro x m
+             rcases ih (ladderStep e x) (aut.step m e) with ⟨h1, h2, h3⟩
+             exact ⟨h1, h2, trivial, h3⟩
+         intro s₀ hs₀ w s hrun
+         rcases hrun_eq w s₀ (aut.init s₀) with ⟨hs_eq, hm_eq, hval_w⟩
+         rw [hs_eq, Option.some.injEq] at hrun
+         subst hrun
+         exact ⟨runSummary aut.step (aut.init s₀) w, hm_eq, fun q ↦ hval s₀ hs₀ w hval_w q⟩)
+  · rcases Nat.find_spec (exists_valid_ladder_controller d) with ⟨𝒞, hval⟩
+    exact (c65a_corner_lower_bound_two_pow_d d (minLadderCovStates d)).2.2 𝒞 hval
+  · have hwit : ∃ P : Fin (3 ^ d) → Set (LadderState d),
+        IsDisjointPartitionCongruence (3 ^ d) ladderStep (fun _ : Unit ↦ ladderAccept) P := by
+      let eqv : LadderState d ≃ Fin (3 ^ d) :=
+        (Fintype.equivFin (LadderState d)).trans (finCongr (card_ladderState d))
+      refine ⟨fun m ↦ {eqv.symm m}, ?_, ?_, ?_, ?_⟩
+      · ext x
+        simp only [Set.mem_iUnion, Set.mem_singleton_iff, Set.mem_univ, iff_true]
+        exact ⟨eqv x, (Equiv.symm_apply_apply eqv x).symm⟩
+      · intro m₁ m₂ hne
+        rw [Set.disjoint_singleton]
+        intro hEq
+        exact hne (eqv.symm.injective hEq)
+      · intro m _ _
+        refine ⟨fun i ↦ decide ((eqv.symm m) i = 2), Set.mem_iInter₂.mpr fun x hx i ↦ ?_⟩
+        rw [Set.mem_singleton_iff] at hx
+        subst hx
+        match (eqv.symm m) i with
+        | ⟨0, _⟩ => simp [ladderAccept1]
+        | ⟨1, _⟩ => simp [ladderAccept1]
+        | ⟨2, _⟩ => simp [ladderAccept1]
+        | ⟨_ + 3, hz⟩ => omega
+      · intro m e
+        refine ⟨eqv (ladderStep e (eqv.symm m)), ?_⟩
+        rintro y ⟨x, hx, rfl⟩
+        rw [Set.mem_singleton_iff] at hx ⊢
+        subst hx
+        exact (Equiv.symm_apply_apply eqv _).symm
+    exact Nat.find_min' (exists_valid_ladder_partition d) hwit
+  · rcases Nat.find_spec (exists_valid_ladder_partition d) with ⟨P, hcov, hdisj, hact, hpush⟩
+    exact (c65a_disjoint_partition_three_pow_d_lower_bound d (minLadderPartStates d) P
+      hcov hdisj (fun m hne ↦ hact m () hne) hpush).2
+
+/-- Continuation-closed full action-value response partition congruence: disjoint blocks covering
+`Set.univ` that are congruent under `τ` and preserve all action losses `loss s a` within each block. -/
+def IsValueResponsePartition {S E Act : Type*} (K : ℕ)
+    (τ : E → S → S) (loss : S → Act → ℝ) (P : Fin K → Set S) : Prop :=
+  (⋃ m : Fin K, P m) = Set.univ ∧
+  (∀ m₁ m₂ : Fin K, m₁ ≠ m₂ → Disjoint (P m₁) (P m₂)) ∧
+  (∀ m : Fin K, ∀ x ∈ P m, ∀ y ∈ P m, ∀ a : Act, loss x a = loss y a) ∧
+  (∀ m : Fin K, ∀ e : E, ∃ m' : Fin K, τ e '' P m ⊆ P m')
+
+/-- General hierarchy `K_cov ≤ K_part ≤ K_resp` (Vol. I §3.4 Theorem 2F(3)):
+1. Every valid `K`-block disjoint-partition congruence induces a valid `K`-state overlapping
+   partial controller (`K_cov ≤ K_part`);
+2. Every `K`-block continuation-closed full action-value response partition congruence is a valid
+   `K`-block disjoint-partition congruence for `ε`-acceptable actions (`K_part ≤ K_resp`). -/
+theorem thm2F_3_hierarchy_cov_le_part_le_resp {S E Q Act : Type*} [Nonempty Act] (K : ℕ)
+    (τ : E → S → S) :
+    ((∀ (C_q : Q → S → Set Act) (P : Fin K → Set S),
+        IsDisjointPartitionCongruence K τ C_q P →
+        ∃ 𝒞 : PartialOnlineController S E Q Act K,
+          IsValidPartialController Set.univ (fun e s ↦ some (τ e s)) C_q 𝒞) ∧
+      (∀ (A : Finset Act) (hA : A.Nonempty) (loss : Q → S → Act → ℝ) (ε : ℝ),
+        (∀ q : Q, ∀ s : S, ∃ a ∈ A, benchmarkRegret A hA (loss q) s a ≤ ε) →
+        ∀ P : Fin K → Set S,
+          ((⋃ m : Fin K, P m) = Set.univ ∧
+            (∀ m₁ m₂ : Fin K, m₁ ≠ m₂ → Disjoint (P m₁) (P m₂)) ∧
+            (∀ m : Fin K, ∀ x ∈ P m, ∀ y ∈ P m, ∀ q : Q, ∀ a : Act, loss q x a = loss q y a) ∧
+            (∀ m : Fin K, ∀ e : E, ∃ m' : Fin K, τ e '' P m ⊆ P m')) →
+          IsDisjointPartitionCongruence K τ
+            (fun q s ↦ (epsAcceptable A (benchmarkRegret A hA (loss q)) ε s : Set Act)) P)) := by
+  classical
+  refine ⟨?_, ?_⟩
+  · rintro C_q P ⟨hcov, _, hact, hpush⟩
+    have hex_m : ∀ s : S, ∃ m : Fin K, s ∈ P m := fun s ↦
+      Set.mem_iUnion.mp (by rw [hcov]; trivial)
+    let m₀ : S → Fin K := fun s ↦ Classical.choose (hex_m s)
+    let δ : Fin K → E → Option (Fin K) := fun m e ↦ some (Classical.choose (hpush m e))
+    have hex_d : ∃ d : Fin K → Q → Act,
+        IsValidPartialController Set.univ (fun e s ↦ some (τ e s)) C_q ⟨m₀, δ, d⟩ := by
+      refine (thm2F_3_existential_decoder_reachable_sim_iff
+        Set.univ (fun e s ↦ some (τ e s)) C_q m₀ δ).mpr ?_
+      refine ⟨fun s m ↦ s ∈ P m, ?_, ?_, ?_, ?_⟩
+      · intro s _ _
+        exact mem_reachableDomain_of_init (Set.mem_univ s)
+      · intro s _
+        exact Classical.choose_spec (hex_m s)
+      · intro m q ⟨s, hs⟩
+        exact hact m q ⟨s, hs⟩
+      · intro s m e s' hs hstep
+        simp only [Option.some.injEq] at hstep
+        subst hstep
+        exact ⟨Classical.choose (hpush m e), rfl,
+          Classical.choose_spec (hpush m e) ⟨s, hs, rfl⟩⟩
+    rcases hex_d with ⟨d, hd⟩
+    exact ⟨⟨m₀, δ, d⟩, hd⟩
+  · rintro A hA loss ε hfeas P ⟨hcov, hdisj, hval_eq, hpush⟩
+    refine ⟨hcov, hdisj, ?_, hpush⟩
+    intro m q ⟨s₀, hs₀⟩
+    rcases hfeas q s₀ with ⟨a₀, ha₀A, ha₀_reg⟩
+    refine ⟨a₀, Set.mem_iInter₂.mpr fun s hs ↦ ?_⟩
+    have hloss_eq : loss q s = loss q s₀ := by
+      funext a
+      exact (hval_eq m s₀ hs₀ s hs q a).symm
+    have hreg_eq : benchmarkRegret A hA (loss q) s a₀ = benchmarkRegret A hA (loss q) s₀ a₀ := by
+      unfold benchmarkRegret
+      rw [hloss_eq]
+    simp only [Finset.mem_coe, epsAcceptable, Finset.mem_filter]
+    exact ⟨ha₀A, by linarith⟩
+
+/-- Eq. (4.1p)'s hierarchy on the exact reachable domain of a partial transition
+system. Undefined transitions impose no image constraint. Empty blocks are allowed. -/
+theorem thm2F_3_partial_reachable_hierarchy_cov_le_part_le_resp
+    {S E Q Act : Type*} [Nonempty Act] (K : ℕ) (hK : 0 < K)
+    (S₀ : Set S) (τ : E → S → Option S) :
+    (∀ (C_q : Q → S → Set Act) (P : Fin K → Set S),
+      (⋃ m, P m) = reachableDomain S₀ τ →
+      (∀ m q, (P m).Nonempty → (⋂ s ∈ P m, C_q q s).Nonempty) →
+      (∀ m e, ∃ m', {s' | ∃ s ∈ P m ∩ reachableDomain S₀ τ, τ e s = some s'} ⊆ P m') →
+      ∃ 𝒞 : PartialOnlineController S E Q Act K, IsValidPartialController S₀ τ C_q 𝒞) ∧
+    (∀ (A : Finset Act) (hA : A.Nonempty) (loss : Q → S → Act → ℝ) (ε : ℝ)
+      (P : Fin K → Set S),
+      (∀ q s, s ∈ reachableDomain S₀ τ →
+        ∃ a ∈ A, benchmarkRegret A hA (loss q) s a ≤ ε) →
+      (⋃ m, P m) = reachableDomain S₀ τ →
+      (∀ m, ∀ x ∈ P m, ∀ y ∈ P m, ∀ q a, loss q x a = loss q y a) →
+      ∀ m q, (P m).Nonempty →
+        (⋂ s ∈ P m, (epsAcceptable A (benchmarkRegret A hA (loss q)) ε s : Set Act)).Nonempty) := by
+  classical
+  refine ⟨?_, ?_⟩
+  · intro C_q P hcov hact hpush
+    have hblock m : P m ⊆ reachableDomain S₀ τ := by
+      intro s hs
+      rw [← hcov]
+      exact Set.mem_iUnion.mpr ⟨m, hs⟩
+    have hchoose s (hs : s ∈ reachableDomain S₀ τ) : ∃ m, s ∈ P m :=
+      Set.mem_iUnion.mp (hcov.symm ▸ hs)
+    let init : S → Fin K := fun s ↦ if hs : s ∈ reachableDomain S₀ τ then
+        Classical.choose (hchoose s hs) else ⟨0, hK⟩
+    let step : Fin K → E → Option (Fin K) := fun m e ↦ some (Classical.choose (hpush m e))
+    obtain ⟨dec, hdec⟩ := (thm2F_3_existential_decoder_reachable_sim_iff S₀ τ C_q init step).mpr
+        ⟨fun s m ↦ s ∈ P m, fun s m hs ↦ hblock m hs,
+          (by
+            intro s hs
+            have hr : s ∈ reachableDomain S₀ τ := mem_reachableDomain_of_init hs
+            simpa [init, hr] using Classical.choose_spec (hchoose s hr)),
+          fun m q hs ↦ hact m q hs,
+          (by
+            intro s m e s' hs hstep
+            exact ⟨Classical.choose (hpush m e), rfl,
+              Classical.choose_spec (hpush m e) ⟨s, ⟨hs, hblock m hs⟩, hstep⟩⟩)⟩
+    exact ⟨⟨init, step, dec⟩, hdec⟩
+  · intro A hA loss ε P hfeas hcov hval m q hne
+    rcases hne with ⟨s₀, hs₀⟩
+    have hr : s₀ ∈ reachableDomain S₀ τ := by
+      rw [← hcov]
+      exact Set.mem_iUnion.mpr ⟨m, hs₀⟩
+    rcases hfeas q s₀ hr with ⟨a, ha, hreg⟩
+    refine ⟨a, Set.mem_iInter₂.mpr fun s hs ↦ ?_⟩
+    have heq : loss q s = loss q s₀ := funext fun a' ↦ hval m s hs s₀ hs₀ q a'
+    simp only [Finset.mem_coe, epsAcceptable, Finset.mem_filter]
+    exact ⟨ha, by simpa [benchmarkRegret, heq] using hreg⟩
+
+/-- Suboptimal-loss separation family of size `2^d`: `2^d` states under identity transition sharing
+unique `0`-loss optimal action `false` (`a`) and pairwise distinct suboptimal action `true` (`b`)
+losses `(1 / 2)^(s + 1) ∈ (0, 1/2]` (Vol. I §3.4 & Vol. III §C.7). -/
+noncomputable def respSepLoss (d : ℕ) (s : Fin (2 ^ d)) (act : Bool) : ℝ :=
+  match act with
+  | false => 0
+  | true  => ((1 : ℝ) / 2) ^ (s.1 + 1)
+
+/-- **Theorem 2F(3b) (`K_part = 1 < 2^d = K_resp` Suboptimal-Response Separation Family,
+Vol. I §3.4 & Vol. III §C.7)**:
+On `Fin (2^d)` with identity transitions and `respSepLoss d`:
+1. Every state has unique `0`-loss optimal action `{false}`, so the `1`-block partition `{Set.univ}`
+   is a valid disjoint-partition congruence (`K_part = 1`);
+2. Distinct states have strictly distinct suboptimal losses `respSepLoss d s true`, forcing every
+   `K`-block value-response congruence partition to have singleton nonempty blocks and `2 ^ d ≤ K`
+   (attained at `K = 2 ^ d`, so `K_part = 1 < 2 ^ d = K_resp` for all `d ≥ 1`). -/
+theorem thm2F_3_value_response_separation_one_lt_two_pow_d (d : ℕ) :
+    let accept0 : Unit → Fin (2 ^ d) → Set Bool :=
+      fun _ s ↦ {act | respSepLoss d s act = 0}
+    (∀ s : Fin (2 ^ d), accept0 () s = {false}) ∧
+      IsDisjointPartitionCongruence 1 (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s)
+        accept0 (fun _ ↦ Set.univ) ∧
+      IsValueResponsePartition (2 ^ d) (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s)
+        (respSepLoss d) (fun m ↦ {m}) ∧
+      (∀ (K : ℕ) (P : Fin K → Set (Fin (2 ^ d))),
+        IsValueResponsePartition K (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s) (respSepLoss d) P →
+        2 ^ d ≤ K) ∧
+      (1 ≤ d → 1 < 2 ^ d) := by
+  intro accept0
+  have hacc_eq : ∀ s : Fin (2 ^ d), accept0 () s = {false} := by
+    intro s
+    ext act
+    cases act with
+    | false => simp [accept0, respSepLoss]
+    | true =>
+      simp only [accept0, Set.mem_ofPred_eq, respSepLoss, Set.mem_singleton_iff,
+        Bool.true_eq_false, iff_false]
+      have hpos : (0 : ℝ) < ((1 : ℝ) / 2) ^ (s.1 + 1) := by positivity
+      exact ne_of_gt hpos
+  have hpart1 :
+      IsDisjointPartitionCongruence 1 (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s)
+        accept0 (fun _ ↦ Set.univ) := by
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · ext s; simp
+    · intro m₁ m₂ hne
+      exact absurd (Subsingleton.elim m₁ m₂) hne
+    · intro _ _ _
+      refine ⟨false, Set.mem_iInter₂.mpr fun s _ ↦ ?_⟩
+      rw [hacc_eq s]
+      exact Set.mem_singleton false
+    · intro _ _
+      exact ⟨0, fun _ _ ↦ trivial⟩
+  have hresp_att :
+      IsValueResponsePartition (2 ^ d) (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s)
+        (respSepLoss d) (fun m ↦ {m}) := by
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · ext s; simp
+    · intro m₁ m₂ hne
+      rw [Set.disjoint_singleton]
+      exact hne
+    · intro m x hx y hy a
+      rw [Set.mem_singleton_iff] at hx hy
+      rw [hx, hy]
+    · intro m _
+      refine ⟨m, ?_⟩
+      rintro y ⟨x, hx, rfl⟩
+      exact hx
+  have hinj_loss : Function.Injective (fun s : Fin (2 ^ d) ↦ respSepLoss d s true) := by
+    have hstrict_anti : ∀ {a b : ℕ}, a < b →
+        (((1 : ℝ) / 2) ^ (b + 1)) < (((1 : ℝ) / 2) ^ (a + 1)) := by
+      intro a b hab
+      exact pow_lt_pow_right_of_lt_one₀ (by norm_num) (by norm_num) (by omega)
+    intro s₁ s₂ hEq
+    dsimp only [respSepLoss] at hEq
+    by_contra hne
+    have hval_ne : s₁.1 ≠ s₂.1 := fun h ↦ hne (Fin.ext h)
+    rcases lt_trichotomy s₁.1 s₂.1 with hlt | hEq' | hgt
+    · exact ne_of_gt (hstrict_anti hlt) hEq
+    · exact hval_ne hEq'
+    · exact ne_of_lt (hstrict_anti hgt) hEq
+  have hresp_lb :
+      ∀ (K : ℕ) (P : Fin K → Set (Fin (2 ^ d))),
+        IsValueResponsePartition K (fun (_ : Unit) (s : Fin (2 ^ d)) ↦ s) (respSepLoss d) P →
+        2 ^ d ≤ K := by
+    rintro K P ⟨hcov, _, hloss_eq, _⟩
+    have hex_m : ∀ s : Fin (2 ^ d), ∃ m : Fin K, s ∈ P m := fun s ↦
+      Set.mem_iUnion.mp (by rw [hcov]; trivial)
+    let pick : Fin (2 ^ d) → Fin K := fun s ↦ Classical.choose (hex_m s)
+    have hinj : Function.Injective pick := by
+      intro s₁ s₂ hEq
+      have h1 : s₁ ∈ P (pick s₁) := Classical.choose_spec (hex_m s₁)
+      have h2 : s₂ ∈ P (pick s₁) := hEq ▸ Classical.choose_spec (hex_m s₂)
+      exact hinj_loss (hloss_eq (pick s₁) s₁ h1 s₂ h2 true)
+    calc 2 ^ d
+        = Fintype.card (Fin (2 ^ d)) := (Fintype.card_fin (2 ^ d)).symm
+      _ ≤ Fintype.card (Fin K) := Fintype.card_le_of_injective pick hinj
+      _ = K := Fintype.card_fin K
+  refine ⟨hacc_eq, hpart1, hresp_att, hresp_lb, fun hd ↦ ?_⟩
+  calc 1 = 2 ^ 0 := rfl
+    _ < 2 ^ d := Nat.pow_lt_pow_right (by decide) (by omega)
+
+/-- **Theorem 2F(3c) (Fixed-Width Register Bit-Width Identity: `Nat.clog 2 (2^d) = d` vs
+`Nat.clog 2 (3^d) = ⌈d log₂ 3⌉₊`, Vol. I §3.4 & Vol. III §C.7)**:
+While automaton state counts exhibit the exponential `(3/2)^d` separation `2^d` vs `3^d`,
+fixed-width binary state registers use `Nat.clog 2 (2^d) = d` bits vs
+`Nat.clog 2 (3^d) = ⌈(d : ℝ) * log2 3⌉₊` bits (linear constant-ratio separation
+`d < Nat.clog 2 (3^d) ≤ 2 * d` for all `d ≥ 1`). -/
+theorem c65a_register_bitwidth_clog_relation (d : ℕ) :
+    Nat.clog 2 (2 ^ d) = d ∧
+      Nat.clog 2 (3 ^ d) = ⌈(d : ℝ) * log2 3⌉₊ ∧
+      (1 ≤ d → d < Nat.clog 2 (3 ^ d)) ∧
+      Nat.clog 2 (3 ^ d) ≤ 2 * d := by
+  have hclog2 : Nat.clog 2 (2 ^ d) = d := Nat.clog_pow 2 d one_lt_two
+  have hclog3_le_2d : Nat.clog 2 (3 ^ d) ≤ 2 * d := by
+    rw [Nat.clog_le_iff_le_pow one_lt_two, Nat.pow_mul]
+    exact Nat.pow_le_pow_left (by decide) d
+  have hclog3_gt_d : 1 ≤ d → d < Nat.clog 2 (3 ^ d) := by
+    intro hd
+    rw [Nat.lt_clog_iff_pow_lt one_lt_two]
+    exact c65a_exponential_gap_two_pow_lt_three_pow hd
+  have hclog3_eq : Nat.clog 2 (3 ^ d) = ⌈(d : ℝ) * log2 3⌉₊ := by
+    by_cases hd0 : d = 0
+    · subst hd0
+      simp
+    · have hd1 : 1 ≤ d := by omega
+      let k := Nat.clog 2 (3 ^ d)
+      have hk_pos : 0 < k := lt_trans (Nat.pos_of_ne_zero hd0) (hclog3_gt_d hd1)
+      have h3_le : 3 ^ d ≤ 2 ^ k := (Nat.clog_le_iff_le_pow one_lt_two).mp le_rfl
+      have h2_lt : 2 ^ (k - 1) < 3 ^ d :=
+        (Nat.lt_clog_iff_pow_lt one_lt_two).mp (Nat.sub_lt hk_pos Nat.one_pos)
+      have h3_pos : (0 : ℝ) < (3 : ℝ) ^ d := by positivity
+      have h2km1_pos : (0 : ℝ) < (2 : ℝ) ^ (k - 1) := by positivity
+      apply le_antisymm
+      · have h2_lt_r : (2 : ℝ) ^ (k - 1) < (3 : ℝ) ^ d := by exact_mod_cast h2_lt
+        have hln_lt := Real.log_lt_log h2km1_pos h2_lt_r
+        rw [Real.log_pow, Real.log_pow] at hln_lt
+        have hdiv_lt : ((k - 1 : ℕ) : ℝ) < (d : ℝ) * log2 3 := by
+          unfold log2
+          have h1 := (div_lt_div_iff_of_pos_right log_two_pos).mpr hln_lt
+          rw [mul_div_cancel_right₀ _ (ne_of_gt log_two_pos)] at h1
+          linarith [show (d : ℝ) * Real.log 3 / Real.log 2 =
+            (d : ℝ) * (Real.log 3 / Real.log 2) by ring]
+        have hceil_ge : (k - 1) + 1 ≤ ⌈(d : ℝ) * log2 3⌉₊ := succ_le_ceil_of_lt hdiv_lt
+        omega
+      · apply Nat.ceil_le.mpr
+        have h3_le_r : (3 : ℝ) ^ d ≤ (2 : ℝ) ^ k := by exact_mod_cast h3_le
+        have hln_le := Real.log_le_log h3_pos h3_le_r
+        rw [Real.log_pow, Real.log_pow] at hln_le
+        unfold log2
+        have h1 := div_le_div_of_nonneg_right hln_le log_two_pos.le
+        rw [mul_div_cancel_right₀ _ (ne_of_gt log_two_pos)] at h1
+        linarith [show (d : ℝ) * Real.log 3 / Real.log 2 =
+          (d : ℝ) * (Real.log 3 / Real.log 2) by ring]
+  exact ⟨hclog2, hclog3_eq, hclog3_gt_d, hclog3_le_2d⟩
+
 end Theorem2F3
 
 /-! ## §4. Theorem 2G(1) & Counterexamples C66(a)–(b): Reference-Count Boundary & Sealing Inclusion -/
 
 section Theorem2G1
+
+/-- Exact factorization through integer counts is constancy on equal-count fibers. -/
+theorem thm2G_1_factors_through_count_iff {S A : Type*} [Nonempty A]
+    (c : S → ℕ) (q : S → A) :
+    (∃ f : ℕ → A, q = f ∘ c) ↔ ∀ s t, c s = c t → q s = q t := by
+  classical
+  constructor
+  · rintro ⟨f, rfl⟩ s t h
+    simp [h]
+  · intro h
+    let f : ℕ → A := fun n ↦ if hn : ∃ s, c s = n then
+      q (Classical.choose hn) else Classical.arbitrary A
+    refine ⟨f, funext fun s ↦ ?_⟩
+    have hs : ∃ t, c t = c s := ⟨s, rfl⟩
+    simpa [f, hs] using h s (Classical.choose hs) (Classical.choose_spec hs).symm
+
+/-- Boolean existence retains the zero fiber and merges every positive count. -/
+theorem thm2G_1_factors_through_existence_iff {S A : Type*} [Nonempty A]
+    (c : S → ℕ) (q : S → A) :
+    (∃ f : Bool → A, q = fun s ↦ f (decide (0 < c s))) ↔
+      (∀ s t, c s = 0 → c t = 0 → q s = q t) ∧
+      (∀ s t, 0 < c s → 0 < c t → q s = q t) := by
+  classical
+  constructor
+  · rintro ⟨f, rfl⟩
+    exact ⟨fun s t hs ht ↦ by simp [hs, ht], fun s t hs ht ↦ by simp [hs, ht]⟩
+  · rintro ⟨hz, hp⟩
+    let f : Bool → A := fun b ↦ if hb : ∃ s, decide (0 < c s) = b then
+      q (Classical.choose hb) else Classical.arbitrary A
+    refine ⟨f, funext fun s ↦ ?_⟩
+    have hs : ∃ t, decide (0 < c t) = decide (0 < c s) := ⟨s, rfl⟩
+    have ht := Classical.choose_spec hs
+    dsimp only [f]
+    rw [dite_eq_left hs]
+    by_cases hc : 0 < c s
+    · exact hp s (Classical.choose hs) hc (by simpa [hc] using ht)
+    · apply hz s (Classical.choose hs) (by omega)
+      have : ¬ 0 < c (Classical.choose hs) := by simpa [hc] using ht
+      omega
 
 /-- Boolean existence queries depend solely on whether integer reference count `|S_act| ≥ 1`. -/
 theorem thm2G_1_refcount_boolean_existence_iff {Src : Type*} (S_act : Finset Src) :
@@ -1620,6 +2894,101 @@ theorem c66a_refcount_insufficient_for_min_cost_and_odds :
   rw [hc1, hv1] at hf1
   rw [hc2, hv2] at hf2
   omega
+
+/-- Uniform prior `Pr(H = h) = 1 / 2` (`1 : 1` prior odds) for Counterexample C66(a). -/
+noncomputable def c66aPriorProb (_ : Bool) : ℝ :=
+  (1 : ℝ) / 2
+
+/-- Base binary sensor likelihood `Pr(X_i = b | H = h)` with positive-report likelihood ratio
+`(2 / 3) / (1 / 3) = 2 : 1` for Counterexample C66(a). -/
+noncomputable def c66aSensorProb (h b : Bool) : ℝ :=
+  match h, b with
+  | true, true   => (2 : ℝ) / 3
+  | true, false  => (1 : ℝ) / 3
+  | false, true  => (1 : ℝ) / 3
+  | false, false => (2 : ℝ) / 3
+
+/-- Normalized joint probability `Pr(H = h, X_0 = x_0, X_1 = x_1)` over two conditionally
+independent sensors given `H = h`. -/
+noncomputable def c66aJointProb (h x₀ x₁ : Bool) : ℝ :=
+  c66aPriorProb h * c66aSensorProb h x₀ * c66aSensorProb h x₁
+
+/-- Source-attributed binary report `(srcId, reportedBit)` (`srcId = false` for source `0`,
+`srcId = true` for source `1`). -/
+abbrev C66aReport : Type := Bool × Bool
+
+/-- Positive citation count `c` of an observation history (number of `reportedBit = true` entries). -/
+def c66aPosCitationCount (hist : List C66aReport) : ℕ :=
+  (hist.filter fun r ↦ r.2).length
+
+/-- Consistency of latent sensor realizations `(x₀, x₁)` with source-attributed report history. -/
+def c66aConsistent (x₀ x₁ : Bool) (hist : List C66aReport) : Bool :=
+  hist.all fun r ↦ ((if r.1 then x₁ else x₀) == r.2)
+
+/-- Exact joint probability `Pr(H = h ∧ hist)` marginalized over latent sensor realizations. -/
+noncomputable def c66aHistoryJointProb (h : Bool) (hist : List C66aReport) : ℝ :=
+  ∑ x₀ : Bool, ∑ x₁ : Bool,
+    if c66aConsistent x₀ x₁ hist then c66aJointProb h x₀ x₁ else 0
+
+/-- Exact Bayesian posterior odds `Pr(H = true | hist) / Pr(H = false | hist)`. -/
+noncomputable def c66aPosteriorOdds (hist : List C66aReport) : ℝ :=
+  c66aHistoryJointProb true hist / c66aHistoryJointProb false hist
+
+/-- History A: two conditionally independent positive citations from distinct sources `0` and `1`. -/
+def c66aHistIndep : List C66aReport :=
+  [(false, true), (true, true)]
+
+/-- History B: two verbatim duplicate positive citations quoting the single source `0`. -/
+def c66aHistDup : List C66aReport :=
+  [(false, true), (false, true)]
+
+/-- **Counterexample C66(a), Part 2 (Same-Count Provenance Posterior-Odds Separation,
+Vol. I §3.4 & Vol. IV Table C66(a))**:
+Under uniform prior odds `1 : 1` and normalized base sensor likelihood ratio `2 : 1`:
+1. `c66aJointProb` is a valid normalized joint probability distribution (`∑_{h, x₀, x₁} = 1`);
+2. History A (two independent sources) and History B (two verbatim duplicate reports of one source)
+   have the **exact same positive citation count `c = 2`**;
+3. Yet History A has true Bayesian posterior odds `4` while History B has true Bayesian posterior
+   odds `2`, so **no count-only decoder `g : ℕ → ℝ` can simultaneously output the true posterior
+   odds on both histories**. -/
+theorem c66a_same_count_provenance_odds_separation :
+    (∀ h x₀ x₁ : Bool, 0 ≤ c66aJointProb h x₀ x₁) ∧
+      (∑ h : Bool, ∑ x₀ : Bool, ∑ x₁ : Bool, c66aJointProb h x₀ x₁) = 1 ∧
+      c66aPriorProb true / c66aPriorProb false = 1 ∧
+      c66aSensorProb true true / c66aSensorProb false true = 2 ∧
+      c66aPosCitationCount c66aHistIndep = 2 ∧
+      c66aPosCitationCount c66aHistDup = 2 ∧
+      c66aPosteriorOdds c66aHistIndep = 4 ∧
+      c66aPosteriorOdds c66aHistDup = 2 ∧
+      ¬ (∃ g : ℕ → ℝ,
+          g (c66aPosCitationCount c66aHistIndep) = c66aPosteriorOdds c66aHistIndep ∧
+          g (c66aPosCitationCount c66aHistDup) = c66aPosteriorOdds c66aHistDup) := by
+  have hnn : ∀ h x₀ x₁ : Bool, 0 ≤ c66aJointProb h x₀ x₁ := by
+    intro h x₀ x₁
+    cases h <;> cases x₀ <;> cases x₁ <;>
+      dsimp [c66aJointProb, c66aPriorProb, c66aSensorProb] <;> norm_num
+  have hnorm : (∑ h : Bool, ∑ x₀ : Bool, ∑ x₁ : Bool, c66aJointProb h x₀ x₁) = 1 := by
+    simp [c66aJointProb, c66aPriorProb, c66aSensorProb]
+    norm_num
+  have hprior : c66aPriorProb true / c66aPriorProb false = 1 := by
+    dsimp [c66aPriorProb]; norm_num
+  have hlr : c66aSensorProb true true / c66aSensorProb false true = 2 := by
+    dsimp [c66aSensorProb]; norm_num
+  have hcA : c66aPosCitationCount c66aHistIndep = 2 := by decide
+  have hcB : c66aPosCitationCount c66aHistDup = 2 := by decide
+  have hoddsA : c66aPosteriorOdds c66aHistIndep = 4 := by
+    simp [c66aPosteriorOdds, c66aHistoryJointProb, c66aConsistent,
+      c66aHistIndep, c66aJointProb, c66aPriorProb, c66aSensorProb]
+    norm_num
+  have hoddsB : c66aPosteriorOdds c66aHistDup = 2 := by
+    simp [c66aPosteriorOdds, c66aHistoryJointProb, c66aConsistent,
+      c66aHistDup, c66aJointProb, c66aPriorProb, c66aSensorProb]
+    norm_num
+  refine ⟨hnn, hnorm, hprior, hlr, hcA, hcB, hoddsA, hoddsB, ?_⟩
+  rintro ⟨g, hgA, hgB⟩
+  rw [hcA, hoddsA] at hgA
+  rw [hcB, hoddsB] at hgB
+  linarith
 
 /-- **Theorem 2G(1a) (Existential Separator Projection Law, Vol. I §3.4 & Vol. III §C.7)**:
 When future constraint `F(s, y)` touches only the retained separator boundary `s` (disjoint from
@@ -1807,6 +3176,419 @@ theorem thm2G_2_dual_zone_pinned_no_resurrection {W : Type*} [DecidableEq W]
   have hbound := (thm2G_2_unforgetting_cegar_termination_bound htr).2
   exact ⟨hno_res, hnodup, le_min hbound hpin_cap⟩
 
+/-! ### Explicit Dual-Zone Pinned CEGAR Transition Machine & `N_exclude` vs `N_verify` Separation -/
+
+/-- Paid verifier response on a candidate counterexample `ω ∈ A \ Q` (Vol. I §3.4 Theorem 2G(2)). -/
+inductive CEGARVerifyReply (W : Type*)
+  | trueCounterexample (ω : W) : CEGARVerifyReply W
+  | excludeClause      (D : Finset W) : CEGARVerifyReply W
+  deriving DecidableEq
+
+/-- Explicit terminal outcomes of the Dual-Zone Pinned CEGAR state machine. -/
+inductive PinnedCEGAROutcome (W : Type*)
+  | certified            : PinnedCEGAROutcome W
+  | refuted              (ω : W) : PinnedCEGAROutcome W
+  | pinCapacityExhausted : PinnedCEGAROutcome W
+  deriving DecidableEq
+
+/-- Effective sound outer envelope `A₀ ∩ ⋂_{D ∈ pins} D` formed by frozen initial base envelope
+`A₀` and the pinned active-obligation clause list `pins`. -/
+def pinnedEnvelope {W : Type*} [DecidableEq W]
+    (A₀ : Finset W) (pins : List (Finset W)) : Finset W :=
+  pins.foldr (fun D acc ↦ acc ∩ D) A₀
+
+@[simp]
+lemma pinnedEnvelope_nil {W : Type*} [DecidableEq W] (A₀ : Finset W) :
+    pinnedEnvelope A₀ [] = A₀ := rfl
+
+@[simp]
+lemma pinnedEnvelope_cons {W : Type*} [DecidableEq W]
+    (A₀ D : Finset W) (pins : List (Finset W)) :
+    pinnedEnvelope A₀ (D :: pins) = pinnedEnvelope A₀ pins ∩ D := rfl
+
+/-- Soundness contract of the paid counterexample verifier against true compatible world set `Ω`
+and target property `Q`. -/
+def SoundCEGARVerifier {W : Type*} [DecidableEq W] (Ω Q : Finset W)
+    (verify : W → CEGARVerifyReply W) : Prop :=
+  ∀ ω : W, ω ∉ Q →
+    match verify ω with
+    | .trueCounterexample ω' => ω' ∈ Ω \ Q
+    | .excludeClause D => Ω ⊆ D ∧ ω ∉ D
+
+/-- Validity of a candidate counterexample selector picking `ω ∈ A \ Q` whenever `¬ (A ⊆ Q)`. -/
+def ValidCEGARSelector {W : Type*} [DecidableEq W] (Q : Finset W)
+    (pick : (A : Finset W) → ¬ (A ⊆ Q) → W) : Prop :=
+  ∀ (A : Finset W) (h : ¬ (A ⊆ Q)), pick A h ∈ A \ Q
+
+/-- Canonical candidate counterexample selector on any `[DecidableEq W]`. -/
+noncomputable def canonicalCEGARSelector {W : Type*} [DecidableEq W] (Q : Finset W)
+    (A : Finset W) (h : ¬ (A ⊆ Q)) : W :=
+  open Classical in
+  (Finset.sdiff_nonempty.mpr h).choose
+
+lemma validCEGARSelector_canonical {W : Type*} [DecidableEq W] (Q : Finset W) :
+    ValidCEGARSelector Q (canonicalCEGARSelector Q) := by
+  intro A h
+  classical
+  exact (Finset.sdiff_nonempty.mpr h).choose_spec
+
+/-- Dual-Zone Pinned CEGAR machine state preserving frozen base envelope `A₀`, pinned clause array
+`pins` of capacity `M_pin`, terminal status, spurious-exclusion counter `nExclude`, and paid
+verifier-call counter `nVerify`. -/
+structure PinnedCEGARState (W : Type*) where
+  A₀       : Finset W
+  pins     : List (Finset W)
+  status   : Option (PinnedCEGAROutcome W)
+  nExclude : ℕ
+  nVerify  : ℕ
+  deriving DecidableEq
+
+/-- Initial Dual-Zone Pinned CEGAR machine state at base envelope `A₀` with empty pin kernel `[]`. -/
+def initPinnedCEGARState {W : Type*} (A₀ : Finset W) : PinnedCEGARState W :=
+  { A₀ := A₀, pins := [], status := none, nExclude := 0, nVerify := 0 }
+
+/-- Single transition step of the Dual-Zone Pinned CEGAR machine with pin capacity `M_pin`. -/
+def pinnedCEGARStep {W : Type*} [DecidableEq W]
+    (Q : Finset W) (M_pin : ℕ)
+    (pick : (A : Finset W) → ¬ (A ⊆ Q) → W)
+    (verify : W → CEGARVerifyReply W)
+    (st : PinnedCEGARState W) : PinnedCEGARState W :=
+  match st.status with
+  | some _ => st
+  | none =>
+    let A := pinnedEnvelope st.A₀ st.pins
+    if hcert : A ⊆ Q then
+      { st with status := some .certified }
+    else if _hcap : st.pins.length < M_pin then
+      let ω := pick A hcert
+      match verify ω with
+      | .trueCounterexample ω' =>
+          { st with status := some (.refuted ω'), nVerify := st.nVerify + 1 }
+      | .excludeClause D =>
+          { st with
+            pins := D :: st.pins
+            nExclude := st.nExclude + 1
+            nVerify := st.nVerify + 1 }
+    else
+      { st with status := some .pinCapacityExhausted }
+
+/-- Step-indexed trajectory `j ↦ st_j` of the Dual-Zone Pinned CEGAR machine from `A₀`. -/
+def pinnedCEGARTrace {W : Type*} [DecidableEq W]
+    (A₀ Q : Finset W) (M_pin : ℕ)
+    (pick : (A : Finset W) → ¬ (A ⊆ Q) → W)
+    (verify : W → CEGARVerifyReply W) : ℕ → PinnedCEGARState W
+  | 0 => initPinnedCEGARState A₀
+  | j + 1 => pinnedCEGARStep Q M_pin pick verify (pinnedCEGARTrace A₀ Q M_pin pick verify j)
+
+lemma pinnedCEGARTrace_master_invariant {W : Type*} [DecidableEq W]
+    {Ω A₀ Q : Finset W} (h0 : Ω ⊆ A₀) (M_pin : ℕ)
+    {pick : (A : Finset W) → ¬ (A ⊆ Q) → W} (hpick : ValidCEGARSelector Q pick)
+    {verify : W → CEGARVerifyReply W} (hver : SoundCEGARVerifier Ω Q verify) :
+    ∀ j : ℕ,
+      let st := pinnedCEGARTrace A₀ Q M_pin pick verify j
+      let st_nxt := pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1)
+      let A := pinnedEnvelope A₀ st.pins
+      st.A₀ = A₀ ∧
+      Ω ⊆ A ∧
+      pinnedEnvelope A₀ st_nxt.pins ⊆ A ∧
+      st.pins.length = st.nExclude ∧
+      st.nExclude ≤ M_pin ∧
+      (A \ Ω).card + st.nExclude ≤ (A₀ \ Ω).card ∧
+      match st.status with
+      | none => st.nVerify = st.nExclude ∧ j = st.nExclude
+      | some .certified => st.nVerify = st.nExclude ∧ A ⊆ Q
+      | some (.refuted ω) => st.nVerify = st.nExclude + 1 ∧ ω ∈ Ω \ Q
+      | some .pinCapacityExhausted =>
+          st.nVerify = st.nExclude ∧ st.pins.length = M_pin ∧ ¬ (A ⊆ Q) := by
+  have hstep_sub : ∀ st : PinnedCEGARState W,
+      pinnedEnvelope A₀ (pinnedCEGARStep Q M_pin pick verify st).pins ⊆
+        pinnedEnvelope A₀ st.pins := by
+    intro st
+    dsimp only [pinnedCEGARStep]
+    cases st.status with
+    | some _ => exact Finset.Subset.rfl
+    | none =>
+      dsimp only
+      split_ifs with hcert _
+      · exact Finset.Subset.rfl
+      · cases verify (pick (pinnedEnvelope st.A₀ st.pins) hcert) with
+        | trueCounterexample _ => exact Finset.Subset.rfl
+        | excludeClause D =>
+          dsimp only [pinnedEnvelope_cons]
+          exact Finset.inter_subset_left
+      · exact Finset.Subset.rfl
+  have htrace_sub : ∀ j : ℕ,
+      pinnedEnvelope A₀ (pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1)).pins ⊆
+        pinnedEnvelope A₀ (pinnedCEGARTrace A₀ Q M_pin pick verify j).pins :=
+    fun j ↦ hstep_sub (pinnedCEGARTrace A₀ Q M_pin pick verify j)
+  intro j
+  induction j with
+  | zero =>
+    have hsub0 : pinnedEnvelope A₀ (pinnedCEGARTrace A₀ Q M_pin pick verify 1).pins ⊆
+        pinnedEnvelope A₀ [] :=
+      hstep_sub (initPinnedCEGARState A₀)
+    exact ⟨rfl, h0, hsub0, rfl, Nat.zero_le M_pin, le_rfl, rfl, rfl⟩
+  | succ j ih =>
+    rcases ih with ⟨hA₀, hΩ, _, hlen, hexc_cap, hpot, hstat⟩
+    let st := pinnedCEGARTrace A₀ Q M_pin pick verify j
+    change st.A₀ = A₀ at hA₀
+    change Ω ⊆ pinnedEnvelope A₀ st.pins at hΩ
+    change st.pins.length = st.nExclude at hlen
+    change st.nExclude ≤ M_pin at hexc_cap
+    change (pinnedEnvelope A₀ st.pins \ Ω).card + st.nExclude ≤ (A₀ \ Ω).card at hpot
+    change (match st.status with
+      | none => st.nVerify = st.nExclude ∧ j = st.nExclude
+      | some .certified => st.nVerify = st.nExclude ∧ pinnedEnvelope A₀ st.pins ⊆ Q
+      | some (.refuted ω) => st.nVerify = st.nExclude + 1 ∧ ω ∈ Ω \ Q
+      | some .pinCapacityExhausted => st.nVerify = st.nExclude ∧
+          st.pins.length = M_pin ∧ ¬ (pinnedEnvelope A₀ st.pins ⊆ Q)) at hstat
+    have hnxt_eq : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1) =
+        pinnedCEGARStep Q M_pin pick verify st := rfl
+    cases hst_status : st.status with
+    | some out =>
+      rw [hst_status] at hstat
+      have hfix : pinnedCEGARStep Q M_pin pick verify st = st := by
+        dsimp only [pinnedCEGARStep]
+        rw [hst_status]
+      have hfix2 : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 2) = st := by
+        change pinnedCEGARStep Q M_pin pick verify
+          (pinnedCEGARStep Q M_pin pick verify st) = st
+        rw [hfix, hfix]
+      rw [hnxt_eq, hfix, hfix2]
+      refine ⟨hA₀, hΩ, Finset.Subset.rfl, hlen, hexc_cap, hpot, ?_⟩
+      rw [hst_status]
+      cases out <;> exact hstat
+    | none =>
+      rw [hst_status] at hstat
+      rcases hstat with ⟨hv_eq_e, hj_eq_e⟩
+      let A := pinnedEnvelope A₀ st.pins
+      change (A \ Ω).card + st.nExclude ≤ (A₀ \ Ω).card at hpot
+      have hA_eq : pinnedEnvelope st.A₀ st.pins = A := by rw [hA₀]
+      have hstep_def : pinnedCEGARStep Q M_pin pick verify st =
+          (if hcert : pinnedEnvelope st.A₀ st.pins ⊆ Q then
+            { st with status := some .certified }
+          else if _hcap : st.pins.length < M_pin then
+            match verify (pick (pinnedEnvelope st.A₀ st.pins) hcert) with
+            | .trueCounterexample ω' =>
+                { st with status := some (.refuted ω'), nVerify := st.nVerify + 1 }
+            | .excludeClause D =>
+                { st with
+                  pins := D :: st.pins
+                  nExclude := st.nExclude + 1
+                  nVerify := st.nVerify + 1 }
+          else
+            { st with status := some .pinCapacityExhausted }) := by
+        simp only [pinnedCEGARStep, hst_status]
+      by_cases hcert : pinnedEnvelope st.A₀ st.pins ⊆ Q
+      · have hst1 : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1) =
+            { st with status := some .certified } := by
+          rw [hnxt_eq, hstep_def, dite_eq_left hcert]
+        have hst2_sub := htrace_sub (j + 1)
+        rw [hst1] at hst2_sub ⊢
+        refine ⟨hA₀, hΩ, hst2_sub, hlen, hexc_cap, hpot, hv_eq_e, ?_⟩
+        rwa [hA_eq] at hcert
+      · by_cases hcap : st.pins.length < M_pin
+        · let ω := pick (pinnedEnvelope st.A₀ st.pins) hcert
+          have hω_mem : ω ∈ A \ Q := by
+            have hm := hpick (pinnedEnvelope st.A₀ st.pins) hcert
+            change ω ∈ pinnedEnvelope st.A₀ st.pins \ Q at hm
+            rwa [hA_eq] at hm
+          rcases Finset.mem_sdiff.mp hω_mem with ⟨hωA, hω_notQ⟩
+          have hv_sound := hver ω hω_notQ
+          cases hrep : verify ω with
+          | trueCounterexample ω' =>
+            rw [hrep] at hv_sound
+            have hst1 : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1) =
+                { st with status := some (.refuted ω'), nVerify := st.nVerify + 1 } := by
+              rw [hnxt_eq, hstep_def, dite_eq_right hcert, dite_eq_left hcap]
+              change (match verify ω with
+                | .trueCounterexample ω'' => _
+                | .excludeClause D => _) = _
+              rw [hrep]
+            have hst2_sub := htrace_sub (j + 1)
+            rw [hst1] at hst2_sub ⊢
+            exact ⟨hA₀, hΩ, hst2_sub, hlen, hexc_cap, hpot,
+              by change st.nVerify + 1 = st.nExclude + 1; omega, hv_sound⟩
+          | excludeClause D =>
+            rw [hrep] at hv_sound
+            rcases hv_sound with ⟨hΩD, hω_notD⟩
+            have hst1 : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1) =
+                { st with
+                  pins := D :: st.pins
+                  nExclude := st.nExclude + 1
+                  nVerify := st.nVerify + 1 } := by
+              rw [hnxt_eq, hstep_def, dite_eq_right hcert, dite_eq_left hcap]
+              change (match verify ω with
+                | .trueCounterexample ω'' => _
+                | .excludeClause D' => _) = _
+              rw [hrep]
+            have hst2_sub := htrace_sub (j + 1)
+            have hω_notΩ : ω ∉ Ω := fun hm ↦ hω_notD (hΩD hm)
+            have hω_in_diff : ω ∈ A \ Ω := Finset.mem_sdiff.mpr ⟨hωA, hω_notΩ⟩
+            have hω_out_nxt : ω ∉ (A ∩ D) \ Ω := by
+              intro hm
+              exact hω_notD (Finset.mem_inter.mp (Finset.mem_sdiff.mp hm).1).2
+            have hins_sub : insert ω ((A ∩ D) \ Ω) ⊆ A \ Ω := by
+              intro x hx
+              rcases Finset.mem_insert.mp hx with rfl | hx'
+              · exact hω_in_diff
+              · rcases Finset.mem_sdiff.mp hx' with ⟨hxAD, hxΩ⟩
+                exact Finset.mem_sdiff.mpr ⟨(Finset.mem_inter.mp hxAD).1, hxΩ⟩
+            have hdrop : ((A ∩ D) \ Ω).card + 1 ≤ (A \ Ω).card := by
+              have hc := Finset.card_le_card hins_sub
+              rwa [Finset.card_insert_of_notMem hω_out_nxt] at hc
+            rw [hst1] at hst2_sub ⊢
+            dsimp only [pinnedEnvelope_cons]
+            simp only [hst_status]
+            refine ⟨hA₀, Finset.subset_inter hΩ hΩD, hst2_sub, ?_, ?_, ?_, ?_, ?_⟩
+            · simp [hlen]
+            · omega
+            · change ((A ∩ D) \ Ω).card + (st.nExclude + 1) ≤ (A₀ \ Ω).card
+              omega
+            · omega
+            · omega
+        · have hst1 : pinnedCEGARTrace A₀ Q M_pin pick verify (j + 1) =
+              { st with status := some .pinCapacityExhausted } := by
+            rw [hnxt_eq, hstep_def, dite_eq_right hcert, dite_eq_right hcap]
+          have hst2_sub := htrace_sub (j + 1)
+          rw [hst1] at hst2_sub ⊢
+          have hlen_eq_cap : st.pins.length = M_pin := by omega
+          refine ⟨hA₀, hΩ, hst2_sub, hlen, hexc_cap, hpot, hv_eq_e, hlen_eq_cap, ?_⟩
+          rwa [hA_eq] at hcert
+
+/-- **Theorem 2G(2c) (Dual-Zone Pinned CEGAR Machine No-Resurrection, Termination, and
+`N_exclude` vs `N_verify` Separation Bounds, Vol. I §3.4 & Vol. III §C.7)**:
+Starting from `initPinnedCEGARState A₀` (`Ω ⊆ A₀`) over finite world universe `[Fintype W]` with pin
+capacity `M_pin` (WITHOUT assuming `N ≤ M_pin` externally):
+1. **No resurrection**: `A_{j+1} ⊆ A_j` and `Ω ⊆ A_j` at every step `j`, so excluded spurious
+   worlds never re-enter `A_{j'}` for any `j' ≥ j`;
+2. **Valid three-outcome termination**: by step `T_end = min((A₀ \ Ω).card, M_pin) + 1`, the
+   machine terminates at `some out` satisfying `.certified → A ⊆ Q`, `.refuted ω → ω ∈ Ω \ Q`,
+   or `.pinCapacityExhausted → pins.length = M_pin ∧ ¬ (A ⊆ Q)`;
+3. **Exclusion vs verification counts**: at every step `j` (including termination),
+   `nExclude ≤ min((A₀ \ Ω).card, M_pin)` (and `≤ Fintype.card W`) and
+   `nVerify ≤ min((A₀ \ Ω).card, M_pin) + 1`. -/
+theorem thm2G_2_pinned_cegar_machine_bounds {W : Type*} [Fintype W] [DecidableEq W]
+    {Ω A₀ Q : Finset W} (h0 : Ω ⊆ A₀) (M_pin : ℕ)
+    {pick : (A : Finset W) → ¬ (A ⊆ Q) → W} (hpick : ValidCEGARSelector Q pick)
+    {verify : W → CEGARVerifyReply W} (hver : SoundCEGARVerifier Ω Q verify) :
+    let trace := pinnedCEGARTrace A₀ Q M_pin pick verify
+    let T_end := min (A₀ \ Ω).card M_pin + 1
+    (∀ j : ℕ,
+      Ω ⊆ pinnedEnvelope A₀ (trace j).pins ∧
+      pinnedEnvelope A₀ (trace (j + 1)).pins ⊆ pinnedEnvelope A₀ (trace j).pins ∧
+      pinnedEnvelope A₀ (trace j).pins ⊆ Finset.univ) ∧
+    (∀ i j : ℕ, i ≤ j → ∀ w : W,
+      w ∉ pinnedEnvelope A₀ (trace i).pins → w ∉ pinnedEnvelope A₀ (trace j).pins) ∧
+    (∀ j : ℕ,
+      (trace j).nExclude ≤ min (A₀ \ Ω).card M_pin ∧
+      (trace j).nVerify ≤ min (A₀ \ Ω).card M_pin + 1) ∧
+    (∃ out : PinnedCEGAROutcome W,
+      (trace T_end).status = some out ∧
+      (match out with
+        | .certified => pinnedEnvelope A₀ (trace T_end).pins ⊆ Q
+        | .refuted ω => ω ∈ Ω \ Q
+        | .pinCapacityExhausted =>
+            (trace T_end).pins.length = M_pin ∧
+              ¬ (pinnedEnvelope A₀ (trace T_end).pins ⊆ Q))) := by
+  intro trace T_end
+  have hinv := pinnedCEGARTrace_master_invariant h0 M_pin hpick hver
+  dsimp only [trace] at *
+  have hanti : ∀ i j : ℕ, i ≤ j →
+      pinnedEnvelope A₀ (trace j).pins ⊆ pinnedEnvelope A₀ (trace i).pins := by
+    intro i j hij
+    induction j with
+    | zero =>
+      have hi0 : i = 0 := by omega
+      subst hi0
+      exact Finset.Subset.rfl
+    | succ j ih =>
+      by_cases hij' : i ≤ j
+      · exact Finset.Subset.trans (hinv j).2.2.1 (ih hij')
+      · have heq : i = j + 1 := by omega
+        subst heq
+        exact Finset.Subset.rfl
+  have hcounts : ∀ j : ℕ,
+      (trace j).nExclude ≤ min (A₀ \ Ω).card M_pin ∧
+      (trace j).nVerify ≤ min (A₀ \ Ω).card M_pin + 1 := by
+    intro j
+    rcases hinv j with ⟨_, _, _, _, hexc_cap, hpot, hstat⟩
+    have hexc_min : (trace j).nExclude ≤ min (A₀ \ Ω).card M_pin :=
+      by
+        change (pinnedCEGARTrace A₀ Q M_pin pick verify j).nExclude ≤
+          min (A₀ \ Ω).card M_pin
+        exact le_min (by omega) hexc_cap
+    refine ⟨hexc_min, ?_⟩
+    dsimp only [trace] at hexc_min ⊢
+    cases hs : (trace j).status with
+    | none =>
+      rw [hs] at hstat
+      dsimp only at hstat
+      omega
+    | some out =>
+      rw [hs] at hstat
+      cases out <;> dsimp only at hstat <;> omega
+  refine ⟨fun j ↦ ⟨(hinv j).2.1, (hinv j).2.2.1, Finset.subset_univ _⟩,
+    fun i j hij w hw hmem ↦ hw (hanti i j hij hmem),
+    hcounts, ?_⟩
+  have hT_inv := hinv T_end
+  have hT_cnt := (hcounts T_end).1
+  cases hs : (trace T_end).status with
+  | none =>
+    exfalso
+    have hstat := hT_inv.2.2.2.2.2.2
+    rw [hs] at hstat
+    dsimp only at hstat
+    dsimp only [trace, T_end] at hstat hT_cnt
+    omega
+  | some out =>
+    refine ⟨out, rfl, ?_⟩
+    have hstat := hT_inv.2.2.2.2.2.2
+    rw [hs] at hstat
+    cases out with
+    | certified => exact hstat.2
+    | refuted ω => exact hstat.2
+    | pinCapacityExhausted => exact ⟨hstat.2.1, hstat.2.2⟩
+
+/-- **Theorem 2G(2c-Tight) (Tight `+ 1` Verification Separation Witness `A₀ = Ω = {w}, Q = ∅`,
+Vol. I §3.4 & Vol. III §C.7)**:
+When `A₀ = Ω = {()}` and `Q = ∅` (`1 ≤ M_pin`), zero spurious worlds exist (`(A₀ \ Ω).card = 0`),
+yet confirming the true counterexample `() ∈ Ω \ Q` requires `1` paid verifier call, achieving
+`N_exclude = 0 = min((A₀ \ Ω).card, M_pin)` and `N_verify = 1 = min((A₀ \ Ω).card, M_pin) + 1`. -/
+theorem thm2G_2_pinned_cegar_verify_plus_one_tight {M_pin : ℕ} (hM : 1 ≤ M_pin) :
+    let A₀ : Finset Unit := {()}
+    let Ω : Finset Unit := {()}
+    let Q : Finset Unit := ∅
+    let pick : (A : Finset Unit) → ¬ (A ⊆ Q) → Unit := fun _ _ ↦ ()
+    let verify : Unit → CEGARVerifyReply Unit := fun _ ↦ .trueCounterexample ()
+    let st₁ := pinnedCEGARTrace A₀ Q M_pin pick verify 1
+    ValidCEGARSelector Q pick ∧
+      SoundCEGARVerifier Ω Q verify ∧
+      (A₀ \ Ω).card = 0 ∧
+      st₁.status = some (.refuted ()) ∧
+      st₁.nExclude = 0 ∧
+      st₁.nVerify = 1 ∧
+      st₁.nExclude = min (A₀ \ Ω).card M_pin ∧
+      st₁.nVerify = min (A₀ \ Ω).card M_pin + 1 := by
+  intro A₀ Ω Q pick verify st₁
+  have hpick : ValidCEGARSelector Q pick := by
+    intro A hnot
+    rcases Finset.sdiff_nonempty.mpr hnot with ⟨u, hu⟩
+    exact (Subsingleton.elim u (pick A hnot)) ▸ hu
+  have hver : SoundCEGARVerifier Ω Q verify := by
+    intro _ _
+    change () ∈ Ω \ Q
+    decide
+  have hcap0 : 0 < M_pin := by omega
+  have hst₁ : st₁ =
+      { A₀ := A₀, pins := [], status := some (.refuted ()), nExclude := 0, nVerify := 1 } := by
+    change pinnedCEGARStep Q M_pin pick verify (initPinnedCEGARState A₀) = _
+    simp [pinnedCEGARStep, initPinnedCEGARState, pinnedEnvelope, A₀, Q, verify, hcap0]
+  have hdiff0 : (A₀ \ Ω).card = 0 := by decide
+  have hmin0 : min (A₀ \ Ω).card M_pin = 0 := by rw [hdiff0]; simp
+  rw [hst₁, hmin0]
+  exact ⟨hpick, hver, hdiff0, rfl, rfl, rfl, rfl, rfl⟩
+
 /-! ### Counterexample C67: 3-World 2-Source Unpinned 1-Clause Recompression Infinite Oscillation -/
 
 /-- Three-world universe `Ω* = {0, 1, 2}` for Counterexample C67 (`w₀ = 0, w₁ = 1, w₂ = 2`). -/
@@ -1906,6 +3688,55 @@ theorem c67_unpinned_infinite_oscillation_and_pinned_fix :
         rw [hj_eq, (hosc k).2]
         exact ⟨by decide, by decide⟩
 
+/-- Paid source reads along the actual unpinned trajectory: every unresolved step selects a false
+world and reads its excluding source, exactly as in `c67UnpinnedStep`. -/
+def c67UnpinnedPaidLoads (T : ℕ) : ℕ :=
+  ∑ j ∈ Finset.range T, if c67Trace j ⊆ c67TargetQ then 0 else 1
+
+def c67PinnedPick (A : Finset C67World) (_ : ¬ (A ⊆ c67TargetQ)) : C67World :=
+  if (1 : C67World) ∈ A then 1 else 2
+
+def c67PinnedVerify (w : C67World) : CEGARVerifyReply C67World :=
+  if w = 1 then .excludeClause c67ClauseD1 else .excludeClause c67ClauseD2
+
+/-- C67 paid-read separation on concrete executions: every `T`-step unpinned prefix pays `T`
+reads, whereas the sound two-slot pinned machine excludes both false worlds using two reads and
+then certifies. Neither result assumes a reload-count bound as a hypothesis. -/
+theorem c67_unpinned_T_loads_vs_two_pinned (T : ℕ) :
+    let pinned := pinnedCEGARTrace c67Univ c67TargetQ 2 c67PinnedPick c67PinnedVerify
+    c67UnpinnedPaidLoads T = T ∧
+    ValidCEGARSelector c67TargetQ c67PinnedPick ∧
+    SoundCEGARVerifier c67Omega c67TargetQ c67PinnedVerify ∧
+    (pinned 3).nExclude = 2 ∧
+    (pinned 3).nVerify = 2 ∧
+    (pinned 3).status = some .certified := by
+  intro pinned
+  refine ⟨?_, ?_, ?_, by decide, by decide, by decide⟩
+  · unfold c67UnpinnedPaidLoads
+    calc (∑ j ∈ Finset.range T, if c67Trace j ⊆ c67TargetQ then 0 else 1)
+        = ∑ _j ∈ Finset.range T, (1 : ℕ) := by
+          apply Finset.sum_congr rfl
+          intro j _
+          rw [ite_eq_right (c67_unpinned_infinite_oscillation_and_pinned_fix.2.2.2.1 j).2]
+      _ = T := by simp
+  · intro A hnot
+    rcases Finset.sdiff_nonempty.mpr hnot with ⟨w, hw⟩
+    rcases Finset.mem_sdiff.mp hw with ⟨hwA, hwQ⟩
+    unfold c67PinnedPick
+    split_ifs with h1
+    · exact Finset.mem_sdiff.mpr ⟨h1, by decide⟩
+    · fin_cases w
+      · exact False.elim (hwQ (by decide))
+      · exact False.elim (h1 hwA)
+      · exact Finset.mem_sdiff.mpr ⟨hwA, by decide⟩
+  · intro w hw
+    fin_cases w
+    · exact False.elim (hw (by decide))
+    · change c67Omega ⊆ c67ClauseD1 ∧ (1 : C67World) ∉ c67ClauseD1
+      decide
+    · change c67Omega ⊆ c67ClauseD2 ∧ (2 : C67World) ∉ c67ClauseD2
+      decide
+
 end Theorem2G2
 
 /-! ## §6. Theorem 2G(3): Provenance Pins, Hysteresis (4.1r), Competitive LRU (4.1s), & Piecewise `R*` -/
@@ -1925,6 +3756,83 @@ theorem thm2G_3_provenance_pin_soundness {W SrcVer : Type*}
   refine Set.Subset.trans ?_ hcert
   intro w hw
   exact Set.mem_iInter₂.mpr fun s hs ↦ Set.mem_iInter₂.mp hw s (hact hs)
+
+/-- **Theorem 2G(3a-Transfer) (Contract-Revision Soundness Transfer Criterion,
+Vol. I §3.4 & Vol. III §C.7)**:
+When the interpretation contract evolves from `K₀` to `K₁` while active sources `S_t` retain pin
+set `P_c` (`Ω_{K₁}(S_t) ⊆ Γ_{K₁}(P_c)`), a clause `D_c` certified under `K₀`
+(`Γ_{K₀}(P_c) ⊆ D_c`) transfers without raw re-parsing whenever the new interpretation shrinks
+on `P_c` (`Γ_{K₁}(P_c) ⊆ Γ_{K₀}(P_c)`). -/
+theorem thm2G_3_contract_revision_transfer {W : Type*}
+    {Ω_K1_St Γ_K1_Pc Γ_K0_Pc D_c : Set W}
+    (h_pin : Ω_K1_St ⊆ Γ_K1_Pc)
+    (h_shrink : Γ_K1_Pc ⊆ Γ_K0_Pc)
+    (h_cert : Γ_K0_Pc ⊆ D_c) :
+    Ω_K1_St ⊆ D_c :=
+  Set.Subset.trans h_pin (Set.Subset.trans h_shrink h_cert)
+
+/-- Contract-indexed pin world-set envelope `Γ_K(P) = ⋂_{s ∈ P} γ(K, s)`. -/
+def contractPinEnvelope {Contract SrcVer W : Type*}
+    (γ : Contract → SrcVer → Set W) (K : Contract) (P : Set SrcVer) : Set W :=
+  ⋂ s ∈ P, γ K s
+
+/-- Shrinkage is necessary and sufficient for transfer of every certified clause. -/
+theorem thm2G_3_all_clauses_transfer_iff {W : Type*} (Γ₀ Γ₁ : Set W) :
+    Γ₁ ⊆ Γ₀ ↔ ∀ D : Set W, Γ₀ ⊆ D → Γ₁ ⊆ D := by
+  constructor
+  · exact fun h _ hD ↦ h.trans hD
+  · intro h
+    exact h Γ₀ Set.Subset.rfl
+
+/-- A fixed clause can survive revision without shrinkage of the pin envelope. -/
+theorem thm2G_3_fixed_clause_shrinkage_not_necessary :
+    let Γ₀ : Set (Fin 3) := {0}
+    let Γ₁ : Set (Fin 3) := {1}
+    let D : Set (Fin 3) := {0, 1}
+    Γ₀ ⊆ D ∧ Γ₁ ⊆ D ∧ ¬ Γ₁ ⊆ Γ₀ := by
+  intro Γ₀ Γ₁ D
+  refine ⟨by simp [Γ₀, D], by simp [Γ₁, D], ?_⟩
+  intro h
+  have := h (show (1 : Fin 3) ∈ Γ₁ by simp [Γ₁])
+  simp [Γ₀] at this
+
+/-- Instantiated contract-revision pin transfer: `P_c ⊆ S_t` together with
+`Γ_{K₁}(P_c) ⊆ Γ_{K₀}(P_c)` and `Γ_{K₀}(P_c) ⊆ D_c` implies `Ω_{K₁}(S_t) ⊆ D_c`. -/
+theorem thm2G_3_contract_revision_pin_soundness {Contract SrcVer W : Type*}
+    (γ : Contract → SrcVer → Set W) (K₀ K₁ : Contract)
+    {P_c S_t : Set SrcVer} {D_c : Set W}
+    (hact : P_c ⊆ S_t)
+    (hshrink : contractPinEnvelope γ K₁ P_c ⊆ contractPinEnvelope γ K₀ P_c)
+    (hcert : contractPinEnvelope γ K₀ P_c ⊆ D_c) :
+    contractPinEnvelope γ K₁ S_t ⊆ D_c := by
+  refine thm2G_3_contract_revision_transfer ?_ hshrink hcert
+  intro w hw
+  exact Set.mem_iInter₂.mpr fun s hs ↦ Set.mem_iInter₂.mp hw s (hact hs)
+
+/-- **Theorem 2G(3a-Failure) (Contract-Revision Failure Witness without `Γ_{K₁}(P_c) ⊆ Γ_{K₀}(P_c)`,
+Vol. I §3.4 & Vol. III §C.7)**:
+Even when pinned source `r = ()` survives un-retracted (`P_c = S_t = {()}`) and
+`Γ_{K₀}(P_c) = {0} = D_c`, revising the interpretation contract to `Γ_{K₁}(r) = {1}` breaks
+clause soundness (`Ω_{K₁}(S_t) = {1} ⊈ D_c`). -/
+theorem thm2G_3_contract_revision_failure_witness :
+    let γ : Bool → Unit → Set (Fin 2) := fun K _ ↦ if K then {1} else {0}
+    let P_c : Set Unit := {()}
+    let S_t : Set Unit := {()}
+    let D_c : Set (Fin 2) := {0}
+    P_c ⊆ S_t ∧
+      () ∈ S_t ∧
+      contractPinEnvelope γ false P_c = D_c ∧
+      contractPinEnvelope γ true P_c = {1} ∧
+      ¬ (contractPinEnvelope γ true S_t ⊆ D_c) := by
+  intro γ P_c S_t D_c
+  refine ⟨Set.Subset.rfl, Set.mem_singleton (), ?_, ?_, ?_⟩
+  · ext w; simp [contractPinEnvelope, γ, P_c, D_c]
+  · ext w; simp [contractPinEnvelope, γ, P_c]
+  · intro hsub
+    have h1 : (1 : Fin 2) ∈ contractPinEnvelope γ true S_t := by
+      simp [contractPinEnvelope, γ, S_t]
+    have h0 := hsub h1
+    simp [D_c] at h0
 
 /-- Deduplicating raw text parsing by immutable `(span, obligation)` key parses raw text only on
 first encounter (`key ∉ parsed`), so total raw parses over any request list `reqs` never exceed the
@@ -1990,7 +3898,7 @@ theorem thm2G_3_single_raw_parse_per_span_obligation {Key : Type*} [DecidableEq 
 inductive WatermarkEvent : Type
   | admitSlot  : WatermarkEvent
   | recompress (newOcc : ℕ) : WatermarkEvent
-  deriving DecidableEq, Repr
+  deriving DecidableEq
 
 /-- Validity of a dual-watermark execution trace starting at resident occupancy `occ`:
 admissions increment occupancy by `1`, and recompression triggers only when `M_max ≤ occ` and
@@ -2113,6 +4021,201 @@ theorem thm2G_3_dual_watermark_hysteresis_bound {M_low M_max : ℕ} (h_lt : M_lo
     have hle := hmain hpos
     have hmul : numRecompressions es * (M_max - M_low) ≤ numAdmissions es - M_low := by omega
     exact (Nat.le_div_iff_mul_le (by omega)).mpr hmul
+
+/-- Concrete capacity-respecting dual-watermark machine state enforcing resident occupancy
+`occ ≤ M_max` at every step (Vol. I Eq. 4.1r). -/
+structure CapacityWatermarkState where
+  occ    : ℕ
+  nAdmit : ℕ
+  nComp  : ℕ
+  deriving DecidableEq
+
+/-- Empty initial state of the capacity-respecting watermark machine. -/
+def initCapacityWatermarkState : CapacityWatermarkState :=
+  { occ := 0, nAdmit := 0, nComp := 0 }
+
+/-- Single admission step of the capacity-respecting watermark machine (`M_low < M_max`):
+admitting one item raises transient occupancy to `st.occ + 1 ≤ M_max`, and **immediately upon
+hitting `M_max`** triggers batch compaction down to `min target M_low ≤ M_low < M_max`. -/
+def capacityWatermarkAdmit (M_low M_max target : ℕ)
+    (st : CapacityWatermarkState) : CapacityWatermarkState :=
+  if M_max ≤ st.occ + 1 then
+    { occ := min target M_low, nAdmit := st.nAdmit + 1, nComp := st.nComp + 1 }
+  else
+    { occ := st.occ + 1, nAdmit := st.nAdmit + 1, nComp := st.nComp }
+
+/-- Multi-step execution of the capacity-respecting watermark machine over a sequence of post-compaction
+target occupancies `targets` (one admission per entry). -/
+def runCapacityWatermark (M_low M_max : ℕ) :
+    CapacityWatermarkState → List ℕ → CapacityWatermarkState
+  | st, [] => st
+  | st, target :: ts =>
+      runCapacityWatermark M_low M_max (capacityWatermarkAdmit M_low M_max target st) ts
+
+/-- Emitted `WatermarkEvent` trace of `runCapacityWatermark`. -/
+def capacityWatermarkTraceEvents (M_low M_max : ℕ) :
+    ℕ → List ℕ → List WatermarkEvent
+  | _, [] => []
+  | occ, target :: ts =>
+    if M_max ≤ occ + 1 then
+      .admitSlot :: .recompress (min target M_low) ::
+        capacityWatermarkTraceEvents M_low M_max (min target M_low) ts
+    else
+      .admitSlot :: capacityWatermarkTraceEvents M_low M_max (occ + 1) ts
+
+lemma runCapacityWatermark_bridge {M_low M_max : ℕ} (h_lt : M_low < M_max)
+    (targets : List ℕ) :
+    ∀ st : CapacityWatermarkState,
+      st.occ < M_max →
+      let st_end := runCapacityWatermark M_low M_max st targets
+      let tr := capacityWatermarkTraceEvents M_low M_max st.occ targets
+      st_end.occ < M_max ∧
+      st_end.nAdmit = st.nAdmit + numAdmissions tr ∧
+      st_end.nComp = st.nComp + numRecompressions tr ∧
+      numAdmissions tr = targets.length ∧
+      ValidWatermarkTrace M_low M_max st.occ tr := by
+  induction targets with
+  | nil =>
+    intro st hocc
+    exact ⟨hocc, by simp [runCapacityWatermark, capacityWatermarkTraceEvents, numAdmissions],
+      by simp [runCapacityWatermark, capacityWatermarkTraceEvents, numRecompressions],
+      rfl, trivial⟩
+  | cons target ts ih =>
+    intro st hocc
+    dsimp only [runCapacityWatermark, capacityWatermarkTraceEvents, capacityWatermarkAdmit]
+    split_ifs with hhit
+    · have hmin_lt : min target M_low < M_max :=
+        lt_of_le_of_lt (Nat.min_le_right target M_low) h_lt
+      rcases ih { occ := min target M_low, nAdmit := st.nAdmit + 1, nComp := st.nComp + 1 } hmin_lt
+        with ⟨hend_occ, hadm, hcmp, hlen, hval⟩
+      dsimp only at hadm hcmp hlen hval
+      dsimp only [numAdmissions, numRecompressions, ValidWatermarkTrace, List.length_cons]
+      refine ⟨hend_occ, by omega, by omega, by omega,
+        hhit, Nat.min_le_right target M_low, hval⟩
+    · have hocc1_lt : st.occ + 1 < M_max := by omega
+      rcases ih { occ := st.occ + 1, nAdmit := st.nAdmit + 1, nComp := st.nComp } hocc1_lt
+        with ⟨hend_occ, hadm, hcmp, hlen, hval⟩
+      dsimp only at hadm hcmp hlen hval
+      dsimp only [numAdmissions, numRecompressions, ValidWatermarkTrace, List.length_cons]
+      exact ⟨hend_occ, by omega, by omega, by omega, hval⟩
+
+/-- **Theorem 2G(3b-Machine) (Capacity-Respecting Watermark Transition Machine & Eq. 4.1r,
+Vol. I Eq. 4.1r & Vol. III §C.7)**:
+For `M_low < M_max`, running `runCapacityWatermark` from `initCapacityWatermarkState`:
+1. **Strict capacity enforcement**: at every step `k ≤ targets.length`, post-step occupancy
+   satisfies `occ < M_max` (`occ ≤ M_max`) and transient pre-compaction peak satisfies
+   `occ + 1 ≤ M_max`;
+2. **Derived Eq. (4.1r) bound**: `nAdmit = targets.length`, `nAdmit < M_max → nComp = 0`,
+   `nComp ≤ ⌊((nAdmit : ℝ) - M_low) / ((M_max : ℝ) - M_low)⌋₊`, and when `M_low ≤ nAdmit`,
+   `nComp ≤ (nAdmit - M_low) / (M_max - M_low)`;
+3. **Exact attainment**: compacting to exact `M_low` on `A_tot ≥ M_low` admissions achieves
+   `nComp = (A_tot - M_low) / (M_max - M_low)`. -/
+theorem thm2G_3_capacity_watermark_machine_eq_4_1r {M_low M_max : ℕ} (h_lt : M_low < M_max)
+    (targets : List ℕ) :
+    let st := runCapacityWatermark M_low M_max initCapacityWatermarkState targets
+    (∀ k ≤ targets.length,
+      let st_k := runCapacityWatermark M_low M_max initCapacityWatermarkState (targets.take k)
+      st_k.occ < M_max ∧ st_k.occ ≤ M_max ∧ st_k.occ + 1 ≤ M_max) ∧
+    st.nAdmit = targets.length ∧
+    (1 ≤ st.nComp → M_low + st.nComp * (M_max - M_low) ≤ st.nAdmit) ∧
+    (st.nAdmit < M_max → st.nComp = 0) ∧
+    st.nComp ≤ ⌊((st.nAdmit : ℝ) - (M_low : ℝ)) / ((M_max : ℝ) - (M_low : ℝ))⌋₊ ∧
+    (M_low ≤ st.nAdmit → st.nComp ≤ (st.nAdmit - M_low) / (M_max - M_low)) ∧
+    (∀ A_tot : ℕ, M_low ≤ A_tot →
+      (runCapacityWatermark M_low M_max initCapacityWatermarkState
+        (List.replicate A_tot M_low)).nComp = (A_tot - M_low) / (M_max - M_low)) := by
+  intro st
+  have h0_lt : initCapacityWatermarkState.occ < M_max := by
+    dsimp [initCapacityWatermarkState]; omega
+  have hcap_all : ∀ k ≤ targets.length,
+      let st_k := runCapacityWatermark M_low M_max initCapacityWatermarkState (targets.take k)
+      st_k.occ < M_max ∧ st_k.occ ≤ M_max ∧ st_k.occ + 1 ≤ M_max := by
+    intro k _
+    have hb := (runCapacityWatermark_bridge h_lt (targets.take k) initCapacityWatermarkState h0_lt).1
+    exact ⟨hb, hb.le, by omega⟩
+  rcases runCapacityWatermark_bridge h_lt targets initCapacityWatermarkState h0_lt with
+    ⟨_, hadm, hcmp, hlen, hval⟩
+  dsimp only [initCapacityWatermarkState] at hadm hcmp hval
+  rw [Nat.zero_add] at hadm hcmp
+  have hbnd := thm2G_3_dual_watermark_hysteresis_bound h_lt hval
+  dsimp only at hbnd
+  change st.nAdmit = _ at hadm
+  change st.nComp = _ at hcmp
+  rw [← hadm, ← hcmp] at hbnd
+  refine ⟨hcap_all, hadm.trans hlen, hbnd.1, hbnd.2.1, hbnd.2.2.1, fun hle ↦ (hbnd.2.2.2 hle).1, ?_⟩
+  have hrep_app : ∀ (n : ℕ) (s : CapacityWatermarkState),
+      runCapacityWatermark M_low M_max s (List.replicate (n + 1) M_low) =
+        capacityWatermarkAdmit M_low M_max M_low
+          (runCapacityWatermark M_low M_max s (List.replicate n M_low)) := by
+    intro n
+    induction n with
+    | zero =>
+      intro s
+      rfl
+    | succ n ih =>
+      intro s
+      change runCapacityWatermark M_low M_max
+        (capacityWatermarkAdmit M_low M_max M_low s) (List.replicate (n + 1) M_low) = _
+      rw [ih (capacityWatermarkAdmit M_low M_max M_low s)]
+      rfl
+  have hpre : ∀ j ≤ M_low,
+      let sj := runCapacityWatermark M_low M_max initCapacityWatermarkState (List.replicate j M_low)
+      sj.occ = j ∧ sj.nComp = 0 := by
+    intro j
+    induction j with
+    | zero =>
+      intro _
+      exact ⟨rfl, rfl⟩
+    | succ j ih =>
+      intro hj
+      rw [hrep_app j initCapacityWatermarkState]
+      rcases ih (by omega) with ⟨hocc_j, hcmp_j⟩
+      have hnot_hit : ¬ (M_max ≤ j + 1) := by omega
+      dsimp only [capacityWatermarkAdmit]
+      rw [hocc_j, hcmp_j, ite_eq_right hnot_hit]
+      exact ⟨rfl, rfl⟩
+  let Δ := M_max - M_low
+  have hΔ_pos : 0 < Δ := Nat.sub_pos_of_lt h_lt
+  have hpost : ∀ m : ℕ,
+      let sm := runCapacityWatermark M_low M_max initCapacityWatermarkState
+        (List.replicate (M_low + m) M_low)
+      sm.occ = M_low + m % Δ ∧ sm.nComp = m / Δ := by
+    intro m
+    induction m with
+    | zero =>
+      have hp := hpre M_low le_rfl
+      simp [Nat.zero_mod, Nat.zero_div, hp.1, hp.2]
+    | succ m ih =>
+      have hidx : M_low + (m + 1) = (M_low + m) + 1 := by omega
+      rw [hidx, hrep_app (M_low + m) initCapacityWatermarkState]
+      rcases ih with ⟨hocc_m, hcmp_m⟩
+      have hmod_lt : m % Δ < Δ := Nat.mod_lt m hΔ_pos
+      have hdiv_mod : Δ * (m / Δ) + m % Δ = m := Nat.div_add_mod m Δ
+      dsimp only [capacityWatermarkAdmit]
+      rw [hocc_m, hcmp_m]
+      by_cases hhit : M_max ≤ M_low + m % Δ + 1
+      · have hrem_eq : m % Δ + 1 = Δ := by omega
+        have hm1 : m + 1 = (m / Δ + 1) * Δ := by
+          calc m + 1 = Δ * (m / Δ) + (m % Δ + 1) := by omega
+            _ = Δ * (m / Δ) + Δ := by rw [hrem_eq]
+            _ = (m / Δ + 1) * Δ := by ring
+        rw [ite_eq_left hhit, Nat.min_self, hm1,
+          Nat.mul_mod_left (m / Δ + 1) Δ,
+          Nat.mul_div_cancel (m / Δ + 1) hΔ_pos]
+        exact ⟨by simp, rfl⟩
+      · have hrem_lt : m % Δ + 1 < Δ := by omega
+        have hm1 : m + 1 = (m % Δ + 1) + Δ * (m / Δ) := by omega
+        have hmod1 : (m + 1) % Δ = m % Δ + 1 := by
+          rw [hm1, Nat.add_mul_mod_self_left, Nat.mod_eq_of_lt hrem_lt]
+        have hdiv1 : (m + 1) / Δ = m / Δ := by
+          rw [hm1, Nat.add_mul_div_left _ _ hΔ_pos,
+            Nat.div_eq_of_lt hrem_lt, Nat.zero_add]
+        rw [ite_eq_right hhit, hmod1, hdiv1]
+        exact ⟨by change M_low + m % Δ + 1 = M_low + (m % Δ + 1); omega, rfl⟩
+  intro A_tot hle
+  have hsplit : A_tot = M_low + (A_tot - M_low) := by omega
+  have hp := (hpost (A_tot - M_low)).2
+  rwa [← hsplit] at hp
 
 /-! ### 2G(3c): Arbitrary-Retraction Competitive LRU Clause-Reload Bound (Eq. 4.1s) -/
 
@@ -2367,7 +4470,7 @@ theorem lruLoads_single_phase_le {Clause : Type*} [DecidableEq Clause]
           · exact Or.inl (Finset.mem_union_left S_inv hx_rv)
           · by_cases hx_inv : x ∈ S_inv
             · exact Or.inl (Finset.mem_union_right rv hx_inv)
-            · exact Or.inr (inCacheAheadOf_after_retract hx_inv hx_ca)
+            · exact Or.inr (inCacheAheadOf_after_retract (k := k) hx_inv hx_ca)
         have hstep := ih (rv ∪ S_inv) seen (lruStep k ca (.retract S_inv)).1
           hv hsub hseen hwf.1 hwf.2 hinv'
         simpa [lruLoads, lruStep] using hstep
@@ -3084,6 +5187,1009 @@ theorem thm2G_3_two_competitive_at_double_headroom {Clause : Type*} [DecidableEq
     mul_le_mul_of_nonneg_right hratio (Nat.cast_nonneg optLoads)
   linarith
 
+/-! ### 2G(3c-Strict & +E): Cumulative-Revocation `ValidStrictOfflineExec`, Counterexample C71(a),
+and Competitive LRU with `+ E` Extra Live Deletions (Eq. 4.1s) -/
+
+/-- Exact cumulative-revocation offline cache execution of capacity `k_opt`: carries the cumulative
+revoked set `rev` (`Rev_t`), enforcing `Disjoint C' rev` (`cache_t ∩ Rev_t = ∅`) at every step so
+an offline policy can neither retain nor prefetch any already-retracted clause. -/
+inductive ValidStrictOfflineExec {Clause : Type*} [DecidableEq Clause] (k_opt : ℕ) :
+    Finset Clause → Finset Clause → List (LedgerStreamEvent Clause) → Finset Clause → ℕ → Prop
+  | nil {rev C : Finset Clause} (hcap : C.card ≤ k_opt) (hdisj : Disjoint C rev) :
+      ValidStrictOfflineExec k_opt rev C [] C 0
+  | access {rev C C' C_end : Finset Clause} {c : Clause} {es : List (LedgerStreamEvent Clause)}
+      {d loads_rest : ℕ}
+      (hcap : C'.card ≤ k_opt) (hdisj : Disjoint C' rev) (hserve : c ∈ C')
+      (hload : (C' \ C).card ≤ d)
+      (hrest : ValidStrictOfflineExec k_opt rev C' es C_end loads_rest) :
+      ValidStrictOfflineExec k_opt rev C (.access c :: es) C_end (d + loads_rest)
+  | retract {rev C C' C_end S_inv : Finset Clause} {es : List (LedgerStreamEvent Clause)}
+      {d loads_rest : ℕ}
+      (hcap : C'.card ≤ k_opt) (hdisj : Disjoint C' (rev ∪ S_inv))
+      (hload : (C' \ (C \ S_inv)).card ≤ d)
+      (hrest : ValidStrictOfflineExec k_opt (rev ∪ S_inv) C' es C_end loads_rest) :
+      ValidStrictOfflineExec k_opt rev C (.retract S_inv :: es) C_end (d + loads_rest)
+
+/-- Every cumulative-revocation `ValidStrictOfflineExec` trace is a `ValidOfflineExec` trace. -/
+theorem ValidStrictOfflineExec.toValidOfflineExec {Clause : Type*} [DecidableEq Clause]
+    {k_opt : ℕ} {rev C C_end : Finset Clause} {es : List (LedgerStreamEvent Clause)} {loads : ℕ}
+    (hexec : ValidStrictOfflineExec k_opt rev C es C_end loads) :
+    ValidOfflineExec k_opt C es C_end loads := by
+  induction hexec with
+  | nil hcap _ => exact .nil hcap
+  | access hcap _ hserve hload _ ih => exact .access hcap hserve hload ih
+  | retract hcap hdisj hload _ ih =>
+    exact .retract hcap (Finset.disjoint_of_subset_right Finset.subset_union_right hdisj) hload ih
+
+/-- Non-vacuity of `ValidStrictOfflineExec`: on every valid clause stream `ValidClauseStream ∅ stream`,
+retraction-releasing `k_opt`-slot LRU satisfies `ValidStrictOfflineExec`. -/
+theorem lru_satisfies_validStrictOfflineExec {Clause : Type*} [DecidableEq Clause]
+    {k_opt : ℕ} (hk : 1 ≤ k_opt) {stream : List (LedgerStreamEvent Clause)}
+    (hval : ValidClauseStream ∅ stream) :
+    ValidStrictOfflineExec k_opt ∅ ∅ stream
+      (lruRunCache k_opt [] stream).toFinset (lruLoads k_opt [] stream) := by
+  have hgen : ∀ (es : List (LedgerStreamEvent Clause)) (rev : Finset Clause) (ca : List Clause),
+      ValidClauseStream rev es →
+      ca.Nodup → ca.length ≤ k_opt → Disjoint ca.toFinset rev →
+      ValidStrictOfflineExec k_opt rev ca.toFinset es
+        (lruRunCache k_opt ca es).toFinset (lruLoads k_opt ca es) := by
+    intro es
+    induction es with
+    | nil =>
+      intro rev ca _ _ hlen hdisj
+      exact .nil (le_trans (List.toFinset_card_le ca) hlen) hdisj
+    | cons ev es ih =>
+      intro rev ca hv hnd hlen hdisj
+      have hwf := lruStep_preserves_wf hk hnd hlen ev
+      have hcard' : (lruStep k_opt ca ev).1.toFinset.card ≤ k_opt :=
+        le_trans (List.toFinset_card_le _) hwf.2
+      cases ev with
+      | retract S_inv =>
+        dsimp only [ValidClauseStream] at hv
+        have hdisj' : Disjoint (lruStep k_opt ca (.retract S_inv)).1.toFinset (rev ∪ S_inv) := by
+          rw [Finset.disjoint_left]
+          intro x hx
+          have hx' := List.mem_toFinset.mp hx
+          dsimp only [lruStep] at hx'
+          rcases List.mem_filter.mp hx' with ⟨hx_ca, hdec⟩
+          have hnot_inv : x ∉ S_inv := of_decide_eq_true hdec
+          have hnot_rev : x ∉ rev :=
+            Finset.disjoint_left.mp hdisj (List.mem_toFinset.mpr hx_ca)
+          intro hun
+          rcases Finset.mem_union.mp hun with hr | hi
+          · exact hnot_rev hr
+          · exact hnot_inv hi
+        have hload0 : ((lruStep k_opt ca (.retract S_inv)).1.toFinset \
+            (ca.toFinset \ S_inv)).card ≤ (lruStep k_opt ca (.retract S_inv)).2 := by
+          have hsub : (lruStep k_opt ca (.retract S_inv)).1.toFinset \
+              (ca.toFinset \ S_inv) = ∅ := by
+            ext x
+            simp only [Finset.mem_sdiff, List.mem_toFinset, Finset.notMem_empty, iff_false]
+            rintro ⟨hx_f, hnot⟩
+            dsimp only [lruStep] at hx_f
+            rcases List.mem_filter.mp hx_f with ⟨hx_ca, hdec⟩
+            exact hnot ⟨hx_ca, of_decide_eq_true hdec⟩
+          rw [hsub]
+          simp [lruStep]
+        exact .retract hcard' hdisj' hload0
+          (ih (rev ∪ S_inv) (lruStep k_opt ca (.retract S_inv)).1 hv hwf.1 hwf.2 hdisj')
+      | access c =>
+        rcases hv with ⟨hc_not_rev, hv_rest⟩
+        have hdisj' : Disjoint (lruStep k_opt ca (.access c)).1.toFinset rev := by
+          rw [Finset.disjoint_left]
+          intro x hx
+          have hx' := List.mem_toFinset.mp hx
+          dsimp only [lruStep] at hx'
+          split_ifs at hx' with hmem
+          · rcases List.mem_cons.mp hx' with rfl | hxf
+            · exact hc_not_rev
+            · exact Finset.disjoint_left.mp hdisj
+                (List.mem_toFinset.mpr (List.mem_of_mem_filter hxf))
+          · rcases List.mem_cons.mp (List.mem_of_mem_take hx') with rfl | hx_ca
+            · exact hc_not_rev
+            · exact Finset.disjoint_left.mp hdisj (List.mem_toFinset.mpr hx_ca)
+        have hserve : c ∈ (lruStep k_opt ca (.access c)).1.toFinset := by
+          apply List.mem_toFinset.mpr
+          dsimp only [lruStep]
+          split_ifs
+          · simp
+          · cases k_opt with
+            | zero => omega
+            | succ _ => simp
+        have hload : ((lruStep k_opt ca (.access c)).1.toFinset \ ca.toFinset).card ≤
+            (lruStep k_opt ca (.access c)).2 := by
+          dsimp only [lruStep]
+          split_ifs with hmem
+          · have hsub : (c :: ca.filter (· ≠ c)).toFinset \ ca.toFinset = ∅ := by
+              ext x
+              simp only [Finset.mem_sdiff, List.toFinset_cons, Finset.mem_insert,
+                List.mem_toFinset, Finset.notMem_empty, iff_false]
+              rintro ⟨rfl | hx_f, hnot⟩
+              · exact hnot hmem
+              · exact hnot (List.mem_of_mem_filter hx_f)
+            rw [hsub]; simp
+          · have hsub : ((c :: ca).take k_opt).toFinset \ ca.toFinset ⊆ {c} := by
+              intro x hx
+              rcases Finset.mem_sdiff.mp hx with ⟨hx_t, hx_not⟩
+              rcases List.mem_cons.mp (List.mem_of_mem_take (List.mem_toFinset.mp hx_t)) with
+                rfl | hx_ca
+              · exact Finset.mem_singleton_self x
+              · exact absurd (List.mem_toFinset.mpr hx_ca) hx_not
+            exact le_trans (Finset.card_le_card hsub) (by simp)
+        exact .access hcard' hdisj' hserve hload
+          (ih rev (lruStep k_opt ca (.access c)).1 hv_rest hwf.1 hwf.2 hdisj')
+  simpa using hgen stream ∅ [] hval List.nodup_nil (Nat.zero_le k_opt) (by simp)
+
+/-- Competitive pure-LRU upper bound against any cumulative-revocation `ValidStrictOfflineExec`
+offline policy. -/
+theorem thm2G_3_competitive_lru_strict_offline_bound {Clause : Type*} [DecidableEq Clause]
+    {k k_opt : ℕ} (hk_opt1 : 1 ≤ k_opt) (hle : k_opt ≤ k)
+    {stream : List (LedgerStreamEvent Clause)} (hval : ValidClauseStream ∅ stream)
+    {C_end : Finset Clause} {optLoads : ℕ}
+    (hopt : ValidStrictOfflineExec k_opt ∅ ∅ stream C_end optLoads) :
+    (lruLoads k [] stream : ℝ) ≤
+      ((k : ℝ) / ((k : ℝ) - (k_opt : ℝ) + 1)) * (optLoads : ℝ) + (k : ℝ) :=
+  thm2G_3_competitive_lru_clause_reload_bound hk_opt1 hle hval hopt.toValidOfflineExec
+
+/-- Extended ledger event stream allowing interleaved demand-paging accesses, permanent versioned
+clause retractions, and online `.extraLiveDrop p` coarsening/hysteresis evictions of currently
+resident live pages (Vol. I Eq. 4.1s & Vol. III §C.7). -/
+inductive ExtendedLedgerEvent (Clause : Type*)
+  | access        (c : Clause) : ExtendedLedgerEvent Clause
+  | retract       (invalidated : Finset Clause) : ExtendedLedgerEvent Clause
+  | extraLiveDrop (p : Clause) : ExtendedLedgerEvent Clause
+  deriving DecidableEq
+
+/-- Underlying demand-paging and retraction stream obtained by erasing online-only `.extraLiveDrop`
+events (used to evaluate offline comparator `OPT(k_opt)`). -/
+def stripExtraDrops {Clause : Type*} :
+    List (ExtendedLedgerEvent Clause) → List (LedgerStreamEvent Clause)
+  | [] => []
+  | .access c :: es => .access c :: stripExtraDrops es
+  | .retract S_inv :: es => .retract S_inv :: stripExtraDrops es
+  | .extraLiveDrop _ :: es => stripExtraDrops es
+
+@[simp]
+lemma stripExtraDrops_nil {Clause : Type*} :
+    stripExtraDrops ([] : List (ExtendedLedgerEvent Clause)) = [] := rfl
+
+lemma stripExtraDrops_append {Clause : Type*}
+    (es₁ es₂ : List (ExtendedLedgerEvent Clause)) :
+    stripExtraDrops (es₁ ++ es₂) = stripExtraDrops es₁ ++ stripExtraDrops es₂ := by
+  induction es₁ with
+  | nil => rfl
+  | cons ev es₁ ih =>
+    cases ev <;> simp [stripExtraDrops, ih]
+
+lemma stripExtraDrops_reverse {Clause : Type*}
+    (es : List (ExtendedLedgerEvent Clause)) :
+    stripExtraDrops es.reverse = (stripExtraDrops es).reverse := by
+  induction es with
+  | nil => rfl
+  | cons ev es ih =>
+    cases ev <;> simp [stripExtraDrops, stripExtraDrops_append, ih]
+
+/-- Canonical embedding of a pure access/retraction stream (`E = 0`, physical isolation between
+hysteresis zone and LRU clause cache) into `ExtendedLedgerEvent`. -/
+def embedPureLedgerStream {Clause : Type*} :
+    List (LedgerStreamEvent Clause) → List (ExtendedLedgerEvent Clause)
+  | [] => []
+  | .access c :: es => .access c :: embedPureLedgerStream es
+  | .retract S_inv :: es => .retract S_inv :: embedPureLedgerStream es
+
+lemma stripExtraDrops_embedPure {Clause : Type*}
+    (stream : List (LedgerStreamEvent Clause)) :
+    stripExtraDrops (embedPureLedgerStream stream) = stream := by
+  induction stream with
+  | nil => rfl
+  | cons ev es ih =>
+    cases ev <;> simp [embedPureLedgerStream, stripExtraDrops, ih]
+
+/-- Validity of an extended stream under immutable provenance pins: retracted clauses are never
+subsequently accessed. -/
+def ValidExtendedClauseStream {Clause : Type*} [DecidableEq Clause] :
+    Finset Clause → List (ExtendedLedgerEvent Clause) → Prop
+  | _, [] => True
+  | rev, .access c :: es => c ∉ rev ∧ ValidExtendedClauseStream rev es
+  | rev, .retract S_inv :: es => ValidExtendedClauseStream (rev ∪ S_inv) es
+  | rev, .extraLiveDrop _ :: es => ValidExtendedClauseStream rev es
+
+lemma validExtendedClauseStream_iff_strip {Clause : Type*} [DecidableEq Clause]
+    (rev : Finset Clause) (es : List (ExtendedLedgerEvent Clause)) :
+    ValidExtendedClauseStream rev es ↔ ValidClauseStream rev (stripExtraDrops es) := by
+  induction es generalizing rev with
+  | nil => rfl
+  | cons ev es ih =>
+    cases ev with
+    | access c =>
+      dsimp only [ValidExtendedClauseStream, stripExtraDrops, ValidClauseStream]
+      rw [ih rev]
+    | retract S_inv =>
+      dsimp only [ValidExtendedClauseStream, stripExtraDrops, ValidClauseStream]
+      exact ih (rev ∪ S_inv)
+    | extraLiveDrop _ =>
+      dsimp only [ValidExtendedClauseStream, stripExtraDrops]
+      exact ih rev
+
+lemma validExtendedClauseStream_append {Clause : Type*} [DecidableEq Clause]
+    (es₁ es₂ : List (ExtendedLedgerEvent Clause)) :
+    ∀ rev : Finset Clause,
+      ValidExtendedClauseStream rev (es₁ ++ es₂) →
+      ValidExtendedClauseStream rev es₁ ∧ ∃ rev', ValidExtendedClauseStream rev' es₂ := by
+  induction es₁ with
+  | nil =>
+    intro rev h
+    exact ⟨trivial, rev, h⟩
+  | cons ev es₁ ih =>
+    intro rev h
+    cases ev with
+    | access c =>
+      rcases h with ⟨hc, hrest⟩
+      rcases ih rev hrest with ⟨h1, h2⟩
+      exact ⟨⟨hc, h1⟩, h2⟩
+    | retract S_inv =>
+      exact ih (rev ∪ S_inv) h
+    | extraLiveDrop _ =>
+      exact ih rev h
+
+/-- Single step of `k`-slot retraction-releasing LRU extended with `.extraLiveDrop p`, returning
+`(nextCache, reloadsThisStep, extraResidentDropsThisStep)`.
+`.extraLiveDrop p` deletes `p` if currently resident (`p ∈ cache`), preserving relative MRU-to-LRU
+recency order of all remaining resident pages, performing zero free prefetches, and incrementing
+`E` by `1` iff an actual resident removal occurred. -/
+def lruExtStep {Clause : Type*} [DecidableEq Clause] (k : ℕ) (cache : List Clause)
+    (ev : ExtendedLedgerEvent Clause) : List Clause × ℕ × ℕ :=
+  match ev with
+  | .retract S_inv => (cache.filter fun x ↦ decide (x ∉ S_inv), 0, 0)
+  | .access c =>
+    if c ∈ cache then
+      (c :: cache.filter (· ≠ c), 0, 0)
+    else
+      ((c :: cache).take k, 1, 0)
+  | .extraLiveDrop p =>
+    if p ∈ cache then
+      (cache.filter (· ≠ p), 0, 1)
+    else
+      (cache, 0, 0)
+
+/-- Cumulative external clause reloads `onLoads` of extended `k`-slot LRU on `es`. -/
+def lruExtLoads {Clause : Type*} [DecidableEq Clause] (k : ℕ) :
+    List Clause → List (ExtendedLedgerEvent Clause) → ℕ
+  | _, [] => 0
+  | cache, ev :: es =>
+    let step := lruExtStep k cache ev
+    step.2.1 + lruExtLoads k step.1 es
+
+/-- Cumulative actual resident removals `E` caused by `.extraLiveDrop` events along `es`. -/
+def lruExtDrops {Clause : Type*} [DecidableEq Clause] (k : ℕ) :
+    List Clause → List (ExtendedLedgerEvent Clause) → ℕ
+  | _, [] => 0
+  | cache, ev :: es =>
+    let step := lruExtStep k cache ev
+    step.2.2 + lruExtDrops k step.1 es
+
+/-- Final resident cache list after running extended `k`-slot LRU on `es`. -/
+def lruExtRunCache {Clause : Type*} [DecidableEq Clause] (k : ℕ) :
+    List Clause → List (ExtendedLedgerEvent Clause) → List Clause
+  | cache, [] => cache
+  | cache, ev :: es => lruExtRunCache k (lruExtStep k cache ev).1 es
+
+lemma lruExtLoads_append {Clause : Type*} [DecidableEq Clause] (k : ℕ)
+    (cache : List Clause) (es₁ es₂ : List (ExtendedLedgerEvent Clause)) :
+    lruExtLoads k cache (es₁ ++ es₂) =
+      lruExtLoads k cache es₁ + lruExtLoads k (lruExtRunCache k cache es₁) es₂ := by
+  induction es₁ generalizing cache with
+  | nil => simp [lruExtLoads, lruExtRunCache]
+  | cons ev es₁ ih =>
+    simp only [List.cons_append, lruExtLoads, lruExtRunCache]
+    rw [ih (lruExtStep k cache ev).1, Nat.add_assoc]
+
+lemma lruExtDrops_append {Clause : Type*} [DecidableEq Clause] (k : ℕ)
+    (cache : List Clause) (es₁ es₂ : List (ExtendedLedgerEvent Clause)) :
+    lruExtDrops k cache (es₁ ++ es₂) =
+      lruExtDrops k cache es₁ + lruExtDrops k (lruExtRunCache k cache es₁) es₂ := by
+  induction es₁ generalizing cache with
+  | nil => simp [lruExtDrops, lruExtRunCache]
+  | cons ev es₁ ih =>
+    simp only [List.cons_append, lruExtDrops, lruExtRunCache]
+    rw [ih (lruExtStep k cache ev).1, Nat.add_assoc]
+
+lemma lruExt_embedPure_eq {Clause : Type*} [DecidableEq Clause] (k : ℕ)
+    (stream : List (LedgerStreamEvent Clause)) :
+    ∀ cache : List Clause,
+      lruExtLoads k cache (embedPureLedgerStream stream) = lruLoads k cache stream ∧
+      lruExtDrops k cache (embedPureLedgerStream stream) = 0 ∧
+      lruExtRunCache k cache (embedPureLedgerStream stream) = lruRunCache k cache stream := by
+  induction stream with
+  | nil =>
+    intro cache
+    exact ⟨rfl, rfl, rfl⟩
+  | cons ev es ih =>
+    intro cache
+    cases ev with
+    | access c =>
+      have hcache_eq : (lruExtStep k cache (.access c)).1 = (lruStep k cache (.access c)).1 := by
+        dsimp [lruExtStep, lruStep]; split_ifs <;> rfl
+      have hload_eq : (lruExtStep k cache (.access c)).2.1 = (lruStep k cache (.access c)).2 := by
+        dsimp [lruExtStep, lruStep]; split_ifs <;> rfl
+      have hdrop_eq : (lruExtStep k cache (.access c)).2.2 = 0 := by
+        dsimp [lruExtStep]; split_ifs <;> rfl
+      rcases ih (lruStep k cache (.access c)).1 with ⟨h1, h2, h3⟩
+      dsimp only [embedPureLedgerStream, lruExtLoads, lruExtDrops, lruExtRunCache,
+        lruLoads, lruRunCache]
+      rw [hcache_eq, hload_eq, hdrop_eq, h1, h2, h3]
+      exact ⟨rfl, rfl, rfl⟩
+    | retract S_inv =>
+      rcases ih (lruStep k cache (.retract S_inv)).1 with ⟨h1, h2, h3⟩
+      dsimp only [embedPureLedgerStream, lruExtLoads, lruExtDrops, lruExtRunCache,
+        lruLoads, lruRunCache, lruExtStep, lruStep] at h1 h2 h3 ⊢
+      rw [h1, h2, h3]
+      exact ⟨rfl, rfl, rfl⟩
+
+lemma lruExtStep_preserves_wf {Clause : Type*} [DecidableEq Clause] {k : ℕ} (hk : 1 ≤ k)
+    {cache : List Clause} (hnd : cache.Nodup) (hlen : cache.length ≤ k)
+    (ev : ExtendedLedgerEvent Clause) :
+    (lruExtStep k cache ev).1.Nodup ∧ (lruExtStep k cache ev).1.length ≤ k := by
+  cases ev with
+  | retract S_inv =>
+    exact lruStep_preserves_wf hk hnd hlen (.retract S_inv)
+  | access c =>
+    have hwf := lruStep_preserves_wf hk hnd hlen (.access c)
+    have heq : (lruExtStep k cache (.access c)).1 = (lruStep k cache (.access c)).1 := by
+      dsimp [lruExtStep, lruStep]; split_ifs <;> rfl
+    rwa [heq]
+  | extraLiveDrop p =>
+    dsimp only [lruExtStep]
+    split_ifs
+    · exact ⟨hnd.filter _, le_trans (List.length_filter_le _ _) hlen⟩
+    · exact ⟨hnd, hlen⟩
+
+lemma lruExtRunCache_preserves_wf {Clause : Type*} [DecidableEq Clause] {k : ℕ} (hk : 1 ≤ k)
+    (es : List (ExtendedLedgerEvent Clause)) {cache : List Clause}
+    (hnd : cache.Nodup) (hlen : cache.length ≤ k) :
+    (lruExtRunCache k cache es).Nodup ∧ (lruExtRunCache k cache es).length ≤ k := by
+  induction es generalizing cache with
+  | nil => exact ⟨hnd, hlen⟩
+  | cons ev es ih =>
+    have hstep := lruExtStep_preserves_wf hk hnd hlen ev
+    exact ih hstep.1 hstep.2
+
+lemma inCacheAheadOf_after_filter_ne {Clause : Type*} [DecidableEq Clause]
+    {S : Finset Clause} {x p : Clause} {cache : List Clause}
+    (hxp : x ≠ p) (hin : InCacheAheadOf S x cache) :
+    InCacheAheadOf S x (cache.filter (· ≠ p)) := by
+  rcases hin with ⟨pre, suf, rfl, hpre⟩
+  refine ⟨pre.filter (· ≠ p), suf.filter (· ≠ p), ?_, ?_⟩
+  · simp [List.filter_append, hxp]
+  · intro y hy
+    exact hpre y (List.mem_of_mem_filter hy)
+
+/-- **1-to-1 Intra-Phase Extra-Drop Charging Lemma (Vol. III §C.7)**:
+Within any valid phase `seg` accessing at most `k` distinct clauses (`PSet.card ≤ k`), every
+second-or-later miss of a clause `x ∈ PSet` requires an intervening resident `.extraLiveDrop x`,
+so `lruExtLoads k cache seg ≤ PSet.card + lruExtDrops k cache seg`. -/
+theorem lruExtLoads_single_phase_le_add_drops {Clause : Type*} [DecidableEq Clause]
+    {k : ℕ} (hk : 1 ≤ k) {seg : List (ExtendedLedgerEvent Clause)}
+    {rev : Finset Clause} (hval : ValidExtendedClauseStream rev seg)
+    (hphase : (accessedClauses (stripExtraDrops seg)).card ≤ k)
+    {cache : List Clause} (hnd : cache.Nodup) (hlen : cache.length ≤ k) :
+    lruExtLoads k cache seg ≤
+      (accessedClauses (stripExtraDrops seg)).card + lruExtDrops k cache seg := by
+  let PSet := accessedClauses (stripExtraDrops seg)
+  have hP_card : PSet.card ≤ k := hphase
+  have hgen :
+      ∀ (es : List (ExtendedLedgerEvent Clause)) (rv active : Finset Clause) (ca : List Clause),
+        ValidExtendedClauseStream rv es →
+        accessedClauses (stripExtraDrops es) ⊆ PSet →
+        active ⊆ PSet →
+        ca.Nodup →
+        ca.length ≤ k →
+        (∀ x ∈ active, x ∈ rv ∨ InCacheAheadOf (PSet.erase x) x ca) →
+        lruExtLoads k ca es + active.card ≤ PSet.card + lruExtDrops k ca es := by
+    intro es
+    induction es with
+    | nil =>
+      intro rv active ca _ _ hact _ _ _
+      simp only [lruExtLoads, lruExtDrops, Nat.zero_add, Nat.add_zero]
+      exact Finset.card_le_card hact
+    | cons ev es ih =>
+      intro rv active ca hv hsub hact hca_nd hca_len hinv
+      have hwf := lruExtStep_preserves_wf hk hca_nd hca_len ev
+      cases ev with
+      | retract S_inv =>
+        dsimp only [ValidExtendedClauseStream] at hv
+        dsimp only [stripExtraDrops, accessedClauses] at hsub
+        have hinv' : ∀ x ∈ active,
+            x ∈ rv ∪ S_inv ∨
+              InCacheAheadOf (PSet.erase x) x (lruExtStep k ca (.retract S_inv)).1 := by
+          intro x hx
+          rcases hinv x hx with hx_rv | hx_ca
+          · exact Or.inl (Finset.mem_union_left S_inv hx_rv)
+          · by_cases hx_inv : x ∈ S_inv
+            · exact Or.inl (Finset.mem_union_right rv hx_inv)
+            · exact Or.inr (inCacheAheadOf_after_retract (k := k) hx_inv hx_ca)
+        have hstep := ih (rv ∪ S_inv) active (lruExtStep k ca (.retract S_inv)).1
+          hv hsub hact hwf.1 hwf.2 hinv'
+        simpa [lruExtLoads, lruExtDrops, lruExtStep] using hstep
+      | extraLiveDrop p =>
+        dsimp only [ValidExtendedClauseStream] at hv
+        dsimp only [stripExtraDrops] at hsub
+        by_cases hp_mem : p ∈ ca
+        · have hstep_eq : lruExtStep k ca (.extraLiveDrop p) =
+              (ca.filter (· ≠ p), 0, 1) := by
+            simp [lruExtStep, hp_mem]
+          have hact' : active.erase p ⊆ PSet :=
+            Finset.Subset.trans (Finset.erase_subset p active) hact
+          have hinv' : ∀ x ∈ active.erase p,
+              x ∈ rv ∨ InCacheAheadOf (PSet.erase x) x (ca.filter (· ≠ p)) := by
+            intro x hx
+            rcases Finset.mem_erase.mp hx with ⟨hxp, hx_act⟩
+            rcases hinv x hx_act with hx_rv | hx_ca
+            · exact Or.inl hx_rv
+            · exact Or.inr (inCacheAheadOf_after_filter_ne hxp hx_ca)
+          have hwf_f : (ca.filter (· ≠ p)).Nodup ∧ (ca.filter (· ≠ p)).length ≤ k := by
+            rw [hstep_eq] at hwf
+            exact hwf
+          have hrec := ih rv (active.erase p) (ca.filter (· ≠ p))
+            hv hsub hact' hwf_f.1 hwf_f.2 hinv'
+          have herase_card : active.card ≤ (active.erase p).card + 1 := by
+            by_cases hp_act : p ∈ active
+            · have hadd := Finset.card_erase_add_one hp_act
+              omega
+            · rw [Finset.erase_eq_of_notMem hp_act]
+              omega
+          simp only [lruExtLoads, lruExtDrops, hstep_eq, Nat.zero_add]
+          omega
+        · have hstep_eq : lruExtStep k ca (.extraLiveDrop p) = (ca, 0, 0) := by
+            simp [lruExtStep, hp_mem]
+          have hrec := ih rv active ca hv hsub hact hca_nd hca_len hinv
+          simp only [lruExtLoads, lruExtDrops, hstep_eq, Nat.zero_add]
+          exact hrec
+      | access c =>
+        rcases hv with ⟨hc_not_rv, hv_rest⟩
+        dsimp only [stripExtraDrops, accessedClauses] at hsub
+        have hc_P : c ∈ PSet := hsub (Finset.mem_insert_self c _)
+        have hsub_rest : accessedClauses (stripExtraDrops es) ⊆ PSet :=
+          Finset.Subset.trans (Finset.subset_insert c _) hsub
+        have hca_eq : (lruExtStep k ca (.access c)).1 = (lruStep k ca (.access c)).1 := by
+          dsimp [lruExtStep, lruStep]; split_ifs <;> rfl
+        have hdrop0 : (lruExtStep k ca (.access c)).2.2 = 0 := by
+          dsimp [lruExtStep]; split_ifs <;> rfl
+        have hinv_next : ∀ x ∈ insert c active,
+            x ∈ rv ∨ InCacheAheadOf (PSet.erase x) x (lruExtStep k ca (.access c)).1 := by
+          rw [hca_eq]
+          intro x hx
+          rcases Finset.mem_insert.mp hx with rfl | hx_act
+          · exact Or.inr (inCacheAheadOf_after_access_self hk (PSet.erase x) x ca)
+          · by_cases hxc : x = c
+            · subst hxc
+              exact Or.inr (inCacheAheadOf_after_access_self hk (PSet.erase x) x ca)
+            · rcases hinv x hx_act with hx_rv | hx_ca
+              · exact Or.inl hx_rv
+              · have hx_P : x ∈ PSet := hact hx_act
+                have herase_le : (PSet.erase x).card + 1 ≤ k := by
+                  rw [Finset.card_erase_add_one hx_P]
+                  exact hP_card
+                have hc_er : c ∈ PSet.erase x := Finset.mem_erase.mpr ⟨Ne.symm hxc, hc_P⟩
+                exact Or.inr (inCacheAheadOf_after_access_other herase_le
+                  (Finset.notMem_erase x PSet) hc_er hca_nd hx_ca)
+        by_cases hc_act : c ∈ active
+        · rcases hinv c hc_act with hc_rv | hc_in
+          · exact absurd hc_rv hc_not_rv
+          · have hc_mem : c ∈ ca := inCacheAheadOf_mem hc_in
+            have hhit : (lruExtStep k ca (.access c)).2.1 = 0 := by
+              simp [lruExtStep, hc_mem]
+            have hins_eq : insert c active = active := Finset.insert_eq_of_mem hc_act
+            rw [hins_eq] at hinv_next
+            have hrec := ih rv active (lruExtStep k ca (.access c)).1
+              hv_rest hsub_rest hact hwf.1 hwf.2 hinv_next
+            simp only [lruExtLoads, lruExtDrops, hhit, hdrop0, Nat.zero_add]
+            exact hrec
+        · have hact' : insert c active ⊆ PSet := Finset.insert_subset_iff.mpr ⟨hc_P, hact⟩
+          have hrec := ih rv (insert c active) (lruExtStep k ca (.access c)).1
+            hv_rest hsub_rest hact' hwf.1 hwf.2 hinv_next
+          have hcard_ins : (insert c active).card = active.card + 1 :=
+            Finset.card_insert_of_notMem hc_act
+          have hstep_le1 : (lruExtStep k ca (.access c)).2.1 ≤ 1 := by
+            dsimp only [lruExtStep]; split_ifs <;> norm_num
+          simp only [lruExtLoads, lruExtDrops, hdrop0, Nat.zero_add]
+          omega
+  have h0 := hgen seg rev ∅ cache hval Finset.Subset.rfl (Finset.empty_subset _) hnd hlen
+    (fun _ hx ↦ by simp at hx)
+  simpa using h0
+
+/-- Splits an extended event stream at its first `.access` event. -/
+def extSplitFirstAccess {Clause : Type*} :
+    List (ExtendedLedgerEvent Clause) →
+      Option (List (ExtendedLedgerEvent Clause) × Clause × List (ExtendedLedgerEvent Clause))
+  | [] => none
+  | .access c :: es => some ([], c, es)
+  | .retract S_inv :: es =>
+    match extSplitFirstAccess es with
+    | none => none
+    | some (ret₀, c, rest) => some (.retract S_inv :: ret₀, c, rest)
+  | .extraLiveDrop p :: es =>
+    match extSplitFirstAccess es with
+    | none => none
+    | some (ret₀, c, rest) => some (.extraLiveDrop p :: ret₀, c, rest)
+
+lemma extSplitFirstAccess_none {Clause : Type*} [DecidableEq Clause] (k : ℕ)
+    (es : List (ExtendedLedgerEvent Clause)) (hnone : extSplitFirstAccess es = none) :
+    lruExtLoads k [] es = 0 := by
+  have hgen : ∀ (l : List (ExtendedLedgerEvent Clause)) (ca : List Clause),
+      extSplitFirstAccess l = none → lruExtLoads k ca l = 0 := by
+    intro l
+    induction l with
+    | nil => intro _ _; rfl
+    | cons ev rest ih =>
+      intro ca hn
+      cases ev with
+      | access c => simp [extSplitFirstAccess] at hn
+      | retract S_inv =>
+        dsimp only [extSplitFirstAccess] at hn
+        cases hs : extSplitFirstAccess rest with
+        | none =>
+          dsimp only [lruExtLoads, lruExtStep]
+          rw [Nat.zero_add]
+          exact ih _ hs
+        | some _ => rw [hs] at hn; simp at hn
+      | extraLiveDrop p =>
+        dsimp only [extSplitFirstAccess] at hn
+        cases hs : extSplitFirstAccess rest with
+        | none =>
+          have h0 : (lruExtStep k ca (.extraLiveDrop p)).2.1 = 0 := by
+            dsimp [lruExtStep]; split_ifs <;> rfl
+          dsimp only [lruExtLoads]
+          rw [h0, Nat.zero_add]
+          exact ih _ hs
+        | some _ => rw [hs] at hn; simp at hn
+  exact hgen es [] hnone
+
+lemma extSplitFirstAccess_some {Clause : Type*} [DecidableEq Clause]
+    (es : List (ExtendedLedgerEvent Clause))
+    {ret₀ : List (ExtendedLedgerEvent Clause)} {x₁ : Clause}
+    {after₁ : List (ExtendedLedgerEvent Clause)}
+    (hsome : extSplitFirstAccess es = some (ret₀, x₁, after₁)) :
+    es = ret₀ ++ (.access x₁ :: after₁) ∧ accessedClauses (stripExtraDrops ret₀) = ∅ := by
+  induction es generalizing ret₀ with
+  | nil => simp [extSplitFirstAccess] at hsome
+  | cons ev es ih =>
+    cases ev with
+    | access c =>
+      simp only [extSplitFirstAccess, Option.some.injEq, Prod.mk.injEq] at hsome
+      rcases hsome with ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, rfl⟩
+    | retract S_inv =>
+      dsimp only [extSplitFirstAccess] at hsome
+      cases hsub : extSplitFirstAccess es with
+      | none => rw [hsub] at hsome; simp at hsome
+      | some val =>
+        rcases val with ⟨r₀, c₀, rest₀⟩
+        rw [hsub] at hsome
+        simp only [Option.some.injEq, Prod.mk.injEq] at hsome
+        rcases hsome with ⟨rfl, rfl, rfl⟩
+        rcases ih hsub with ⟨heq, hacc⟩
+        exact ⟨by simp [heq], by simp [stripExtraDrops, hacc]⟩
+    | extraLiveDrop p =>
+      dsimp only [extSplitFirstAccess] at hsome
+      cases hsub : extSplitFirstAccess es with
+      | none => rw [hsub] at hsome; simp at hsome
+      | some val =>
+        rcases val with ⟨r₀, c₀, rest₀⟩
+        rw [hsub] at hsome
+        simp only [Option.some.injEq, Prod.mk.injEq] at hsome
+        rcases hsome with ⟨rfl, rfl, rfl⟩
+        rcases ih hsub with ⟨heq, hacc⟩
+        exact ⟨by simp [heq], by simp [stripExtraDrops, hacc]⟩
+
+/-- Greedy `k`-distinct phase builder on extended streams. -/
+def extBuildTailSpine {Clause : Type*} [DecidableEq Clause] (k : ℕ)
+    (x_cur : Clause) (mid_rev : List (ExtendedLedgerEvent Clause)) (curSet : Finset Clause) :
+    List (ExtendedLedgerEvent Clause) →
+      List (ExtendedLedgerEvent Clause) × List (Clause × List (ExtendedLedgerEvent Clause))
+  | [] => (mid_rev.reverse, [])
+  | .retract S_inv :: rest =>
+      extBuildTailSpine k x_cur (.retract S_inv :: mid_rev) curSet rest
+  | .extraLiveDrop p :: rest =>
+      extBuildTailSpine k x_cur (.extraLiveDrop p :: mid_rev) curSet rest
+  | .access c :: rest =>
+      if (insert c curSet).card ≤ k then
+        extBuildTailSpine k x_cur (.access c :: mid_rev) (insert c curSet) rest
+      else
+        let nxt := extBuildTailSpine k c [] {c} rest
+        (mid_rev.reverse, (c, nxt.1) :: nxt.2)
+
+/-- Flattens extended tail phases `[(x₂, mid₂), ..., (x_P, mid_P)]`. -/
+def extFlattenTailPhases {Clause : Type*} :
+    List (Clause × List (ExtendedLedgerEvent Clause)) → List (ExtendedLedgerEvent Clause)
+  | [] => []
+  | (x, mid) :: tl => (.access x :: mid) ++ extFlattenTailPhases tl
+
+/-- Projects extended tail phases to pure demand/retraction tail phases. -/
+def stripTailPhases {Clause : Type*} :
+    List (Clause × List (ExtendedLedgerEvent Clause)) →
+      List (Clause × List (LedgerStreamEvent Clause))
+  | [] => []
+  | (x, mid) :: tl => (x, stripExtraDrops mid) :: stripTailPhases tl
+
+lemma stripExtraDrops_extFlattenTailPhases {Clause : Type*}
+    (tl : List (Clause × List (ExtendedLedgerEvent Clause))) :
+    stripExtraDrops (extFlattenTailPhases tl) = flattenTailPhases (stripTailPhases tl) := by
+  induction tl with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨x, mid⟩
+    simp [extFlattenTailPhases, stripTailPhases, flattenTailPhases,
+      stripExtraDrops_append, stripExtraDrops, ih]
+
+@[simp]
+lemma stripTailPhases_length {Clause : Type*}
+    (tl : List (Clause × List (ExtendedLedgerEvent Clause))) :
+    (stripTailPhases tl).length = tl.length := by
+  induction tl with
+  | nil => rfl
+  | cons _ tl ih => simp [stripTailPhases, ih]
+
+lemma extBuildTailSpine_spec {Clause : Type*} [DecidableEq Clause] {k : ℕ} (hk : 1 ≤ k)
+    (es : List (ExtendedLedgerEvent Clause)) :
+    ∀ (x_cur : Clause) (mid_rev : List (ExtendedLedgerEvent Clause)) (curSet : Finset Clause),
+      curSet = insert x_cur (accessedClauses (stripExtraDrops mid_rev)) →
+      curSet.card ≤ k →
+      let res := extBuildTailSpine k x_cur mid_rev curSet es
+      mid_rev.reverse ++ es = res.1 ++ extFlattenTailPhases res.2 ∧
+        PhaseSpineProps k x_cur (stripExtraDrops res.1) (stripTailPhases res.2) := by
+  induction es with
+  | nil =>
+    intro x_cur mid_rev curSet hset hcard
+    dsimp only [extBuildTailSpine, extFlattenTailPhases, stripTailPhases, PhaseSpineProps]
+    rw [stripExtraDrops_reverse, accessedClauses_reverse, ← hset]
+    exact ⟨by simp, hcard⟩
+  | cons ev rest ih =>
+    intro x_cur mid_rev curSet hset hcard
+    cases ev with
+    | retract S_inv =>
+      dsimp only [extBuildTailSpine]
+      have hset' : curSet =
+          insert x_cur (accessedClauses (stripExtraDrops (.retract S_inv :: mid_rev))) := hset
+      have hrec := ih x_cur (.retract S_inv :: mid_rev) curSet hset' hcard
+      refine ⟨?_, hrec.2⟩
+      have hrev : (.retract S_inv :: mid_rev).reverse ++ rest =
+          mid_rev.reverse ++ (.retract S_inv :: rest) := by simp
+      rw [← hrev]
+      exact hrec.1
+    | extraLiveDrop p =>
+      dsimp only [extBuildTailSpine]
+      have hset' : curSet =
+          insert x_cur (accessedClauses (stripExtraDrops (.extraLiveDrop p :: mid_rev))) := hset
+      have hrec := ih x_cur (.extraLiveDrop p :: mid_rev) curSet hset' hcard
+      refine ⟨?_, hrec.2⟩
+      have hrev : (.extraLiveDrop p :: mid_rev).reverse ++ rest =
+          mid_rev.reverse ++ (.extraLiveDrop p :: rest) := by simp
+      rw [← hrev]
+      exact hrec.1
+    | access c =>
+      dsimp only [extBuildTailSpine]
+      split_ifs with hle
+      · have hset' : insert c curSet =
+            insert x_cur (accessedClauses (stripExtraDrops (.access c :: mid_rev))) := by
+          rw [hset]
+          dsimp only [stripExtraDrops, accessedClauses]
+          rw [Finset.insert_comm]
+        have hrec := ih x_cur (.access c :: mid_rev) (insert c curSet) hset' hle
+        refine ⟨?_, hrec.2⟩
+        have hrev : (.access c :: mid_rev).reverse ++ rest =
+            mid_rev.reverse ++ (.access c :: rest) := by simp
+        rw [← hrev]
+        exact hrec.1
+      · have hc_not : c ∉ curSet := by
+          intro hmem
+          rw [Finset.insert_eq_of_mem hmem] at hle
+          exact hle hcard
+        have hcur_eq_k : curSet.card = k := by
+          have hins : (insert c curSet).card = curSet.card + 1 :=
+            Finset.card_insert_of_notMem hc_not
+          omega
+        have h1_le : ({c} : Finset Clause).card ≤ k := by simpa using hk
+        have hrec := ih c [] {c} (by simp) h1_le
+        dsimp only at hrec
+        simp only [List.reverse_nil, List.nil_append] at hrec
+        refine ⟨?_, ?_⟩
+        · dsimp only [extFlattenTailPhases]
+          rw [List.cons_append]
+          exact congrArg (fun l ↦ mid_rev.reverse ++ (.access c :: l)) hrec.1
+        · dsimp only [stripTailPhases, PhaseSpineProps]
+          rw [stripExtraDrops_reverse, accessedClauses_reverse, ← hset]
+          exact ⟨hcur_eq_k, hc_not, hrec.2⟩
+
+lemma lruExtLoads_tailPhases_le {Clause : Type*} [DecidableEq Clause] {k : ℕ} (hk : 1 ≤ k)
+    (tl : List (Clause × List (ExtendedLedgerEvent Clause))) :
+    ∀ (x_prev : Clause) (mid_prev : List (LedgerStreamEvent Clause))
+      (rev : Finset Clause) (cache : List Clause),
+      PhaseSpineProps k x_prev mid_prev (stripTailPhases tl) →
+      ValidExtendedClauseStream rev (extFlattenTailPhases tl) →
+      cache.Nodup → cache.length ≤ k →
+      lruExtLoads k cache (extFlattenTailPhases tl) ≤
+        tl.length * k + lruExtDrops k cache (extFlattenTailPhases tl) := by
+  induction tl with
+  | nil =>
+    intro _ _ _ _ _ _ _ _
+    simp [extFlattenTailPhases, lruExtLoads, lruExtDrops]
+  | cons hd tl ih =>
+    rcases hd with ⟨x_cur, mid_cur⟩
+    intro x_prev mid_prev rev cache hprops hval hnd hlen
+    dsimp only [stripTailPhases, PhaseSpineProps] at hprops
+    rcases hprops with ⟨_, _, hprops_cur⟩
+    dsimp only [extFlattenTailPhases] at hval ⊢
+    rcases validExtendedClauseStream_append (.access x_cur :: mid_cur)
+        (extFlattenTailPhases tl) rev hval with ⟨hval1, rev', hval2⟩
+    have hcard1 : (accessedClauses (stripExtraDrops (.access x_cur :: mid_cur))).card ≤ k := by
+      dsimp only [stripExtraDrops, accessedClauses]
+      cases htl : stripTailPhases tl with
+      | nil =>
+        rw [htl] at hprops_cur
+        exact hprops_cur
+      | cons _ _ =>
+        rw [htl] at hprops_cur
+        exact le_of_eq hprops_cur.1
+    rw [lruExtLoads_append, lruExtDrops_append]
+    have hl1 : lruExtLoads k cache (.access x_cur :: mid_cur) ≤
+        k + lruExtDrops k cache (.access x_cur :: mid_cur) := by
+      have hb := lruExtLoads_single_phase_le_add_drops hk hval1 hcard1 hnd hlen
+      omega
+    have hwf1 := lruExtRunCache_preserves_wf hk (.access x_cur :: mid_cur) hnd hlen
+    have hl2 := ih x_cur (stripExtraDrops mid_cur) rev'
+      (lruExtRunCache k cache (.access x_cur :: mid_cur))
+      hprops_cur hval2 hwf1.1 hwf1.2
+    simp only [List.length_cons, Nat.add_mul, Nat.one_mul]
+    omega
+
+/-- **Theorem 2G(3c-+E), Discrete Phase Bounds with Extra Live Deletions `E` (Vol. III §C.7)**:
+On any non-empty-access valid extended stream (`1 ≤ k_opt ≤ k`), greedy `k`-distinct phase
+partitioning produces `P ≥ 1` phases such that `onLoads ≤ (P - 1) * k + k + E` and
+`1 + (P - 1) * (k - k_opt + 1) ≤ optLoads`. -/
+theorem thm2G_3_extended_lru_phase_bounds {Clause : Type*} [DecidableEq Clause]
+    {k k_opt : ℕ} (hk_opt1 : 1 ≤ k_opt) (hle : k_opt ≤ k)
+    {stream : List (ExtendedLedgerEvent Clause)} (hval : ValidExtendedClauseStream ∅ stream)
+    (hne : (accessedClauses (stripExtraDrops stream)).Nonempty) :
+    ∃ P : ℕ, 1 ≤ P ∧
+      lruExtLoads k [] stream ≤ (P - 1) * k + k + lruExtDrops k [] stream ∧
+      ∀ (C_end : Finset Clause) (optLoads : ℕ),
+        ValidOfflineExec k_opt ∅ (stripExtraDrops stream) C_end optLoads →
+        1 + (P - 1) * (k - k_opt + 1) ≤ optLoads := by
+  have hk : 1 ≤ k := le_trans hk_opt1 hle
+  cases hsplit : extSplitFirstAccess stream with
+  | none =>
+    exfalso
+    have hall : accessedClauses (stripExtraDrops stream) = ∅ := by
+      clear hval hne
+      induction stream with
+      | nil => rfl
+      | cons ev es ih =>
+        cases ev with
+        | access c => simp [extSplitFirstAccess] at hsplit
+        | retract S_inv =>
+          dsimp only [extSplitFirstAccess] at hsplit
+          cases hs : extSplitFirstAccess es with
+          | none => simpa [stripExtraDrops] using ih hs
+          | some _ => rw [hs] at hsplit; simp at hsplit
+        | extraLiveDrop p =>
+          dsimp only [extSplitFirstAccess] at hsplit
+          cases hs : extSplitFirstAccess es with
+          | none => simpa [stripExtraDrops] using ih hs
+          | some _ => rw [hs] at hsplit; simp at hsplit
+    rw [hall] at hne
+    exact Finset.not_nonempty_empty hne
+  | some triple =>
+    rcases triple with ⟨ret₀, x₁, after₁⟩
+    rcases extSplitFirstAccess_some stream hsplit with ⟨hstream_eq, hret_empty⟩
+    let spine := extBuildTailSpine k x₁ [] {x₁} after₁
+    have hspine := extBuildTailSpine_spec hk after₁ x₁ [] {x₁} (by simp) (by simpa using hk)
+    dsimp only at hspine
+    simp only [List.reverse_nil, List.nil_append] at hspine
+    let mid₁ := spine.1
+    let tl := spine.2
+    have hdecomp1 : stream = (ret₀ ++ (.access x₁ :: mid₁)) ++ extFlattenTailPhases tl := by
+      rw [hstream_eq]
+      have hcons : .access x₁ :: after₁ = (.access x₁ :: mid₁) ++ extFlattenTailPhases tl := by
+        rw [List.cons_append, ← hspine.1]
+      rw [hcons, List.append_assoc]
+    refine ⟨tl.length + 1, by omega, ?_, ?_⟩
+    · simp only [Nat.add_sub_cancel]
+      rw [hdecomp1] at hval ⊢
+      rcases validExtendedClauseStream_append (ret₀ ++ (.access x₁ :: mid₁))
+          (extFlattenTailPhases tl) ∅ hval with ⟨hv1, rev', hv2⟩
+      have hcard1 :
+          (accessedClauses (stripExtraDrops (ret₀ ++ (.access x₁ :: mid₁)))).card ≤ k := by
+        rw [stripExtraDrops_append, accessedClauses_append, hret_empty, Finset.empty_union]
+        dsimp only [stripExtraDrops, accessedClauses]
+        exact (show ∀ l, PhaseSpineProps k x₁ (stripExtraDrops mid₁) l →
+            (insert x₁ (accessedClauses (stripExtraDrops mid₁))).card ≤ k from
+          fun | [], h => h | _ :: _, h => le_of_eq h.1) (stripTailPhases tl) hspine.2
+      rw [lruExtLoads_append, lruExtDrops_append]
+      have hl1 : lruExtLoads k [] (ret₀ ++ (.access x₁ :: mid₁)) ≤
+          k + lruExtDrops k [] (ret₀ ++ (.access x₁ :: mid₁)) := by
+        have hb := lruExtLoads_single_phase_le_add_drops hk hv1 hcard1 List.nodup_nil
+          (Nat.zero_le k)
+        omega
+      have hwf1 := lruExtRunCache_preserves_wf hk (ret₀ ++ (.access x₁ :: mid₁))
+        List.nodup_nil (Nat.zero_le k)
+      have hl2 := lruExtLoads_tailPhases_le hk tl x₁ (stripExtraDrops mid₁) rev'
+        (lruExtRunCache k [] (ret₀ ++ (.access x₁ :: mid₁))) hspine.2 hv2 hwf1.1 hwf1.2
+      omega
+    · intro C_end optLoads hexec
+      have hdecomp_strip : stripExtraDrops stream =
+          (stripExtraDrops ret₀ ++ [.access x₁]) ++
+            flattenShiftedIntervals (stripExtraDrops mid₁) (stripTailPhases tl) := by
+        rw [flattenShiftedIntervals_eq, hdecomp1, stripExtraDrops_append, stripExtraDrops_append,
+          stripExtraDrops_extFlattenTailPhases]
+        dsimp only [stripExtraDrops]
+        simp [List.append_assoc]
+      rw [hdecomp_strip] at hexec
+      have h0_card : (∅ : Finset Clause).card ≤ k_opt := by simp
+      rcases ValidOfflineExec.split_append (stripExtraDrops ret₀ ++ [.access x₁])
+          (flattenShiftedIntervals (stripExtraDrops mid₁) (stripTailPhases tl)) h0_card hexec with
+        ⟨C₁, l_first, l_rest, he_first, he_rest, rfl⟩
+      have hC₁ := ValidOfflineExec.mem_end_after_trailing_access h0_card he_first
+      have hx₁_sub : ({x₁} : Finset Clause) ⊆
+          accessedClauses (stripExtraDrops ret₀ ++ [.access x₁]) := by
+        rw [accessedClauses_append, hret_empty]
+        simp
+      have hl_first : 1 ≤ l_first := by
+        have hb := opt_interval_loads_lower_bound he_first hx₁_sub
+        simpa using hb
+      have hl_rest := opt_loads_shifted_intervals_ge hk_opt1 hle (stripTailPhases tl)
+        x₁ (stripExtraDrops mid₁) C₁ C_end l_rest hspine.2 hC₁.1 hC₁.2 he_rest
+      rw [stripTailPhases_length] at hl_rest
+      simp only [Nat.add_sub_cancel]
+      omega
+
+/-- **Theorem 2G(3c-+E) (Competitive LRU Clause-Reload Bound with `+ E` Extra Live Deletions,
+Vol. I Eq. 4.1s & Vol. III §C.7)**:
+On any valid interleaved stream of clause accesses, permanent retractions, and online
+`.extraLiveDrop` resident live-page deletions (`1 ≤ k_opt ≤ k`, `onLoads = lruExtLoads k [] stream`,
+`E = lruExtDrops k [] stream`), relative to *every* capacity-`k_opt` offline execution (`ValidOfflineExec`
+or `ValidStrictOfflineExec`):
+`(onLoads : ℚ) ≤ ((k : ℚ) / (k - k_opt + 1 : ℚ)) * (optLoads : ℚ) + k + E`. -/
+theorem thm2G_3_competitive_lru_with_extra_live_drops_rat {Clause : Type*} [DecidableEq Clause]
+    {k k_opt : ℕ} (hk_opt1 : 1 ≤ k_opt) (hle : k_opt ≤ k)
+    {stream : List (ExtendedLedgerEvent Clause)} (hval : ValidExtendedClauseStream ∅ stream)
+    {C_end : Finset Clause} {optLoads : ℕ}
+    (hopt : ValidOfflineExec k_opt ∅ (stripExtraDrops stream) C_end optLoads) :
+    let onLoads := lruExtLoads k [] stream
+    let E := lruExtDrops k [] stream
+    (onLoads : ℚ) ≤
+      ((k : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (optLoads : ℚ) + (k : ℚ) + (E : ℚ) := by
+  intro onLoads E
+  have hd_eq : ((k - k_opt + 1 : ℕ) : ℚ) = (k : ℚ) - (k_opt : ℚ) + 1 := by
+    rw [Nat.cast_add, Nat.cast_sub hle, Nat.cast_one]
+  have hd_pos : (0 : ℚ) < (k : ℚ) - (k_opt : ℚ) + 1 := by
+    rw [← hd_eq]
+    exact_mod_cast (show 0 < k - k_opt + 1 by omega)
+  by_cases hne : (accessedClauses (stripExtraDrops stream)).Nonempty
+  · rcases thm2G_3_extended_lru_phase_bounds hk_opt1 hle hval hne with
+      ⟨P, _, hon_le, hopt_ge⟩
+    have hopt_low := hopt_ge C_end optLoads hopt
+    have hmul_le : (P - 1) * (k - k_opt + 1) ≤ optLoads := by omega
+    have hmul_q : ((P - 1 : ℕ) : ℚ) * ((k : ℚ) - (k_opt : ℚ) + 1) ≤ (optLoads : ℚ) := by
+      rw [← hd_eq]
+      exact_mod_cast hmul_le
+    have hP_div : ((P - 1 : ℕ) : ℚ) ≤ (optLoads : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1) :=
+      (le_div_iff₀ hd_pos).mpr hmul_q
+    have hon_q : (onLoads : ℚ) ≤ ((P - 1 : ℕ) : ℚ) * (k : ℚ) + (k : ℚ) + (E : ℚ) := by
+      have hc : (onLoads : ℚ) ≤ (((P - 1) * k + k + E : ℕ) : ℚ) := by exact_mod_cast hon_le
+      simpa [Nat.cast_add, Nat.cast_mul, add_assoc] using hc
+    have hmul_k : ((P - 1 : ℕ) : ℚ) * (k : ℚ) ≤
+        ((optLoads : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (k : ℚ) :=
+      mul_le_mul_of_nonneg_right hP_div (Nat.cast_nonneg k)
+    have hrew : ((optLoads : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (k : ℚ) =
+        ((k : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (optLoads : ℚ) := by ring
+    linarith
+  · rw [Finset.not_nonempty_iff_eq_empty] at hne
+    have hnone : extSplitFirstAccess stream = none := by
+      cases hs : extSplitFirstAccess stream with
+      | none => rfl
+      | some triple =>
+        rcases triple with ⟨ret₀, x₁, after₁⟩
+        rcases extSplitFirstAccess_some stream hs with ⟨heq, _⟩
+        rw [heq, stripExtraDrops_append, accessedClauses_append] at hne
+        have : x₁ ∈ accessedClauses (stripExtraDrops ret₀) ∪
+            accessedClauses (stripExtraDrops (.access x₁ :: after₁)) :=
+          Finset.mem_union_right _ (Finset.mem_insert_self x₁ _)
+        rw [hne] at this
+        simp at this
+    have hon0 : onLoads = 0 := extSplitFirstAccess_none k stream hnone
+    rw [hon0]
+    simp only [Nat.cast_zero]
+    have hnn1 : (0 : ℚ) ≤ ((k : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (optLoads : ℚ) :=
+      mul_nonneg (div_nonneg (Nat.cast_nonneg k) hd_pos.le) (Nat.cast_nonneg optLoads)
+    have hnn2 : (0 : ℚ) ≤ (k : ℚ) + (E : ℚ) := by positivity
+    linarith
+
+/-- Strict cumulative-revocation specialization of Eq. (4.1s) over `ℚ`. -/
+theorem thm2G_3_competitive_lru_with_extra_live_drops_strict_rat {Clause : Type*}
+    [DecidableEq Clause] {k k_opt : ℕ} (hk_opt1 : 1 ≤ k_opt) (hle : k_opt ≤ k)
+    {stream : List (ExtendedLedgerEvent Clause)} (hval : ValidExtendedClauseStream ∅ stream)
+    {C_end : Finset Clause} {optLoads : ℕ}
+    (hopt : ValidStrictOfflineExec k_opt ∅ ∅ (stripExtraDrops stream) C_end optLoads) :
+    let onLoads := lruExtLoads k [] stream
+    let E := lruExtDrops k [] stream
+    (onLoads : ℚ) ≤
+      ((k : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (optLoads : ℚ) + (k : ℚ) + (E : ℚ) :=
+  thm2G_3_competitive_lru_with_extra_live_drops_rat hk_opt1 hle hval hopt.toValidOfflineExec
+
+/-- Physical-isolation (`E = 0`) pure-LRU corollary over `ℚ`, derived immediately from
+`thm2G_3_competitive_lru_with_extra_live_drops_rat` via `embedPureLedgerStream`. -/
+theorem thm2G_3_physical_isolation_pure_lru_rat_corollary {Clause : Type*} [DecidableEq Clause]
+    {k k_opt : ℕ} (hk_opt1 : 1 ≤ k_opt) (hle : k_opt ≤ k)
+    {stream : List (LedgerStreamEvent Clause)} (hval : ValidClauseStream ∅ stream)
+    {C_end : Finset Clause} {optLoads : ℕ}
+    (hopt : ValidOfflineExec k_opt ∅ stream C_end optLoads) :
+    (lruLoads k [] stream : ℚ) ≤
+      ((k : ℚ) / ((k : ℚ) - (k_opt : ℚ) + 1)) * (optLoads : ℚ) + (k : ℚ) := by
+  have hext_val : ValidExtendedClauseStream ∅ (embedPureLedgerStream stream) := by
+    rw [validExtendedClauseStream_iff_strip, stripExtraDrops_embedPure]
+    exact hval
+  have hopt_ext : ValidOfflineExec k_opt ∅
+      (stripExtraDrops (embedPureLedgerStream stream)) C_end optLoads := by
+    rwa [stripExtraDrops_embedPure]
+  have hb := thm2G_3_competitive_lru_with_extra_live_drops_rat hk_opt1 hle hext_val hopt_ext
+  dsimp only at hb
+  rcases lruExt_embedPure_eq k stream [] with ⟨hloads, hdrops, _⟩
+  rw [hloads, hdrops] at hb
+  simpa using hb
+
+/-- Extended `7`-access `[A, B, A, B, A, B, A]` stream for Counterexample C71(a) (`false = A`,
+`true = B`, zero retractions) where same-cache `(1, 2)` hysteresis drops the oldest resident live
+page back to occupancy `1` whenever occupancy hits `2`. -/
+def c71aExtStream : List (ExtendedLedgerEvent Bool) :=
+  [.access false,
+   .access true, .extraLiveDrop false,
+   .access false, .extraLiveDrop true,
+   .access true, .extraLiveDrop false,
+   .access false, .extraLiveDrop true,
+   .access true, .extraLiveDrop false,
+   .access false]
+
+/-- **Counterexample C71(a) (Same-Cache `(1, 2)` Hysteresis Breaks `E = 0` Pure-LRU Bound,
+Restored by `+ E`, Vol. I Eq. 4.1s & Vol. IV Table C71(a))**:
+At `k = k_opt = 2` on `[A, B, A, B, A, B, A]` (`7` steps, zero retractions):
+1. Same-cache `(1, 2)` hysteresis pays `onLoads = 7` loads and `E = 5` live resident deletions;
+2. `OPT(2)` (attained by pure `2`-slot LRU under `ValidStrictOfflineExec`) pays `optLoads = 2` loads;
+3. Without `+ E`, `7 > ((2 : ℚ) / (2 - 2 + 1)) * 2 + 2 = 6` strictly violates the `E = 0` bound;
+4. Including `+ E` (`E = 5`) restores Eq. (4.1s): `7 ≤ 6 + 5 = 11`. -/
+theorem c71a_same_cache_hysteresis_breaks_pure_lru_bound :
+    let demandStream := stripExtraDrops c71aExtStream
+    let onLoads := lruExtLoads 2 [] c71aExtStream
+    let E := lruExtDrops 2 [] c71aExtStream
+    let optLoads := lruLoads 2 [] demandStream
+    ValidExtendedClauseStream ∅ c71aExtStream ∧
+      demandStream.length = 7 ∧
+      onLoads = 7 ∧
+      E = 5 ∧
+      optLoads = 2 ∧
+      ValidStrictOfflineExec 2 ∅ ∅ demandStream
+        (lruRunCache 2 [] demandStream).toFinset optLoads ∧
+      (((2 : ℚ) / ((2 : ℚ) - (2 : ℚ) + 1)) * (optLoads : ℚ) + (2 : ℚ) = 6) ∧
+      ((onLoads : ℚ) > ((2 : ℚ) / ((2 : ℚ) - (2 : ℚ) + 1)) * (optLoads : ℚ) + (2 : ℚ)) ∧
+      ((onLoads : ℚ) ≤
+        ((2 : ℚ) / ((2 : ℚ) - (2 : ℚ) + 1)) * (optLoads : ℚ) + (2 : ℚ) + (E : ℚ)) := by
+  intro demandStream onLoads E optLoads
+  have hval_ext : ValidExtendedClauseStream ∅ c71aExtStream := by
+    simp [ValidExtendedClauseStream, c71aExtStream]
+  have hval_dem : ValidClauseStream ∅ demandStream :=
+    (validExtendedClauseStream_iff_strip ∅ c71aExtStream).mp hval_ext
+  have hlen7 : demandStream.length = 7 := by decide
+  have hon7 : onLoads = 7 := by decide
+  have hE5 : E = 5 := by decide
+  have hopt2 : optLoads = 2 := by decide
+  have hstrict : ValidStrictOfflineExec 2 ∅ ∅ demandStream
+      (lruRunCache 2 [] demandStream).toFinset optLoads :=
+    lru_satisfies_validStrictOfflineExec (by decide) hval_dem
+  refine ⟨hval_ext, hlen7, hon7, hE5, hopt2, hstrict, ?_, ?_, ?_⟩
+  · rw [hopt2]; norm_num
+  · rw [hon7, hopt2]; norm_num
+  · rw [hon7, hopt2, hE5]; norm_num
+
 /-! ### 2G(3d): Piecewise-Monotone Support Cache Recovery Bound `(R_ret + 1) * RStar τ ε` -/
 
 /-- **Theorem 2G(3d) (Piecewise-Monotone Support Cache Recovery Bound, Vol. I §3.4 &
@@ -3108,6 +6214,214 @@ theorem thm2G_3_piecewise_monotone_support_recovery_bound {U : Type*} [Decidable
     _ = s * RStar τ ε := by simp
     _ ≤ (R_ret + 1) * RStar τ ε := Nat.mul_le_mul_right (RStar τ ε) hseg
 
+/-- Intra-segment structured support-cache trajectory predicate requiring that within the segment
+`0 .. T_seg`, both the feasible support family `ℱ_traj t ≡ ℱ_fixed` and nonnegative component cost
+vector `c_traj t ≡ c_fixed` remain constant while paid sets `V_traj` grow monotonically
+(Vol. I §3.4 Theorem 2G(3) & Vol. III §C.7). -/
+structure IsStructuredFixedSegmentRun {U : Type*} [DecidableEq U]
+    (τ ε : ℝ) (T_seg : ℕ)
+    (c_traj : ℕ → U → ℝ)
+    (ℱ_traj : ℕ → Finset (Finset U))
+    (V_traj : ℕ → Finset U)
+    (R_seg : ℕ) (t_rec : ℕ → ℕ) (A_rec : ℕ → Finset U) : Prop where
+  fixed_cost   : ∃ c_fixed : U → ℝ, (∀ u, 0 ≤ c_fixed u) ∧ ∀ t ≤ T_seg, c_traj t = c_fixed
+  fixed_family : ∃ ℱ_fixed : Finset (Finset U), ∀ t ≤ T_seg, ℱ_traj t = ℱ_fixed
+  mono_paid    : ∀ t₁ t₂, t₁ ≤ t₂ → t₂ ≤ T_seg → V_traj t₁ ⊆ V_traj t₂
+  one_le_R     : 1 ≤ R_seg
+  t_zero       : t_rec 0 = 0
+  t_strict     : ∀ k, k + 1 < R_seg → t_rec k < t_rec (k + 1)
+  t_le_T       : ∀ k, k < R_seg → t_rec k ≤ T_seg
+  minimizer    : ∀ k, k < R_seg →
+    IsParamMinimizer (c_traj (t_rec k)) τ (ℱ_traj (t_rec k)) (V_traj (t_rec k)) (A_rec k)
+  trigger      : ∀ k, k + 1 < R_seg →
+    (1 + ε) * paramCost (c_traj (t_rec (k + 1))) τ (A_rec (k + 1)) (V_traj (t_rec (k + 1))) <
+      paramCost (c_traj (t_rec (k + 1))) τ (A_rec k) (V_traj (t_rec (k + 1)))
+
+/-- **Theorem 2G(3d-Structured) (Structured Fixed-`(ℱ, c)` + Monotone-`V_t` Segmented Support
+Recovery Bound, Vol. I §3.4 & Vol. III §C.7)**:
+When `E_seg` non-monotone / candidate-family-change / cost-change events partition the timeline into
+`s ≤ E_seg + 1` segments, and within each segment `(ℱ_t, c_t)` is fixed while `V_t` is monotone
+non-decreasing, each segment incurs at most `RStar τ ε` recoveries and total recoveries satisfy
+`∑_{i < s} R_i ≤ (E_seg + 1) * RStar τ ε`. -/
+theorem thm2G_3_structured_fixed_family_cost_segmented_recovery_bound {U : Type*} [DecidableEq U]
+    {τ ε : ℝ} (hτ0 : 0 < τ) (hτ1 : τ ≤ 1) (hε : 0 < ε)
+    {s E_seg : ℕ} (hseg : s ≤ E_seg + 1)
+    {T R : Fin s → ℕ}
+    {c_traj : Fin s → ℕ → U → ℝ}
+    {ℱ_traj : Fin s → ℕ → Finset (Finset U)}
+    {V_traj : Fin s → ℕ → Finset U}
+    {t_rec : Fin s → ℕ → ℕ}
+    {A_rec : Fin s → ℕ → Finset U}
+    (hruns : ∀ i : Fin s,
+      IsStructuredFixedSegmentRun τ ε (T i) (c_traj i) (ℱ_traj i) (V_traj i)
+        (R i) (t_rec i) (A_rec i)) :
+    (∀ i : Fin s, R i ≤ RStar τ ε) ∧
+      ∑ i : Fin s, R i ≤ (E_seg + 1) * RStar τ ε := by
+  have hper_seg : ∀ i : Fin s, R i ≤ RStar τ ε := by
+    intro i
+    have hr := hruns i
+    rcases hr.fixed_cost with ⟨c_fix, hc_nn, hc_eq⟩
+    rcases hr.fixed_family with ⟨ℱ_fix, hℱ_eq⟩
+    have hseq : IsLazyExactRecoverySeq c_fix τ ε ℱ_fix (T i) (V_traj i)
+        (R i) (t_rec i) (A_rec i) := {
+      one_le_R := hr.one_le_R
+      t_zero := hr.t_zero
+      t_strict := hr.t_strict
+      t_le_T := hr.t_le_T
+      minimizer := fun k hk ↦ by
+        have ht := hr.t_le_T k hk
+        have hm := hr.minimizer k hk
+        rwa [hc_eq (t_rec i k) ht, hℱ_eq (t_rec i k) ht] at hm
+      trigger := fun k hk ↦ by
+        have ht := hr.t_le_T (k + 1) hk
+        have htr := hr.trigger k hk
+        rwa [hc_eq (t_rec i (k + 1)) ht] at htr
+    }
+    exact thm4C_2_unconditional_upper_bound hc_nn hτ0 hτ1 hε hr.mono_paid hseq
+  refine ⟨hper_seg, ?_⟩
+  calc ∑ i : Fin s, R i
+      ≤ ∑ _i : Fin s, RStar τ ε := Finset.sum_le_sum fun i _ ↦ hper_seg i
+    _ = s * RStar τ ε := by simp
+    _ ≤ (E_seg + 1) * RStar τ ε := Nat.mul_le_mul_right (RStar τ ε) hseg
+
+/-- **Theorem 2G(3d-VaryingBridge) (DynamicSupportCache Drift Bridge & Necessity of Fixed
+Intra-Segment `ℱ`, Vol. I §3.4 & Vol. IV Table C69(a))**:
+1. **Varying-objective bridge to `DynamicSupportCache`**: When positive support objectives
+   `f_t(A) > 0` vary within a segment over candidate pool `𝒳`, lazy `(1 + ε)`-triggered exact
+   recoveries are bounded by `1 + ⌊(∑_{s=1}^T projectiveDrift 𝒳 h𝒳 f s) / log(1 + ε)⌋₊`
+   (`AlayaFormal.SharedCost.thm4C_1_projective_drift_lazy_recovery_bound`);
+2. **Necessity of fixed intra-segment `ℱ` (C69(a))**: Even with `E_seg = 0` retractions (`s = 1`),
+   `V_t ≡ ∅` (monotone!), fixed weights `c(k) = (1/3)^k`, and `τ = 1, ε = 1`, allowing `ℱ_t` to
+   expand by one cheaper singleton `{t}` per step forces a recovery trigger at **every** step
+   `0 .. T` (`R = T + 1 > (0 + 1) * RStar 1 1` at `T = RStar 1 1`). -/
+theorem thm2G_3_varying_family_drift_bridge_and_c69a_necessity :
+    ((∀ {U : Type} (𝒳 : Finset (Finset U)) (h𝒳 : 𝒳.Nonempty)
+        {f : ℕ → Finset U → ℝ} {T R : ℕ} (_hf : ∀ s ≤ T, ∀ A ∈ 𝒳, 0 < f s A)
+        {ε : ℝ} (_hε : 0 < ε) {t : ℕ → ℕ} {A_rec : ℕ → Finset U},
+        t 0 = 0 →
+        (∀ k, k + 1 < R → t k < t (k + 1)) →
+        (∀ k, k < R → t k ≤ T) →
+        (∀ k, k < R → A_rec k ∈ 𝒳) →
+        (∀ k, k < R → ∀ A ∈ 𝒳, f (t k) (A_rec k) ≤ f (t k) A) →
+        (∀ k, k + 1 < R → (1 + ε) * f (t (k + 1)) (A_rec (k + 1)) < f (t (k + 1)) (A_rec k)) →
+        R ≤ 1 + ⌊(∑ s ∈ Finset.Icc 1 T, projectiveDrift 𝒳 h𝒳 f s) / Real.log (1 + ε)⌋₊) ∧
+      (let T := RStar 1 1
+       let c : ℕ → ℝ := fun k ↦ ((1 : ℝ) / 3) ^ k
+       let ℱ_t : ℕ → Finset (Finset ℕ) := fun t ↦ (Finset.range (t + 1)).image fun k ↦ {k}
+       let V_t : ℕ → Finset ℕ := fun _ ↦ ∅
+       let A_rec : ℕ → Finset ℕ := fun k ↦ {k}
+       (∀ t₁ t₂, t₁ ≤ t₂ → V_t t₁ ⊆ V_t t₂) ∧
+       (∀ k ≤ T, IsParamMinimizer c 1 (ℱ_t k) (V_t k) (A_rec k)) ∧
+       (∀ k < T,
+         (1 + (1 : ℝ)) * paramCost c 1 (A_rec (k + 1)) (V_t (k + 1)) <
+           paramCost c 1 (A_rec k) (V_t (k + 1))) ∧
+       (0 + 1) * RStar 1 1 < T + 1)) := by
+  refine ⟨?_, ?_⟩
+  · intro U 𝒳 h𝒳 f T R hf ε hε t A_rec ht0 ht_str ht_le hmem hmin htrig
+    have hα : (1 : ℝ) < 1 + ε := by linarith
+    have hb := (thm4C_1_projective_drift_lazy_recovery_bound 𝒳 h𝒳 hf
+      (β := 1) (α := 1 + ε) le_rfl hα ht0 ht_str ht_le hmem
+      (fun k hk A hA ↦ by simpa using hmin k hk A hA)
+      (fun k hk ↦ ⟨A_rec (k + 1), hmem (k + 1) hk, htrig k hk⟩)).2
+    rwa [div_one] at hb
+  · intro T c ℱ_t V_t A_rec
+    have hpc : ∀ k : ℕ, paramCost c 1 {k} ∅ = ((1 : ℝ) / 3) ^ k := by
+      intro k
+      unfold paramCost
+      simp [setCost, c]
+    refine ⟨fun _ _ _ ↦ Finset.Subset.rfl, ?_, ?_, by dsimp [T]; omega⟩
+    · intro k _
+      refine ⟨Finset.mem_image.mpr ⟨k, Finset.mem_range.mpr (by omega), rfl⟩, ?_⟩
+      intro B hB
+      rcases Finset.mem_image.mp hB with ⟨j, hj_range, rfl⟩
+      have hjk : j ≤ k := by rw [Finset.mem_range] at hj_range; omega
+      dsimp only [V_t, A_rec]
+      rw [hpc k, hpc j]
+      exact pow_le_pow_of_le_one (by norm_num) (by norm_num) hjk
+    · intro k _
+      dsimp only [V_t, A_rec]
+      rw [hpc (k + 1), hpc k, pow_succ]
+      have hpos : (0 : ℝ) < ((1 : ℝ) / 3) ^ k := by positivity
+      linarith
+
 end Theorem2G3
+
+/-! ## Pinned Issuance Under Soft Eviction
+
+These safety consequences complement the canonical C66 reference-count and sealing examples;
+they do not rename C66(a) or C66(b), which have different statements in Volume IV. -/
+
+/-- The logical envelope belongs to the pinned zone. The soft zone can cache arbitrary navigation
+or utility data, but does not supply premises for a universal issuance certificate. -/
+structure DualZoneIssuanceState (W Soft : Type*) where
+  pin : Set W
+  soft : List Soft
+
+/-- A nonempty pinned envelope certifies the universal target. -/
+def CanIssueFromPins {W Soft : Type*} (st : DualZoneIssuanceState W Soft) (Q : Set W) : Prop :=
+  st.pin.Nonempty ∧ st.pin ⊆ Q
+
+/-- Arbitrary soft replacement includes every drop, eviction, and reordering of the soft zone. -/
+def replaceSoftZone {W Soft : Type*} (st : DualZoneIssuanceState W Soft)
+    (soft' : List Soft) : DualZoneIssuanceState W Soft :=
+  { st with soft := soft' }
+
+/-- Soft eviction preserves both the issuance decision and its zero-false-issuance meaning.
+Soundness is a logical containment of all compatible worlds, independent of their probabilities. -/
+theorem thm2G_1_dual_zone_soft_eviction_zero_false_issuance {W Soft : Type*}
+    {Ω Q : Set W} (hΩ : Ω.Nonempty) (st : DualZoneIssuanceState W Soft)
+    (hsound : Ω ⊆ st.pin) (soft' : List Soft) :
+    (replaceSoftZone st soft').pin.Nonempty ∧
+    Ω ⊆ (replaceSoftZone st soft').pin ∧
+    (CanIssueFromPins (replaceSoftZone st soft') Q ↔ CanIssueFromPins st Q) ∧
+    (CanIssueFromPins (replaceSoftZone st soft') Q → Ω ⊆ Q) := by
+  refine ⟨hΩ.mono hsound, hsound, Iff.rfl, ?_⟩
+  intro hissue
+  exact hsound.trans hissue.2
+
+/-- Positive issuance survives complete soft-zone erasure with a genuinely excluded false world. -/
+theorem dual_zone_soft_eviction_positive_witness :
+    let st : DualZoneIssuanceState Bool ℕ := { pin := {false}, soft := [1, 2, 3] }
+    CanIssueFromPins st {false} ∧
+    CanIssueFromPins (replaceSoftZone st []) {false} ∧
+    (replaceSoftZone st []).soft = [] ∧
+    true ∉ (replaceSoftZone st []).pin := by
+  refine ⟨⟨⟨false, rfl⟩, Set.Subset.rfl⟩, ⟨⟨false, rfl⟩, Set.Subset.rfl⟩, rfl, ?_⟩
+  simp [replaceSoftZone]
+
+/-- Actual one-slot LRU evicts a cold logical constraint when a soft entry is loaded. The resulting
+envelope resurrects the false world, so the old issuance certificate cannot be reused. LRU alone
+does not issue an answer; false issuance additionally requires this unsound certificate reuse. -/
+theorem single_pool_lru_cold_constraint_resurrection :
+    let Γ : Bool → Set Bool := fun c ↦ if c then Set.univ else {false}
+    let envelope : List Bool → Set Bool := fun keys ↦ {w | ∀ c ∈ keys, w ∈ Γ c}
+    let next := (lruStep 1 [false] (.access true)).1
+    next = [true] ∧
+    envelope [false] ⊆ ({false} : Set Bool) ∧
+    true ∉ envelope [false] ∧
+    true ∈ envelope next ∧
+    ¬ envelope next ⊆ ({false} : Set Bool) := by
+  intro Γ envelope next
+  simp [envelope, Γ, next, lruStep, Set.subset_def]
+
+/-- For every positive tolerance below one, a normalized full-support distribution passes the
+`1 - δ` target-probability threshold while a false compatible world remains strictly positive. -/
+theorem numerical_threshold_does_not_certify_universal_target {δ : ℝ}
+    (hδ0 : 0 < δ) (hδ1 : δ < 1) :
+    let p : Bool → ℝ := fun w ↦ if w then δ / 2 else 1 - δ / 2
+    let Q : Finset Bool := {false}
+    IsSimplexDist Finset.univ p ∧
+    (∀ w : Bool, 0 < p w) ∧
+    1 - δ ≤ ∑ w ∈ Q, p w ∧
+    ∃ w ∈ (Finset.univ : Finset Bool), w ∉ Q ∧ 0 < p w := by
+  intro p Q
+  have hpos : ∀ w : Bool, 0 < p w := by
+    intro w
+    cases w <;> dsimp [p] <;> linarith
+  refine ⟨⟨fun w _ ↦ (hpos w).le, ?_⟩, hpos, ?_, true, Finset.mem_univ _, by decide, hpos true⟩
+  · simp [p]
+  · simp only [Q, Finset.sum_singleton]
+    dsimp [p]
+    linarith
 
 end AlayaFormal.OnlineState.SimulationCoverAndRecovery

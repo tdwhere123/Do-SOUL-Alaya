@@ -15,7 +15,11 @@ public import Mathlib.Data.Matrix.Basic
 public import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 public import Mathlib.Algebra.BigOperators.Ring.Finset
 public import Mathlib.Algebra.Order.BigOperators.Group.Finset
+public import Mathlib.LinearAlgebra.Dimension.Constructions
+public import Mathlib.LinearAlgebra.Dimension.Free
+public import Mathlib.LinearAlgebra.FiniteDimensional.Lemmas
 public import Mathlib.LinearAlgebra.Matrix.Rank
+public import Mathlib.LinearAlgebra.Matrix.ToLin
 public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.Ring
 public import Mathlib.Tactic.FieldSimp
@@ -29,6 +33,13 @@ public import Mathlib.Tactic.Positivity
 
 Formalizes Volume I §3.3 (**Theorem 2D(1)–(3)**, Eqs. 4.1h–4.1k), Volume III Part I §C.5
 complete proofs, and Volume IV Counterexamples **C57, C58, C59, C61**:
+
+Scope: Theorem 2D(1)'s Jensen equality characterization uses finite-discrete history
+laws (`[Fintype H]`), parallel to Corollary 2a in `LeftQuotient.lean`.
+Theorems 2D(2)–(3) establish exact algebraic span, linear independence, the exact
+dimension `∑ J ∈ C^↓, ∏ i ∈ J, (|D_i| - 1)`, and matrix pullback closure.
+The sparse compiler bound `O(m r_C poly(d,k,h) q^{k+h})` and the ordered-product
+tree runtime bounds remain manuscript-level algorithmic analyses.
 
 - **Theorem 2D(1) & Counterexample C57 (Eq. 4.1h)**:
   Scalar optimal value inequivalence across two states with identical `V*(s; u) = V*(t; u)` for all
@@ -376,6 +387,163 @@ theorem pureObs_voi_nonneg {n : ℕ} {Y Act : Type*} [Fintype Y]
   have hle : ∑ i : Fin n, p_Y y i * r a₀ i ≤ valueFn A hA r (p_Y y) :=
     Finset.le_sup' (fun a ↦ ∑ i : Fin n, p_Y y i * r a i) ha₀
   exact sub_nonneg.mpr (mul_le_mul_of_nonneg_left hle (hq_nonneg y))
+
+/-- Tower linearity on any summary fiber with strictly positive total mass (`w ≥ 0`). -/
+lemma fiberWeight_mul_expected_reward_of_pos {n : ℕ} {H Z Act : Type*} [Fintype H] [DecidableEq Z]
+    (w : H → ℝ) (p_H : H → Fin n → ℝ)
+    (r : Act → Fin n → ℝ) (φ : H → Z) {z : Z}
+    (hz_pos : 0 < fiberWeight w φ z) (a : Act) :
+    fiberWeight w φ z * (∑ i : Fin n, fiberPosterior w p_H φ z i * r a i) =
+      ∑ h ∈ summaryFiber φ z, w h * (∑ i : Fin n, p_H h i * r a i) := by
+  have hW : fiberWeight w φ z ≠ 0 := ne_of_gt hz_pos
+  rw [Finset.mul_sum]
+  have hcancel :
+      ∀ i : Fin n,
+        fiberWeight w φ z * (fiberPosterior w p_H φ z i * r a i) =
+          ∑ h ∈ summaryFiber φ z, w h * (p_H h i * r a i) := by
+    intro i
+    unfold fiberPosterior
+    have h1 :
+        fiberWeight w φ z * ((∑ h ∈ summaryFiber φ z, w h * p_H h i) / fiberWeight w φ z * r a i) =
+          (∑ h ∈ summaryFiber φ z, w h * p_H h i) * r a i := by
+      rw [← mul_assoc, mul_div_cancel₀ _ hW]
+    rw [h1, Finset.sum_mul]
+    refine Finset.sum_congr rfl fun h _ ↦ by ring
+  simp_rw [hcancel]
+  rw [Finset.sum_comm]
+  refine Finset.sum_congr rfl fun h _ ↦ ?_
+  rw [← Finset.mul_sum]
+
+/-- Fiber conditional Jensen inequality for general nonnegative history weights `w ≥ 0`. -/
+lemma fiber_value_le_sum_history_value_of_nonneg {n : ℕ} {H Z Act : Type*}
+    [Fintype H] [DecidableEq Z]
+    {w : H → ℝ} (hw_nn : ∀ h : H, 0 ≤ w h) (p_H : H → Fin n → ℝ)
+    (A : Finset Act) (hA : A.Nonempty) (r : Act → Fin n → ℝ) (φ : H → Z) (z : Z) :
+    fiberWeight w φ z * valueFn A hA r (fiberPosterior w p_H φ z) ≤
+      ∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h) := by
+  have hW_nn : 0 ≤ fiberWeight w φ z := Finset.sum_nonneg fun h _ ↦ hw_nn h
+  rcases eq_or_lt_of_le hW_nn with hW0 | hW_pos
+  · rw [← hW0, zero_mul]
+    exact Finset.sum_nonneg fun h hh ↦ by
+      have hw0 : w h = 0 → 0 ≤ w h * valueFn A hA r (p_H h) := fun h0 ↦ by rw [h0, zero_mul]
+      have hall0 : ∀ h' ∈ summaryFiber φ z, w h' = 0 :=
+        (Finset.sum_eq_zero_iff_of_nonneg (fun h' _ ↦ hw_nn h')).mp hW0.symm
+      exact hw0 (hall0 h hh)
+  · rcases exists_mem_eq_sup' A hA (fun a ↦ ∑ i : Fin n, fiberPosterior w p_H φ z i * r a i) with
+      ⟨a_z, ha_z, hsup⟩
+    change fiberWeight w φ z * A.sup' hA _ ≤ _
+    rw [hsup, fiberWeight_mul_expected_reward_of_pos w p_H r φ hW_pos a_z]
+    refine Finset.sum_le_sum fun h _ ↦ ?_
+    exact mul_le_mul_of_nonneg_left
+      (Finset.le_sup' (fun a ↦ ∑ i : Fin n, p_H h i * r a i) ha_z)
+      (hw_nn h)
+
+/-- **Theorem 2D(1) (Jensen Compression Loss Nonnegativity for Nonnegative Normalized Weights `w ≥ 0`)**:
+Extends `jensen_compression_loss_nonneg` to arbitrary nonnegative normalized weights `w ≥ 0, ∑ w = 1`
+allowing zero-probability histories and zero-mass summary fibers. -/
+theorem jensen_compression_loss_nonneg_of_nonneg {n : ℕ} {H Z Act : Type*}
+    [Fintype H] [DecidableEq Z]
+    {w : H → ℝ} (hw_nn : ∀ h : H, 0 ≤ w h) (hw_sum : ∑ h : H, w h = 1)
+    (p_H : H → Fin n → ℝ) (A : Finset Act) (hA : A.Nonempty)
+    (r : Act → Fin n → ℝ) (φ : H → Z) :
+    (∑ z ∈ (Finset.univ : Finset H).image φ, fiberWeight w φ z = 1) ∧
+      0 ≤ compressionLoss w p_H A hA r φ := by
+  refine ⟨?_, ?_⟩
+  · unfold fiberWeight
+    rw [← sum_univ_eq_sum_image_fiber φ w]
+    exact hw_sum
+  · unfold compressionLoss
+    rw [sum_univ_eq_sum_image_fiber φ (fun h ↦ w h * valueFn A hA r (p_H h)),
+      ← Finset.sum_sub_distrib]
+    refine Finset.sum_nonneg fun z _ ↦ ?_
+    linarith [fiber_value_le_sum_history_value_of_nonneg hw_nn p_H A hA r φ z]
+
+/-- **Theorem 2D(1) (Exact Zero-Loss Characterization for Nonnegative Normalized Weights, Eq. 4.1h)**:
+For any nonnegative normalized weights `w ≥ 0, ∑_h w_h = 1`, `Δ(φ) = 0` iff on every positive-mass
+summary fiber (`0 < fiberWeight w φ z`), there exists a single common action `a_z ∈ A` that is
+simultaneously optimal on every positive-mass history `h` (`0 < w h`) in that fiber. -/
+theorem jensen_compression_loss_eq_zero_iff_of_nonneg {n : ℕ} {H Z Act : Type*}
+    [Fintype H] [DecidableEq Z]
+    {w : H → ℝ} (hw_nn : ∀ h : H, 0 ≤ w h) (_hw_sum : ∑ h : H, w h = 1)
+    (p_H : H → Fin n → ℝ) (A : Finset Act) (hA : A.Nonempty)
+    (r : Act → Fin n → ℝ) (φ : H → Z) :
+    compressionLoss w p_H A hA r φ = 0 ↔
+      ∀ z : Z, 0 < fiberWeight w φ z →
+        ∃ a_z ∈ A, ∀ h : H, φ h = z → 0 < w h →
+          valueFn A hA r (p_H h) = ∑ i : Fin n, p_H h i * r a_z i := by
+  unfold compressionLoss
+  rw [sum_univ_eq_sum_image_fiber φ (fun h ↦ w h * valueFn A hA r (p_H h)),
+    ← Finset.sum_sub_distrib]
+  have hfiber_nonneg :
+      ∀ z ∈ (Finset.univ : Finset H).image φ,
+        0 ≤ (∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h)) -
+          fiberWeight w φ z * valueFn A hA r (fiberPosterior w p_H φ z) := by
+    intro z _
+    linarith [fiber_value_le_sum_history_value_of_nonneg hw_nn p_H A hA r φ z]
+  rw [Finset.sum_eq_zero_iff_of_nonneg hfiber_nonneg]
+  constructor
+  · intro hzero z hz_pos
+    have hz_mem : z ∈ (Finset.univ : Finset H).image φ := by
+      by_contra hnot
+      have hemp : summaryFiber φ z = ∅ := by
+        rw [Finset.eq_empty_iff_forall_notMem]
+        intro h hh
+        have hφ : φ h = z := (Finset.mem_filter.mp hh).2
+        exact hnot (Finset.mem_image.mpr ⟨h, Finset.mem_univ h, hφ⟩)
+      unfold fiberWeight at hz_pos
+      rw [hemp, Finset.sum_empty] at hz_pos
+      exact lt_irrefl 0 hz_pos
+    rcases exists_mem_eq_sup' A hA (fun a ↦ ∑ i : Fin n, fiberPosterior w p_H φ z i * r a i) with
+      ⟨a_z, ha_z, hsup⟩
+    refine ⟨a_z, ha_z, ?_⟩
+    have hz_eq := hzero z hz_mem
+    change (∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h)) -
+        fiberWeight w φ z * A.sup' hA _ = 0 at hz_eq
+    rw [hsup, fiberWeight_mul_expected_reward_of_pos w p_H r φ hz_pos a_z,
+      ← Finset.sum_sub_distrib] at hz_eq
+    have hterm_nn :
+        ∀ h ∈ summaryFiber φ z,
+          0 ≤ w h * valueFn A hA r (p_H h) - w h * (∑ i : Fin n, p_H h i * r a_z i) := by
+      intro h _
+      have hle : ∑ i : Fin n, p_H h i * r a_z i ≤ valueFn A hA r (p_H h) :=
+        Finset.le_sup' (fun a ↦ ∑ i : Fin n, p_H h i * r a i) ha_z
+      have hsub : 0 ≤ valueFn A hA r (p_H h) - ∑ i : Fin n, p_H h i * r a_z i := by linarith
+      nlinarith [hw_nn h, hsub]
+    rw [Finset.sum_eq_zero_iff_of_nonneg hterm_nn] at hz_eq
+    intro h hφ hw_pos_h
+    have hh : h ∈ summaryFiber φ z := by simp [summaryFiber, hφ]
+    have hterm := hz_eq h hh
+    have hsub : w h * (valueFn A hA r (p_H h) - ∑ i : Fin n, p_H h i * r a_z i) = 0 := by linarith
+    rcases mul_eq_zero.mp hsub with hbad | hdiff
+    · exact absurd hbad (ne_of_gt hw_pos_h)
+    · linarith
+  · intro hcommon z _
+    have hW_nn : 0 ≤ fiberWeight w φ z := Finset.sum_nonneg fun h _ ↦ hw_nn h
+    rcases eq_or_lt_of_le hW_nn with hW0 | hW_pos
+    · have hall0 : ∀ h ∈ summaryFiber φ z, w h = 0 :=
+        (Finset.sum_eq_zero_iff_of_nonneg (fun h _ ↦ hw_nn h)).mp hW0.symm
+      have hsum0 : ∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h) = 0 :=
+        Finset.sum_eq_zero fun h hh ↦ by rw [hall0 h hh, zero_mul]
+      rw [hsum0, ← hW0, zero_mul, sub_self]
+    · rcases hcommon z hW_pos with ⟨a_z, ha_z, hopt⟩
+      have hsum_eq :
+          ∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h) =
+            fiberWeight w φ z * (∑ i : Fin n, fiberPosterior w p_H φ z i * r a_z i) := by
+        rw [fiberWeight_mul_expected_reward_of_pos w p_H r φ hW_pos a_z]
+        refine Finset.sum_congr rfl fun h hh ↦ ?_
+        have hφ : φ h = z := (Finset.mem_filter.mp hh).2
+        rcases eq_or_lt_of_le (hw_nn h) with hw0 | hw_pos_h
+        · rw [← hw0, zero_mul, zero_mul]
+        · rw [hopt h hφ hw_pos_h]
+      have hub :
+          ∑ h ∈ summaryFiber φ z, w h * valueFn A hA r (p_H h) ≤
+            fiberWeight w φ z * valueFn A hA r (fiberPosterior w p_H φ z) := by
+        rw [hsum_eq]
+        exact mul_le_mul_of_nonneg_left
+          (Finset.le_sup' (fun a ↦ ∑ i : Fin n, fiberPosterior w p_H φ z i * r a i) ha_z)
+          (le_of_lt hW_pos)
+      have hlb := fiber_value_le_sum_history_value_of_nonneg hw_nn p_H A hA r φ z
+      linarith
 
 end Theorem2DPart1
 
@@ -743,6 +911,624 @@ theorem c58_linear_factorization_dim_lb {d r : ℕ}
   have hcard := hli.fintype_card_le_finrank
   rw [Module.finrank_fintype_fun_eq_card ℝ] at hcard
   simpa [Fintype.card_pi, Fintype.card_bool, Fintype.card_fin] using hcard
+
+/-! ### Constructive Minimal `{K_e}`-Invariant Subspace Stabilization & Coordinate Extraction (Eq. 4.1i) -/
+
+/-- Iterated linear pullback subspaces `V_0 = span(F₀)` and
+`V_{k+1} = V_k ⊔ ⨆_e K_e(V_k)` on `Fin n → ℝ` (Theorem 2D(2), Vol. I §3.3, Vol. III §C.5). -/
+def pullbackIterSubspace {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    ℕ → Submodule ℝ (Fin n → ℝ)
+  | 0 => Submodule.span ℝ (F₀ : Set (Fin n → ℝ))
+  | k + 1 =>
+      pullbackIterSubspace K F₀ k ⊔
+        ⨆ e : Ev, (pullbackIterSubspace K F₀ k).map (Matrix.mulVecLin (K e))
+
+/-- Monotone ascending chain `V_k ≤ V_{k+1}`. -/
+theorem pullbackIterSubspace_le_succ {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) (k : ℕ) :
+    pullbackIterSubspace K F₀ k ≤ pullbackIterSubspace K F₀ (k + 1) :=
+  le_sup_left
+
+theorem pullbackIterSubspace_mono {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    Monotone (pullbackIterSubspace K F₀) :=
+  monotone_nat_of_le_succ (pullbackIterSubspace_le_succ K F₀)
+
+/-- Once `V_{k+1} = V_k`, `V_k` is `{K_e}`-invariant and the chain stays constant for all `m ≥ k`. -/
+theorem pullbackIterSubspace_invariant_and_const_of_eq {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) {k : ℕ}
+    (hst : pullbackIterSubspace K F₀ (k + 1) = pullbackIterSubspace K F₀ k) :
+    (∀ (e : Ev), ∀ v ∈ pullbackIterSubspace K F₀ k,
+      (K e).mulVec v ∈ pullbackIterSubspace K F₀ k) ∧
+    (∀ m : ℕ, k ≤ m → pullbackIterSubspace K F₀ m = pullbackIterSubspace K F₀ k) := by
+  have hinv : ∀ (e : Ev), ∀ v ∈ pullbackIterSubspace K F₀ k,
+      (K e).mulVec v ∈ pullbackIterSubspace K F₀ k := by
+    intro e v hv
+    have hiSup_le :
+        (⨆ e' : Ev, (pullbackIterSubspace K F₀ k).map (Matrix.mulVecLin (K e'))) ≤
+          pullbackIterSubspace K F₀ k := by
+      calc
+        _ ≤ pullbackIterSubspace K F₀ k ⊔
+              ⨆ e' : Ev, (pullbackIterSubspace K F₀ k).map (Matrix.mulVecLin (K e')) :=
+          le_sup_right
+        _ = pullbackIterSubspace K F₀ (k + 1) := rfl
+        _ = pullbackIterSubspace K F₀ k := hst
+    have hmap_le : (pullbackIterSubspace K F₀ k).map (Matrix.mulVecLin (K e)) ≤
+        pullbackIterSubspace K F₀ k :=
+      le_trans (le_iSup (fun e' : Ev ↦
+        (pullbackIterSubspace K F₀ k).map (Matrix.mulVecLin (K e'))) e) hiSup_le
+    exact hmap_le ⟨v, hv, rfl⟩
+  refine ⟨hinv, ?_⟩
+  intro m hkm
+  induction m with
+  | zero =>
+    have hk0 : k = 0 := Nat.eq_zero_of_le_zero hkm
+    subst hk0; rfl
+  | succ m ih =>
+    rcases Nat.of_le_succ hkm with hle | rfl
+    · have hm : pullbackIterSubspace K F₀ m = pullbackIterSubspace K F₀ k := ih hle
+      change pullbackIterSubspace K F₀ m ⊔
+          (⨆ e : Ev, (pullbackIterSubspace K F₀ m).map (Matrix.mulVecLin (K e))) = _
+      rw [hm]
+      exact hst
+    · rfl
+
+/-- Finite-step dimension stabilization: `V_{k+1} = V_k` occurs at some
+`k ≤ n - Module.finrank ℝ V_0`. -/
+theorem pullbackIterSubspace_exists_stabilization {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    ∃ k ≤ n - Module.finrank ℝ (pullbackIterSubspace K F₀ 0),
+      pullbackIterSubspace K F₀ (k + 1) = pullbackIterSubspace K F₀ k := by
+  by_contra hno
+  push Not at hno
+  let B_steps := n - Module.finrank ℝ (pullbackIterSubspace K F₀ 0)
+  have htop_dim : Module.finrank ℝ (Fin n → ℝ) = n := by
+    simp [Module.finrank_fintype_fun_eq_card]
+  have hV0_le : Module.finrank ℝ (pullbackIterSubspace K F₀ 0) ≤ n := by
+    simpa [htop_dim] using Submodule.finrank_le (pullbackIterSubspace K F₀ 0)
+  have hgrow : ∀ j ≤ B_steps + 1,
+      Module.finrank ℝ (pullbackIterSubspace K F₀ 0) + j ≤
+        Module.finrank ℝ (pullbackIterSubspace K F₀ j) := by
+    intro j
+    induction j with
+    | zero => intro _; simp
+    | succ j ih =>
+      intro hj
+      have hj_le : j ≤ B_steps := by omega
+      have hne : pullbackIterSubspace K F₀ j ≠ pullbackIterSubspace K F₀ (j + 1) :=
+        (hno j hj_le).symm
+      have hlt : pullbackIterSubspace K F₀ j < pullbackIterSubspace K F₀ (j + 1) :=
+        lt_of_le_of_ne (pullbackIterSubspace_le_succ K F₀ j) hne
+      have hdim_lt :
+          Module.finrank ℝ (pullbackIterSubspace K F₀ j) <
+            Module.finrank ℝ (pullbackIterSubspace K F₀ (j + 1)) :=
+        Submodule.finrank_lt_finrank_of_lt hlt
+      have hprev := ih (by omega)
+      omega
+  have hfin_hi :
+      Module.finrank ℝ (pullbackIterSubspace K F₀ (B_steps + 1)) ≤ n := by
+    simpa [htop_dim] using Submodule.finrank_le (pullbackIterSubspace K F₀ (B_steps + 1))
+  have hfin_lo := hgrow (B_steps + 1) le_rfl
+  dsimp [B_steps] at hfin_lo hfin_hi
+  omega
+
+/-- Canonical stabilized minimal `{K_e}`-invariant pullback closure subspace
+`V_cl = V_{n - finrank(V_0)}`. -/
+def pullbackClosureSubspace {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    Submodule ℝ (Fin n → ℝ) :=
+  pullbackIterSubspace K F₀ (n - Module.finrank ℝ (pullbackIterSubspace K F₀ 0))
+
+/-- **Theorem 2D(2) (Stabilization & Unique Minimal `{K_e}`-Invariant Closure Subspace)**:
+1. `V_cl = pullbackClosureSubspace K F₀` stabilizes in `k ≤ n - finrank(V_0)` steps (`V_{k+1} = V_k = V_cl`);
+2. `F₀ ⊆ V_cl` and `V_cl` is `{K_e}`-invariant (`∀ e, ∀ v ∈ V_cl, (K e) *ᵥ v ∈ V_cl`);
+3. `V_cl` is `≤` every `{K_e}`-invariant submodule containing `F₀` (and is the **unique** submodule
+   with these three properties);
+4. `V_cl = span { (wordKernel K w) *ᵥ f | w ∈ Ev*, f ∈ F₀ }`. -/
+theorem pullbackClosureSubspace_unique_minimal {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    (∃ k ≤ n - Module.finrank ℝ (pullbackIterSubspace K F₀ 0),
+      pullbackIterSubspace K F₀ (k + 1) = pullbackIterSubspace K F₀ k ∧
+      pullbackClosureSubspace K F₀ = pullbackIterSubspace K F₀ k) ∧
+    ((F₀ : Set (Fin n → ℝ)) ⊆ (pullbackClosureSubspace K F₀ : Set (Fin n → ℝ))) ∧
+    (∀ (e : Ev), ∀ v ∈ pullbackClosureSubspace K F₀,
+      (K e).mulVec v ∈ pullbackClosureSubspace K F₀) ∧
+    (∀ W : Submodule ℝ (Fin n → ℝ),
+      (F₀ : Set (Fin n → ℝ)) ⊆ (W : Set (Fin n → ℝ)) →
+      (∀ (e : Ev), ∀ v ∈ W, (K e).mulVec v ∈ W) →
+      pullbackClosureSubspace K F₀ ≤ W) ∧
+    (∀ W : Submodule ℝ (Fin n → ℝ),
+      (((F₀ : Set (Fin n → ℝ)) ⊆ (W : Set (Fin n → ℝ)) ∧
+        (∀ (e : Ev), ∀ v ∈ W, (K e).mulVec v ∈ W) ∧
+        (∀ W' : Submodule ℝ (Fin n → ℝ),
+          (F₀ : Set (Fin n → ℝ)) ⊆ (W' : Set (Fin n → ℝ)) →
+          (∀ (e : Ev), ∀ v ∈ W', (K e).mulVec v ∈ W') → W ≤ W')) ↔
+        W = pullbackClosureSubspace K F₀)) ∧
+    (pullbackClosureSubspace K F₀ =
+      Submodule.span ℝ {g | ∃ (w : List Ev) (f : Fin n → ℝ),
+        f ∈ F₀ ∧ g = (wordKernel K w).mulVec f}) := by
+  rcases pullbackIterSubspace_exists_stabilization K F₀ with ⟨k₀, hk₀_le, hk₀_eq⟩
+  rcases pullbackIterSubspace_invariant_and_const_of_eq K F₀ hk₀_eq with ⟨hinv_k₀, hconst_k₀⟩
+  have hcl_eq : pullbackClosureSubspace K F₀ = pullbackIterSubspace K F₀ k₀ :=
+    hconst_k₀ _ hk₀_le
+  have hseed : (F₀ : Set (Fin n → ℝ)) ⊆ (pullbackClosureSubspace K F₀ : Set (Fin n → ℝ)) := by
+    have h0_le : pullbackIterSubspace K F₀ 0 ≤ pullbackClosureSubspace K F₀ :=
+      pullbackIterSubspace_mono K F₀ (Nat.zero_le _)
+    exact Set.Subset.trans Submodule.subset_span h0_le
+  have hinv : ∀ (e : Ev), ∀ v ∈ pullbackClosureSubspace K F₀,
+      (K e).mulVec v ∈ pullbackClosureSubspace K F₀ := by
+    rw [hcl_eq]
+    exact hinv_k₀
+  have hmin : ∀ W : Submodule ℝ (Fin n → ℝ),
+      (F₀ : Set (Fin n → ℝ)) ⊆ (W : Set (Fin n → ℝ)) →
+      (∀ (e : Ev), ∀ v ∈ W, (K e).mulVec v ∈ W) →
+      pullbackClosureSubspace K F₀ ≤ W := by
+    intro W hFW hKW
+    have hall : ∀ m : ℕ, pullbackIterSubspace K F₀ m ≤ W := by
+      intro m
+      induction m with
+      | zero => exact Submodule.span_le.mpr hFW
+      | succ m ih =>
+        refine sup_le ih (iSup_le fun e ↦ ?_)
+        rintro _ ⟨v, hv, rfl⟩
+        exact hKW e v (ih hv)
+    exact hall _
+  have huniq : ∀ W : Submodule ℝ (Fin n → ℝ),
+      (((F₀ : Set (Fin n → ℝ)) ⊆ (W : Set (Fin n → ℝ)) ∧
+        (∀ (e : Ev), ∀ v ∈ W, (K e).mulVec v ∈ W) ∧
+        (∀ W' : Submodule ℝ (Fin n → ℝ),
+          (F₀ : Set (Fin n → ℝ)) ⊆ (W' : Set (Fin n → ℝ)) →
+          (∀ (e : Ev), ∀ v ∈ W', (K e).mulVec v ∈ W') → W ≤ W')) ↔
+        W = pullbackClosureSubspace K F₀) := by
+    intro W
+    constructor
+    · rintro ⟨hFW, hKW, hWmin⟩
+      exact le_antisymm (hWmin _ hseed hinv) (hmin W hFW hKW)
+    · rintro rfl
+      exact ⟨hseed, hinv, hmin⟩
+  have hword :
+      pullbackClosureSubspace K F₀ =
+        Submodule.span ℝ {g | ∃ (w : List Ev) (f : Fin n → ℝ),
+          f ∈ F₀ ∧ g = (wordKernel K w).mulVec f} := by
+    set W_word := Submodule.span ℝ {g | ∃ (w : List Ev) (f : Fin n → ℝ),
+      f ∈ F₀ ∧ g = (wordKernel K w).mulVec f}
+    apply le_antisymm
+    · refine hmin W_word ?_ ?_
+      · intro f hf
+        refine Submodule.subset_span ⟨[], f, hf, ?_⟩
+        simp [wordKernel]
+      · intro e v hv
+        have hmap : (Matrix.mulVecLin (K e)) v ∈ W_word := by
+          refine Submodule.span_induction ?_ ?_ ?_ ?_ hv
+          · rintro _ ⟨w, f, hf, rfl⟩
+            refine Submodule.subset_span ⟨e :: w, f, hf, ?_⟩
+            change (K e).mulVec ((wordKernel K w).mulVec f) =
+              (K e * wordKernel K w).mulVec f
+            rw [mulVec_mul_eq]
+          · simp
+          · intro x y _ _ hx hy
+            rw [map_add]
+            exact W_word.add_mem hx hy
+          · intro c x _ hx
+            rw [map_smul]
+            exact W_word.smul_mem c hx
+        exact hmap
+    · rw [Submodule.span_le]
+      rintro _ ⟨w, f, hf, rfl⟩
+      induction w with
+      | nil =>
+        simpa [wordKernel] using hseed hf
+      | cons e w ih =>
+        change (K e * wordKernel K w).mulVec f ∈ pullbackClosureSubspace K F₀
+        rw [mulVec_mul_eq]
+        exact hinv e _ ih
+  exact ⟨⟨k₀, hk₀_le, hk₀_eq, hcl_eq⟩, hseed, hinv, hmin, huniq, hword⟩
+
+/-- Exact dimension `r = Module.finrank ℝ (pullbackClosureSubspace K F₀)` of the stabilized closure. -/
+abbrev pullbackClosureDim {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) : ℕ :=
+  Module.finrank ℝ (pullbackClosureSubspace K F₀)
+
+/-- Extracted `Fin r`-indexed basis of `pullbackClosureSubspace K F₀`. -/
+def pullbackClosureBasis {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    Module.Basis (Fin (pullbackClosureDim K F₀)) ℝ (pullbackClosureSubspace K F₀) :=
+  Module.finBasis ℝ (pullbackClosureSubspace K F₀)
+
+/-- Basis matrix `B : Matrix (Fin n) (Fin r) ℝ` packing `pullbackClosureBasis K F₀` as columns. -/
+def closureBasisMatrix {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    Matrix (Fin n) (Fin (pullbackClosureDim K F₀)) ℝ :=
+  fun i j ↦ ((pullbackClosureBasis K F₀ j) : Fin n → ℝ) i
+
+lemma closureBasisMatrix_mulVec_eq {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ))
+    (c : Fin (pullbackClosureDim K F₀) → ℝ) :
+    (closureBasisMatrix K F₀).mulVec c =
+      ((∑ j : Fin (pullbackClosureDim K F₀), c j • pullbackClosureBasis K F₀ j) : Fin n → ℝ) := by
+  ext i
+  simp [closureBasisMatrix, Matrix.mulVec, dotProduct, mul_comm]
+
+/-- Full column rank (`Function.Injective B.mulVec`, `LinearIndependent ℝ Bᵀ`, and `B.rank = r`)
+and exact column-space range `range(B.mulVecLin) = pullbackClosureSubspace K F₀`. -/
+theorem closureBasisMatrix_full_column_rank {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) :
+    Function.Injective (closureBasisMatrix K F₀).mulVec ∧
+      LinearIndependent ℝ (closureBasisMatrix K F₀).transpose ∧
+      LinearMap.range (Matrix.mulVecLin (closureBasisMatrix K F₀)) =
+        pullbackClosureSubspace K F₀ ∧
+      (closureBasisMatrix K F₀).rank = pullbackClosureDim K F₀ := by
+  set b := pullbackClosureBasis K F₀
+  set B := closureBasisMatrix K F₀
+  have hinj : Function.Injective B.mulVec := by
+    intro c₁ c₂ heq
+    rw [closureBasisMatrix_mulVec_eq, closureBasisMatrix_mulVec_eq] at heq
+    have hsub :
+        (∑ j, c₁ j • b j) = (∑ j, c₂ j • b j) := by
+      apply Subtype.ext
+      simpa only [Submodule.coe_sum, Submodule.coe_smul, b] using heq
+    ext k
+    have hrepr := congrArg (fun v ↦ (b.repr v) k) hsub
+    simp [map_sum, map_smul, Finsupp.single_apply] at hrepr
+    exact hrepr
+  have hli : LinearIndependent ℝ B.transpose := by
+    change LinearIndependent ℝ (fun j ↦ fun i ↦ B i j)
+    rw [Fintype.linearIndependent_iff]
+    intro c hc
+    have h0 : B.mulVec c = B.mulVec 0 := by
+      ext i
+      have hi := congrFun hc i
+      simp only [Finset.sum_apply, Pi.smul_apply, smul_eq_mul] at hi
+      simp only [Matrix.mulVec, dotProduct, Pi.zero_apply, mul_zero, Finset.sum_const_zero]
+      simpa [mul_comm] using hi
+    exact congrFun (hinj h0)
+  have hrange : LinearMap.range (Matrix.mulVecLin B) = pullbackClosureSubspace K F₀ := by
+    ext v
+    simp only [LinearMap.mem_range, Matrix.mulVecLin_apply]
+    constructor
+    · rintro ⟨c, rfl⟩
+      rw [closureBasisMatrix_mulVec_eq]
+      simpa only [Submodule.coe_sum, Submodule.coe_smul, b] using (∑ j, c j • b j).2
+    · intro hv
+      refine ⟨fun j ↦ (b.repr ⟨v, hv⟩) j, ?_⟩
+      rw [closureBasisMatrix_mulVec_eq]
+      have hsum : (∑ j, (b.repr ⟨v, hv⟩) j • b j) = ⟨v, hv⟩ := b.sum_repr ⟨v, hv⟩
+      simpa only [Submodule.coe_sum, Submodule.coe_smul, b] using congrArg Subtype.val hsum
+  have hrank : B.rank = pullbackClosureDim K F₀ := by
+    rw [Matrix.rank, hrange]
+  exact ⟨hinj, hli, hrange, hrank⟩
+
+/-- Derived coordinate representation `c(v) ∈ ℝ^r` of any vector `v ∈ pullbackClosureSubspace K F₀`. -/
+def closureCoordVec {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ))
+    (v : Fin n → ℝ) (hv : v ∈ pullbackClosureSubspace K F₀) :
+    Fin (pullbackClosureDim K F₀) → ℝ :=
+  fun j ↦ ((pullbackClosureBasis K F₀).repr ⟨v, hv⟩) j
+
+lemma closureBasisMatrix_mulVec_coordVec {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ))
+    (v : Fin n → ℝ) (hv : v ∈ pullbackClosureSubspace K F₀) :
+    (closureBasisMatrix K F₀).mulVec (closureCoordVec K F₀ v hv) = v := by
+  rw [closureBasisMatrix_mulVec_eq]
+  have hsum := (pullbackClosureBasis K F₀).sum_repr ⟨v, hv⟩
+  simpa only [Submodule.coe_sum, Submodule.coe_smul, closureCoordVec] using
+    congrArg Subtype.val hsum
+
+/-- Derived reduced operator matrix `M_e ∈ ℝ^{r × r}` on `pullbackClosureSubspace K F₀`. -/
+def closureCoordMatrix {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) (e : Ev) :
+    Matrix (Fin (pullbackClosureDim K F₀)) (Fin (pullbackClosureDim K F₀)) ℝ :=
+  let hinv := (pullbackClosureSubspace_unique_minimal K F₀).2.2.1
+  let b := pullbackClosureBasis K F₀
+  fun l j ↦ closureCoordVec K F₀ ((K e).mulVec (b j).1) (hinv e (b j).1 (b j).2) l
+
+/-- **Theorem 2D(2) (Derived Existence & Uniqueness of Coordinate Matrices `K e * B = B * M e`)**:
+For every event `e : Ev`, `closureCoordMatrix K F₀ e` is the **unique** `r × r` matrix `M_e`
+satisfying `K e * B = B * M_e`. -/
+theorem existsUnique_closureCoordMatrix {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ)) (e : Ev) :
+    (K e * closureBasisMatrix K F₀ =
+      closureBasisMatrix K F₀ * closureCoordMatrix K F₀ e) ∧
+    (∃! M_e : Matrix (Fin (pullbackClosureDim K F₀)) (Fin (pullbackClosureDim K F₀)) ℝ,
+      K e * closureBasisMatrix K F₀ = closureBasisMatrix K F₀ * M_e) := by
+  set B := closureBasisMatrix K F₀
+  set M_e := closureCoordMatrix K F₀ e
+  have hinv := (pullbackClosureSubspace_unique_minimal K F₀).2.2.1
+  have hinj := (closureBasisMatrix_full_column_rank K F₀).1
+  have hKB : K e * B = B * M_e := by
+    ext i j
+    have hcol :
+        (B.mulVec (fun l ↦ M_e l j)) i =
+          ((K e).mulVec ((pullbackClosureBasis K F₀ j) : Fin n → ℝ)) i :=
+      congrFun (closureBasisMatrix_mulVec_coordVec K F₀
+        ((K e).mulVec (pullbackClosureBasis K F₀ j).1)
+        (hinv e _ (pullbackClosureBasis K F₀ j).2)) i
+    simpa only [Matrix.mul_apply, Matrix.mulVec, dotProduct, B, closureBasisMatrix] using hcol.symm
+  refine ⟨hKB, ⟨M_e, hKB, fun M' hM' ↦ ?_⟩⟩
+  have hBM : B * M' = B * M_e := hM'.symm.trans hKB
+  have hcol_eq : ∀ j, (fun l ↦ M' l j) = (fun l ↦ M_e l j) := by
+    intro j
+    apply hinj
+    ext i
+    have hi := congrArg (fun A ↦ A i j) hBM
+    simpa only [Matrix.mul_apply, Matrix.mulVec, dotProduct] using hi
+  ext l j
+  exact congrFun (hcol_eq j) l
+
+/-- **Theorem 2D(2) (Constructive End-to-End Instantiated Posterior Coordinate Update, Eq. 4.1i)**:
+Starting only from operators `K : Ev → Matrix (Fin n) (Fin n) ℝ` and seed set `F₀` containing `1`:
+1. Extracts `B = closureBasisMatrix K F₀` (`rank B = r`) and unique `M = closureCoordMatrix K F₀`
+   with `K e * B = B * M e`, plus unique `c₁` with `B *ᵥ c₁ = 1`;
+2. At the **actual positive branch probability** `q_e = (p ᵥ* K e) ⬝ᵥ 1 > 0`, proves
+   `q_e = (z_t ᵥ* M e) ⬝ᵥ c₁ > 0`, exact normalization `p_post ⬝ᵥ 1 = 1` of the Bayes posterior
+   `p_post = (1 / q_e) • (p ᵥ* K e)`, and the instantiated posterior coordinate update
+   `((p ᵥ* B) ᵥ* M e) / q_e = ((p ᵥ* K e) / q_e) ᵥ* B` (`z_{t+1} = (z_t ᵥ* M e) / (z_t ᵥ* M e ⬝ᵥ c₁)`). -/
+theorem thm2D_2_constructive_closure_instantiated_posterior_update
+    {n : ℕ} {Ev : Type*}
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ) (F₀ : Finset (Fin n → ℝ))
+    (hone : (1 : Fin n → ℝ) ∈ F₀)
+    (p : Fin n → ℝ) (e : Ev)
+    (hq_pos : 0 < dotProduct (Matrix.vecMul p (K e)) 1) :
+    let B := closureBasisMatrix K F₀
+    let M := closureCoordMatrix K F₀
+    let hseed := (pullbackClosureSubspace_unique_minimal K F₀).2.1
+    let c₁ := closureCoordVec K F₀ 1 (hseed hone)
+    let z := Matrix.vecMul p B
+    let q_e := dotProduct (Matrix.vecMul p (K e)) 1
+    let p_post : Fin n → ℝ := fun i ↦ (Matrix.vecMul p (K e)) i / q_e
+    B.mulVec c₁ = 1 ∧
+      q_e = dotProduct (Matrix.vecMul z (M e)) c₁ ∧
+      0 < dotProduct (Matrix.vecMul z (M e)) c₁ ∧
+      dotProduct p_post 1 = 1 ∧
+      (fun j ↦ (Matrix.vecMul z (M e)) j / q_e) = Matrix.vecMul p_post B ∧
+      (fun j ↦ (Matrix.vecMul z (M e)) j / dotProduct (Matrix.vecMul z (M e)) c₁) =
+        Matrix.vecMul p_post B := by
+  intro B M hseed c₁ z q_e p_post
+  have hc₁ : B.mulVec c₁ = 1 := closureBasisMatrix_mulVec_coordVec K F₀ 1 (hseed hone)
+  have hKB : ∀ e' : Ev, K e' * B = B * M e' :=
+    fun e' ↦ (existsUnique_closureCoordMatrix K F₀ e').1
+  have hrec := linear_predictive_closure_recursion K B M hKB c₁ hc₁
+    (fun (f : {f // f ∈ F₀}) ↦ f.1)
+    (fun f ↦ closureCoordVec K F₀ f.1 (hseed f.2))
+    (fun f ↦ closureBasisMatrix_mulVec_coordVec K F₀ f.1 (hseed f.2))
+    p
+  have hqe_eq : q_e = dotProduct (Matrix.vecMul z (M e)) c₁ := hrec.1 e
+  have hqe_ne : q_e ≠ 0 := ne_of_gt hq_pos
+  have hpost_norm : dotProduct p_post 1 = 1 := by
+    have hrew : dotProduct p_post 1 = (∑ i : Fin n, (Matrix.vecMul p (K e)) i) / q_e := by
+      simp only [dotProduct, p_post, Pi.one_apply, mul_one, div_eq_mul_inv]
+      rw [← Finset.sum_mul]
+    have hq_sum : q_e = ∑ i : Fin n, (Matrix.vecMul p (K e)) i := by
+      simp [q_e, dotProduct]
+    rw [hrew, ← hq_sum, div_self hqe_ne]
+  have hpost_smul : p_post = (1 / q_e) • Matrix.vecMul p (K e) := by
+    ext i
+    simp only [p_post, Pi.smul_apply, smul_eq_mul, div_eq_mul_inv]
+    ring
+  have hcoord_upd : (fun j ↦ (Matrix.vecMul z (M e)) j / q_e) = Matrix.vecMul p_post B := by
+    rw [hpost_smul, hrec.2.1 e q_e]
+    ext j
+    simp only [Pi.smul_apply, smul_eq_mul, div_eq_mul_inv]
+    ring
+  refine ⟨hc₁, hqe_eq, hqe_eq ▸ hq_pos, hpost_norm, hcoord_upd, ?_⟩
+  rw [← hqe_eq]
+  exact hcoord_upd
+
+/-! ### Counterexample C58 Constructive Upgrade: Single Fixed Interior Prior Reaching All `2^d` Point Masses -/
+
+/-- Explicit list of all coordinates `[0, 1, ..., m - 1]` in `Fin m`. -/
+def c58CoordList : (m : ℕ) → List (Fin m)
+  | 0 => []
+  | m + 1 => (0 : Fin (m + 1)) :: (c58CoordList m).map Fin.succ
+
+lemma mem_c58CoordList {m : ℕ} (k : Fin m) : k ∈ c58CoordList m := by
+  induction m with
+  | zero => exact Fin.elim0 k
+  | succ m ih =>
+    refine Fin.cases ?_ (fun j ↦ ?_) k
+    · exact List.mem_cons_self
+    · exact List.mem_cons_of_mem _ (List.mem_map.mpr ⟨j, ih j, rfl⟩)
+
+/-- Single-bit observation operator `K_{k, b}` on `(Fin d → Bool)`. -/
+def c58ObsOp {d : ℕ} (ev : Fin d × Bool) : Matrix (Fin d → Bool) (Fin d → Bool) ℝ :=
+  fun x x' ↦ if x = x' ∧ x ev.1 = ev.2 then 1 else 0
+
+/-- Multi-step single-bit observation word operator on `(Fin d → Bool)`. -/
+def c58WordOp {d : ℕ} : List (Fin d × Bool) → Matrix (Fin d → Bool) (Fin d → Bool) ℝ
+  | [] => 1
+  | ev :: w => c58ObsOp ev * c58WordOp w
+
+/-- Length-`d` single-bit observation sequence reading every coordinate of `y : Fin d → Bool`. -/
+def c58FullObsWord {d : ℕ} (y : Fin d → Bool) : List (Fin d × Bool) :=
+  (c58CoordList d).map fun k ↦ (k, y k)
+
+lemma c58WordOp_map_coords {d : ℕ} (y : Fin d → Bool) (L : List (Fin d)) :
+    c58WordOp (L.map fun k ↦ (k, y k)) =
+      fun x x' : Fin d → Bool ↦ if x = x' ∧ (∀ k ∈ L, x k = y k) then (1 : ℝ) else 0 := by
+  induction L with
+  | nil =>
+    ext x x'
+    simp [c58WordOp, Matrix.one_apply]
+  | cons k₀ L ih =>
+    ext x x'
+    change (∑ z : Fin d → Bool, c58ObsOp (k₀, y k₀) x z *
+      c58WordOp (L.map fun k ↦ (k, y k)) z x') = _
+    simp only [ih, c58ObsOp]
+    by_cases hxx' : x = x'
+    · subst hxx'
+      have hcollapse :
+          (∑ z : Fin d → Bool,
+            (if x = z ∧ x k₀ = y k₀ then (1 : ℝ) else 0) *
+              (if z = x ∧ ∀ k ∈ L, z k = y k then 1 else 0)) =
+          (if x k₀ = y k₀ then (1 : ℝ) else 0) *
+            (if ∀ k ∈ L, x k = y k then 1 else 0) := by
+        rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ x)]
+        have herase :
+            ∑ z ∈ Finset.univ.erase x,
+              (if x = z ∧ x k₀ = y k₀ then (1 : ℝ) else 0) *
+                (if z = x ∧ ∀ k ∈ L, z k = y k then 1 else 0) = 0 := by
+          refine Finset.sum_eq_zero fun z hz ↦ ?_
+          have hne : z ≠ x := (Finset.mem_erase.mp hz).1
+          simp [hne]
+        rw [herase, add_zero]
+        simp
+      rw [hcollapse]
+      by_cases hk0 : x k₀ = y k₀ <;> by_cases hL : ∀ k ∈ L, x k = y k <;>
+        simp [hk0, hL]
+    · refine Eq.trans (Finset.sum_eq_zero fun z _ ↦ ?_) ?_
+      · by_cases hxz : x = z
+        · subst hxz
+          simp [hxx']
+        · simp [hxz]
+      · simp [hxx']
+
+lemma c58WordOp_fullObsWord {d : ℕ} (y : Fin d → Bool) :
+    c58WordOp (c58FullObsWord y) =
+      fun x x' : Fin d → Bool ↦ if x = y ∧ x' = y then (1 : ℝ) else 0 := by
+  unfold c58FullObsWord
+  rw [c58WordOp_map_coords]
+  ext x x'
+  have hiff : (x = x' ∧ ∀ k ∈ c58CoordList d, x k = y k) ↔ (x = y ∧ x' = y) := by
+    constructor
+    · rintro ⟨rfl, hall⟩
+      have hxy : x = y := funext fun k ↦ hall k (mem_c58CoordList k)
+      exact ⟨hxy, hxy⟩
+    · rintro ⟨rfl, rfl⟩
+      exact ⟨rfl, fun _ _ ↦ rfl⟩
+  simp only [hiff]
+
+/-- **Counterexample C58 (Single Fixed Strictly Interior Product Prior Reaching All `2^d` Point
+Masses & Forcing `finrank V_cl = 2^d`)**:
+Fix **one single** strictly interior parameter vector `theta₀ : Fin d → (0, 1)` and its product
+prior `p₀ = productDist theta₀`:
+1. Along single-bit observation sequence `c58FullObsWord y`, **every** assignment `y : Fin d → Bool`
+   has strictly positive branch probability `q_y = p₀(y) > 0` from `p₀` and reaches the exact point
+   mass `δ_y = productDist (pointMarginal y)`;
+2. Pairing those `2^d` posteriors reached from the single prior `p₀` against the `2^d` future-check
+   pullbacks `(c58WordOp (c58FullObsWord z)) *ᵥ 1` realizes the full `2^d × 2^d` identity matrix;
+3. For any indexing `eqv : Fin (2 ^ d) ≃ (Fin d → Bool)`, the minimal `{K_{k,b}}`-invariant closure
+   `pullbackClosureSubspace` containing `1` equals `⊤` and has `Module.finrank = 2 ^ d`. -/
+theorem c58_single_interior_prior_reaches_all_diracs_and_finrank
+    {d : ℕ} (theta₀ : Fin d → ℝ)
+    (htheta₀ : ∀ i : Fin d, 0 < theta₀ i ∧ theta₀ i < 1)
+    (eqv : Fin (2 ^ d) ≃ (Fin d → Bool))
+    (F₀ : Finset (Fin (2 ^ d) → ℝ))
+    (hone : (1 : Fin (2 ^ d) → ℝ) ∈ F₀) :
+    let p₀ := productDist theta₀
+    let q_branch : (Fin d → Bool) → ℝ := fun y ↦
+      dotProduct (Matrix.vecMul p₀ (c58WordOp (c58FullObsWord y))) 1
+    let p_reached : (Fin d → Bool) → (Fin d → Bool) → ℝ := fun y x ↦
+      (Matrix.vecMul p₀ (c58WordOp (c58FullObsWord y))) x / q_branch y
+    let futureCheck : (Fin d → Bool) → (Fin d → Bool) → ℝ := fun z ↦
+      (c58WordOp (c58FullObsWord z)).mulVec 1
+    let K_fin : (Fin d × Bool) → Matrix (Fin (2 ^ d)) (Fin (2 ^ d)) ℝ :=
+      fun ev i j ↦ c58ObsOp ev (eqv i) (eqv j)
+    (∀ y : Fin d → Bool,
+      q_branch y = p₀ y ∧ 0 < q_branch y ∧ p_reached y = productDist (pointMarginal y)) ∧
+    (Matrix.of (fun y z : Fin d → Bool ↦ dotProduct (p_reached y) (futureCheck z)) =
+      (1 : Matrix (Fin d → Bool) (Fin d → Bool) ℝ)) ∧
+    (pullbackClosureSubspace K_fin F₀ = ⊤ ∧
+      Module.finrank ℝ (pullbackClosureSubspace K_fin F₀) = 2 ^ d) := by
+  intro p₀ q_branch p_reached futureCheck K_fin
+  have hp₀_pos : ∀ y : Fin d → Bool, 0 < p₀ y := by
+    intro y
+    unfold p₀ productDist
+    refine Finset.prod_pos fun i _ ↦ ?_
+    rcases htheta₀ i with ⟨h0, h1⟩
+    cases y i
+    · simp; linarith
+    · simp [h0]
+  have hvec_obs : ∀ y x : Fin d → Bool,
+      (Matrix.vecMul p₀ (c58WordOp (c58FullObsWord y))) x = if x = y then p₀ y else 0 := by
+    intro y x
+    rw [c58WordOp_fullObsWord]
+    simp only [Matrix.vecMul, dotProduct]
+    by_cases hxy : x = y
+    · subst hxy
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ x)]
+      have herase :
+          ∑ z ∈ Finset.univ.erase x, p₀ z * (if z = x ∧ x = x then (1 : ℝ) else 0) = 0 :=
+        Finset.sum_eq_zero fun z hz ↦ by simp [(Finset.mem_erase.mp hz).1]
+      rw [herase, add_zero]
+      simp
+    · refine Eq.trans (Finset.sum_eq_zero fun z _ ↦ ?_) (by simp [hxy])
+      simp [hxy]
+  have hq_eq : ∀ y : Fin d → Bool, q_branch y = p₀ y := by
+    intro y
+    dsimp [q_branch]
+    simp only [dotProduct, hvec_obs y, Pi.one_apply, mul_one]
+    simp
+  have hreached : ∀ y : Fin d → Bool, p_reached y = productDist (pointMarginal y) := by
+    intro y
+    ext x
+    dsimp [p_reached]
+    rw [hvec_obs y x, hq_eq y, (c58_pointMarginal_verification_matrix d).1 y x]
+    by_cases hxy : x = y
+    · simp [hxy, div_self (ne_of_gt (hp₀_pos y))]
+    · simp [hxy]
+  have hcheck : ∀ z : Fin d → Bool, futureCheck z = verifyTest z := by
+    intro z
+    ext x
+    dsimp [futureCheck]
+    rw [c58WordOp_fullObsWord]
+    simp only [Matrix.mulVec, dotProduct, Pi.one_apply, mul_one, verifyTest]
+    by_cases hxz : x = z
+    · subst hxz
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ x)]
+      have herase :
+          ∑ w ∈ Finset.univ.erase x, (if x = x ∧ w = x then (1 : ℝ) else 0) = 0 :=
+        Finset.sum_eq_zero fun w hw ↦ by simp [(Finset.mem_erase.mp hw).1]
+      rw [herase, add_zero]
+      simp
+    · refine Eq.trans (Finset.sum_eq_zero fun w _ ↦ ?_) (by simp [hxz])
+      simp [hxz]
+  have hmat :
+      Matrix.of (fun y z : Fin d → Bool ↦ dotProduct (p_reached y) (futureCheck z)) =
+        (1 : Matrix (Fin d → Bool) (Fin d → Bool) ℝ) := by
+    simp_rw [hreached, hcheck]
+    exact (c58_pointMarginal_verification_matrix d).2
+  have hword_fin : ∀ (w : List (Fin d × Bool)) (i j : Fin (2 ^ d)),
+      wordKernel K_fin w i j = c58WordOp w (eqv i) (eqv j) := by
+    intro w
+    induction w with
+    | nil =>
+      intro i j
+      simp [wordKernel, c58WordOp, Matrix.one_apply, eqv.injective.eq_iff]
+    | cons ev w ih =>
+      intro i j
+      change (∑ k : Fin (2 ^ d), K_fin ev i k * wordKernel K_fin w k j) =
+        ∑ x : Fin d → Bool, c58ObsOp ev (eqv i) x * c58WordOp w x (eqv j)
+      simp only [ih, K_fin]
+      exact eqv.sum_comp (fun x ↦ c58ObsOp ev (eqv i) x * c58WordOp w x (eqv j))
+  have hcl_top : pullbackClosureSubspace K_fin F₀ = ⊤ := by
+    rw [eq_top_iff]
+    intro g _
+    have hbasis_mem : ∀ k : Fin (2 ^ d),
+        (fun i : Fin (2 ^ d) ↦ if i = k then (1 : ℝ) else 0) ∈
+          pullbackClosureSubspace K_fin F₀ := by
+      intro k
+      rcases pullbackClosureSubspace_unique_minimal K_fin F₀ with ⟨_, _, _, _, _, hword_span⟩
+      rw [hword_span]
+      refine Submodule.subset_span ⟨c58FullObsWord (eqv k), 1, hone, ?_⟩
+      ext i
+      have hmul :
+          ((wordKernel K_fin (c58FullObsWord (eqv k))).mulVec 1) i =
+            ((c58WordOp (c58FullObsWord (eqv k))).mulVec 1) (eqv i) := by
+        simp only [Matrix.mulVec, dotProduct, Pi.one_apply, mul_one, hword_fin]
+        exact eqv.sum_comp (fun x' ↦ c58WordOp (c58FullObsWord (eqv k)) (eqv i) x')
+      rw [hmul]
+      change (if i = k then (1 : ℝ) else 0) = futureCheck (eqv k) (eqv i)
+      rw [hcheck (eqv k)]
+      simp [verifyTest, eqv.injective.eq_iff]
+    have hg_sum : g = ∑ k : Fin (2 ^ d), g k • (fun i : Fin (2 ^ d) ↦ if i = k then (1 : ℝ) else 0) := by
+      ext i
+      simp
+    rw [hg_sum]
+    exact Submodule.sum_mem _ fun k _ ↦ Submodule.smul_mem _ (g k) (hbasis_mem k)
+  have hfinrank : Module.finrank ℝ (pullbackClosureSubspace K_fin F₀) = 2 ^ d := by
+    rw [hcl_top, finrank_top, Module.finrank_fintype_fun_eq_card, Fintype.card_fin]
+  exact ⟨fun y ↦ ⟨hq_eq y, (hq_eq y).symm ▸ hp₀_pos y, hreached y⟩, hmat, ⟨hcl_top, hfinrank⟩⟩
 
 end Theorem2DPart2
 
@@ -1188,6 +1974,783 @@ theorem c59_pullback_generates_crossterm_and_expands_dim :
       simp_rw [hcard_one]
       simp
   exact ⟨h1, h2, h3, h4, h5⟩
+
+/-! ### Anchored Tensor Basis Spanning via Möbius Telescoping, Exact `finrank`, and C59 `finrank` Jump -/
+
+/-- Submodule `Fun(X_S)` of functions `(∀ i : Fin d, D i) → ℝ` depending only on scope `S ⊆ Fin d`. -/
+def LocalScopeSubmodule {d : ℕ} (D : Fin d → Type*) (S : Finset (Fin d)) :
+    Submodule ℝ ((∀ i : Fin d, D i) → ℝ) where
+  carrier := {f | DependsOnlyOn S f}
+  add_mem' {f g} hf hg x y hxy := by
+    change f x + g x = f y + g y
+    rw [hf x y hxy, hg x y hxy]
+  zero_mem' _ _ _ := rfl
+  smul_mem' c {f} hf x y hxy := by
+    change c * f x = c * f y
+    rw [hf x y hxy]
+
+@[simp]
+lemma mem_localScopeSubmodule_iff {d : ℕ} {D : Fin d → Type*} (S : Finset (Fin d))
+    (f : (∀ i : Fin d, D i) → ℝ) :
+    f ∈ LocalScopeSubmodule D S ↔ DependsOnlyOn S f := Iff.rfl
+
+/-- Downward closure `𝒞↓ = {J | ∃ S ∈ 𝒞, J ⊆ S}` of any scope family `𝒞` (Eq. 4.1k). -/
+def downwardClosure {d : ℕ} (C : Finset (Finset (Fin d))) : Finset (Finset (Fin d)) :=
+  C.biUnion Finset.powerset
+
+@[simp]
+lemma mem_downwardClosure_iff {d : ℕ} (C : Finset (Finset (Fin d))) (J : Finset (Fin d)) :
+    J ∈ downwardClosure C ↔ ∃ S ∈ C, J ⊆ S := by
+  simp [downwardClosure]
+
+lemma isDownwardClosed_downwardClosure {d : ℕ} (C : Finset (Finset (Fin d))) :
+    IsDownwardClosed (downwardClosure C) := by
+  intro J hJ I hIJ
+  rcases (mem_downwardClosure_iff C J).mp hJ with ⟨S, hS, hJS⟩
+  exact (mem_downwardClosure_iff C I).mpr ⟨S, hS, Finset.Subset.trans hIJ hJS⟩
+
+lemma downwardClosure_eq_self {d : ℕ} {C : Finset (Finset (Fin d))}
+    (hdown : IsDownwardClosed C) :
+    downwardClosure C = C := by
+  ext J
+  rw [mem_downwardClosure_iff]
+  exact ⟨fun ⟨S, hS, hJS⟩ ↦ hdown S hS J hJS, fun hJ ↦ ⟨J, hJ, Finset.Subset.refl J⟩⟩
+
+/-- Alternating subset sum `∑_{W ⊆ E} (-1)^|W| = 1[E = ∅]` (elementary Finset inclusion-exclusion). -/
+private lemma sum_powerset_neg_one_pow {α : Type*} [DecidableEq α] (E : Finset α) :
+    (∑ W ∈ E.powerset, (-1 : ℝ) ^ W.card) = if E = ∅ then 1 else 0 := by
+  induction E using Finset.induction_on with
+  | empty => simp
+  | insert a E ha ih =>
+    have hpow : (insert a E).powerset = E.powerset ∪ E.powerset.image (insert a) := by
+      ext W
+      simp only [Finset.mem_powerset, Finset.mem_union, Finset.mem_image]
+      constructor
+      · intro hW
+        by_cases haW : a ∈ W
+        · right
+          refine ⟨W.erase a, ?_, Finset.insert_erase haW⟩
+          intro x hx
+          rcases Finset.mem_erase.mp hx with ⟨hne, hxW⟩
+          exact (Finset.mem_insert.mp (hW hxW)).resolve_left hne
+        · left
+          intro x hxW
+          have hne : x ≠ a := fun hxa ↦ haW (hxa ▸ hxW)
+          exact (Finset.mem_insert.mp (hW hxW)).resolve_left hne
+      · rintro (hW | ⟨W', hW', rfl⟩)
+        · exact Finset.Subset.trans hW (Finset.subset_insert a E)
+        · exact Finset.insert_subset_insert a hW'
+    have hdisj : Disjoint E.powerset (E.powerset.image (insert a)) := by
+      rw [Finset.disjoint_left]
+      intro W hW himg
+      rcases Finset.mem_image.mp himg with ⟨W', _, hEq⟩
+      have ha_in : a ∈ W := hEq ▸ Finset.mem_insert_self a W'
+      exact ha (Finset.mem_powerset.mp hW ha_in)
+    rw [hpow, Finset.sum_union hdisj]
+    have himg :
+        (∑ W ∈ E.powerset.image (insert a), (-1 : ℝ) ^ W.card) =
+          -(∑ W ∈ E.powerset, (-1 : ℝ) ^ W.card) := by
+      rw [Finset.sum_image]
+      · rw [← Finset.sum_neg_distrib]
+        refine Finset.sum_congr rfl fun W hW ↦ ?_
+        have haW : a ∉ W := fun ha_in ↦ ha (Finset.mem_powerset.mp hW ha_in)
+        rw [Finset.card_insert_of_notMem haW, pow_succ]
+        ring
+      · intro W₁ hW₁ W₂ hW₂ hEq
+        have ha₁ : a ∉ W₁ := fun ha_in ↦ ha (Finset.mem_powerset.mp hW₁ ha_in)
+        have ha₂ : a ∉ W₂ := fun ha_in ↦ ha (Finset.mem_powerset.mp hW₂ ha_in)
+        have her := congrArg (fun S ↦ S.erase a) hEq
+        rwa [Finset.erase_insert ha₁, Finset.erase_insert ha₂] at her
+    rw [himg, add_neg_cancel]
+    simp only [Finset.insert_ne_empty, ↓reduceIte]
+
+/-- Subset Möbius telescoping identity `∑_{T ⊆ A} ∑_{U ⊆ T} (-1)^{|T| - |U|} g(U) = g(A)`. -/
+private lemma mobius_powerset_telescope {α : Type*} [DecidableEq α]
+    (A : Finset α) (g : Finset α → ℝ) :
+    (∑ T ∈ A.powerset, ∑ U ∈ T.powerset, (-1 : ℝ) ^ (T.card - U.card) * g U) = g A := by
+  have hinner : ∀ T ∈ A.powerset,
+      (∑ U ∈ T.powerset, (-1 : ℝ) ^ (T.card - U.card) * g U) =
+        ∑ U ∈ A.powerset, if U ⊆ T then (-1 : ℝ) ^ (T.card - U.card) * g U else 0 := by
+    intro T hTA
+    rw [← Finset.sum_filter]
+    congr 1
+    ext U
+    simp only [Finset.mem_powerset, Finset.mem_filter]
+    exact ⟨fun hUT ↦ ⟨Finset.Subset.trans hUT (Finset.mem_powerset.mp hTA), hUT⟩,
+      fun ⟨_, hUT⟩ ↦ hUT⟩
+  rw [Finset.sum_congr rfl hinner, Finset.sum_comm]
+  have hfactor : ∀ U ∈ A.powerset,
+      (∑ T ∈ A.powerset, if U ⊆ T then (-1 : ℝ) ^ (T.card - U.card) * g U else 0) =
+        g U * ∑ W ∈ (A \ U).powerset, (-1 : ℝ) ^ W.card := by
+    intro U hUA
+    have hUA' : U ⊆ A := Finset.mem_powerset.mp hUA
+    rw [← Finset.sum_filter]
+    have hmul :
+        (∑ T ∈ A.powerset.filter (fun T ↦ U ⊆ T), (-1 : ℝ) ^ (T.card - U.card) * g U) =
+          g U * ∑ T ∈ A.powerset.filter (fun T ↦ U ⊆ T), (-1 : ℝ) ^ (T.card - U.card) := by
+      rw [Finset.mul_sum]
+      exact Finset.sum_congr rfl fun _ _ ↦ mul_comm _ _
+    rw [hmul]
+    congr 1
+    refine Finset.sum_bij'
+      (fun T _ ↦ T \ U)
+      (fun W _ ↦ U ∪ W)
+      (fun T hT ↦ ?_)
+      (fun W hW ↦ ?_)
+      (fun T hT ↦ ?_)
+      (fun W hW ↦ ?_)
+      (fun T hT ↦ ?_)
+    · rw [Finset.mem_powerset]
+      exact Finset.sdiff_subset_sdiff (Finset.mem_powerset.mp (Finset.mem_filter.mp hT).1)
+        (Finset.Subset.refl U)
+    · simp only [Finset.mem_filter, Finset.mem_powerset]
+      exact ⟨Finset.union_subset hUA'
+        (Finset.Subset.trans (Finset.mem_powerset.mp hW) Finset.sdiff_subset),
+        Finset.subset_union_left⟩
+    · exact Finset.union_sdiff_of_subset (Finset.mem_filter.mp hT).2
+    · have hdisj : Disjoint U W :=
+        Finset.disjoint_of_subset_right (Finset.mem_powerset.mp hW) disjoint_sdiff_self_right
+      ext x
+      simp only [Finset.mem_sdiff, Finset.mem_union]
+      exact ⟨fun ⟨hx, hnotU⟩ ↦ hx.resolve_left hnotU,
+        fun hxW ↦ ⟨Or.inr hxW, Finset.disjoint_left.mp hdisj.symm hxW⟩⟩
+    · rw [Finset.card_sdiff_of_subset (Finset.mem_filter.mp hT).2]
+  rw [Finset.sum_congr rfl hfactor]
+  simp_rw [sum_powerset_neg_one_pow]
+  rw [← Finset.add_sum_erase A.powerset _ (Finset.mem_powerset.mpr (Finset.Subset.refl A))]
+  have hself : A \ A = ∅ := Finset.sdiff_self A
+  rw [hself]
+  simp only [↓reduceIte, mul_one]
+  have herase :
+      (∑ U ∈ A.powerset.erase A, g U * (if A \ U = ∅ then (1 : ℝ) else 0)) = 0 := by
+    refine Finset.sum_eq_zero fun U hU ↦ ?_
+    rcases Finset.mem_erase.mp hU with ⟨hne, hUA⟩
+    have hne_emp : A \ U ≠ ∅ := by
+      intro hemp
+      have hAU : A ⊆ U := Finset.sdiff_eq_empty_iff_subset.mp hemp
+      exact hne (Finset.Subset.antisymm (Finset.mem_powerset.mp hUA) hAU)
+    simp only [hne_emp, ↓reduceIte, mul_zero]
+  rw [herase, add_zero]
+
+/-- Anchored restriction `anchorRestrict z₀ U x` keeping `x` on `U` and defaulting to `z₀` outside `U`. -/
+def anchorRestrict {d : ℕ} {D : Fin d → Type*} (z₀ : ∀ i, D i)
+    (U : Finset (Fin d)) (x : ∀ i, D i) (i : Fin d) : D i :=
+  if i ∈ U then x i else z₀ i
+
+/-- Explicit anchored Möbius coefficient expanding a scope-`S` local function `f` in `anchoredBasis`. -/
+def anchoredMobiusCoeff {d : ℕ} {D : Fin d → Type*} [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) {C_down : Finset (Finset (Fin d))}
+    (S : Finset (Fin d)) (f : (∀ i : Fin d, D i) → ℝ)
+    (idx : AnchoredIdx D z₀ C_down) : ℝ :=
+  if idx.1.1 ⊆ S then
+    ∑ U ∈ idx.1.1.powerset,
+      (-1 : ℝ) ^ (idx.1.1.card - U.card) * f (anchorRestrict z₀ U (anchorPoint z₀ idx))
+  else 0
+
+/-- **Constructive Anchored Inclusion-Exclusion / Möbius Spanning Theorem**:
+Every local function `f` depending only on scope `S` (`∀ T ⊆ S, T ∈ C_down`) expands **pointwise
+identically** as `f = ∑ idx, anchoredMobiusCoeff z₀ S f idx • anchoredBasis z₀ C_down idx`,
+and therefore belongs to `Submodule.span ℝ (Set.range (anchoredBasis z₀ C_down))`. -/
+theorem mem_span_anchoredBasis_of_dependsOnlyOn {d : ℕ} {D : Fin d → Type*}
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) (C_down : Finset (Finset (Fin d)))
+    {S : Finset (Fin d)} (hS_sub : ∀ T ⊆ S, T ∈ C_down)
+    {f : (∀ i : Fin d, D i) → ℝ} (hf : DependsOnlyOn S f) :
+    (f = ∑ idx : AnchoredIdx D z₀ C_down,
+        anchoredMobiusCoeff z₀ S f idx • anchoredBasis z₀ C_down idx) ∧
+    f ∈ Submodule.span ℝ (Set.range (anchoredBasis z₀ C_down)) := by
+  have hexp :
+      f = ∑ idx : AnchoredIdx D z₀ C_down,
+        anchoredMobiusCoeff z₀ S f idx • anchoredBasis z₀ C_down idx := by
+    ext x
+    simp only [Finset.sum_apply, Pi.smul_apply, smul_eq_mul]
+    let A : Finset (Fin d) := S.filter fun i ↦ x i ≠ z₀ i
+    let activeIdxs : Finset (AnchoredIdx D z₀ C_down) :=
+      Finset.univ.filter fun idx ↦
+        idx.1.1 ⊆ S ∧ ∀ i : idx.1.1, x i.1 = (idx.2 i).1
+    have hrestrict_sum :
+        (∑ idx : AnchoredIdx D z₀ C_down,
+          anchoredMobiusCoeff z₀ S f idx * anchoredBasis z₀ C_down idx x) =
+        ∑ idx ∈ activeIdxs, anchoredMobiusCoeff z₀ S f idx := by
+      rw [← Finset.sum_subset (Finset.subset_univ activeIdxs)]
+      · refine Finset.sum_congr rfl fun idx hidx ↦ ?_
+        have hmatch : ∀ i : idx.1.1, x i.1 = (idx.2 i).1 := (Finset.mem_filter.mp hidx).2.2
+        have hb : anchoredBasis z₀ C_down idx x = 1 := by
+          unfold anchoredBasis
+          simp [hmatch]
+        rw [hb, mul_one]
+      · intro idx _ hnot
+        simp only [activeIdxs, Finset.mem_filter, Finset.mem_univ, true_and, not_and] at hnot
+        by_cases hsub : idx.1.1 ⊆ S
+        · have hnomatch := hnot hsub
+          have hb : anchoredBasis z₀ C_down idx x = 0 := by
+            unfold anchoredBasis
+            simp only [hnomatch, ↓reduceIte]
+          rw [hb, mul_zero]
+        · have hc : anchoredMobiusCoeff z₀ S f idx = 0 := by
+            unfold anchoredMobiusCoeff
+            simp only [hsub, ↓reduceIte]
+          rw [hc, zero_mul]
+    rw [hrestrict_sum]
+    have hbij :
+        (∑ idx ∈ activeIdxs, anchoredMobiusCoeff z₀ S f idx) =
+        ∑ T ∈ A.powerset, ∑ U ∈ T.powerset,
+          (-1 : ℝ) ^ (T.card - U.card) * f (anchorRestrict z₀ U x) := by
+      refine Finset.sum_bij'
+        (fun idx _ ↦ idx.1.1)
+        (fun T hT ↦
+          let hTA : T ⊆ A := Finset.mem_powerset.mp hT
+          let hTS : T ⊆ S := Finset.Subset.trans hTA (Finset.filter_subset _ S)
+          ⟨⟨T, hS_sub T hTS⟩, fun i ↦ ⟨x i.1, (Finset.mem_filter.mp (hTA i.2)).2⟩⟩)
+        (fun idx hidx ↦ ?_)
+        (fun T hT ↦ ?_)
+        (fun idx hidx ↦ ?_)
+        (fun _ _ ↦ rfl)
+        (fun idx hidx ↦ ?_)
+      · rcases (Finset.mem_filter.mp hidx).2 with ⟨hsub, hmatch⟩
+        rw [Finset.mem_powerset]
+        intro k hk
+        refine Finset.mem_filter.mpr ⟨hsub hk, ?_⟩
+        rw [hmatch ⟨k, hk⟩]
+        exact (idx.2 ⟨k, hk⟩).2
+      · simp only [activeIdxs, Finset.mem_filter, Finset.mem_univ, true_and]
+        exact ⟨Finset.Subset.trans (Finset.mem_powerset.mp hT) (Finset.filter_subset _ S),
+          by simp⟩
+      · rcases idx with ⟨⟨J, hJ⟩, α⟩
+        rcases (Finset.mem_filter.mp hidx).2 with ⟨_, hmatch⟩
+        have hne (i : J) : x i.1 ≠ z₀ i.1 := by
+          rw [hmatch i]
+          exact (α i).2
+        have heq : (fun i : J ↦ (⟨x i.1, hne i⟩ : {v : D i.1 // v ≠ z₀ i.1})) = α := by
+          funext i
+          apply Subtype.ext
+          exact hmatch i
+        exact congrArg (fun β : (i : J) → {v : D i.1 // v ≠ z₀ i.1} ↦
+          (⟨⟨J, hJ⟩, β⟩ : AnchoredIdx D z₀ C_down)) heq
+      · rcases (Finset.mem_filter.mp hidx).2 with ⟨hsub, hmatch⟩
+        unfold anchoredMobiusCoeff
+        simp only [hsub, ↓reduceIte]
+        refine Finset.sum_congr rfl fun U hU ↦ ?_
+        have hUT : U ⊆ idx.1.1 := Finset.mem_powerset.mp hU
+        have hpt : anchorRestrict z₀ U (anchorPoint z₀ idx) = anchorRestrict z₀ U x := by
+          ext k
+          unfold anchorRestrict anchorPoint
+          by_cases hkU : k ∈ U
+          · have hkJ : k ∈ idx.1.1 := hUT hkU
+            simp [hkU, hkJ, hmatch ⟨k, hkJ⟩]
+          · simp [hkU]
+        rw [hpt]
+    rw [hbij, mobius_powerset_telescope]
+    refine hf x (anchorRestrict z₀ A x) fun i hiS ↦ ?_
+    unfold anchorRestrict
+    by_cases hne : x i ≠ z₀ i
+    · have hiA : i ∈ A := Finset.mem_filter.mpr ⟨hiS, hne⟩
+      simp [hiA]
+    · push Not at hne
+      have hi_notA : i ∉ A := fun hiA ↦ (Finset.mem_filter.mp hiA).2 hne
+      simp [hi_notA, hne]
+  refine ⟨hexp, ?_⟩
+  rw [hexp]
+  exact Submodule.sum_mem _ fun idx _ ↦
+    Submodule.smul_mem _ _ (Submodule.subset_span ⟨idx, rfl⟩)
+
+/-- **Theorem 2D(3) (Exact Submodule Equality `span(anchoredBasis) = ⨆ S ∈ 𝒞, LocalScopeSubmodule S`)**:
+Holds for any arbitrary scope family `𝒞` via `downwardClosure 𝒞`, and directly on `𝒞` itself
+whenever `IsDownwardClosed 𝒞`. -/
+theorem span_anchoredBasis_eq_iSup_localScope {d : ℕ} {D : Fin d → Type*}
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) (C : Finset (Finset (Fin d))) :
+    Submodule.span ℝ (Set.range (anchoredBasis z₀ (downwardClosure C))) =
+      ⨆ S ∈ C, LocalScopeSubmodule D S := by
+  apply le_antisymm
+  · rw [Submodule.span_le]
+    rintro _ ⟨idx, rfl⟩
+    rcases (mem_downwardClosure_iff C idx.1.1).mp idx.1.2 with ⟨S, hSC, hsub⟩
+    have hmemS : anchoredBasis z₀ (downwardClosure C) idx ∈ LocalScopeSubmodule D S :=
+      dependsOnlyOn_mono hsub (anchoredBasis_dependsOnlyOn z₀ (downwardClosure C) idx)
+    exact Submodule.mem_iSup_of_mem S (Submodule.mem_iSup_of_mem hSC hmemS)
+  · refine iSup_le fun S ↦ iSup_le fun hSC ↦ ?_
+    intro f hf
+    exact (mem_span_anchoredBasis_of_dependsOnlyOn z₀ (downwardClosure C)
+      (fun T hTS ↦ (mem_downwardClosure_iff C T).mpr ⟨S, hSC, hTS⟩) hf).2
+
+theorem span_anchoredBasis_eq_iSup_localScope_of_downwardClosed {d : ℕ} {D : Fin d → Type*}
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) {C_down : Finset (Finset (Fin d))} (hdown : IsDownwardClosed C_down) :
+    Submodule.span ℝ (Set.range (anchoredBasis z₀ C_down)) =
+      ⨆ S ∈ C_down, LocalScopeSubmodule D S := by
+  have h := span_anchoredBasis_eq_iSup_localScope z₀ C_down
+  rwa [downwardClosure_eq_self hdown] at h
+
+/-- **Theorem 2D(3) (Exact `Module.finrank` Formula for `⨆ S ∈ 𝒞, LocalScopeSubmodule S`, Eq. 4.1k)**:
+Combines `anchoredBasis_linearIndependent` with `span_anchoredBasis_eq_iSup_localScope` to prove
+`Module.finrank ℝ (⨆ S ∈ 𝒞, LocalScopeSubmodule D S) = Fintype.card (AnchoredIdx D z₀ (downwardClosure 𝒞)) = ∑_{J ∈ 𝒞↓} ∏_{i ∈ J} (|D_i| - 1)`. -/
+theorem finrank_iSup_localScope_eq_card_anchoredIdx {d : ℕ} (D : Fin d → Type*)
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) (C : Finset (Finset (Fin d))) :
+    Module.finrank ℝ ↥(⨆ S ∈ C, LocalScopeSubmodule D S) =
+        Fintype.card (AnchoredIdx D z₀ (downwardClosure C)) ∧
+      Module.finrank ℝ ↥(⨆ S ∈ C, LocalScopeSubmodule D S) =
+        ∑ J ∈ downwardClosure C, ∏ i ∈ J, (Fintype.card (D i) - 1) := by
+  rw [← span_anchoredBasis_eq_iSup_localScope z₀ C]
+  have hdim :
+      Module.finrank ℝ (Submodule.span ℝ (Set.range (anchoredBasis z₀ (downwardClosure C)))) =
+        Fintype.card (AnchoredIdx D z₀ (downwardClosure C)) :=
+    finrank_span_eq_card (anchoredBasis_linearIndependent z₀ (downwardClosure C))
+  exact ⟨hdim, hdim.trans (card_anchoredIdx D z₀ (downwardClosure C))⟩
+
+theorem finrank_iSup_localScope_of_downwardClosed {d : ℕ} (D : Fin d → Type*)
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) {C_down : Finset (Finset (Fin d))} (hdown : IsDownwardClosed C_down) :
+    Module.finrank ℝ ↥(⨆ S ∈ C_down, LocalScopeSubmodule D S) =
+      Fintype.card (AnchoredIdx D z₀ C_down) := by
+  have h := (finrank_iSup_localScope_eq_card_anchoredIdx D z₀ C_down).1
+  rwa [downwardClosure_eq_self hdown] at h
+
+/-- Matrix representation `(K_e)_{x, x'} = T(x, x') * ℓ(x')` of `localPullback` on `∀ i, D i`. -/
+def localPullbackMatrix {d : ℕ} {D : Fin d → Type*} {P : Fin d → Finset (Fin d)}
+    (T_loc : ∀ j : Fin d, (∀ i : P j, D i.1) → D j → ℝ)
+    (ℓ : (∀ i : Fin d, D i) → ℝ) :
+    Matrix (∀ i : Fin d, D i) (∀ i : Fin d, D i) ℝ :=
+  fun x x' ↦ factoredTrans T_loc x x' * ℓ x'
+
+lemma localPullbackMatrix_mulVec {d : ℕ} {D : Fin d → Type*} [∀ i, Fintype (D i)]
+    {P : Fin d → Finset (Fin d)}
+    (T_loc : ∀ j : Fin d, (∀ i : P j, D i.1) → D j → ℝ)
+    (ℓ f : (∀ i : Fin d, D i) → ℝ) :
+    (localPullbackMatrix T_loc ℓ).mulVec f = localPullback T_loc ℓ f := by
+  ext x
+  simp [localPullbackMatrix, localPullback, Matrix.mulVec, dotProduct]
+
+/-- **Actual Submodule Membership & `V_cl ≤ ⨆ S ∈ 𝒞, LocalScopeSubmodule S` Dimension Bound**:
+1. Whenever `𝒞` is closed under parent-scope pullbacks (`∀ e, ∀ S ∈ 𝒞, (S ∪ H e).biUnion (P e) ∈ downwardClosure 𝒞`),
+   `f ∈ Submodule.span ℝ (Set.range anchoredBasis)` implies
+   `(K_e) *ᵥ f ∈ Submodule.span ℝ (Set.range anchoredBasis)` (`= ⨆ S ∈ 𝒞, LocalScopeSubmodule D S`);
+2. Transported along any state indexing `eqv : Fin n ≃ (∀ i : Fin d, D i)`, if every seed `f ∈ F₀`
+   belongs to the local scope subspace, then `V_cl ≤ ⨆ S ∈ 𝒞, LocalScopeSubmodule D S` and
+   `Module.finrank ℝ V_cl ≤ r_𝒞 = ∑_{J ∈ 𝒞↓} ∏_{i ∈ J} (|D_i| - 1)`. -/
+theorem localScope_pullback_mem_span_and_finrank_closure_le
+    {d n : ℕ} {Ev : Type*} {D : Fin d → Type*}
+    [∀ i, Fintype (D i)] [∀ i, DecidableEq (D i)]
+    (z₀ : ∀ i, D i) (C : Finset (Finset (Fin d)))
+    (P : Ev → Fin d → Finset (Fin d))
+    (T_loc : ∀ (e : Ev) (j : Fin d), (∀ i : P e j, D i.1) → D j → ℝ)
+    (hT_norm : ∀ (e : Ev) (j : Fin d) (pa : ∀ i : P e j, D i.1), ∑ v : D j, T_loc e j pa v = 1)
+    (H : Ev → Finset (Fin d))
+    (ℓ : Ev → (∀ i : Fin d, D i) → ℝ)
+    (hℓ : ∀ e : Ev, DependsOnlyOn (H e) (ℓ e))
+    (hclosed : ∀ (e : Ev), ∀ S ∈ C, ((S ∪ H e).biUnion (P e)) ∈ downwardClosure C)
+    (eqv : Fin n ≃ (∀ i : Fin d, D i))
+    (K : Ev → Matrix (Fin n) (Fin n) ℝ)
+    (hK : ∀ (e : Ev) (a b : Fin n),
+      K e a b = localPullbackMatrix (T_loc e) (ℓ e) (eqv a) (eqv b))
+    (F₀ : Finset (Fin n → ℝ))
+    (hF₀ : ∀ f ∈ F₀, (fun x ↦ f (eqv.symm x)) ∈ ⨆ S ∈ C, LocalScopeSubmodule D S) :
+    let spanBasis := Submodule.span ℝ (Set.range (anchoredBasis z₀ (downwardClosure C)))
+    let linEqv : ((∀ i : Fin d, D i) → ℝ) ≃ₗ[ℝ] (Fin n → ℝ) :=
+      LinearEquiv.funCongrLeft ℝ ℝ eqv
+    (∀ (e : Ev), ∀ g ∈ spanBasis,
+      (localPullbackMatrix (T_loc e) (ℓ e)).mulVec g ∈ spanBasis) ∧
+    (pullbackClosureSubspace K F₀ ≤
+      (⨆ S ∈ C, LocalScopeSubmodule D S).map linEqv.toLinearMap) ∧
+    (Module.finrank ℝ (pullbackClosureSubspace K F₀) ≤
+      Fintype.card (AnchoredIdx D z₀ (downwardClosure C))) ∧
+    (Module.finrank ℝ (pullbackClosureSubspace K F₀) ≤
+      ∑ J ∈ downwardClosure C, ∏ i ∈ J, (Fintype.card (D i) - 1)) := by
+  intro spanBasis linEqv
+  have hinv_prod : ∀ (e : Ev), ∀ g ∈ spanBasis,
+      (localPullbackMatrix (T_loc e) (ℓ e)).mulVec g ∈ spanBasis := by
+    intro e g hg
+    have hlin_mem : (Matrix.mulVecLin (localPullbackMatrix (T_loc e) (ℓ e))) g ∈ spanBasis := by
+      refine Submodule.span_induction ?_ (by simp)
+        (fun x y _ _ hx hy ↦ by rw [map_add]; exact spanBasis.add_mem hx hy)
+        (fun c x _ hx ↦ by rw [map_smul]; exact spanBasis.smul_mem c hx) hg
+      rintro _ ⟨idx, rfl⟩
+      change (localPullbackMatrix (T_loc e) (ℓ e)).mulVec
+        (anchoredBasis z₀ (downwardClosure C) idx) ∈ spanBasis
+      rw [localPullbackMatrix_mulVec]
+      rcases (mem_downwardClosure_iff C idx.1.1).mp idx.1.2 with ⟨S, hSC, hJS⟩
+      have hL_sub :
+          ((idx.1.1 ∪ H e).biUnion (P e)) ⊆ ((S ∪ H e).biUnion (P e)) := by
+        intro v hv
+        rcases Finset.mem_biUnion.mp hv with ⟨j, hj, hvP⟩
+        refine Finset.mem_biUnion.mpr ⟨j, ?_, hvP⟩
+        rcases Finset.mem_union.mp hj with hjJ | hjH
+        · exact Finset.mem_union_left _ (hJS hjJ)
+        · exact Finset.mem_union_right _ hjH
+      have hLS_mem : ((S ∪ H e).biUnion (P e)) ∈ downwardClosure C := hclosed e S hSC
+      have hdown_dc := isDownwardClosed_downwardClosure C
+      have hLJ_mem : ((idx.1.1 ∪ H e).biUnion (P e)) ∈ downwardClosure C :=
+        hdown_dc _ hLS_mem _ hL_sub
+      have hdep := local_scope_pullback_dependsOnlyOn (T_loc e) (hT_norm e) (hℓ e)
+        (anchoredBasis_dependsOnlyOn z₀ (downwardClosure C) idx)
+      exact (mem_span_anchoredBasis_of_dependsOnlyOn z₀ (downwardClosure C)
+        (fun T hT ↦ hdown_dc _ hLJ_mem T hT) hdep).2
+    exact hlin_mem
+  let W_fin := (⨆ S ∈ C, LocalScopeSubmodule D S).map linEqv.toLinearMap
+  have hspan_eq : spanBasis = ⨆ S ∈ C, LocalScopeSubmodule D S :=
+    span_anchoredBasis_eq_iSup_localScope z₀ C
+  have hcl_le : pullbackClosureSubspace K F₀ ≤ W_fin := by
+    refine (pullbackClosureSubspace_unique_minimal K F₀).2.2.2.1 W_fin ?_ ?_
+    · intro f hf
+      refine ⟨fun x ↦ f (eqv.symm x), hF₀ f hf, ?_⟩
+      ext a
+      change f (eqv.symm (eqv a)) = f a
+      rw [eqv.symm_apply_apply]
+    · intro e v hv
+      rcases hv with ⟨g, hg, rfl⟩
+      rw [← hspan_eq] at hg
+      have hg' : (localPullbackMatrix (T_loc e) (ℓ e)).mulVec g ∈
+          ⨆ S ∈ C, LocalScopeSubmodule D S := by
+        rw [← hspan_eq]
+        exact hinv_prod e g hg
+      refine ⟨(localPullbackMatrix (T_loc e) (ℓ e)).mulVec g, hg', ?_⟩
+      ext a
+      change (∑ x' : (∀ i, D i), localPullbackMatrix (T_loc e) (ℓ e) (eqv a) x' * g x') =
+        ∑ b : Fin n, K e a b * g (eqv b)
+      simp_rw [hK e a]
+      exact (eqv.sum_comp (fun x' ↦ localPullbackMatrix (T_loc e) (ℓ e) (eqv a) x' * g x')).symm
+  have hdim_le :
+      Module.finrank ℝ (pullbackClosureSubspace K F₀) ≤
+        Module.finrank ℝ ↥(⨆ S ∈ C, LocalScopeSubmodule D S) := by
+    calc
+      Module.finrank ℝ (pullbackClosureSubspace K F₀)
+        ≤ Module.finrank ℝ W_fin := Submodule.finrank_mono hcl_le
+      _ = Module.finrank ℝ ↥(⨆ S ∈ C, LocalScopeSubmodule D S) :=
+          (Submodule.equivMapOfInjective linEqv.toLinearMap linEqv.injective
+            (⨆ S ∈ C, LocalScopeSubmodule D S)).finrank_eq.symm
+  rcases finrank_iSup_localScope_eq_card_anchoredIdx D z₀ C with ⟨hcard_eq, hsum_eq⟩
+  exact ⟨hinv_prod, hcl_le, hcard_eq ▸ hdim_le, hsum_eq ▸ hdim_le⟩
+
+/-! ### Counterexample C59 Constructive Upgrade: Actual `Module.finrank` Jump `2 → 4` -/
+
+/-- Events `{obsU1, obsU0, flipU}` acting on bit `u` in Counterexample C59. -/
+inductive C59Event : Type
+  | obsU1 : C59Event
+  | obsU0 : C59Event
+  | flipU : C59Event
+  deriving DecidableEq
+
+/-- Pullback of flipping bit `u` (`x 0 ↦ !x 0`, `x 1 ↦ x 1`). -/
+def c59PullbackFlipU (f : (Fin 2 → Bool) → ℝ) : (Fin 2 → Bool) → ℝ :=
+  fun x ↦ f (fun i ↦ if i = 0 then !(x 0) else x 1)
+
+/-- Explicit bijection `Fin 4 ≃ (Fin 2 → Bool)` for `pullbackClosureSubspace` verification in C59. -/
+def c59StateEquiv : Fin 4 ≃ (Fin 2 → Bool) where
+  toFun
+    | ⟨0, _⟩ => fun _ ↦ false
+    | ⟨1, _⟩ => fun i ↦ i == 0
+    | ⟨2, _⟩ => fun i ↦ i == 1
+    | ⟨3, _⟩ => fun _ ↦ true
+  invFun x :=
+    match x 0, x 1 with
+    | false, false => 0
+    | true,  false => 1
+    | false, true  => 2
+    | true,  true  => 3
+  left_inv k := by fin_cases k <;> rfl
+  right_inv x := by
+    ext i
+    fin_cases i <;> cases h0 : x 0 <;> cases h1 : x 1 <;> simp_all
+
+/-- Explicit `4 × 4` transition-observation matrices for `{obsU1, obsU0, flipU}` in C59. -/
+def c59Kernel : C59Event → Matrix (Fin 4) (Fin 4) ℝ
+  | .obsU1 => fun a b ↦ if a = b ∧ (c59StateEquiv a) 0 = true then 1 else 0
+  | .obsU0 => fun a b ↦ if a = b ∧ (c59StateEquiv a) 0 = false then 1 else 0
+  | .flipU => fun a b ↦
+      if c59StateEquiv b = (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1)
+      then 1 else 0
+
+/-- **Counterexample C59 (Actual `Module.finrank` Jump from `2` to `4` under `u`-Observation/Flip)**:
+1. `Module.finrank ℝ (span {1, u}) = 2`, and `{obsU1, obsU0, flipU}` leave `span {1, u}` invariant,
+   so `Module.finrank ℝ (pullbackClosureSubspace c59Kernel {1, u}) = 2`;
+2. `Module.finrank ℝ (span {1, u, v, u*v}) = 4`, and adding query `v` forces
+   `pullbackClosureSubspace c59Kernel {1, u, v}` to expand from dimension `2` to the full `4`-dimensional
+   space `Module.finrank ℝ (pullbackClosureSubspace c59Kernel {1, u, v}) = 4`! -/
+theorem c59_finrank_jump_two_to_four :
+    let V_u := Submodule.span ℝ ({c59One, c59U} : Set ((Fin 2 → Bool) → ℝ))
+    let V_uv := Submodule.span ℝ ({c59One, c59U, c59V, c59UV} : Set ((Fin 2 → Bool) → ℝ))
+    let f1 : Fin 4 → ℝ := c59One ∘ c59StateEquiv
+    let fu : Fin 4 → ℝ := c59U ∘ c59StateEquiv
+    let fv : Fin 4 → ℝ := c59V ∘ c59StateEquiv
+    Module.finrank ℝ V_u = 2 ∧
+      (∀ g ∈ V_u,
+        c59PullbackObsU1 g ∈ V_u ∧ c59PullbackObsU0 g ∈ V_u ∧ c59PullbackFlipU g ∈ V_u) ∧
+      Module.finrank ℝ (pullbackClosureSubspace c59Kernel {f1, fu}) = 2 ∧
+      Module.finrank ℝ V_uv = 4 ∧
+      Module.finrank ℝ (pullbackClosureSubspace c59Kernel {f1, fu, fv}) = 4 := by
+  intro V_u V_uv f1 fu fv
+  let z₀ : Fin 2 → Bool := fun _ ↦ false
+  have hVu_eq : V_u = Submodule.span ℝ (Set.range (anchoredBasis z₀ {∅, {0}})) := by
+    apply le_antisymm
+    · rw [Submodule.span_le]
+      rintro g (rfl | rfl)
+      · let idx0 : AnchoredIdx (fun _ : Fin 2 ↦ Bool) z₀ {∅, {0}} :=
+          ⟨⟨∅, by simp⟩, fun i ↦ Finset.notMem_empty i.1 i.2 |>.elim⟩
+        have hEq : c59One = anchoredBasis z₀ {∅, {0}} idx0 := by
+          ext x; simp [c59One, anchoredBasis, idx0]
+        rw [hEq]
+        exact Submodule.subset_span ⟨idx0, rfl⟩
+      · let idxU : AnchoredIdx (fun _ : Fin 2 ↦ Bool) z₀ {∅, {0}} :=
+          ⟨⟨{0}, by simp⟩, fun _ ↦ ⟨true, by simp [z₀]⟩⟩
+        have hEq : c59U = anchoredBasis z₀ {∅, {0}} idxU := by
+          ext x
+          unfold c59U anchoredBasis
+          dsimp [idxU]
+          cases h : x 0 <;> simp [h]
+        rw [hEq]
+        exact Submodule.subset_span ⟨idxU, rfl⟩
+    · rw [Submodule.span_le]
+      rintro _ ⟨⟨⟨J, hJ⟩, α⟩, rfl⟩
+      have hdep : DependsOnlyOn ({0} : Finset (Fin 2)) (anchoredBasis z₀ {∅, {0}} ⟨⟨J, hJ⟩, α⟩) := by
+        have hsub : J ⊆ ({0} : Finset (Fin 2)) := by
+          rcases Finset.mem_insert.mp hJ with rfl | hsingle
+          · exact Finset.empty_subset _
+          · rw [Finset.mem_singleton.mp hsingle]
+        exact dependsOnlyOn_mono hsub
+          (anchoredBasis_dependsOnlyOn z₀ {∅, {0}} ⟨⟨J, hJ⟩, α⟩)
+      let psi := anchoredBasis z₀ {∅, {0}} ⟨⟨J, hJ⟩, α⟩
+      have hlin : psi = psi (fun _ ↦ false) • c59One +
+          (psi (fun _ ↦ true) - psi (fun _ ↦ false)) • c59U := by
+        ext x
+        simp only [Pi.add_apply, Pi.smul_apply, smul_eq_mul, c59One, c59U]
+        cases hx0 : x 0
+        · have heq := hdep x (fun _ ↦ false) (fun i hi ↦ by
+            rw [Finset.mem_singleton.mp hi]; exact hx0)
+          simpa [psi] using heq
+        · have heq := hdep x (fun _ ↦ true) (fun i hi ↦ by
+            rw [Finset.mem_singleton.mp hi]; exact hx0)
+          simpa [psi] using heq
+      change psi ∈ V_u
+      rw [hlin]
+      exact V_u.add_mem
+        (V_u.smul_mem _ (Submodule.subset_span (Set.mem_insert _ _)))
+        (V_u.smul_mem _ (Submodule.subset_span (Set.mem_insert_of_mem _ (Set.mem_singleton _))))
+  have hdim_Vu : Module.finrank ℝ V_u = 2 := by
+    rw [hVu_eq, finrank_span_eq_card (anchoredBasis_linearIndependent z₀ {∅, {0}})]
+    exact c59_pullback_generates_crossterm_and_expands_dim.2.2.2.2.1
+  have hVu_inv : ∀ g ∈ V_u,
+      c59PullbackObsU1 g ∈ V_u ∧ c59PullbackObsU0 g ∈ V_u ∧ c59PullbackFlipU g ∈ V_u := by
+    have hobs1 (g : (Fin 2 → Bool) → ℝ) (x : Fin 2 → Bool) :
+        c59PullbackObsU1 g x = c59U x * g x := by
+      unfold c59PullbackObsU1 localPullback
+      simp_rw [c59_idFactoredTrans_eq x]
+      simp
+    have hobs0 (g : (Fin 2 → Bool) → ℝ) (x : Fin 2 → Bool) :
+        c59PullbackObsU0 g x = (1 - c59U x) * g x := by
+      unfold c59PullbackObsU0 localPullback
+      simp_rw [c59_idFactoredTrans_eq x]
+      simp
+    have h1_u1 : c59PullbackObsU1 c59One = c59U := by
+      ext x; rw [hobs1]; simp [c59One]
+    have hu_u1 : c59PullbackObsU1 c59U = c59U := by
+      ext x; rw [hobs1]; cases hx : x 0 <;> simp [c59U, hx]
+    have h1_u0 : c59PullbackObsU0 c59One = c59One - c59U := by
+      ext x; rw [hobs0]; simp [c59One]
+    have hu_u0 : c59PullbackObsU0 c59U = 0 := by
+      ext x; rw [hobs0]; cases hx : x 0 <;> simp [c59U, hx]
+    have h1_fl : c59PullbackFlipU c59One = c59One := rfl
+    have hu_fl : c59PullbackFlipU c59U = c59One - c59U := by
+      ext x; unfold c59PullbackFlipU c59One c59U; cases hx : x 0 <;> simp [hx]
+    have hm1 : c59One ∈ V_u := Submodule.subset_span (Set.mem_insert _ _)
+    have hmu : c59U ∈ V_u :=
+      Submodule.subset_span (Set.mem_insert_of_mem _ (Set.mem_singleton _))
+    intro g hg
+    refine Submodule.span_induction ?_ ?_ ?_ ?_ hg
+    · rintro _ (rfl | rfl)
+      · rw [h1_u1, h1_u0, h1_fl]
+        exact ⟨hmu, V_u.sub_mem hm1 hmu, hm1⟩
+      · rw [hu_u1, hu_u0, hu_fl]
+        exact ⟨hmu, V_u.zero_mem, V_u.sub_mem hm1 hmu⟩
+    · refine ⟨?_, ?_, ?_⟩
+      · have : c59PullbackObsU1 0 = 0 := by ext x; simp [c59PullbackObsU1, localPullback]
+        rw [this]; exact V_u.zero_mem
+      · have : c59PullbackObsU0 0 = 0 := by ext x; simp [c59PullbackObsU0, localPullback]
+        rw [this]; exact V_u.zero_mem
+      · exact V_u.zero_mem
+    · rintro x y _ _ ⟨hx1, hx0, hxf⟩ ⟨hy1, hy0, hyf⟩
+      have ha1 : c59PullbackObsU1 (x + y) = c59PullbackObsU1 x + c59PullbackObsU1 y := by
+        ext z; simp [c59PullbackObsU1, localPullback, mul_add, Finset.sum_add_distrib]
+      have ha0 : c59PullbackObsU0 (x + y) = c59PullbackObsU0 x + c59PullbackObsU0 y := by
+        ext z; simp [c59PullbackObsU0, localPullback, mul_add, Finset.sum_add_distrib]
+      have haf : c59PullbackFlipU (x + y) = c59PullbackFlipU x + c59PullbackFlipU y := rfl
+      rw [ha1, ha0, haf]
+      exact ⟨V_u.add_mem hx1 hy1, V_u.add_mem hx0 hy0, V_u.add_mem hxf hyf⟩
+    · rintro c x _ ⟨hx1, hx0, hxf⟩
+      have hs1 : c59PullbackObsU1 (c • x) = c • c59PullbackObsU1 x := by
+        ext z; simp [c59PullbackObsU1, localPullback, Finset.mul_sum, mul_left_comm, mul_assoc]
+      have hs0 : c59PullbackObsU0 (c • x) = c • c59PullbackObsU0 x := by
+        ext z; simp [c59PullbackObsU0, localPullback, Finset.mul_sum, mul_left_comm, mul_assoc]
+      have hsf : c59PullbackFlipU (c • x) = c • c59PullbackFlipU x := rfl
+      rw [hs1, hs0, hsf]
+      exact ⟨V_u.smul_mem c hx1, V_u.smul_mem c hx0, V_u.smul_mem c hxf⟩
+  let linEqv : ((Fin 2 → Bool) → ℝ) ≃ₗ[ℝ] (Fin 4 → ℝ) :=
+    LinearEquiv.funCongrLeft ℝ ℝ c59StateEquiv
+  have hker_act : ∀ (ev : C59Event) (g : (Fin 2 → Bool) → ℝ),
+      (c59Kernel ev).mulVec (linEqv g) =
+        linEqv (match ev with
+          | .obsU1 => c59PullbackObsU1 g
+          | .obsU0 => c59PullbackObsU0 g
+          | .flipU => c59PullbackFlipU g) := by
+    intro ev g
+    ext a
+    cases ev with
+    | obsU1 =>
+      change (∑ b : Fin 4, (if a = b ∧ (c59StateEquiv a) 0 = true then (1 : ℝ) else 0) *
+          g (c59StateEquiv b)) = c59PullbackObsU1 g (c59StateEquiv a)
+      unfold c59PullbackObsU1 localPullback
+      simp_rw [c59_idFactoredTrans_eq (c59StateEquiv a)]
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ a)]
+      have her1 : ∑ b ∈ Finset.univ.erase a,
+          (if a = b ∧ (c59StateEquiv a) 0 = true then (1 : ℝ) else 0) *
+            g (c59StateEquiv b) = 0 :=
+        Finset.sum_eq_zero fun b hb ↦ by simp [(Ne.symm (Finset.mem_erase.mp hb).1)]
+      rw [her1, add_zero]
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ (c59StateEquiv a))]
+      have her2 : ∑ x' ∈ Finset.univ.erase (c59StateEquiv a),
+          (if x' = c59StateEquiv a then (1 : ℝ) else 0) * c59U x' * g x' = 0 :=
+        Finset.sum_eq_zero fun x' hx' ↦ by simp [(Finset.mem_erase.mp hx').1]
+      rw [her2, add_zero]
+      simp [c59U]
+    | obsU0 =>
+      change (∑ b : Fin 4, (if a = b ∧ (c59StateEquiv a) 0 = false then (1 : ℝ) else 0) *
+          g (c59StateEquiv b)) = c59PullbackObsU0 g (c59StateEquiv a)
+      unfold c59PullbackObsU0 localPullback
+      simp_rw [c59_idFactoredTrans_eq (c59StateEquiv a)]
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ a)]
+      have her1 : ∑ b ∈ Finset.univ.erase a,
+          (if a = b ∧ (c59StateEquiv a) 0 = false then (1 : ℝ) else 0) *
+            g (c59StateEquiv b) = 0 :=
+        Finset.sum_eq_zero fun b hb ↦ by simp [(Ne.symm (Finset.mem_erase.mp hb).1)]
+      rw [her1, add_zero]
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ (c59StateEquiv a))]
+      have her2 : ∑ x' ∈ Finset.univ.erase (c59StateEquiv a),
+          (if x' = c59StateEquiv a then (1 : ℝ) else 0) * (1 - c59U x') * g x' = 0 :=
+        Finset.sum_eq_zero fun x' hx' ↦ by simp [(Finset.mem_erase.mp hx').1]
+      rw [her2, add_zero]
+      cases h0 : (c59StateEquiv a) 0 <;> simp [c59U, h0]
+    | flipU =>
+      let b_fl := c59StateEquiv.symm
+        (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1)
+      change (∑ b : Fin 4,
+          (if c59StateEquiv b =
+              (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1)
+            then (1 : ℝ) else 0) * g (c59StateEquiv b)) =
+        g (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1)
+      rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ b_fl)]
+      have her : ∑ b ∈ Finset.univ.erase b_fl,
+          (if c59StateEquiv b =
+              (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1)
+            then (1 : ℝ) else 0) * g (c59StateEquiv b) = 0 := by
+        refine Finset.sum_eq_zero fun b hb ↦ ?_
+        have hne : b ≠ b_fl := (Finset.mem_erase.mp hb).1
+        have hval_ne : c59StateEquiv b ≠
+            (fun i ↦ if i = 0 then !((c59StateEquiv a) 0) else (c59StateEquiv a) 1) := by
+          intro hEq
+          apply hne
+          dsimp [b_fl]
+          rw [← hEq, c59StateEquiv.symm_apply_apply]
+        simp [hval_ne]
+      rw [her, add_zero]
+      dsimp [b_fl]
+      rw [c59StateEquiv.apply_symm_apply]
+      simp
+  have hcl_u_eq : pullbackClosureSubspace c59Kernel {f1, fu} = V_u.map linEqv.toLinearMap := by
+    apply le_antisymm
+    · refine (pullbackClosureSubspace_unique_minimal c59Kernel {f1, fu}).2.2.2.1 _ ?_ ?_
+      · intro f hf
+        rcases Finset.mem_insert.mp hf with rfl | hsingle
+        · exact ⟨c59One, Submodule.subset_span (Set.mem_insert _ _), rfl⟩
+        · rw [Finset.mem_singleton.mp hsingle]
+          exact ⟨c59U, Submodule.subset_span (Set.mem_insert_of_mem _ (Set.mem_singleton _)), rfl⟩
+      · rintro ev _ ⟨g, hg, rfl⟩
+        change (c59Kernel ev).mulVec (linEqv g) ∈ V_u.map linEqv.toLinearMap
+        rw [hker_act ev g]
+        rcases hVu_inv g hg with ⟨h1, h0, hfl⟩
+        cases ev
+        · exact ⟨_, h1, rfl⟩
+        · exact ⟨_, h0, rfl⟩
+        · exact ⟨_, hfl, rfl⟩
+    · rintro _ ⟨g, hg, rfl⟩
+      change linEqv g ∈ pullbackClosureSubspace c59Kernel {f1, fu}
+      have hseed := (pullbackClosureSubspace_unique_minimal c59Kernel {f1, fu}).2.1
+      have hlin_mem : linEqv.toLinearMap g ∈ pullbackClosureSubspace c59Kernel {f1, fu} := by
+        refine Submodule.span_induction ?_ (by simp)
+          (fun x y _ _ hx hy ↦ by rw [map_add]; exact Submodule.add_mem _ hx hy)
+          (fun c x _ hx ↦ by rw [map_smul]; exact Submodule.smul_mem _ c hx) hg
+        rintro _ (rfl | rfl)
+        · exact hseed (Finset.mem_insert_self _ _)
+        · exact hseed (Finset.mem_insert_of_mem (Finset.mem_singleton_self _))
+      exact hlin_mem
+  have hdim_cl_u : Module.finrank ℝ (pullbackClosureSubspace c59Kernel {f1, fu}) = 2 := by
+    rw [hcl_u_eq]
+    exact (Submodule.equivMapOfInjective linEqv.toLinearMap linEqv.injective V_u).finrank_eq.symm.trans hdim_Vu
+  have hVuv_top : V_uv = ⊤ := by
+    rw [eq_top_iff]
+    intro g _
+    have hm1 : c59One ∈ V_uv := Submodule.subset_span (by simp)
+    have hmu : c59U ∈ V_uv := Submodule.subset_span (by simp)
+    have hmv : c59V ∈ V_uv := Submodule.subset_span (by simp)
+    have hmuv : c59UV ∈ V_uv := Submodule.subset_span (by simp)
+    let x00 : Fin 2 → Bool := fun _ ↦ false
+    let x10 : Fin 2 → Bool := fun i ↦ i == 0
+    let x01 : Fin 2 → Bool := fun i ↦ i == 1
+    let x11 : Fin 2 → Bool := fun _ ↦ true
+    have hexp_g : g =
+        g x00 • c59One +
+        (g x10 - g x00) • c59U +
+        (g x01 - g x00) • c59V +
+        (g x11 - g x10 - g x01 + g x00) • c59UV := by
+      ext x
+      have hx : x = x00 ∨ x = x10 ∨ x = x01 ∨ x = x11 := by
+        rcases h0 : x 0 <;> rcases h1 : x 1
+        · left; ext i; fin_cases i <;> simp [x00, h0, h1]
+        · right; right; left; ext i; fin_cases i <;> simp [x01, h0, h1]
+        · right; left; ext i; fin_cases i <;> simp [x10, h0, h1]
+        · right; right; right; ext i; fin_cases i <;> simp [x11, h0, h1]
+      rcases hx with rfl | rfl | rfl | rfl <;>
+        simp [c59One, c59U, c59V, c59UV, x00, x10, x01, x11]; ring
+    rw [hexp_g]
+    exact V_uv.add_mem
+      (V_uv.add_mem
+        (V_uv.add_mem (V_uv.smul_mem _ hm1) (V_uv.smul_mem _ hmu))
+        (V_uv.smul_mem _ hmv))
+      (V_uv.smul_mem _ hmuv)
+  have hdim_Vuv : Module.finrank ℝ V_uv = 4 := by
+    rw [hVuv_top, finrank_top, Module.finrank_fintype_fun_eq_card]
+    simp
+  have hcl_uv_top : pullbackClosureSubspace c59Kernel {f1, fu, fv} = ⊤ := by
+    rcases pullbackClosureSubspace_unique_minimal c59Kernel {f1, fu, fv} with
+      ⟨_, hseed, hinv, _, _, _⟩
+    have hf1 : linEqv c59One ∈ pullbackClosureSubspace c59Kernel {f1, fu, fv} :=
+      hseed (by change f1 ∈ _; simp)
+    have hfu : linEqv c59U ∈ pullbackClosureSubspace c59Kernel {f1, fu, fv} :=
+      hseed (by change fu ∈ _; simp)
+    have hfv : linEqv c59V ∈ pullbackClosureSubspace c59Kernel {f1, fu, fv} :=
+      hseed (by change fv ∈ _; simp)
+    have hfuv : linEqv c59UV ∈ pullbackClosureSubspace c59Kernel {f1, fu, fv} := by
+      rw [← c59_pullback_generates_crossterm_and_expands_dim.1]
+      have hact := hker_act .obsU1 c59V
+      dsimp at hact
+      rw [← hact]
+      exact hinv .obsU1 _ hfv
+    rw [eq_top_iff]
+    intro y _
+    have hy : linEqv.symm y ∈ V_uv := by rw [hVuv_top]; trivial
+    have hmap_mem : linEqv.toLinearMap (linEqv.symm y) ∈
+        pullbackClosureSubspace c59Kernel {f1, fu, fv} := by
+      refine Submodule.span_induction ?_ (by simp)
+        (fun a b _ _ ha hb ↦ by rw [map_add]; exact Submodule.add_mem _ ha hb)
+        (fun c a _ ha ↦ by rw [map_smul]; exact Submodule.smul_mem _ c ha) hy
+      rintro _ (rfl | rfl | rfl | rfl)
+      · exact hf1
+      · exact hfu
+      · exact hfv
+      · exact hfuv
+    simpa using hmap_mem
+  have hdim_cl_uv : Module.finrank ℝ (pullbackClosureSubspace c59Kernel {f1, fu, fv}) = 4 := by
+    rw [hcl_uv_top, finrank_top, Module.finrank_fintype_fun_eq_card, Fintype.card_fin]
+  exact ⟨hdim_Vu, hVu_inv, hdim_cl_u, hdim_Vuv, hdim_cl_uv⟩
 
 end Theorem2DPart3
 

@@ -13,6 +13,7 @@ public import Mathlib.Data.Fintype.Powerset
 public import Mathlib.Data.Fintype.Quotient
 public import Mathlib.Data.Nat.Choose.Basic
 public import Mathlib.Data.Nat.Find
+public import Mathlib.SetTheory.Cardinal.Finite
 public import Mathlib.Basic.Real.Basic
 public import Mathlib.Order.Interval.Finset.Nat
 public import Mathlib.Algebra.BigOperators.Group.Finset.Basic
@@ -288,7 +289,7 @@ private lemma chainAutomaton_steps_of_eq_append {α : Type*} [DecidableEq α] (z
       have hget : z[pref.length]'hlt = σ := getElem_of_eq_append_cons hz hlt
       have hstep :
           (chainAutomaton z).step ⟨pref.length, by omega⟩ σ =
-            ⟨(pref ++ [σ]).length, by rw [hz, List.length_append]; simp; omega⟩ := by
+            ⟨(pref ++ [σ]).length, by rw [hz, List.length_append]; simp⟩ := by
         ext
         simp [chainAutomaton, hlt, hget]
       have hz' : z = (pref ++ [σ]) ++ w' := by
@@ -329,7 +330,7 @@ private lemma chainAutomaton_prefix_or_traceOut_eq_sink {α : Type*} [DecidableE
           · subst hστ
             have hstep :
                 (chainAutomaton z).step ⟨pref.length, by omega⟩ σ =
-                  ⟨(pref ++ [σ]).length, by rw [hz, List.length_append]; simp; omega⟩ := by
+                  ⟨(pref ++ [σ]).length, by rw [hz, List.length_append]; simp⟩ := by
               ext
               simp [chainAutomaton, hlt, hget]
             have hz' : z = (pref ++ [σ]) ++ rem' := by
@@ -729,6 +730,483 @@ theorem thm2_2_canonicalSummary_valid_and_coarsest {α S O : Type*}
     rw [dite_pos_eq hex]
     exact Quotient.sound (href u hu (Classical.choose hex) s (Classical.choose_spec hex))
 
+/-! ### Canonical Reachable Layer Quotient (`ReachableAt t` & `CanonicalReachableLayerQuot`) -/
+
+/-- Indistinguishability `Setoid` restricted directly to the history-reachable subtype
+`reachableSet sys S₀ u`. -/
+def reachableHistSetoid {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (u : List α) : Setoid (reachableSet sys S₀ u) where
+  r s₁ s₂ := indist sys (leftQuot L u) s₁.1 s₂.1
+  iseqv := {
+    refl := fun s ↦ indist_refl sys (leftQuot L u) s.1
+    symm := fun h ↦ indist_symm h
+    trans := fun h₁ h₂ ↦ indist_trans h₁ h₂
+  }
+
+/-- Canonical history-reachable quotient `S_u / ≡_{u⁻¹ L}` carrying **no** unreachable equivalence classes. -/
+abbrev CanonicalReachableHistQuot {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (u : List α) : Type _ :=
+  Quotient (reachableHistSetoid sys S₀ L u)
+
+/-- Canonical history-reachable summary map `s ↦ [s]_{S_u}`. -/
+def canonicalReachableHistSummary {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (u : List α) (_ : u ∈ L) (s : reachableSet sys S₀ u) :
+    CanonicalReachableHistQuot sys S₀ L u :=
+  Quotient.mk (reachableHistSetoid sys S₀ L u) s
+
+open Classical in
+/-- Carrier cardinality minimality on each history layer `u ∈ L`:
+`canonicalReachableHistSummary` satisfies `LayerRefinesLeftQuot` and `CrossLayerSUpdate`, and
+its carrier cardinality `Fintype.card (CanonicalReachableHistQuot sys S₀ L u)` is `≤ Fintype.card (Q u)`
+for **every** valid history-indexed summary `C`. -/
+theorem thm2_2_canonicalReachableHistQuot_valid_and_card_le {α S O : Type*} [Fintype S]
+    (sys : ObsSystem α S O) (S₀ : Set S) (L : Set (List α)) :
+    LayerRefinesLeftQuot sys S₀ L (CanonicalReachableHistQuot sys S₀ L)
+      (canonicalReachableHistSummary sys S₀ L) ∧
+    CrossLayerSUpdate sys S₀ L (CanonicalReachableHistQuot sys S₀ L)
+      (canonicalReachableHistSummary sys S₀ L) ∧
+    (∀ (Q : List α → Type*) [∀ u, Fintype (Q u)]
+       (C : ∀ u, u ∈ L → reachableSet sys S₀ u → Q u),
+      LayerRefinesLeftQuot sys S₀ L Q C →
+      ∀ (u : List α) (_hu : u ∈ L),
+        Fintype.card (CanonicalReachableHistQuot sys S₀ L u) ≤ Fintype.card (Q u)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro u _ s₁ s₂ hEq
+    exact Quotient.exact hEq
+  · intro u _ σ _ s₁ s₂ hEq
+    apply Quotient.sound
+    exact indist_step_leftQuot (Quotient.exact hEq) σ
+  · intro Q _ C href u hu
+    let ι : CanonicalReachableHistQuot sys S₀ L u → Q u :=
+      fun c ↦ C u hu (Quotient.out c)
+    have hinj : Function.Injective ι := by
+      intro c₁ c₂ hEq
+      have hind : (reachableHistSetoid sys S₀ L u).r (Quotient.out c₁) (Quotient.out c₂) :=
+        href u hu (Quotient.out c₁) (Quotient.out c₂) hEq
+      rw [← Quotient.out_eq c₁, ← Quotient.out_eq c₂]
+      exact Quotient.sound hind
+    exact Fintype.card_le_of_injective ι hinj
+
+/-- Time-layered reachable state subtype `ReachableAt sys S₀ L t` at step `t : ℕ`:
+concrete states `s : S` reachable from `S₀` along an admissible prefix `u ∈ L` of length `t`. -/
+def ReachableAt {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (t : ℕ) : Type _ :=
+  {s : S // ∃ s₀ ∈ S₀, ∃ u ∈ L, u.length = t ∧ sys.steps s₀ u = s}
+
+noncomputable instance {α S O : Type*} [Fintype S] (sys : ObsSystem α S O)
+    (S₀ : Set S) (L : Set (List α)) (t : ℕ) : Fintype (ReachableAt sys S₀ L t) := by
+  classical
+  unfold ReachableAt
+  infer_instance
+
+/-- Common admissible residual continuations at layer `t : ℕ`:
+`layerResidualLang L t = {v | ∀ u ∈ L, u.length = t → u ++ v ∈ L}`
+(equals `Set.univ` when `L = Set.univ`, and `{v | v.length ≤ H - t}` when `L = {w | w.length ≤ H}`). -/
+def layerResidualLang {α : Type*} (L : Set (List α)) (t : ℕ) : Set (List α) :=
+  {v : List α | ∀ u ∈ L, u.length = t → u ++ v ∈ L}
+
+/-- Indistinguishability `Setoid` defined directly on the reachable subtype `ReachableAt sys S₀ L t`. -/
+def reachableAtSetoid {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (t : ℕ) : Setoid (ReachableAt sys S₀ L t) where
+  r s₁ s₂ := indist sys (layerResidualLang L t) s₁.1 s₂.1
+  iseqv := {
+    refl := fun s ↦ indist_refl sys (layerResidualLang L t) s.1
+    symm := fun h ↦ indist_symm h
+    trans := fun h₁ h₂ ↦ indist_trans h₁ h₂
+  }
+
+/-- Canonical layer quotient constructed directly on `ReachableAt sys S₀ L t`. -/
+abbrev CanonicalReachableLayerQuot {α S O : Type*} (sys : ObsSystem α S O) (S₀ : Set S)
+    (L : Set (List α)) (t : ℕ) : Type _ :=
+  Quotient (reachableAtSetoid sys S₀ L t)
+
+/-- Time-layered deterministic online realization `(encodeInit, update, decode)` with per-layer
+state carriers `Q : ℕ → Type*`. -/
+structure LayeredDetRealization {α S O : Type*} (sys : ObsSystem α S O)
+    (S₀ : Set S) (L : Set (List α)) (Q : ℕ → Type*) where
+  encodeInit : ∀ s₀ : S, s₀ ∈ S₀ → Q 0
+  update     : ∀ t : ℕ, Q t → α → Q (t + 1)
+  decode     : ∀ t : ℕ, Q t → O
+
+/-- Multi-step output trace generated by `R` starting at layer `t` from `q : Q t` along `v`. -/
+def LayeredDetRealization.traceFrom {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {L : Set (List α)} {Q : ℕ → Type*}
+    (R : LayeredDetRealization sys S₀ L Q) :
+    ∀ (t : ℕ), Q t → List α → List O
+  | t, q, [] => [R.decode t q]
+  | t, q, σ :: v => R.decode t q :: R.traceFrom (t + 1) (R.update t q σ) v
+
+/-- Advances `q : Q t` along `u : List α` to `Q t'` (`t + u.length = t'`). -/
+def LayeredDetRealization.reachStateFrom {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {L : Set (List α)} {Q : ℕ → Type*}
+    (R : LayeredDetRealization sys S₀ L Q) :
+    ∀ (t : ℕ), Q t → (u : List α) → (t' : ℕ) → t + u.length = t' → Q t'
+  | t, q, [], t', ht' => by
+      have h : t = t' := by simpa using ht'
+      subst h
+      exact q
+  | t, q, σ :: u, t', ht' =>
+      R.reachStateFrom (t + 1) (R.update t q σ) u t' (by
+        simp only [List.length_cons] at ht'
+        omega)
+
+/-- Exact trajectory reproduction contract for a layered deterministic realization `R`. -/
+def LayeredDetRealization.Valid {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {L : Set (List α)} {Q : ℕ → Type*}
+    (R : LayeredDetRealization sys S₀ L Q) : Prop :=
+  ∀ (s₀ : S) (hs₀ : s₀ ∈ S₀), ∀ w ∈ L,
+    R.traceFrom 0 (R.encodeInit s₀ hs₀) w = sys.traceOut s₀ w
+
+private lemma traceOut_append_split {α S O : Type*} (sys : ObsSystem α S O)
+    (s : S) (u v : List α) :
+    ∃ pref : List O, pref.length = u.length ∧
+      sys.traceOut s (u ++ v) = pref ++ sys.traceOut (sys.steps s u) v := by
+  induction u generalizing s with
+  | nil =>
+      exact ⟨[], rfl, rfl⟩
+  | cons σ u ih =>
+      rcases ih (sys.step s σ) with ⟨pref, hlen, hEq⟩
+      refine ⟨sys.out s :: pref, by simp [hlen], ?_⟩
+      simp [traceOut_cons, steps_cons, hEq]
+
+private lemma traceFrom_append_split {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {L : Set (List α)} {Q : ℕ → Type*}
+    (R : LayeredDetRealization sys S₀ L Q) :
+    ∀ (t : ℕ) (q : Q t) (u v : List α) (t' : ℕ) (ht' : t + u.length = t'),
+      ∃ pref : List O, pref.length = u.length ∧
+        R.traceFrom t q (u ++ v) =
+          pref ++ R.traceFrom t' (R.reachStateFrom t q u t' ht') v := by
+  intro t q u
+  induction u generalizing t with
+  | nil =>
+      intro v t' ht'
+      have hEq_t : t = t' := by simpa using ht'
+      subst hEq_t
+      exact ⟨[], rfl, rfl⟩
+  | cons σ u ih =>
+      intro v t' ht'
+      have ht'_next : (t + 1) + u.length = t' := by
+        simp only [List.length_cons] at ht'
+        omega
+      rcases ih (t + 1) (R.update t q σ) v t' ht'_next with ⟨pref, hlen, hEq⟩
+      refine ⟨R.decode t q :: pref, by simp [hlen], ?_⟩
+      simp only [List.cons_append, LayeredDetRealization.traceFrom,
+        LayeredDetRealization.reachStateFrom, hEq]
+
+open Classical in
+/-- **Theorem 2(2b') (Canonical Reachable Layer Quotient Carrier Cardinality Minimality)**:
+For every finite state space `S`, layer `t : ℕ`, and **any** valid layered deterministic realization
+`R : LayeredDetRealization sys S₀ L Q` (`R.Valid`) with finite carrier `Q t`, the carrier cardinality
+of `CanonicalReachableLayerQuot sys S₀ L t` itself satisfies
+`Fintype.card (CanonicalReachableLayerQuot sys S₀ L t) ≤ Fintype.card (Q t)`. -/
+theorem thm2_2_canonicalReachableLayerQuot_card_le {α S O : Type*} [Fintype S]
+    (sys : ObsSystem α S O) (S₀ : Set S) (L : Set (List α))
+    (Q : ℕ → Type*) (t : ℕ) [Fintype (Q t)]
+    (R : LayeredDetRealization sys S₀ L Q) (hvalid : R.Valid) :
+    Fintype.card (CanonicalReachableLayerQuot sys S₀ L t) ≤ Fintype.card (Q t) := by
+  let ι : CanonicalReachableLayerQuot sys S₀ L t → Q t := fun c ↦
+    let s : ReachableAt sys S₀ L t := Quotient.out c
+    let s₀ : S := Classical.choose s.2
+    let hs₀_spec := Classical.choose_spec s.2
+    let hs₀ : s₀ ∈ S₀ := hs₀_spec.1
+    let u : List α := Classical.choose hs₀_spec.2
+    let hu_spec := Classical.choose_spec hs₀_spec.2
+    let hu_len : u.length = t := hu_spec.2.1
+    R.reachStateFrom 0 (R.encodeInit s₀ hs₀) u t (by omega)
+  have htrace_quot : ∀ (c : CanonicalReachableLayerQuot sys S₀ L t),
+      ∀ v ∈ layerResidualLang L t,
+        R.traceFrom t (ι c) v = sys.traceOut (Quotient.out c).1 v := by
+    intro c v hv
+    set s : ReachableAt sys S₀ L t := Quotient.out c
+    set s₀ : S := Classical.choose s.2
+    set hs₀_spec := Classical.choose_spec s.2
+    set hs₀ : s₀ ∈ S₀ := hs₀_spec.1
+    set u : List α := Classical.choose hs₀_spec.2
+    set hu_spec := Classical.choose_spec hs₀_spec.2
+    have hu_mem : u ∈ L := hu_spec.1
+    have hu_len : u.length = t := hu_spec.2.1
+    have hsteps : sys.steps s₀ u = s.1 := hu_spec.2.2
+    have huv : u ++ v ∈ L := hv u hu_mem hu_len
+    have hfull := hvalid s₀ hs₀ (u ++ v) huv
+    rcases traceFrom_append_split R 0 (R.encodeInit s₀ hs₀) u v t (by omega) with
+      ⟨prefR, hlenR, hsplitR⟩
+    rcases traceOut_append_split sys s₀ u v with ⟨prefS, hlenS, hsplitS⟩
+    rw [hsplitR, hsplitS, hsteps] at hfull
+    exact (List.append_inj hfull (hlenR.trans hlenS.symm)).2
+  have hinj : Function.Injective ι := by
+    intro c₁ c₂ hEq
+    have hind : (reachableAtSetoid sys S₀ L t).r (Quotient.out c₁) (Quotient.out c₂) := by
+      intro v hv
+      rw [← htrace_quot c₁ v hv, ← htrace_quot c₂ v hv, hEq]
+    rw [← Quotient.out_eq c₁, ← Quotient.out_eq c₂]
+    exact Quotient.sound hind
+  exact Fintype.card_le_of_injective ι hinj
+
+open Classical in
+/-- Achievability of `CanonicalReachableLayerQuot` over `Set.univ`: `CanonicalReachableLayerQuot`
+itself forms a valid `LayeredDetRealization` via `Quotient.lift`, proving its carrier cardinality
+`Fintype.card (CanonicalReachableLayerQuot sys S₀ Set.univ t)` is the **exact minimum** per-layer
+state count at every step `t : ℕ`! -/
+theorem thm2_2_canonicalReachableLayerQuot_achievable_univ {α S O : Type*}
+    (sys : ObsSystem α S O) (S₀ : Set S) :
+    ∃ R : LayeredDetRealization sys S₀ Set.univ (CanonicalReachableLayerQuot sys S₀ Set.univ),
+      R.Valid := by
+  let step_reach : ∀ {t : ℕ} (s : ReachableAt sys S₀ Set.univ t) (σ : α),
+      ReachableAt sys S₀ Set.univ (t + 1) := fun {t} s σ ↦
+    ⟨sys.step s.1 σ, by
+      rcases s.2 with ⟨s₀, hs₀, u, _, hu_len, hsteps⟩
+      exact ⟨s₀, hs₀, u ++ [σ], trivial, by rw [List.length_append, hu_len]; rfl,
+        by rw [steps_append, hsteps]; rfl⟩⟩
+  let R : LayeredDetRealization sys S₀ Set.univ (CanonicalReachableLayerQuot sys S₀ Set.univ) := {
+    encodeInit := fun s₀ hs₀ ↦
+      Quotient.mk (reachableAtSetoid sys S₀ Set.univ 0)
+        ⟨s₀, ⟨s₀, hs₀, [], trivial, rfl, rfl⟩⟩
+    update := fun t c σ ↦
+      Quotient.lift
+        (fun s : ReachableAt sys S₀ Set.univ t ↦
+          Quotient.mk (reachableAtSetoid sys S₀ Set.univ (t + 1)) (step_reach s σ))
+        (fun s₁ s₂ h ↦ Quotient.sound fun v _ ↦ by
+          have htr := h (σ :: v) (fun _ _ _ ↦ trivial)
+          simp only [traceOut_cons, List.cons.injEq] at htr
+          exact htr.2)
+        c
+    decode := fun t c ↦
+      Quotient.lift
+        (fun s : ReachableAt sys S₀ Set.univ t ↦ sys.out s.1)
+        (fun s₁ s₂ h ↦ by
+          have htr := h [] (fun _ _ _ ↦ trivial)
+          simpa using htr)
+        c
+  }
+  refine ⟨R, ?_⟩
+  have hrun : ∀ (t : ℕ) (s : ReachableAt sys S₀ Set.univ t) (v : List α),
+      R.traceFrom t (Quotient.mk (reachableAtSetoid sys S₀ Set.univ t) s) v =
+        sys.traceOut s.1 v := by
+    intro t s v
+    induction v generalizing t with
+    | nil => rfl
+    | cons σ v ih =>
+      simp only [LayeredDetRealization.traceFrom, traceOut_cons]
+      congr 1
+      exact ih (t + 1) (step_reach s σ)
+  intro s₀ hs₀ w _
+  exact hrun 0 ⟨s₀, ⟨s₀, hs₀, [], trivial, rfl, rfl⟩⟩ w
+
+/-- Bounded-horizon (`0 ≤ t ≤ H`) layered deterministic realization on `{w : List α | w.length ≤ H}`. -/
+structure BoundedLayeredDetRealization {α S O : Type*} (sys : ObsSystem α S O)
+    (S₀ : Set S) (H : ℕ) (Q : Fin (H + 1) → Type*) where
+  encodeInit : ∀ s₀ : S, s₀ ∈ S₀ → Q 0
+  update     : ∀ t : Fin H, Q t.castSucc → α → Q t.succ
+  decode     : ∀ t : Fin (H + 1), Q t → O
+
+/-- Multi-step bounded-horizon trace from layer `t` (`t + v.length ≤ H`). -/
+def BoundedLayeredDetRealization.traceFrom {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {H : ℕ} {Q : Fin (H + 1) → Type*}
+    (R : BoundedLayeredDetRealization sys S₀ H Q) :
+    ∀ (t : ℕ) (ht : t ≤ H), Q ⟨t, Nat.lt_succ_of_le ht⟩ →
+      ∀ (v : List α), t + v.length ≤ H → List O
+  | t, ht, q, [], _ =>
+      [R.decode ⟨t, Nat.lt_succ_of_le ht⟩ q]
+  | t, _, q, σ :: v, htv =>
+      have ht_lt : t < H := by simp only [List.length_cons] at htv; omega
+      have ht1_le : t + 1 ≤ H := ht_lt
+      have htv' : (t + 1) + v.length ≤ H := by simp only [List.length_cons] at htv; omega
+      R.decode ⟨t, Nat.lt_succ_of_lt ht_lt⟩ q ::
+        R.traceFrom (t + 1) ht1_le (R.update ⟨t, ht_lt⟩ q σ) v htv'
+
+/-- Exact bounded-horizon trajectory reproduction contract on `{w : List α | w.length ≤ H}`. -/
+def BoundedLayeredDetRealization.Valid {α S O : Type*} {sys : ObsSystem α S O}
+    {S₀ : Set S} {H : ℕ} {Q : Fin (H + 1) → Type*}
+    (R : BoundedLayeredDetRealization sys S₀ H Q) : Prop :=
+  ∀ (s₀ : S) (hs₀ : s₀ ∈ S₀) (w : List α) (hw : w.length ≤ H),
+    R.traceFrom 0 (Nat.zero_le H) (R.encodeInit s₀ hs₀) w (by simpa using hw) =
+      sys.traceOut s₀ w
+
+open Classical in
+/-- Exact bounded-horizon carrier cardinality minimality and achievability of
+`CanonicalReachableLayerQuot` on `{w : List α | w.length ≤ H}`:
+1. `fun t : Fin (H + 1) ↦ CanonicalReachableLayerQuot sys S₀ {w | w.length ≤ H} t.val` forms a
+   valid `BoundedLayeredDetRealization` over horizon `H`;
+2. Every valid `BoundedLayeredDetRealization sys S₀ H Q` satisfies
+   `Fintype.card (CanonicalReachableLayerQuot sys S₀ {w | w.length ≤ H} t.val) ≤ Fintype.card (Q t)`
+   at every layer `t : Fin (H + 1)`. -/
+theorem thm2_2_canonicalReachableLayerQuot_bounded_optimal {α S O : Type*} [Fintype S]
+    (sys : ObsSystem α S O) (S₀ : Set S) (H : ℕ) :
+    let L_H : Set (List α) := {w | w.length ≤ H}
+    (∃ R_canon : BoundedLayeredDetRealization sys S₀ H
+        (fun t : Fin (H + 1) ↦ CanonicalReachableLayerQuot sys S₀ L_H t.val),
+      R_canon.Valid) ∧
+    (∀ (Q : Fin (H + 1) → Type*) (t : Fin (H + 1)) [Fintype (Q t)]
+       (R : BoundedLayeredDetRealization sys S₀ H Q),
+      R.Valid →
+      Fintype.card (CanonicalReachableLayerQuot sys S₀ L_H t.val) ≤ Fintype.card (Q t)) := by
+  intro L_H
+  let step_reach : ∀ (t : Fin H) (s : ReachableAt sys S₀ L_H t.val) (σ : α),
+      ReachableAt sys S₀ L_H (t.val + 1) := fun t s σ ↦
+    ⟨sys.step s.1 σ, by
+      rcases s.2 with ⟨s₀, hs₀, u, _, hu_len, hsteps⟩
+      have huσ_len : (u ++ [σ]).length = t.val + 1 := by
+        rw [List.length_append, hu_len]; rfl
+      have huσ_mem : u ++ [σ] ∈ L_H := by
+        change (u ++ [σ]).length ≤ H
+        linarith [t.isLt]
+      exact ⟨s₀, hs₀, u ++ [σ], huσ_mem, huσ_len, by rw [steps_append, hsteps]; rfl⟩⟩
+  refine ⟨?_, ?_⟩
+  · let R_canon : BoundedLayeredDetRealization sys S₀ H
+        (fun t : Fin (H + 1) ↦ CanonicalReachableLayerQuot sys S₀ L_H t.val) := {
+      encodeInit := fun s₀ hs₀ ↦
+        Quotient.mk (reachableAtSetoid sys S₀ L_H 0)
+          ⟨s₀, ⟨s₀, hs₀, [], Nat.zero_le H, rfl, rfl⟩⟩
+      update := fun t c σ ↦
+        Quotient.lift
+          (fun s : ReachableAt sys S₀ L_H t.val ↦
+            Quotient.mk (reachableAtSetoid sys S₀ L_H (t.val + 1)) (step_reach t s σ))
+          (fun s₁ s₂ h ↦ Quotient.sound fun v hv ↦ by
+            rcases s₁.2 with ⟨_, _, u₁, _, hu₁_len, _⟩
+            have hu₁σ_len : (u₁ ++ [σ]).length = t.val + 1 := by
+              rw [List.length_append, hu₁_len]; rfl
+            have hu₁σ_mem : u₁ ++ [σ] ∈ L_H := by
+              change (u₁ ++ [σ]).length ≤ H
+              linarith [t.isLt]
+            have hv_len : (t.val + 1) + v.length ≤ H := by
+              have huv := hv (u₁ ++ [σ]) hu₁σ_mem hu₁σ_len
+              change ((u₁ ++ [σ]) ++ v).length ≤ H at huv
+              rw [List.length_append, hu₁σ_len] at huv
+              exact huv
+            have hσv : (σ :: v) ∈ layerResidualLang L_H t.val := by
+              intro u _ hu_len
+              change (u ++ (σ :: v)).length ≤ H
+              rw [List.length_append, List.length_cons, hu_len]
+              omega
+            have htr := h (σ :: v) hσv
+            simp only [traceOut_cons, List.cons.injEq] at htr
+            exact htr.2)
+          c
+      decode := fun t c ↦
+        Quotient.lift
+          (fun s : ReachableAt sys S₀ L_H t.val ↦ sys.out s.1)
+          (fun s₁ s₂ h ↦ by
+            have hnil : ([] : List α) ∈ layerResidualLang L_H t.val := by
+              intro u hu_mem _
+              simpa using hu_mem
+            have htr := h [] hnil
+            simpa using htr)
+          c
+    }
+    refine ⟨R_canon, ?_⟩
+    have hrun : ∀ (v : List α) (t : ℕ) (ht : t ≤ H)
+        (s : ReachableAt sys S₀ L_H t) (htv : t + v.length ≤ H),
+        R_canon.traceFrom t ht
+          (Quotient.mk (reachableAtSetoid sys S₀ L_H t) s) v htv =
+        sys.traceOut s.1 v := by
+      intro v
+      induction v with
+      | nil => intros; rfl
+      | cons σ v ih =>
+        intro t ht s htv
+        have ht_lt : t < H := by simp only [List.length_cons] at htv; omega
+        simp only [BoundedLayeredDetRealization.traceFrom, traceOut_cons]
+        congr 1
+        exact ih (t + 1) ht_lt (step_reach ⟨t, ht_lt⟩ s σ)
+          (by simp only [List.length_cons] at htv; omega)
+    intro s₀ hs₀ w hw
+    exact hrun w 0 (Nat.zero_le H) ⟨s₀, ⟨s₀, hs₀, [], Nat.zero_le H, rfl, rfl⟩⟩
+      (by simpa using hw)
+  · intro Q t _ R hvalid
+    -- Advance `R` along any word `u` of length `t.val ≤ H`
+    let advance : ∀ (k : ℕ) (hk : k ≤ H), Q ⟨k, Nat.lt_succ_of_le hk⟩ →
+        ∀ (u : List α) (t' : ℕ) (ht' : t' ≤ H), k + u.length = t' →
+          Q ⟨t', Nat.lt_succ_of_le ht'⟩ := by
+      intro k hk q u
+      induction u generalizing k with
+      | nil =>
+        intro t' ht' heq
+        have hk_eq : k = t' := by simpa using heq
+        subst hk_eq
+        exact q
+      | cons σ u ih =>
+        intro t' ht' heq
+        have hk_lt : k < H := by simp only [List.length_cons] at heq; omega
+        exact ih (k + 1) hk_lt (R.update ⟨k, hk_lt⟩ q σ) t' ht'
+          (by simp only [List.length_cons] at heq; omega)
+    have hsplit : ∀ (u : List α) (k : ℕ) (hk : k ≤ H) (q : Q ⟨k, Nat.lt_succ_of_le hk⟩)
+        (v : List α) (t' : ℕ) (ht' : t' ≤ H) (heq : k + u.length = t')
+        (huv : k + (u ++ v).length ≤ H),
+        ∃ pref : List O, pref.length = u.length ∧
+          R.traceFrom k hk q (u ++ v) huv =
+            pref ++ R.traceFrom t' ht' (advance k hk q u t' ht' heq) v
+              (by rw [List.length_append] at huv; omega) := by
+      intro u
+      induction u with
+      | nil =>
+        intro k hk q v t' ht' heq huv
+        have hk_eq : k = t' := by simpa using heq
+        subst hk_eq
+        exact ⟨[], rfl, rfl⟩
+      | cons σ u ih =>
+        intro k hk q v t' ht' heq huv
+        have hk_lt : k < H := by simp only [List.length_cons] at heq; omega
+        have heq' : (k + 1) + u.length = t' := by
+          simp only [List.length_cons] at heq; omega
+        have huv' : (k + 1) + (u ++ v).length ≤ H := by
+          simp only [List.cons_append, List.length_cons] at huv; omega
+        rcases ih (k + 1) hk_lt (R.update ⟨k, hk_lt⟩ q σ) v t' ht' heq' huv' with
+          ⟨pref, hlen, htr⟩
+        refine ⟨R.decode ⟨k, Nat.lt_succ_of_le hk⟩ q :: pref, by simp [hlen], ?_⟩
+        simp only [List.cons_append, BoundedLayeredDetRealization.traceFrom, htr]
+        rfl
+    have ht_le : t.val ≤ H := Nat.le_of_lt_succ t.isLt
+    have ht_eq : (⟨t.val, Nat.lt_succ_of_le ht_le⟩ : Fin (H + 1)) = t := Fin.ext rfl
+    let ι : CanonicalReachableLayerQuot sys S₀ L_H t.val → Q t := fun c ↦
+      let s := Quotient.out c
+      let s₀ := Classical.choose s.2
+      let hs₀_spec := Classical.choose_spec s.2
+      let u := Classical.choose hs₀_spec.2
+      let hu_spec := Classical.choose_spec hs₀_spec.2
+      ht_eq ▸ advance 0 (Nat.zero_le H) (R.encodeInit s₀ hs₀_spec.1) u t.val ht_le
+        (by simpa using hu_spec.2.1)
+    have htrace_quot : ∀ (c : CanonicalReachableLayerQuot sys S₀ L_H t.val)
+        (v : List α) (hv : v ∈ layerResidualLang L_H t.val),
+        ∃ htv : t.val + v.length ≤ H,
+          R.traceFrom t.val ht_le (ht_eq.symm ▸ ι c) v htv =
+            sys.traceOut (Quotient.out c).1 v := by
+      intro c v hv
+      set s := Quotient.out c
+      set s₀ := Classical.choose s.2
+      set hs₀_spec := Classical.choose_spec s.2
+      set u := Classical.choose hs₀_spec.2
+      set hu_spec := Classical.choose_spec hs₀_spec.2
+      have hu_mem : u ∈ L_H := hu_spec.1
+      have hu_len : u.length = t.val := hu_spec.2.1
+      have hsteps : sys.steps s₀ u = s.1 := hu_spec.2.2
+      have huv_mem : u ++ v ∈ L_H := hv u hu_mem hu_len
+      have huv_len : (u ++ v).length ≤ H := huv_mem
+      have htv : t.val + v.length ≤ H := by
+        rw [List.length_append, hu_len] at huv_len; exact huv_len
+      refine ⟨htv, ?_⟩
+      have hfull := hvalid s₀ hs₀_spec.1 (u ++ v) huv_len
+      rcases hsplit u 0 (Nat.zero_le H) (R.encodeInit s₀ hs₀_spec.1) v t.val ht_le
+          (by simpa using hu_len) (by simpa using huv_len) with ⟨prefR, hlenR, hsplitR⟩
+      rcases traceOut_append_split sys s₀ u v with ⟨prefS, hlenS, hsplitS⟩
+      rw [hsplitR, hsplitS, hsteps] at hfull
+      have htail := (List.append_inj hfull (hlenR.trans hlenS.symm)).2
+      have hcast : ht_eq.symm ▸ ι c =
+          advance 0 (Nat.zero_le H) (R.encodeInit s₀ hs₀_spec.1) u t.val ht_le
+            (by simpa using hu_len) := by
+        dsimp [ι]
+      rw [hcast]
+      exact htail
+    have hinj : Function.Injective ι := by
+      intro c₁ c₂ hEq
+      have hind : (reachableAtSetoid sys S₀ L_H t.val).r (Quotient.out c₁) (Quotient.out c₂) := by
+        intro v hv
+        rcases htrace_quot c₁ v hv with ⟨htv₁, h₁⟩
+        rcases htrace_quot c₂ v hv with ⟨_, h₂⟩
+        rw [← h₁, ← h₂, hEq]
+      rw [← Quotient.out_eq c₁, ← Quotient.out_eq c₂]
+      exact Quotient.sound hind
+    exact Fintype.card_le_of_injective ι hinj
+
 /-- Two-letter alphabet `{a, b}` for the parity-flip separation machine (`a` flips, `b` holds). -/
 inductive ParitySym : Type
   | a : ParitySym
@@ -957,6 +1435,146 @@ theorem c20_budget_dependent_gating_breaks_monotonicity :
     simp at htr
 
 end Theorem2Part2
+
+/-! ### Self-contained streaming minimality on the carrier reachable from one initial state -/
+
+/-- Reachability includes every finite history from the specified initial state, across layers. -/
+def StreamReach {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S) :=
+  {s : S // ∃ w : List α, sys.steps s₀ w = s}
+
+instance {α S O : Type*} [Finite S] (sys : ObsSystem α S O) (s₀ : S) :
+    Finite (StreamReach sys s₀) := by
+  unfold StreamReach
+  infer_instance
+
+/-- The reachable carrier has no states borrowed from unreachable components of `sys`. -/
+def streamReachSystem {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S) :
+    ObsSystem α (StreamReach sys s₀) O where
+  step s σ := ⟨sys.step s.1 σ, by
+    obtain ⟨w, hw⟩ := s.2
+    exact ⟨w ++ [σ], by simp [steps_append, hw]⟩⟩
+  out s := sys.out s.1
+
+lemma streamReachSystem_traceOut {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S)
+    (s : StreamReach sys s₀) (w : List α) :
+    (streamReachSystem sys s₀).traceOut s w = sys.traceOut s.1 w := by
+  induction w generalizing s with
+  | nil => rfl
+  | cons σ w ih =>
+    simp only [traceOut_cons]
+    exact congrArg (List.cons (sys.out s.1)) (ih _)
+
+/-- Full-language quotient of the reachable carrier; its clock and phase distinctions remain
+inside the states whenever they affect future observations. -/
+abbrev StreamReachQuot {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S) :=
+  Quotient (indistSetoid (streamReachSystem sys s₀) Set.univ)
+
+lemma traceOut_drop_prefix {α S O : Type*} (sys : ObsSystem α S O)
+    (s : S) (u v : List α) :
+    (sys.traceOut s (u ++ v)).drop u.length = sys.traceOut (sys.steps s u) v := by
+  induction u generalizing s with
+  | nil => rfl
+  | cons σ u ih =>
+    simpa only [List.cons_append, traceOut_cons, List.length_cons,
+      List.drop_succ_cons, steps_cons] using ih (sys.step s σ)
+
+/-- Any exact deterministic streaming machine must have at least as many REACHABLE states as
+the reachable future-behavior quotient. Correctness is required only from the chosen initial
+states, not on arbitrary unreachable states of either machine. -/
+theorem streamReachQuot_embeds_reachable_summary
+    {α S O Z : Type*}
+    (sys : ObsSystem α S O) (s₀ : S) (machine : ObsSystem α Z O) (z₀ : Z)
+    (hcorrect : ∀ w, machine.traceOut z₀ w = sys.traceOut s₀ w) :
+    Nonempty (StreamReachQuot sys s₀ ↪ StreamReach machine z₀) := by
+  classical
+  let chosenHistory : StreamReach sys s₀ → List α := fun s ↦ Classical.choose s.2
+  have hpref (s : StreamReach sys s₀) : sys.steps s₀ (chosenHistory s) = s.1 :=
+    Classical.choose_spec s.2
+  let encode : StreamReach sys s₀ → StreamReach machine z₀ := fun s ↦
+    ⟨machine.steps z₀ (chosenHistory s), chosenHistory s, rfl⟩
+  have htrace (s : StreamReach sys s₀) (v : List α) :
+      machine.traceOut (encode s).1 v = sys.traceOut s.1 v := by
+    have h := congrArg (List.drop (chosenHistory s).length) (hcorrect (chosenHistory s ++ v))
+    simpa only [traceOut_drop_prefix, hpref, encode] using h
+  let embedding : StreamReachQuot sys s₀ → StreamReach machine z₀ :=
+    fun c ↦ encode (Quotient.out c)
+  have hinj : Function.Injective embedding := by
+    intro a b hab
+    have hind : indist (streamReachSystem sys s₀) Set.univ (Quotient.out a) (Quotient.out b) := by
+      intro v _
+      rw [streamReachSystem_traceOut, streamReachSystem_traceOut,
+        ← htrace (Quotient.out a), ← htrace (Quotient.out b)]
+      exact congrArg (fun z : StreamReach machine z₀ ↦ machine.traceOut z.1 v) hab
+    rw [← Quotient.out_eq a, ← Quotient.out_eq b]
+    exact Quotient.sound hind
+  exact ⟨⟨embedding, hinj⟩⟩
+
+/-- Finite-memory numerical form of the universal reachable-carrier embedding. -/
+theorem streamReachQuot_card_le_reachable_summary
+    {α S O Z : Type*} [Fintype S]
+    (sys : ObsSystem α S O) (s₀ : S) (machine : ObsSystem α Z O) (z₀ : Z)
+    [Finite (StreamReach machine z₀)]
+    (hcorrect : ∀ w, machine.traceOut z₀ w = sys.traceOut s₀ w) :
+    Nat.card (StreamReachQuot sys s₀) ≤ Nat.card (StreamReach machine z₀) := by
+  obtain ⟨embedding⟩ := streamReachQuot_embeds_reachable_summary sys s₀ machine z₀ hcorrect
+  exact Nat.card_le_card_of_injective embedding embedding.injective
+
+/-- Quotient transitions and observations are induced by their common semantic authority. -/
+def streamReachQuotSystem {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S) :
+    ObsSystem α (StreamReachQuot sys s₀) O where
+  step c σ := Quotient.map (fun s ↦ (streamReachSystem sys s₀).step s σ) (by
+    intro a b hab v _
+    have h := hab (σ :: v) (Set.mem_univ _)
+    exact (List.cons.inj h).2) c
+  out := Quotient.lift (fun s ↦ (streamReachSystem sys s₀).out s) (by
+    intro a b hab
+    have h := hab [] (Set.mem_univ _)
+    exact (List.cons.inj h).1)
+
+lemma streamReachQuotSystem_traceOut {α S O : Type*} (sys : ObsSystem α S O) (s₀ : S)
+    (s : StreamReach sys s₀) (w : List α) :
+    (streamReachQuotSystem sys s₀).traceOut (Quotient.mk _ s) w = sys.traceOut s.1 w := by
+  induction w generalizing s with
+  | nil => rfl
+  | cons σ w ih =>
+    change sys.out s.1 ::
+      (streamReachQuotSystem sys s₀).traceOut
+        (Quotient.mk _ ((streamReachSystem sys s₀).step s σ)) w = _
+    rw [ih]
+    rfl
+
+/-- Every quotient class is realized by an actual stream from `s₀`; the canonical machine
+therefore attains exactly the lower bound on reachable state cardinality. -/
+theorem streamReachQuot_minimum_achieved {α S O : Type*} [Fintype S]
+    (sys : ObsSystem α S O) (s₀ : S) :
+    let machine := streamReachQuotSystem sys s₀
+    let init : StreamReachQuot sys s₀ := Quotient.mk _ ⟨s₀, [], rfl⟩
+    (∀ w, machine.traceOut init w = sys.traceOut s₀ w) ∧
+      Nat.card (StreamReach machine init) = Nat.card (StreamReachQuot sys s₀) := by
+  classical
+  intro machine init
+  have hsteps (s : StreamReach sys s₀) (w : List α) :
+      machine.steps (Quotient.mk _ s) w =
+        Quotient.mk _ ⟨sys.steps s.1 w, by
+          obtain ⟨u, hu⟩ := s.2
+          exact ⟨u ++ w, by rw [steps_append, hu]⟩⟩ := by
+    induction w generalizing s with
+    | nil => rfl
+    | cons σ w ih => exact ih ((streamReachSystem sys s₀).step s σ)
+  have hreach : ∀ c : StreamReachQuot sys s₀, ∃ w, machine.steps init w = c := by
+    intro c
+    obtain ⟨s, rfl⟩ := Quotient.exists_rep c
+    obtain ⟨w, hw⟩ := s.2
+    refine ⟨w, ?_⟩
+    exact (hsteps ⟨s₀, [], steps_nil sys s₀⟩ w).trans
+      (congrArg (Quotient.mk _) (Subtype.ext hw))
+  refine ⟨fun w ↦ streamReachQuotSystem_traceOut sys s₀ ⟨s₀, [], rfl⟩ w, ?_⟩
+  let equiv : StreamReach machine init ≃ StreamReachQuot sys s₀ :=
+    { toFun := Subtype.val
+      invFun := fun c ↦ ⟨c, hreach c⟩
+      left_inv := fun _ ↦ rfl
+      right_inv := fun _ ↦ rfl }
+  exact Nat.card_congr equiv
 
 /-! ## Part 4: Theorem 2(3) — Exact Bounded-Horizon and Insert-Delete State Counts (Eq. 4.1) -/
 
@@ -1435,6 +2053,38 @@ theorem thm2_3_insDel_card {n k : ℕ} (hk_pos : 1 ≤ k) (hk_le : k ≤ n) :
   rw [← Fintype.card_congr (Equiv.ofBijective _ hbij)]
   simp
 
+/-- Every subset is reached from the single empty initial state by an explicit insertion word. -/
+theorem insDelThreshSys_reachable_from_empty (n k : ℕ) (X : Finset (Fin n)) :
+    ∃ w, (insDelThreshSys n k).steps ∅ w = X := by
+  refine ⟨X.toList.map (fun u ↦ (true, u)), ?_⟩
+  rw [insDelThreshSys_steps_ins]
+  simp
+
+/-- The `2^n` resurgence is a lower bound on reachable streaming memory even from ONE initial
+state, rather than a count inflated by arbitrary unreachable initial configurations. -/
+theorem thm2_3_insDel_single_initial_streaming_lower_bound
+    {n k : ℕ} (hk_pos : 1 ≤ k) (hk_le : k ≤ n) {Z : Type*}
+    (machine : ObsSystem (Bool × Fin n) Z Bool) (z₀ : Z)
+    [Finite (StreamReach machine z₀)]
+    (hcorrect : ∀ w, machine.traceOut z₀ w = (insDelThreshSys n k).traceOut ∅ w) :
+    2 ^ n ≤ Nat.card (StreamReach machine z₀) := by
+  classical
+  let embed : Finset (Fin n) → StreamReachQuot (insDelThreshSys n k) ∅ := fun X ↦
+    Quotient.mk _ ⟨X, insDelThreshSys_reachable_from_empty n k X⟩
+  have hinj : Function.Injective embed := by
+    intro X Y hXY
+    have h := Quotient.exact hXY
+    apply (thm2_3_insDel_indist_iff hk_pos hk_le X Y).mp
+    intro w hw
+    have ht := h w hw
+    exact (streamReachSystem_traceOut (insDelThreshSys n k) ∅ _ w).symm.trans
+      (ht.trans (streamReachSystem_traceOut (insDelThreshSys n k) ∅ _ w))
+  have hcard : 2 ^ n ≤ Nat.card (StreamReachQuot (insDelThreshSys n k) ∅) := by
+    have h := Nat.card_le_card_of_injective embed hinj
+    simpa using h
+  exact hcard.trans
+    (streamReachQuot_card_le_reachable_summary (insDelThreshSys n k) ∅ machine z₀ hcorrect)
+
 end Theorem2Part3
 
 /-! ## Part 5: Corollary 2a — Finite-Horizon Stochastic Continuation Sufficiency with Controller Memory -/
@@ -1892,6 +2542,176 @@ theorem c30_omitting_controller_memory_breaks_suffix_dist :
       simp [hne]
     rw [hp₀, hp₁] at hprob
     norm_num at hprob
+
+/-! ### Horizon-`0` Terminal-Decision Completeness Specialization (Corollary 2a) -/
+
+/-- Associativity of discrete Markov kernel composition `FinPMF.bind`. -/
+lemma FinPMF.bind_assoc {α β γ : Type*} [Fintype α] [Fintype β] [Fintype γ]
+    (p : FinPMF α) (k₁ : α → FinPMF β) (k₂ : β → FinPMF γ) :
+    (p.bind k₁).bind k₂ = p.bind (fun a ↦ (k₁ a).bind k₂) := by
+  ext c
+  simp only [FinPMF.bind, Finset.sum_mul, Finset.mul_sum, mul_assoc]
+  exact Finset.sum_comm
+
+/-- Sum decomposition over `StepDecision A_term A_cont` into `.stop` and `.cont` branches. -/
+lemma sum_stepDecision {A_term A_cont : Type u} [Fintype A_term] [Fintype A_cont]
+    (g : StepDecision A_term A_cont → ℝ) :
+    (∑ d : StepDecision A_term A_cont, g d) =
+      (∑ τ : A_term, g (.stop τ)) + ∑ a : A_cont, g (.cont a) := by
+  rw [← (stepDecisionEquivSum A_term A_cont).symm.sum_comp, Fintype.sum_sum_type]
+  rfl
+
+/-- Horizon-`0` terminal admissibility: at remaining horizon `0`, continuation steps `.cont a` carry
+zero probability mass (`∀ a, p(.cont a) = 0`), permitting only terminal decisions `.stop τ`. -/
+def PermitsOnlyStop {A_term A_cont : Type u} [Fintype A_term] [Fintype A_cont]
+    (p : FinPMF (StepDecision A_term A_cont)) : Prop :=
+  ∀ a : A_cont, p.prob (.cont a) = 0
+
+/-- `PermitsOnlyStop p` holds if and only if `100%` of the policy's decision mass lies on `.stop τ`. -/
+theorem permitsOnlyStop_iff_sum_stop_eq_one {A_term A_cont : Type u}
+    [Fintype A_term] [Fintype A_cont]
+    (p : FinPMF (StepDecision A_term A_cont)) :
+    PermitsOnlyStop p ↔ (∑ τ : A_term, p.prob (.stop τ)) = 1 := by
+  have htot : (∑ τ : A_term, p.prob (.stop τ)) + (∑ a : A_cont, p.prob (.cont a)) = 1 := by
+    rw [← sum_stepDecision p.prob]
+    exact p.sum_eq_one
+  have hzero_iff :
+      (∑ a : A_cont, p.prob (.cont a)) = 0 ↔ ∀ a : A_cont, p.prob (.cont a) = 0 := by
+    rw [Finset.sum_eq_zero_iff_of_nonneg (fun a _ ↦ p.nonneg (.cont a))]
+    simp
+  unfold PermitsOnlyStop
+  rw [← hzero_iff]
+  constructor <;> intro h <;> linarith
+
+/-- Any terminal-only decision policy `termPol : FinPMF A_term` lifted via `StepDecision.stop`
+automatically satisfies `PermitsOnlyStop`. -/
+theorem permitsOnlyStop_map_stop {A_term A_cont : Type u}
+    [Fintype A_term] [Fintype A_cont] (termPol : FinPMF A_term) :
+    PermitsOnlyStop (termPol.map (StepDecision.stop (A_cont := A_cont))) := by
+  classical
+  intro a
+  simp [FinPMF.map, FinPMF.bind, FinPMF.pure_prob]
+
+/-- Exact zero-step terminal-event joint distribution `Pr(τ, ev) = Pr(stop τ) * K_term(ev | st, τ)`
+of Volume I Corollary 2a / Volume III §I.6 when `PermitsOnlyStop (model.policy st)`. -/
+def zeroStepTerminalEventPMF {S M O B Adm A_term TermEv A_cont Y Cost : Type u}
+    [Fintype S] [Fintype M] [Fintype A_term] [Fintype TermEv]
+    [Fintype A_cont] [Fintype Y] [Fintype Cost]
+    (model : StochasticContModel S M O B Adm A_term TermEv A_cont Y Cost)
+    (st : ExtState S M) (hstop : PermitsOnlyStop (model.policy st)) :
+    FinPMF (A_term × TermEv) where
+  prob tev := (model.policy st).prob (.stop tev.1) * (model.termKernel st tev.1).prob tev.2
+  nonneg tev := mul_nonneg ((model.policy st).nonneg _) ((model.termKernel st tev.1).nonneg _)
+  sum_eq_one := by
+    rw [Fintype.sum_prod_type]
+    have hinner : ∀ τ : A_term,
+        (∑ ev : TermEv, (model.policy st).prob (.stop τ) * (model.termKernel st τ).prob ev) =
+          (model.policy st).prob (.stop τ) := by
+      intro τ
+      rw [← Finset.mul_sum, (model.termKernel st τ).sum_eq_one, mul_one]
+    simp_rw [hinner]
+    exact (permitsOnlyStop_iff_sum_stop_eq_one (model.policy st)).mp hstop
+
+/-- **Corollary 2a (Horizon-`0` Terminal-Decision Completeness Specialization)**:
+When horizon `0` permits only terminal actions `.stop τ` (`PermitsOnlyStop (model.policy st)`):
+1. Step exhaustion has zero probability: `(terminalDist model 0 st).prob none = 0`;
+2. `terminalOutcome` puts `100%` probability mass on `some (τ, ev)`:
+   `∑ tev : A_term × TermEv, (terminalDist model 0 st).prob (some tev) = 1`;
+3. `(terminalDist model 0 st).prob (some (τ, ev))` matches the exact zero-step terminal-event kernel
+   `(model.policy st).prob (.stop τ) * (model.termKernel st τ).prob ev` (equivalently
+   `terminalDist model 0 st = (zeroStepTerminalEventPMF model st hstop).map Option.some`);
+4. Any `bisimRel model 0 st₁ st₂` preserves `PermitsOnlyStop` and induces identical zero-step
+   terminal-event kernels `zeroStepTerminalEventPMF`. -/
+theorem corollary2a_zero_horizon_terminal_completeness
+    {S M O B Adm A_term TermEv A_cont Y Cost : Type u}
+    [Fintype S] [Fintype M] [Fintype O] [Fintype B] [Fintype Adm]
+    [Fintype A_term] [Fintype TermEv] [Fintype A_cont] [Fintype Y] [Fintype Cost]
+    (model : StochasticContModel S M O B Adm A_term TermEv A_cont Y Cost)
+    (st : ExtState S M) (hstop : PermitsOnlyStop (model.policy st)) :
+    (terminalDist model 0 st).prob none = 0 ∧
+      (∑ tev : A_term × TermEv, (terminalDist model 0 st).prob (some tev)) = 1 ∧
+      (∀ (τ : A_term) (ev : TermEv),
+        (terminalDist model 0 st).prob (some (τ, ev)) =
+          (model.policy st).prob (.stop τ) * (model.termKernel st τ).prob ev) ∧
+      terminalDist model 0 st = (zeroStepTerminalEventPMF model st hstop).map Option.some ∧
+      (∀ {st₂ : ExtState S M}, bisimRel model 0 st st₂ →
+        ∃ hstop₂ : PermitsOnlyStop (model.policy st₂),
+          zeroStepTerminalEventPMF model st hstop =
+            zeroStepTerminalEventPMF model st₂ hstop₂) := by
+  classical
+  have hterm_push :
+      terminalDist model 0 st = (zeroStepTerminalEventPMF model st hstop).map Option.some := by
+    unfold terminalDist suffixDist FinPMF.map
+    rw [FinPMF.bind_assoc]
+    ext opt
+    change (∑ d : StepDecision A_term A_cont, (model.policy st).prob d * _) =
+      ∑ tev : A_term × TermEv, (zeroStepTerminalEventPMF model st hstop).prob tev *
+        (FinPMF.pure (some tev)).prob opt
+    rw [sum_stepDecision]
+    have hcont_zero :
+        (∑ a : A_cont, (model.policy st).prob (.cont a) *
+          ((FinPMF.pure
+            (VisibleSuffix.mkExhaust0 Y Cost (model.visOut st) (model.remBudget st)
+              (model.admAct st) a)).bind
+            (fun a_1 ↦ FinPMF.pure (VisibleSuffix.terminalOutcome 0 a_1))).prob opt) = 0 :=
+      Finset.sum_eq_zero fun a _ ↦ by rw [hstop a, zero_mul]
+    rw [hcont_zero, add_zero]
+    have hstop_branch : ∀ τ : A_term,
+        (((model.termKernel st τ).bind fun a ↦
+            FinPMF.pure
+              (VisibleSuffix.mkStop0 (A_cont := A_cont) Y Cost (model.visOut st) (model.remBudget st)
+                (model.admAct st) τ a)).bind
+          fun a ↦ FinPMF.pure (VisibleSuffix.terminalOutcome 0 a)).prob opt =
+        ∑ ev : TermEv, (model.termKernel st τ).prob ev *
+          (if opt = some (τ, ev) then (1 : ℝ) else 0) := by
+      intro τ
+      rw [FinPMF.bind_assoc]
+      change (∑ ev : TermEv, (model.termKernel st τ).prob ev * _) = _
+      refine Finset.sum_congr rfl fun ev _ ↦ ?_
+      simpa only [FinPMF.pure_prob, VisibleSuffix.terminalOutcome, VisibleSuffix.mkStop0] using congrArg
+        (fun μ : FinPMF (Option (A_term × TermEv)) ↦ (model.termKernel st τ).prob ev * μ.prob opt)
+        (FinPMF.pure_bind
+          (VisibleSuffix.mkStop0 (A_cont := A_cont) Y Cost (model.visOut st)
+            (model.remBudget st) (model.admAct st) τ ev)
+          (fun a ↦ FinPMF.pure (VisibleSuffix.terminalOutcome 0 a)))
+    simp_rw [hstop_branch, Finset.mul_sum, ← mul_assoc]
+    rw [Fintype.sum_prod_type]
+    refine Finset.sum_congr rfl fun τ _ ↦ Finset.sum_congr rfl fun ev _ ↦ ?_
+    simp [zeroStepTerminalEventPMF, FinPMF.pure_prob]
+  have hnone : (terminalDist model 0 st).prob none = 0 := by
+    rw [hterm_push]
+    simp [FinPMF.map, FinPMF.bind, FinPMF.pure_prob]
+  have hexact : ∀ (τ : A_term) (ev : TermEv),
+      (terminalDist model 0 st).prob (some (τ, ev)) =
+        (model.policy st).prob (.stop τ) * (model.termKernel st τ).prob ev := by
+    intro τ ev
+    rw [hterm_push]
+    simp only [FinPMF.map, FinPMF.bind, FinPMF.pure_prob, zeroStepTerminalEventPMF]
+    rw [← Finset.add_sum_erase Finset.univ _ (Finset.mem_univ (τ, ev))]
+    have herase :
+        ∑ p ∈ Finset.univ.erase (τ, ev),
+          (model.policy st).prob (.stop p.1) * (model.termKernel st p.1).prob p.2 *
+            (if some (τ, ev) = some p then (1 : ℝ) else 0) = 0 := by
+      refine Finset.sum_eq_zero fun p hp ↦ ?_
+      have hne : (τ, ev) ≠ p := Ne.symm (Finset.mem_erase.mp hp).1
+      simp [hne]
+    rw [herase, add_zero]
+    simp
+  have hsum_some :
+      (∑ tev : A_term × TermEv, (terminalDist model 0 st).prob (some tev)) = 1 := by
+    have hcongr :
+        (∑ tev : A_term × TermEv, (terminalDist model 0 st).prob (some tev)) =
+        ∑ tev : A_term × TermEv, (zeroStepTerminalEventPMF model st hstop).prob tev :=
+      Finset.sum_congr rfl fun ⟨τ, ev⟩ _ ↦ hexact τ ev
+    rw [hcongr]
+    exact (zeroStepTerminalEventPMF model st hstop).sum_eq_one
+  refine ⟨hnone, hsum_some, hexact, hterm_push, ?_⟩
+  intro st₂ hrel
+  rcases hrel with ⟨_, _, _, hpol, htermK⟩
+  have hstop₂ : PermitsOnlyStop (model.policy st₂) := hpol ▸ hstop
+  refine ⟨hstop₂, ?_⟩
+  ext ⟨τ, ev⟩
+  simp [zeroStepTerminalEventPMF, hpol, htermK τ]
 
 end Corollary2a
 

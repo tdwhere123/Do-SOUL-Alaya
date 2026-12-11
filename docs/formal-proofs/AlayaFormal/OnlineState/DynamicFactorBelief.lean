@@ -1,11 +1,16 @@
 module
 
 public import AlayaFormal.SharedCost.ParameterizedCone
+public import AlayaFormal.OnlineState.HilbertQuantization
 public import Mathlib.Analysis.SpecialFunctions.ExpDeriv
 public import Mathlib.Data.Fintype.Pi
+public import Mathlib.Data.Fintype.Prod
+public import Mathlib.Data.Fintype.Sum
 public import Mathlib.Data.Fintype.Powerset
 public import Mathlib.Data.Fintype.Card
 public import Mathlib.Order.Interval.Finset.Nat
+public import Mathlib.Algebra.Order.Floor.Ring
+public import Mathlib.Algebra.Order.Floor.Semiring
 public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.FieldSimp
 public import Mathlib.Tactic.Ring
@@ -412,6 +417,16 @@ theorem prop2_1_3_star_materialized_flips (n : ℕ) :
 
 end Prop21Part3
 
+/-- A lazy star representation stores the single root-evidence slot. The background implication
+graph is fixed; reading any materialized flag derives it from that slot. -/
+theorem prop2_1_3_star_lazy_vs_materialized_writes (n : ℕ) :
+    boolVecHamming (starMustBeTrue n false) (starMustBeTrue n true) = n + 1 ∧
+      boolVecHamming (starMustBeTrue n true) (starMustBeTrue n false) = n + 1 ∧
+      boolVecHamming (fun _ : Fin 1 ↦ false) (fun _ ↦ true) = 1 ∧
+      boolVecHamming (fun _ : Fin 1 ↦ true) (fun _ ↦ false) = 1 := by
+  obtain ⟨_, _, hins, hret⟩ := prop2_1_3_star_materialized_flips n
+  exact ⟨hins, hret, by simp [boolVecHamming], by simp [boolVecHamming]⟩
+
 /-! ## §4A. Oscillation, Grid Rounding, TV–Hilbert Contraction, and Counterexample C52 -/
 
 section OscillationAndContraction
@@ -483,6 +498,15 @@ theorem tableOscOn_of_bdd_interval {U : Type*} (S : Finset U) (hS : S.Nonempty)
   intro u₁ hu₁ u₂ hu₂
   have h1 := (hbdd u₁ hu₁).2
   have h2 := (hbdd u₂ hu₂).1
+  linarith
+
+/-- A uniform absolute bound `L` implies oscillation at most `2 L`, connecting the two common
+increment conventions without assuming that the increments are nonnegative. -/
+theorem tableOscOn_le_two_mul_of_abs_le {U : Type*} (S : Finset U) (hS : S.Nonempty)
+    {f : U → ℝ} {L : ℝ} (h : ∀ u ∈ S, |f u| ≤ L) :
+    tableOscOn S hS f ≤ 2 * L := by
+  have hbdd : ∀ u ∈ S, -L ≤ f u ∧ f u ≤ L := fun u hu ↦ abs_le.mp (h u hu)
+  have hosc := tableOscOn_of_bdd_interval S hS hbdd
   linarith
 
 /-- Deterministic nearest-grid rounding to `δ ℤ` (`δ > 0`) with half-up tie breaking. -/
@@ -1072,9 +1096,25 @@ theorem telescoping_inv_mul_succ (t : ℕ) :
 noncomputable def initStepSize (Γ : ℝ) (m : ℕ) : ℝ :=
   Γ / (2 * (m : ℝ))
 
-/-- Horizon-free summable adaptive quantization step size `δ_t = Γ / (2 q_t t (t + 1))` (Eq. 4.1e). -/
+/-- Horizon-free summable adaptive quantization step size `δ_t = Γ / (2 q_t t (t + 1))` (Eq. 4.1e).
+The count can be the total changed-slot count, including zero-mask-only changes, when those slots
+are also requantized with zero finite-log increment. -/
 noncomputable def adaptiveStepSize (Γ : ℝ) (q s : ℕ) : ℝ :=
   Γ / (2 * (q : ℝ) * (s : ℝ) * ((s : ℝ) + 1))
+
+/-- For any nonempty total changed-slot set, the slot count cancels exactly from the error quota. -/
+theorem adaptiveStepSize_total_changed_slot_quota {m t : ℕ} (Γ : ℝ)
+    (U_total : Finset (Fin m)) (hU : U_total.Nonempty) (ht : 1 ≤ t) :
+    1 ≤ U_total.card ∧
+      (U_total.card : ℝ) * adaptiveStepSize Γ U_total.card t =
+        Γ / (2 * (t : ℝ) * ((t : ℝ) + 1)) := by
+  have hq : 0 < U_total.card := Finset.card_pos.mpr hU
+  have hqr : (U_total.card : ℝ) ≠ 0 := by exact_mod_cast Nat.ne_of_gt hq
+  have htr : (t : ℝ) ≠ 0 := by exact_mod_cast Nat.ne_of_gt (lt_of_lt_of_le Nat.zero_lt_one ht)
+  have hsucc : (t : ℝ) + 1 ≠ 0 := by positivity
+  refine ⟨hq, ?_⟩
+  unfold adaptiveStepSize
+  field_simp [hqr, htr, hsucc]
 
 /-- True accumulated finite log-potential trajectory `ℓ_{j,t}` under step updates `(U_step, Δ_step)`. -/
 def trueLogPot {m : ℕ} {D : Fin m → Type*}
@@ -1086,6 +1126,43 @@ def trueLogPot {m : ℕ} {D : Fin m → Type*}
   | k + 1, j =>
     if j ∈ U_step k then fun u ↦ trueLogPot ℓ₀ U_step Δ_step k j u + Δ_step k j u
     else trueLogPot ℓ₀ U_step Δ_step k j
+
+/-- Accumulated true-table oscillation grows by `t L` under the oscillation convention. -/
+theorem trueLogPot_osc_bound {m : ℕ} {D : Fin m → Type*}
+    [∀ j, Fintype (D j)] [∀ j, Nonempty (D j)]
+    (ℓ₀ : (j : Fin m) → D j → ℝ) (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → D j → ℝ) {R L : ℝ} (hL : 0 ≤ L)
+    (hR : ∀ j, tableOscOn Finset.univ Finset.univ_nonempty (ℓ₀ j) ≤ R)
+    (hΔ : ∀ s j, tableOscOn Finset.univ Finset.univ_nonempty (Δ_step s j) ≤ L)
+    (t : ℕ) (j : Fin m) :
+    tableOscOn Finset.univ Finset.univ_nonempty (trueLogPot ℓ₀ U_step Δ_step t j) ≤
+      R + (t : ℝ) * L := by
+  induction t with
+  | zero => simpa [trueLogPot] using hR j
+  | succ t ih =>
+    by_cases hj : j ∈ U_step t
+    · simp only [trueLogPot, hj, ↓reduceIte]
+      have hadd := tableOscOn_add_le Finset.univ Finset.univ_nonempty
+        (trueLogPot ℓ₀ U_step Δ_step t j) (Δ_step t j)
+      push_cast
+      linarith [hΔ t j]
+    · simp only [trueLogPot, hj, ↓reduceIte]
+      push_cast
+      linarith
+
+/-- Uniform absolute increments bounded by `L∞` give the corresponding `R + 2 t L∞` bound. -/
+theorem trueLogPot_osc_bound_of_abs_le {m : ℕ} {D : Fin m → Type*}
+    [∀ j, Fintype (D j)] [∀ j, Nonempty (D j)]
+    (ℓ₀ : (j : Fin m) → D j → ℝ) (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → D j → ℝ) {R L : ℝ} (hL : 0 ≤ L)
+    (hR : ∀ j, tableOscOn Finset.univ Finset.univ_nonempty (ℓ₀ j) ≤ R)
+    (hΔ : ∀ s j u, |Δ_step s j u| ≤ L) (t : ℕ) (j : Fin m) :
+    tableOscOn Finset.univ Finset.univ_nonempty (trueLogPot ℓ₀ U_step Δ_step t j) ≤
+      R + 2 * (t : ℝ) * L := by
+  have hosc := trueLogPot_osc_bound ℓ₀ U_step Δ_step (by linarith : 0 ≤ 2 * L) hR
+    (fun s j ↦ tableOscOn_le_two_mul_of_abs_le Finset.univ Finset.univ_nonempty
+      (fun u _ ↦ hΔ s j u)) t j
+  nlinarith
 
 /-- Horizon-free quantized finite log-potential trajectory `ℓ̂_{j,t}` (Eq. 4.1e): untouched slots
 (`j ∉ U_step k`, including pure zero-mask steps `q = 0`) incur zero extra quantization error. -/
@@ -1327,6 +1404,14 @@ theorem tableOscOn_lseMarginal_sub_le {X_sep Z : Type*}
 /-- Max-shifted tail truncation threshold `T_v = log(max 4 (4 K_v / η_v))` (Vol. III §C.4). -/
 noncomputable def truncThreshold (K η : ℝ) : ℝ :=
   Real.log (max 4 (4 * K / η))
+
+/-- Clamping keeps the truncation threshold strictly positive even for a very large node quota. -/
+theorem truncThreshold_ge_log_four_and_pos (K η : ℝ) :
+    Real.log 4 ≤ truncThreshold K η ∧ 0 < truncThreshold K η := by
+  have hlog : (0 : ℝ) < Real.log 4 := Real.log_pos (by norm_num)
+  have hle : Real.log 4 ≤ truncThreshold K η :=
+    Real.log_le_log (by norm_num) (le_max_left _ _)
+  exact ⟨hle, lt_of_lt_of_le hlog hle⟩
 
 /-- Kept entries `{z ∈ F | u_max - T ≤ u(z)}` after max-shifted tail pruning. -/
 noncomputable def keptTailEntries {Z : Type*} (F : Finset Z) (hF : F.Nonempty)
@@ -1681,6 +1766,15 @@ noncomputable def softmaxOn {R : Type*} (S : Finset R) (g : R → ℝ) (r : R) :
   classical
   exact if r ∈ S then Real.exp (g r) / ∑ r' ∈ S, Real.exp (g r') else 0
 
+/-- Transporting the active support changes no numerical evaluation or node quota. -/
+theorem ContractionTree.cast_properties {X : Type} {S S' : Finset X}
+    (h : S = S') (T : ContractionTree S) :
+    (h ▸ T).quotaSum = T.quotaSum ∧
+      softmaxOn S' (h ▸ T).evalExact = softmaxOn S T.evalExact ∧
+      softmaxOn S' (h ▸ T).evalApprox = softmaxOn S T.evalApprox := by
+  subst S'
+  exact ⟨rfl, rfl, rfl⟩
+
 theorem softmaxOn_valid {R : Type*} [Fintype R] [DecidableEq R]
     (S : Finset R) (hS : S.Nonempty) (g : R → ℝ) :
     (∀ r ∈ S, 0 < softmaxOn S g r) ∧
@@ -1947,5 +2041,3132 @@ theorem thm2C_2_global_projective_and_query_tv_bound
   exact ⟨hdh_tot, htv_marg, htv_query⟩
 
 end Theorem2CPart2
+
+/-! ## §6. Explicit Finite Discrete Code `(gridScaleIdx, intQuantEntries, boundedZeroCounts)` for Eq. (4.1g) -/
+
+section DiscreteFactorCodeEq41g
+
+/-- Index of all quantization grid scales reachable up to time step `t` across `m` factor slots:
+either the initial `t = 0` scale `Γ / (2 m)` or an adaptive step scale `(s, q)` (`1 ≤ s ≤ t`,
+`1 ≤ q ≤ m`) corresponding to `δ = Γ / (2 q s (s + 1))`. -/
+inductive GridScaleIdx (t m : ℕ) : Type
+  | init : GridScaleIdx t m
+  | step : Fin t → Fin m → GridScaleIdx t m
+  deriving DecidableEq
+
+/-- Canonical bijection between `GridScaleIdx t m` and `Unit ⊕ (Fin t × Fin m)`. -/
+def gridScaleIdxEquivSum (t m : ℕ) : GridScaleIdx t m ≃ Unit ⊕ (Fin t × Fin m) where
+  toFun
+    | .init => .inl ()
+    | .step s q => .inr (s, q)
+  invFun
+    | .inl () => .init
+    | .inr (s, q) => .step s q
+  left_inv x := by cases x <;> rfl
+  right_inv x := by rcases x with ⟨⟨⟩⟩ | ⟨s, q⟩ <;> rfl
+
+instance (t m : ℕ) : Fintype (GridScaleIdx t m) :=
+  Fintype.ofEquiv (Unit ⊕ (Fin t × Fin m)) (gridScaleIdxEquivSum t m).symm
+
+theorem card_gridScaleIdx (t m : ℕ) : Fintype.card (GridScaleIdx t m) = 1 + t * m := by
+  rw [Fintype.card_congr (gridScaleIdxEquivSum t m)]
+  simp
+
+/-- Embeds a `GridScaleIdx t m` into `GridScaleIdx (t + 1) m` when a slot is untouched at step `t + 1`. -/
+def GridScaleIdx.weakenTime {t m : ℕ} : GridScaleIdx t m → GridScaleIdx (t + 1) m
+  | .init => .init
+  | .step s q => .step s.castSucc q
+
+/-- Real grid step size `δ > 0` represented by a discrete `GridScaleIdx t m`. -/
+noncomputable def gridScaleStep (Γ : ℝ) {t m : ℕ} : GridScaleIdx t m → ℝ
+  | .init => initStepSize Γ m
+  | .step s q => adaptiveStepSize Γ (q.val + 1) (s.val + 1)
+
+@[simp]
+theorem gridScaleStep_weakenTime (Γ : ℝ) {t m : ℕ} (idx : GridScaleIdx t m) :
+    gridScaleStep Γ idx.weakenTime = gridScaleStep Γ idx := by
+  cases idx <;> rfl
+
+theorem gridScaleStep_pos_and_lower_bound {Γ : ℝ} (hΓ : 0 < Γ) {t m : ℕ} (hm : 1 ≤ m)
+    (idx : GridScaleIdx t m) :
+    0 < gridScaleStep Γ idx ∧
+      Γ / (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2) ≤ gridScaleStep Γ idx := by
+  have hm_pos : (0 : ℝ) < (m : ℝ) := by exact_mod_cast (lt_of_lt_of_le Nat.zero_lt_one hm)
+  cases idx with
+  | init =>
+    unfold gridScaleStep initStepSize
+    have hpos : 0 < Γ / (2 * (m : ℝ)) := div_pos hΓ (by positivity)
+    refine ⟨hpos, ?_⟩
+    have h1 : (1 : ℝ) ≤ ((t : ℝ) + 1) ^ 2 := by
+      have ht1 : (1 : ℝ) ≤ (t : ℝ) + 1 := by linarith [Nat.cast_nonneg (α := ℝ) t]
+      nlinarith
+    have hden_le : 2 * (m : ℝ) ≤ 2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 := by nlinarith
+    exact div_le_div_of_nonneg_left (le_of_lt hΓ) (by positivity) hden_le
+  | step s q =>
+    unfold gridScaleStep adaptiveStepSize
+    have hq_le : ((q.val + 1 : ℕ) : ℝ) ≤ (m : ℝ) := by exact_mod_cast (Nat.succ_le_of_lt q.isLt)
+    have hs1_le : ((s.val + 1 : ℕ) : ℝ) ≤ (t : ℝ) := by exact_mod_cast (Nat.succ_le_of_lt s.isLt)
+    have hs2_le : ((s.val + 1 : ℕ) : ℝ) + 1 ≤ (t : ℝ) + 1 := by linarith
+    have hq_pos : (0 : ℝ) < ((q.val + 1 : ℕ) : ℝ) := by positivity
+    have hs_pos : (0 : ℝ) < ((s.val + 1 : ℕ) : ℝ) := by positivity
+    have hden_pos : 0 < 2 * ((q.val + 1 : ℕ) : ℝ) * ((s.val + 1 : ℕ) : ℝ) *
+        (((s.val + 1 : ℕ) : ℝ) + 1) := by positivity
+    refine ⟨div_pos hΓ hden_pos, ?_⟩
+    have hprod1 : ((s.val + 1 : ℕ) : ℝ) * (((s.val + 1 : ℕ) : ℝ) + 1) ≤ ((t : ℝ) + 1) ^ 2 := by
+      have ht_le : (t : ℝ) ≤ (t : ℝ) + 1 := by linarith
+      have hmul1 : ((s.val + 1 : ℕ) : ℝ) * (((s.val + 1 : ℕ) : ℝ) + 1) ≤
+          (t : ℝ) * ((t : ℝ) + 1) :=
+        mul_le_mul hs1_le hs2_le (by positivity) (Nat.cast_nonneg t)
+      nlinarith
+    have hden_le : 2 * ((q.val + 1 : ℕ) : ℝ) * ((s.val + 1 : ℕ) : ℝ) *
+          (((s.val + 1 : ℕ) : ℝ) + 1) ≤ 2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 := by
+      have h2q : 2 * ((q.val + 1 : ℕ) : ℝ) ≤ 2 * (m : ℝ) := by linarith
+      have hrew : 2 * ((q.val + 1 : ℕ) : ℝ) * ((s.val + 1 : ℕ) : ℝ) *
+            (((s.val + 1 : ℕ) : ℝ) + 1) =
+          (2 * ((q.val + 1 : ℕ) : ℝ)) *
+            (((s.val + 1 : ℕ) : ℝ) * (((s.val + 1 : ℕ) : ℝ) + 1)) := by ring
+      rw [hrew]
+      exact mul_le_mul h2q hprod1 (by positivity) (by positivity)
+    exact div_le_div_of_nonneg_left (le_of_lt hΓ) hden_pos hden_le
+
+/-- Explicit finite discrete representation `(gridScaleIdx, intQuantEntries, boundedZeroCounts)`
+of a quantized dynamic factor slot at step `t` for Eq. (4.1g). -/
+structure DiscreteFactorSlotCode (U : Type) (t m M_quant K_max : ℕ) where
+  gridScaleIdx      : GridScaleIdx t m
+  intQuantEntries   : U → Fin M_quant
+  boundedZeroCounts : U → Fin (K_max + 1)
+
+/-- Canonical product equivalence for `DiscreteFactorSlotCode`. -/
+def discreteFactorSlotCodeEquiv (U : Type) (t m M_quant K_max : ℕ) :
+    DiscreteFactorSlotCode U t m M_quant K_max ≃
+      GridScaleIdx t m × (U → Fin M_quant) × (U → Fin (K_max + 1)) where
+  toFun c := (c.gridScaleIdx, c.intQuantEntries, c.boundedZeroCounts)
+  invFun p := ⟨p.1, p.2.1, p.2.2⟩
+  left_inv c := by cases c; rfl
+  right_inv p := by rcases p with ⟨_, _, _⟩; rfl
+
+instance {U : Type} [Fintype U] [DecidableEq U] (t m M_quant K_max : ℕ) :
+    Fintype (DiscreteFactorSlotCode U t m M_quant K_max) :=
+  Fintype.ofEquiv _ (discreteFactorSlotCodeEquiv U t m M_quant K_max).symm
+
+/-- Exact finite cardinality of a single discrete factor-slot code space. -/
+theorem card_discreteFactorSlotCode {U : Type} [Fintype U] [DecidableEq U]
+    (t m M_quant K_max : ℕ) :
+    Fintype.card (DiscreteFactorSlotCode U t m M_quant K_max) =
+      (1 + t * m) * M_quant ^ Fintype.card U * (K_max + 1) ^ Fintype.card U := by
+  rw [Fintype.card_congr (discreteFactorSlotCodeEquiv U t m M_quant K_max)]
+  simp [card_gridScaleIdx, mul_assoc]
+
+/-- Decoder mapping a discrete code `(gridScaleIdx, intQuantEntries, boundedZeroCounts)` back to
+its exact semantic `FactorSlot U`. -/
+noncomputable def decodeDiscreteFactorSlot {U : Type} {t m M_quant K_max : ℕ}
+    (Γ : ℝ) (code : DiscreteFactorSlotCode U t m M_quant K_max) : FactorSlot U where
+  zeroCount u := (code.boundedZeroCounts u).val
+  logPot u := gridScaleStep Γ code.gridScaleIdx * ((code.intQuantEntries u).val : ℝ)
+
+/-- At any fixed scale index `idx : GridScaleIdx t m` (`Γ > 0, m ≥ 1`), decoding
+`(intQuantEntries, boundedZeroCounts)` into `FactorSlot U` is strictly injective, inducing an
+exact decoding bijection onto its quantized slot image. -/
+theorem decodeDiscreteFactorSlot_fixedScale_injective {U : Type} {t m M_quant K_max : ℕ}
+    {Γ : ℝ} (hΓ : 0 < Γ) (hm : 1 ≤ m) (idx : GridScaleIdx t m) :
+    Function.Injective
+      (fun p : (U → Fin M_quant) × (U → Fin (K_max + 1)) ↦
+        decodeDiscreteFactorSlot Γ ⟨idx, p.1, p.2⟩) := by
+  intro ⟨q₁, z₁⟩ ⟨q₂, z₂⟩ heq
+  have hδ_pos : 0 < gridScaleStep Γ idx := (gridScaleStep_pos_and_lower_bound hΓ hm idx).1
+  have hδ_ne : gridScaleStep Γ idx ≠ 0 := ne_of_gt hδ_pos
+  have hz_eq : (fun u ↦ (z₁ u).val) = (fun u ↦ (z₂ u).val) := congrArg FactorSlot.zeroCount heq
+  have hq_eq : (fun u ↦ gridScaleStep Γ idx * ((q₁ u).val : ℝ)) =
+      (fun u ↦ gridScaleStep Γ idx * ((q₂ u).val : ℝ)) := congrArg FactorSlot.logPot heq
+  apply Prod.ext
+  · ext u
+    have hu := congrFun hq_eq u
+    have hcast : ((q₁ u).val : ℝ) = ((q₂ u).val : ℝ) := mul_left_cancel₀ hδ_ne hu
+    exact_mod_cast hcast
+  · ext u
+    exact congrFun hz_eq u
+
+/-- Explicit decoding bijection between fixed-scale discrete table pairs and their decoded
+`FactorSlot U` subtype. -/
+noncomputable def fixedScaleFactorSlotCodeEquiv {U : Type} {t m M_quant K_max : ℕ}
+    {Γ : ℝ} (hΓ : 0 < Γ) (hm : 1 ≤ m) (idx : GridScaleIdx t m) :
+    ((U → Fin M_quant) × (U → Fin (K_max + 1))) ≃
+      Set.range (fun p : (U → Fin M_quant) × (U → Fin (K_max + 1)) ↦
+        decodeDiscreteFactorSlot Γ ⟨idx, p.1, p.2⟩) :=
+  Equiv.ofInjective _ (decodeDiscreteFactorSlot_fixedScale_injective hΓ hm idx)
+
+/-- Every `quantizeZeroMin` step produces non-negative integer multiples of `δ` with at least one
+zero entry. -/
+theorem quantizeZeroMin_exists_nat_multiples {U : Type} [Fintype U] [Nonempty U]
+    {δ : ℝ} (hδ : 0 < δ) (f : U → ℝ) :
+    ∃ (k : U → ℕ) (u₀ : U), k u₀ = 0 ∧
+      ∀ u : U, quantizeZeroMin Finset.univ Finset.univ_nonempty δ f u = δ * (k u : ℝ) := by
+  let n_int : U → ℤ := fun u ↦ ⌊f u / δ + 1 / 2⌋
+  rcases Finset.exists_mem_eq_inf' Finset.univ_nonempty n_int with ⟨u₀, hu₀_mem, hu₀_eq⟩
+  have hinf_real :
+      Finset.univ.inf' Finset.univ_nonempty (fun w ↦ roundToGrid δ (f w)) =
+        δ * ((n_int u₀ : ℤ) : ℝ) := by
+    apply le_antisymm
+    · change Finset.univ.inf' Finset.univ_nonempty (fun w ↦ roundToGrid δ (f w)) ≤
+        roundToGrid δ (f u₀)
+      exact Finset.inf'_le (fun w ↦ roundToGrid δ (f w)) hu₀_mem
+    · refine Finset.le_inf' Finset.univ_nonempty _ fun w _ ↦ ?_
+      have hle_z : n_int u₀ ≤ n_int w := by
+        rw [← hu₀_eq]
+        exact Finset.inf'_le n_int (Finset.mem_univ w)
+      have hle_r : ((n_int u₀ : ℤ) : ℝ) ≤ ((n_int w : ℤ) : ℝ) := by exact_mod_cast hle_z
+      unfold roundToGrid
+      exact mul_le_mul_of_nonneg_left hle_r (le_of_lt hδ)
+  let k : U → ℕ := fun u ↦ (n_int u - n_int u₀).toNat
+  refine ⟨k, u₀, ?_, ?_⟩
+  · simp [k]
+  · intro u
+    have hle_z : n_int u₀ ≤ n_int u := by
+      rw [← hu₀_eq]
+      exact Finset.inf'_le n_int (Finset.mem_univ u)
+    have hsub_nn : 0 ≤ n_int u - n_int u₀ := sub_nonneg.mpr hle_z
+    have htoNat : ((k u : ℕ) : ℝ) = ((n_int u : ℤ) : ℝ) - ((n_int u₀ : ℤ) : ℝ) := by
+      have hz : ((k u : ℕ) : ℤ) = n_int u - n_int u₀ := Int.toNat_of_nonneg hsub_nn
+      have hr : (((k u : ℕ) : ℤ) : ℝ) = ((n_int u - n_int u₀ : ℤ) : ℝ) := by rw [hz]
+      simpa using hr
+    unfold quantizeZeroMin
+    rw [hinf_real]
+    unfold roundToGrid
+    dsimp [n_int] at htoNat
+    rw [htoNat]
+    ring
+
+/-- At any time `t : ℕ`, each quantized log-potential table `quantLogPot Γ ℓ₀ U_step Δ_step t j`
+lies on an explicit `GridScaleIdx t m` lattice with zero minimum. -/
+theorem quantLogPot_exists_gridScale_and_nat_multiples {m : ℕ} (hm : 1 ≤ m)
+    {D : Fin m → Type} [∀ j, Fintype (D j)] [∀ j, Nonempty (D j)]
+    {Γ : ℝ} (hΓ : 0 < Γ)
+    (ℓ₀ : (j : Fin m) → D j → ℝ)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → D j → ℝ)
+    (t : ℕ) (j : Fin m) :
+    ∃ (idx : GridScaleIdx t m) (k : D j → ℕ) (u₀ : D j),
+      k u₀ = 0 ∧
+      ∀ u : D j,
+        quantLogPot Γ ℓ₀ U_step Δ_step t j u = gridScaleStep Γ idx * (k u : ℝ) := by
+  induction t with
+  | zero =>
+    have hδ0 : 0 < initStepSize Γ m := by
+      unfold initStepSize
+      have hm_pos : (0 : ℝ) < (m : ℝ) := by exact_mod_cast (lt_of_lt_of_le Nat.zero_lt_one hm)
+      positivity
+    rcases quantizeZeroMin_exists_nat_multiples hδ0 (ℓ₀ j) with ⟨k, u₀, hk0, hkeq⟩
+    exact ⟨.init, k, u₀, hk0, hkeq⟩
+  | succ s ih =>
+    by_cases hj : j ∈ U_step s
+    · have hq_pos : 1 ≤ (U_step s).card := Finset.card_pos.mpr ⟨j, hj⟩
+      have hq_le : (U_step s).card ≤ m := by
+        simpa using Finset.card_le_univ (U_step s)
+      let q_fin : Fin m := ⟨(U_step s).card - 1, by omega⟩
+      let s_fin : Fin (s + 1) := ⟨s, Nat.lt_succ_self s⟩
+      have hq_eq : q_fin.val + 1 = (U_step s).card := by dsimp [q_fin]; omega
+      have hstep_eq : gridScaleStep Γ (GridScaleIdx.step s_fin q_fin) =
+          adaptiveStepSize Γ (U_step s).card (s + 1) := by
+        unfold gridScaleStep
+        dsimp [s_fin]
+        rw [hq_eq]
+      have hδ_pos : 0 < adaptiveStepSize Γ (U_step s).card (s + 1) := by
+        rw [← hstep_eq]
+        exact (gridScaleStep_pos_and_lower_bound hΓ hm (.step s_fin q_fin)).1
+      rcases quantizeZeroMin_exists_nat_multiples hδ_pos
+          (fun u ↦ quantLogPot Γ ℓ₀ U_step Δ_step s j u + Δ_step s j u) with
+        ⟨k, u₀, hk0, hkeq⟩
+      refine ⟨.step s_fin q_fin, k, u₀, hk0, fun u ↦ ?_⟩
+      simp only [quantLogPot, hj, ↓reduceIte]
+      rw [hkeq u, hstep_eq]
+    · rcases ih with ⟨idx, k, u₀, hk0, hkeq⟩
+      refine ⟨idx.weakenTime, k, u₀, hk0, fun u ↦ ?_⟩
+      simp only [quantLogPot, hj, ↓reduceIte, gridScaleStep_weakenTime]
+      exact hkeq u
+
+/-- Integer quantization budget `M_quant(t) = ⌊2 m (t + 1)² (R + t L + Γ) / Γ⌋₊ + 1` of Eq. (4.1g). -/
+noncomputable def eq41gQuantBound (Γ R L : ℝ) (m t : ℕ) : ℕ :=
+  ⌊2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 * (R + (t : ℝ) * L + Γ) / Γ⌋₊ + 1
+
+/-- Theorem 2C(1) Eq. (4.1g) Explicit Finite Discrete Code Completeness & Space Bound:
+Under initial single-table oscillation `≤ R`, step increment oscillation `≤ L` (in particular
+`L = 2 L_∞` when `‖Δ_{j,s}‖_∞ ≤ L_∞`), and active zero-count bound `≤ K_max`:
+1. Every reachable `m`-slot state `(z_{j,t}, ℓ̂_{j,t})_{j=1}^m` at step `t` is Losslessly encoded by
+   an explicit discrete code family `∀ j : Fin m, DiscreteFactorSlotCode (D j) t m M_quant K_max`
+   with `M_quant = eq41gQuantBound Γ R L m t`;
+2. When each local domain has cardinality `|D_j| ≤ d^a`, the total number of discrete `m`-slot codes
+   is at most `((1 + t * m) * (M_quant * (K_max + 1)) ^ (d ^ a)) ^ m`, matching Eq. (4.1g). -/
+theorem thm2C_1_eq41g_discrete_code_completeness_and_card_bound
+    {m : ℕ} (hm : 1 ≤ m)
+    {D : Fin m → Type} [∀ j, Fintype (D j)] [∀ j, DecidableEq (D j)] [∀ j, Nonempty (D j)]
+    {Γ R L : ℝ} (hΓ : 0 < Γ) (_hR : 0 ≤ R) (hL : 0 ≤ L)
+    (ℓ₀ : (j : Fin m) → D j → ℝ)
+    (hR_init : ∀ j : Fin m, tableOscOn Finset.univ Finset.univ_nonempty (ℓ₀ j) ≤ R)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → D j → ℝ)
+    (hL_step : ∀ s j, tableOscOn Finset.univ Finset.univ_nonempty (Δ_step s j) ≤ L)
+    (z_traj : ℕ → (j : Fin m) → D j → ℕ)
+    (K_max d a t : ℕ)
+    (hz_bdd : ∀ j u, z_traj t j u ≤ K_max)
+    (hdom_bdd : ∀ j : Fin m, Fintype.card (D j) ≤ d ^ a) :
+    let M_quant := eq41gQuantBound Γ R L m t
+    (∃ codes : ∀ j : Fin m, DiscreteFactorSlotCode (D j) t m M_quant K_max,
+      ∀ j : Fin m,
+        decodeDiscreteFactorSlot Γ (codes j) =
+          ⟨z_traj t j, quantLogPot Γ ℓ₀ U_step Δ_step t j⟩) ∧
+    Fintype.card (∀ j : Fin m, DiscreteFactorSlotCode (D j) t m M_quant K_max) ≤
+      ((1 + t * m) * (M_quant * (K_max + 1)) ^ (d ^ a)) ^ m := by
+  intro M_quant
+  have htrue_osc : ∀ (n : ℕ) (j : Fin m),
+      tableOscOn Finset.univ Finset.univ_nonempty (trueLogPot ℓ₀ U_step Δ_step n j) ≤
+        R + (n : ℝ) * L :=
+    trueLogPot_osc_bound ℓ₀ U_step Δ_step hL hR_init hL_step
+  have herr_osc : ∀ j : Fin m,
+      tableOscOn Finset.univ Finset.univ_nonempty
+        (fun u ↦ quantLogPot Γ ℓ₀ U_step Δ_step t j u -
+          trueLogPot ℓ₀ U_step Δ_step t j u) ≤ Γ := by
+    intro j
+    have hsum := le_of_lt (thm2C_1_sum_osc_horizon_free_bound hm hΓ ℓ₀ U_step Δ_step t).2
+    have hle_sum :
+        tableOscOn Finset.univ Finset.univ_nonempty
+          (fun u ↦ quantLogPot Γ ℓ₀ U_step Δ_step t j u -
+            trueLogPot ℓ₀ U_step Δ_step t j u) ≤
+        ∑ j' : Fin m, tableOscOn Finset.univ Finset.univ_nonempty
+          (fun u ↦ quantLogPot Γ ℓ₀ U_step Δ_step t j' u -
+            trueLogPot ℓ₀ U_step Δ_step t j' u) :=
+      Finset.single_le_sum
+        (f := fun j' : Fin m ↦ tableOscOn Finset.univ Finset.univ_nonempty
+          (fun u ↦ quantLogPot Γ ℓ₀ U_step Δ_step t j' u - trueLogPot ℓ₀ U_step Δ_step t j' u))
+        (fun j' _ ↦ tableOscOn_nonneg Finset.univ Finset.univ_nonempty _)
+        (Finset.mem_univ j)
+    exact le_trans (le_trans hle_sum
+      (thm2C_1_sum_osc_horizon_free_bound hm hΓ ℓ₀ U_step Δ_step t).1) hsum
+  have hquant_osc : ∀ j : Fin m,
+      tableOscOn Finset.univ Finset.univ_nonempty (quantLogPot Γ ℓ₀ U_step Δ_step t j) ≤
+        R + (t : ℝ) * L + Γ := by
+    intro j
+    have hrew : quantLogPot Γ ℓ₀ U_step Δ_step t j =
+        fun u ↦ trueLogPot ℓ₀ U_step Δ_step t j u +
+          (quantLogPot Γ ℓ₀ U_step Δ_step t j u - trueLogPot ℓ₀ U_step Δ_step t j u) := by
+      ext u; ring
+    rw [hrew]
+    exact le_trans (tableOscOn_add_le Finset.univ Finset.univ_nonempty _ _)
+      (by linarith [htrue_osc t j, herr_osc j])
+  have hslot_code : ∀ j : Fin m,
+      ∃ c : DiscreteFactorSlotCode (D j) t m M_quant K_max,
+        decodeDiscreteFactorSlot Γ c = ⟨z_traj t j, quantLogPot Γ ℓ₀ U_step Δ_step t j⟩ := by
+    intro j
+    rcases quantLogPot_exists_gridScale_and_nat_multiples hm hΓ ℓ₀ U_step Δ_step t j with
+      ⟨idx, k, u₀, hk0, hkeq⟩
+    rcases gridScaleStep_pos_and_lower_bound hΓ hm idx with ⟨hδ_pos, hδ_lo⟩
+    have hk_lt : ∀ u : D j, k u < M_quant := by
+      intro u
+      have hu0_val : quantLogPot Γ ℓ₀ U_step Δ_step t j u₀ = 0 := by
+        rw [hkeq u₀, hk0]; simp
+      have hval_le : gridScaleStep Γ idx * (k u : ℝ) ≤ R + (t : ℝ) * L + Γ := by
+        rw [← hkeq u, ← sub_zero (quantLogPot Γ ℓ₀ U_step Δ_step t j u), ← hu0_val]
+        exact le_trans (diff_le_tableOscOn Finset.univ Finset.univ_nonempty _
+          (Finset.mem_univ u) (Finset.mem_univ u₀)) (hquant_osc j)
+      have hmin_pos : 0 < Γ / (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2) := by
+        have hm_pos : (0 : ℝ) < (m : ℝ) := by exact_mod_cast (lt_of_lt_of_le Nat.zero_lt_one hm)
+        positivity
+      have hmul_lo : (Γ / (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2)) * (k u : ℝ) ≤
+          R + (t : ℝ) * L + Γ :=
+        le_trans (mul_le_mul_of_nonneg_right hδ_lo (Nat.cast_nonneg (k u))) hval_le
+      have hk_real : (k u : ℝ) ≤
+          2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 * (R + (t : ℝ) * L + Γ) / Γ := by
+        have hm_pos : (0 : ℝ) < (m : ℝ) := by exact_mod_cast (lt_of_lt_of_le Nat.zero_lt_one hm)
+        have hden2 : 0 < 2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 := by positivity
+        have h1 : Γ * (k u : ℝ) ≤
+            (R + (t : ℝ) * L + Γ) * (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2) := by
+          have hrew : (Γ / (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2)) * (k u : ℝ) =
+              (Γ * (k u : ℝ)) / (2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2) := by ring
+          rw [hrew, div_le_iff₀ hden2] at hmul_lo
+          exact hmul_lo
+        rw [le_div_iff₀ hΓ]
+        linarith
+      have hlt_real : (k u : ℝ) <
+          (⌊2 * (m : ℝ) * ((t : ℝ) + 1) ^ 2 * (R + (t : ℝ) * L + Γ) / Γ⌋₊ : ℝ) + 1 :=
+        lt_of_le_of_lt hk_real (Nat.lt_floor_add_one _)
+      dsimp [M_quant, eq41gQuantBound]
+      exact_mod_cast hlt_real
+    refine ⟨⟨idx, fun u ↦ ⟨k u, hk_lt u⟩, fun u ↦ ⟨z_traj t j u, Nat.lt_succ_of_le (hz_bdd j u)⟩⟩,
+      ?_⟩
+    unfold decodeDiscreteFactorSlot
+    simp only [FactorSlot.mk.injEq, true_and]
+    ext u
+    exact (hkeq u).symm
+  choose codes hcodes using hslot_code
+  refine ⟨⟨codes, hcodes⟩, ?_⟩
+  rw [Fintype.card_pi]
+  have hfactor_le : ∀ j : Fin m,
+      Fintype.card (DiscreteFactorSlotCode (D j) t m M_quant K_max) ≤
+        (1 + t * m) * (M_quant * (K_max + 1)) ^ (d ^ a) := by
+    intro j
+    rw [card_discreteFactorSlotCode]
+    have hmul_pow : M_quant ^ Fintype.card (D j) * (K_max + 1) ^ Fintype.card (D j) =
+        (M_quant * (K_max + 1)) ^ Fintype.card (D j) := (Nat.mul_pow _ _ _).symm
+    rw [mul_assoc, hmul_pow]
+    have hbase_pos : 1 ≤ M_quant * (K_max + 1) := by
+      dsimp [M_quant, eq41gQuantBound]
+      exact Nat.mul_pos (Nat.succ_pos _) (Nat.succ_pos _)
+    exact Nat.mul_le_mul_left (1 + t * m) (Nat.pow_le_pow_right hbase_pos (hdom_bdd j))
+  calc
+    ∏ j : Fin m, Fintype.card (DiscreteFactorSlotCode (D j) t m M_quant K_max)
+      ≤ ∏ _j : Fin m, ((1 + t * m) * (M_quant * (K_max + 1)) ^ (d ^ a)) :=
+        Finset.prod_le_prod (fun j _ ↦ hfactor_le j)
+    _ = ((1 + t * m) * (M_quant * (K_max + 1)) ^ (d ^ a)) ^ m := by simp
+
+end DiscreteFactorCodeEq41g
+
+/-! ## §7. Constructive Well-Formed Variable Elimination Tree Deriving `hexact_tree` & Incremental Ancestor-Chain Updates -/
+
+section ConstructiveFactorElimination
+
+/-- Global assignment `Fin n → Fin D` over `n` finite variables of domain size `D`. -/
+abbrev VarAssign (n D : ℕ) : Type := Fin n → Fin D
+
+/-- Local bag assignment `(i : bag) → Fin D` over a variable subset `bag : Finset (Fin n)`. -/
+abbrev BagAssign (n D : ℕ) (bag : Finset (Fin n)) : Type := (i : bag) → Fin D
+
+/-- Restriction of a global assignment `x : Fin n → Fin D` to `bag : Finset (Fin n)`. -/
+def restrictGlobalToBag {n D : ℕ} (bag : Finset (Fin n)) (x : VarAssign n D) :
+    BagAssign n D bag :=
+  fun i ↦ x i.1
+
+/-- Total bag projection from `BagAssign n D B_src` to `BagAssign n D B_dst` (proof-irrelevant on
+`B_dst ⊆ B_src`, allowing clean `Finset.prod_union` algebra without dependent casts). -/
+def projBag {n D : ℕ} (hD : 1 ≤ D) {B_src : Finset (Fin n)} (B_dst : Finset (Fin n))
+    (w : BagAssign n D B_src) : BagAssign n D B_dst :=
+  fun i ↦ if h : i.1 ∈ B_src then w ⟨i.1, h⟩ else ⟨0, hD⟩
+
+theorem projBag_trans {n D : ℕ} (hD : 1 ≤ D) {S B₁ B₂ : Finset (Fin n)}
+    (h₁ : S ⊆ B₁) (h₂ : B₁ ⊆ B₂) (w : BagAssign n D B₂) :
+    projBag hD S (projBag hD B₁ w) = projBag hD S w := by
+  ext ⟨v, hvS⟩
+  have hv₁ : v ∈ B₁ := h₁ hvS
+  have hv₂ : v ∈ B₂ := h₂ hv₁
+  simp [projBag, hv₁, hv₂]
+
+theorem projBag_restrictGlobal {n D : ℕ} (hD : 1 ≤ D) {S B : Finset (Fin n)}
+    (hSB : S ⊆ B) (x : VarAssign n D) :
+    projBag hD S (restrictGlobalToBag B x) = restrictGlobalToBag S x := by
+  ext ⟨v, hvS⟩
+  have hvB : v ∈ B := hSB hvS
+  simp [projBag, restrictGlobalToBag, hvB]
+
+/-- Bijection splitting assignments on `A ∪ B` (`Disjoint A B`) into `(BagAssign A) × (BagAssign B)`. -/
+def splitBagAssign {n D : ℕ} {A B : Finset (Fin n)} (hdisj : Disjoint A B) :
+    BagAssign n D (A ∪ B) ≃ BagAssign n D A × BagAssign n D B where
+  toFun w := (fun i ↦ w ⟨i.1, Finset.mem_union_left B i.2⟩,
+              fun i ↦ w ⟨i.1, Finset.mem_union_right A i.2⟩)
+  invFun p i :=
+    if hA : i.1 ∈ A then p.1 ⟨i.1, hA⟩
+    else p.2 ⟨i.1, (Finset.mem_union.mp i.2).resolve_left hA⟩
+  left_inv w := by
+    ext ⟨v, hv⟩
+    by_cases hA : v ∈ A <;> simp [hA]
+  right_inv p := by
+    rcases p with ⟨p₁, p₂⟩
+    apply Prod.ext
+    · ext ⟨v, hvA⟩
+      simp [hvA]
+    · ext ⟨v, hvB⟩
+      have hnotA : v ∉ A := Finset.disjoint_left.mp hdisj.symm hvB
+      simp [hnotA]
+
+theorem projBag_split_left {n D : ℕ} (hD : 1 ≤ D) {S A B : Finset (Fin n)}
+    (hdisj : Disjoint A B) (hSA : S ⊆ A)
+    (xA : BagAssign n D A) (xB : BagAssign n D B) :
+    projBag hD S ((splitBagAssign hdisj).symm (xA, xB)) = projBag hD S xA := by
+  ext ⟨v, hvS⟩
+  have hvA : v ∈ A := hSA hvS
+  have hvAB : v ∈ A ∪ B := Finset.mem_union_left B hvA
+  simp [projBag, splitBagAssign, hvA, hvAB]
+
+/-- Bijection splitting `VarAssign n D` into `(BagAssign A) × (BagAssign B)` when `Disjoint A B`
+and `A ∪ B = Finset.univ`. -/
+def globalSplitEquiv {n D : ℕ} {A B : Finset (Fin n)}
+    (hdisj : Disjoint A B) (huniv : A ∪ B = Finset.univ) :
+    VarAssign n D ≃ BagAssign n D A × BagAssign n D B where
+  toFun x := (restrictGlobalToBag A x, restrictGlobalToBag B x)
+  invFun p v :=
+    if hA : v ∈ A then p.1 ⟨v, hA⟩
+    else p.2 ⟨v, (Finset.mem_union.mp (huniv ▸ Finset.mem_univ v)).resolve_left hA⟩
+  left_inv x := by
+    ext v
+    by_cases hA : v ∈ A <;> simp [restrictGlobalToBag, hA]
+  right_inv p := by
+    rcases p with ⟨p₁, p₂⟩
+    apply Prod.ext
+    · ext ⟨v, hvA⟩
+      simp [restrictGlobalToBag, hvA]
+    · ext ⟨v, hvB⟩
+      have hnotA : v ∉ A := Finset.disjoint_left.mp hdisj.symm hvB
+      simp [restrictGlobalToBag, hnotA]
+
+theorem restrictGlobalToBag_globalSplitEquiv_symm {n D : ℕ} (hD : 1 ≤ D)
+    {A B : Finset (Fin n)} (hdisj : Disjoint A B) (huniv : A ∪ B = Finset.univ)
+    (S : Finset (Fin n)) (p : BagAssign n D A × BagAssign n D B) :
+    restrictGlobalToBag S ((globalSplitEquiv hdisj huniv).symm p) =
+      projBag hD S ((splitBagAssign hdisj).symm p) := by
+  rcases p with ⟨xA, xB⟩
+  ext ⟨v, _⟩
+  have hvAB : v ∈ A ∪ B := huniv ▸ Finset.mem_univ v
+  by_cases hA : v ∈ A <;> simp [restrictGlobalToBag, globalSplitEquiv, projBag, splitBagAssign,
+    hvAB, hA]
+
+/-- Explicit factor configuration over `m` local factors on `Fin n → Fin D`, storing non-negative
+local static prior weights `K_loc`, exact zero-count masks `z`, and finite log-potentials `ℓ`. -/
+structure FactorConfig (n D m : ℕ) (scope : Fin m → Finset (Fin n)) where
+  K_loc        : (j : Fin m) → BagAssign n D (scope j) → ℝ
+  K_loc_nonneg : ∀ j u, 0 ≤ K_loc j u
+  z            : (j : Fin m) → BagAssign n D (scope j) → ℕ
+  ℓ            : (j : Fin m) → BagAssign n D (scope j) → ℝ
+
+/-- Factored global static prior `K_stat(x) = ∏_{j=1}^m K_loc_j(x|_{scope j}) ≥ 0`. -/
+def FactorConfig.globalKStat {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (x : VarAssign n D) : ℝ :=
+  ∏ j : Fin m, cfg.K_loc j (restrictGlobalToBag (scope j) x)
+
+theorem FactorConfig.globalKStat_nonneg {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (x : VarAssign n D) :
+    0 ≤ cfg.globalKStat x :=
+  Finset.prod_nonneg fun j _ ↦ cfg.K_loc_nonneg j _
+
+/-- Local unnormalized non-negative factor value `1{z_j(u) = 0} * K_loc_j(u) * exp(ℓ_j(u))`. -/
+noncomputable def FactorConfig.factorVal {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (j : Fin m) (u : BagAssign n D (scope j)) : ℝ :=
+  if cfg.z j u = 0 then cfg.K_loc j u * Real.exp (cfg.ℓ j u) else 0
+
+theorem FactorConfig.factorVal_nonneg {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (j : Fin m) (u : BagAssign n D (scope j)) :
+    0 ≤ cfg.factorVal j u := by
+  unfold FactorConfig.factorVal
+  split_ifs
+  · exact mul_nonneg (cfg.K_loc_nonneg j u) (le_of_lt (Real.exp_pos _))
+  · exact le_rfl
+
+/-- Local active predicate `0 < K_loc_j(u) ∧ z_j(u) = 0` for factor `j`. -/
+def FactorConfig.factorActive {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (j : Fin m) (u : BagAssign n D (scope j)) : Prop :=
+  0 < cfg.K_loc j u ∧ cfg.z j u = 0
+
+theorem FactorConfig.factorVal_pos_iff {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (j : Fin m) (u : BagAssign n D (scope j)) :
+    0 < cfg.factorVal j u ↔ cfg.factorActive j u := by
+  unfold FactorConfig.factorVal FactorConfig.factorActive
+  split_ifs with hz
+  · constructor
+    · intro hpos
+      refine ⟨?_, hz⟩
+      by_contra hnot
+      have h0 : cfg.K_loc j u = 0 := le_antisymm (not_lt.mp hnot) (cfg.K_loc_nonneg j u)
+      rw [h0, zero_mul] at hpos
+      exact lt_irrefl 0 hpos
+    · rintro ⟨hK, _⟩
+      exact mul_pos hK (Real.exp_pos _)
+  · exact ⟨fun h ↦ absurd h (lt_irrefl 0), fun ⟨_, h0⟩ ↦ absurd h0 hz⟩
+
+theorem FactorConfig.factorVal_eq_exp_of_active {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (j : Fin m) {u : BagAssign n D (scope j)}
+    (hact : cfg.factorActive j u) :
+    cfg.factorVal j u = Real.exp (Real.log (cfg.K_loc j u) + cfg.ℓ j u) := by
+  rcases hact with ⟨hK, hz⟩
+  unfold FactorConfig.factorVal
+  rw [ite_eq_left hz, Real.exp_add, Real.exp_log hK]
+
+/-- Product of all `m` local factor values equals Eq. (4.1d)'s `factorUnnormWeight` pointwise. -/
+theorem FactorConfig.prod_factorVal_eq_factorUnnormWeight {n D m : ℕ}
+    {scope : Fin m → Finset (Fin n)} (cfg : FactorConfig n D m scope) (x : VarAssign n D) :
+    (∏ j : Fin m, cfg.factorVal j (restrictGlobalToBag (scope j) x)) =
+      factorUnnormWeight (fun j ↦ restrictGlobalToBag (scope j)) cfg.globalKStat cfg.z cfg.ℓ x := by
+  classical
+  unfold factorUnnormWeight FactorConfig.globalKStat
+  by_cases hz : ∀ j : Fin m, cfg.z j (restrictGlobalToBag (scope j) x) = 0
+  · rw [ite_eq_left hz, Real.exp_sum, ← Finset.prod_mul_distrib]
+    refine Finset.prod_congr rfl fun j _ ↦ ?_
+    unfold FactorConfig.factorVal
+    rw [ite_eq_left (hz j)]
+  · rw [ite_eq_right hz]
+    push Not at hz
+    rcases hz with ⟨j₀, hj₀⟩
+    refine Finset.prod_eq_zero (Finset.mem_univ j₀) ?_
+    unfold FactorConfig.factorVal
+    rw [ite_eq_right hj₀]
+
+/-- Well-formed binary variable-elimination / tree-decomposition contraction tree over `Fin n`:
+- Every elimination step sums over the **entire** active domain fiber of eliminated variables `E_v`
+  (zero omitted valid branches);
+- Disjoint `ownFactors` at nodes partition `subFactors`, placing each factor at a **unique** owner
+  node whose bag contains its scope (`scope j ⊆ bag_v`);
+- Eliminated variables `elimVars` are pairwise disjoint across branches and never reappear in
+  ancestor bags (running-intersection / variable-elimination soundness). -/
+inductive FactorElimTree {n m : ℕ} (scope : Fin m → Finset (Fin n)) :
+    Finset (Fin n) → Finset (Fin n) → Finset (Fin m) → Type where
+  | leaf
+      (sep : Finset (Fin n))
+      (ownFactors : Finset (Fin m))
+      (hscope : ∀ j ∈ ownFactors, scope j ⊆ sep) :
+      FactorElimTree scope sep ∅ ownFactors
+  | elim1
+      {sep E_v elimC : Finset (Fin n)} {factorsC : Finset (Fin m)}
+      (hdisj_sep_E : Disjoint sep E_v)
+      (hdisj_bag_elimC : Disjoint (sep ∪ E_v) elimC)
+      (ownFactors : Finset (Fin m))
+      (hdisj_fac : Disjoint ownFactors factorsC)
+      (hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v)
+      (η : ℝ) (hη : 0 < η)
+      (child : FactorElimTree scope (sep ∪ E_v) elimC factorsC) :
+      FactorElimTree scope sep (E_v ∪ elimC) (ownFactors ∪ factorsC)
+  | joinElim2
+      {sep E_v sepL elimL sepR elimR : Finset (Fin n)}
+      {factorsL factorsR : Finset (Fin m)}
+      (hdisj_sep_E : Disjoint sep E_v)
+      (hsubL : sepL ⊆ sep ∪ E_v)
+      (hsubR : sepR ⊆ sep ∪ E_v)
+      (hdisj_elimLR : Disjoint elimL elimR)
+      (hdisj_bag_elimL : Disjoint (sep ∪ E_v) elimL)
+      (hdisj_bag_elimR : Disjoint (sep ∪ E_v) elimR)
+      (ownFactors : Finset (Fin m))
+      (hdisj_ownL : Disjoint ownFactors factorsL)
+      (hdisj_ownR : Disjoint ownFactors factorsR)
+      (hdisj_LR : Disjoint factorsL factorsR)
+      (hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v)
+      (η : ℝ) (hη : 0 < η)
+      (left : FactorElimTree scope sepL elimL factorsL)
+      (right : FactorElimTree scope sepR elimR factorsR) :
+      FactorElimTree scope sep (E_v ∪ (elimL ∪ elimR)) (ownFactors ∪ (factorsL ∪ factorsR))
+
+/-- Height (maximum root-to-leaf edge depth) of a `FactorElimTree`. -/
+def FactorElimTree.treeDepth {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)} :
+    FactorElimTree scope sep elimVars subFactors → ℕ
+  | .leaf _ _ _ => 0
+  | .elim1 _ _ _ _ _ _ _ child => 1 + child.treeDepth
+  | .joinElim2 _ _ _ _ _ _ _ _ _ _ _ _ _ left right => 1 + max left.treeDepth right.treeDepth
+
+/-- Sum of node truncation/rounding quotas `∑_v η_v` on a `FactorElimTree`. -/
+def FactorElimTree.quotaSum {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)} :
+    FactorElimTree scope sep elimVars subFactors → ℝ
+  | .leaf _ _ _ => 0
+  | .elim1 _ _ _ _ _ η _ child => η + child.quotaSum
+  | .joinElim2 _ _ _ _ _ _ _ _ _ _ _ η _ left right => η + left.quotaSum + right.quotaSum
+
+/-- Number of nodes in `E` claiming ownership of factor `j`. -/
+def FactorElimTree.ownerCount {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors) (j : Fin m) : ℕ :=
+  match E with
+  | .leaf _ ownFactors _ => if j ∈ ownFactors then 1 else 0
+  | .elim1 _ _ ownFactors _ _ _ _ child =>
+      (if j ∈ ownFactors then 1 else 0) + child.ownerCount j
+  | .joinElim2 _ _ _ _ _ _ ownFactors _ _ _ _ _ _ left right =>
+      (if j ∈ ownFactors then 1 else 0) + left.ownerCount j + right.ownerCount j
+
+/-- Unique factor ownership: every factor `j ∈ subFactors` is owned by **exactly one** node in `E`
+(and `0` nodes if `j ∉ subFactors`). -/
+theorem FactorElimTree.ownerCount_eq_ite {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors) (j : Fin m) :
+    E.ownerCount j = if j ∈ subFactors then 1 else 0 := by
+  induction E with
+  | leaf _ _ _ => rfl
+  | @elim1 _ _ _ factorsC _ _ ownFactors hdisj_fac _ _ _ _ ih =>
+    simp only [FactorElimTree.ownerCount, ih, Finset.mem_union]
+    by_cases h1 : j ∈ ownFactors
+    · have h2 : j ∉ factorsC := Finset.disjoint_left.mp hdisj_fac h1
+      simp [h1, h2]
+    · by_cases h2 : j ∈ factorsC <;> simp [h1, h2]
+  | @joinElim2 _ _ _ _ _ _ factorsL factorsR
+      _ _ _ _ _ _ ownFactors hdisj_ownL hdisj_ownR hdisj_LR _ _ _ _ _ ihL ihR =>
+    simp only [FactorElimTree.ownerCount, ihL, ihR, Finset.mem_union]
+    by_cases h1 : j ∈ ownFactors
+    · have h2 : j ∉ factorsL := Finset.disjoint_left.mp hdisj_ownL h1
+      have h3 : j ∉ factorsR := Finset.disjoint_left.mp hdisj_ownR h1
+      simp [h1, h2, h3]
+    · by_cases h2 : j ∈ factorsL
+      · have h3 : j ∉ factorsR := Finset.disjoint_left.mp hdisj_LR h2
+        simp [h1, h2, h3]
+      · by_cases h3 : j ∈ factorsR <;> simp [h1, h2, h3]
+
+theorem FactorElimTree.disjoint_sep_elim {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors) :
+    Disjoint sep elimVars := by
+  cases E with
+  | leaf _ _ _ => exact Finset.disjoint_empty_right sep
+  | elim1 hdisj_sep_E hdisj_bag_elimC _ _ _ _ _ _ =>
+    exact Finset.disjoint_union_right.mpr
+      ⟨hdisj_sep_E, Finset.disjoint_of_subset_left Finset.subset_union_left hdisj_bag_elimC⟩
+  | joinElim2 hdisj_sep_E _ _ _ hdisj_bag_elimL hdisj_bag_elimR _ _ _ _ _ _ _ _ _ =>
+    refine Finset.disjoint_union_right.mpr ⟨hdisj_sep_E, Finset.disjoint_union_right.mpr ⟨?_, ?_⟩⟩
+    · exact Finset.disjoint_of_subset_left Finset.subset_union_left hdisj_bag_elimL
+    · exact Finset.disjoint_of_subset_left Finset.subset_union_left hdisj_bag_elimR
+
+theorem FactorElimTree.scope_subset {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors) :
+    ∀ j ∈ subFactors, scope j ⊆ sep ∪ elimVars := by
+  induction E with
+  | leaf sep ownFactors hscope =>
+    intro j hj
+    simpa using hscope j hj
+  | elim1 _ _ ownFactors _ hscope _ _ _ ih =>
+    intro j hj
+    rcases Finset.mem_union.mp hj with hown | hchild
+    · exact Finset.Subset.trans (hscope j hown) (by intro v hv; simp at hv ⊢; tauto)
+    · exact Finset.Subset.trans (ih j hchild) (by intro v hv; simp at hv ⊢; tauto)
+  | joinElim2 _ hsubL hsubR _ _ _ ownFactors _ _ _ hscope _ _ _ _ ihL ihR =>
+    intro j hj
+    rcases Finset.mem_union.mp hj with hown | hLR
+    · exact Finset.Subset.trans (hscope j hown) (by intro v hv; simp at hv ⊢; tauto)
+    · rcases Finset.mem_union.mp hLR with hL | hR
+      · exact Finset.Subset.trans (ihL j hL) fun v hv ↦ by
+          rcases Finset.mem_union.mp hv with hvL | hveL
+          · have hvb := hsubL hvL
+            simp at hvb ⊢; tauto
+          · simp [hveL]
+      · exact Finset.Subset.trans (ihR j hR) fun v hv ↦ by
+          rcases Finset.mem_union.mp hv with hvR | hveR
+          · have hvb := hsubR hvR
+            simp at hvb ⊢; tauto
+          · simp [hveR]
+
+/-- True mathematical marginal sum of the product of all factors in `subFactors` over all
+eliminated variables `elimVars` (the ground-truth marginal specification). -/
+noncomputable def FactorElimTree.trueSubtreeMarginal {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) (x_sep : BagAssign n D sep) : ℝ :=
+  ∑ x_elim : BagAssign n D elimVars,
+    ∏ j ∈ subFactors,
+      cfg.factorVal j
+        (projBag hD (scope j) ((splitBagAssign E.disjoint_sep_elim).symm (x_sep, x_elim)))
+
+theorem FactorElimTree.trueSubtreeMarginal_nonneg {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) (x_sep : BagAssign n D sep) :
+    0 ≤ E.trueSubtreeMarginal hD cfg x_sep :=
+  Finset.sum_nonneg fun _ _ ↦ Finset.prod_nonneg fun j _ ↦ cfg.factorVal_nonneg j _
+
+/-- Local active predicate for a node bag `B_v` holding `ownFactors`. -/
+def bagOwnActive {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (ownFactors : Finset (Fin m))
+    {B_v : Finset (Fin n)} (w : BagAssign n D B_v) : Prop :=
+  ∀ j ∈ ownFactors, cfg.factorActive j (projBag hD (scope j) w)
+
+/-- Local finite log-potential sum `∑_{j ∈ ownFactors} (log K_loc_j + ℓ_j)` on node bag `B_v`. -/
+noncomputable def bagOwnLogPot {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (ownFactors : Finset (Fin m))
+    {B_v : Finset (Fin n)} (w : BagAssign n D B_v) : ℝ :=
+  ∑ j ∈ ownFactors,
+    (Real.log (cfg.K_loc j (projBag hD (scope j) w)) + cfg.ℓ j (projBag hD (scope j) w))
+
+theorem prod_ownFactors_eq_ite_exp {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    (cfg : FactorConfig n D m scope) (ownFactors : Finset (Fin m))
+    {B_v : Finset (Fin n)} (w : BagAssign n D B_v) :
+    (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) =
+      by
+        classical
+        exact if bagOwnActive hD cfg ownFactors w then
+          Real.exp (bagOwnLogPot hD cfg ownFactors w)
+        else 0 := by
+  classical
+  by_cases hact : bagOwnActive hD cfg ownFactors w
+  · rw [ite_eq_left hact, bagOwnLogPot, Real.exp_sum]
+    refine Finset.prod_congr rfl fun j hj ↦ ?_
+    exact cfg.factorVal_eq_exp_of_active j (hact j hj)
+  · rw [ite_eq_right hact]
+    unfold bagOwnActive at hact
+    push Not at hact
+    rcases hact with ⟨j₀, hj₀, hnot⟩
+    refine Finset.prod_eq_zero hj₀ ?_
+    rw [← cfg.factorVal_pos_iff] at hnot
+    exact le_antisymm (not_lt.mp hnot) (cfg.factorVal_nonneg j₀ _)
+
+/-- Entire active elimination fiber `B(x)` for unary elimination `elim1` (no valid branch omitted). -/
+noncomputable def elim1ActiveFiber {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    {sep E_v : Finset (Fin n)} (hdisj_sep_E : Disjoint sep E_v)
+    (cfg : FactorConfig n D m scope) (ownFactors : Finset (Fin m))
+    (S_child : Finset (BagAssign n D (sep ∪ E_v))) (x : BagAssign n D sep) :
+    Finset (BagAssign n D E_v) := by
+  classical
+  exact Finset.univ.filter fun z ↦
+    let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+    bagOwnActive hD cfg ownFactors w ∧ w ∈ S_child
+
+/-- Entire active elimination fiber `B(x)` for binary join-and-elimination `joinElim2`
+(no valid branch omitted). -/
+noncomputable def join2ActiveFiber {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    {sep E_v sepL sepR : Finset (Fin n)} (hdisj_sep_E : Disjoint sep E_v)
+    (cfg : FactorConfig n D m scope) (ownFactors : Finset (Fin m))
+    (S_L : Finset (BagAssign n D sepL)) (S_R : Finset (BagAssign n D sepR))
+    (x : BagAssign n D sep) : Finset (BagAssign n D E_v) := by
+  classical
+  exact Finset.univ.filter fun z ↦
+    let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+    bagOwnActive hD cfg ownFactors w ∧ projBag hD sepL w ∈ S_L ∧ projBag hD sepR w ∈ S_R
+
+/-- Active separator support `S_v ⊆ BagAssign n D sep` computed bottom-up along `FactorElimTree`. -/
+noncomputable def FactorElimTree.activeSep {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) : Finset (BagAssign n D sep) := by
+  classical
+  exact match E with
+  | .leaf _ ownFactors _ =>
+      Finset.univ.filter fun x ↦ bagOwnActive hD cfg ownFactors x
+  | .elim1 hdisj_sep_E _ ownFactors _ _ _ _ child =>
+      let S_c := child.activeSep hD cfg
+      Finset.univ.filter fun x ↦ (elim1ActiveFiber hD hdisj_sep_E cfg ownFactors S_c x).Nonempty
+  | .joinElim2 hdisj_sep_E _ _ _ _ _ ownFactors _ _ _ _ _ _ left right =>
+      let S_L := left.activeSep hD cfg
+      let S_R := right.activeSep hD cfg
+      Finset.univ.filter fun x ↦
+        (join2ActiveFiber hD hdisj_sep_E cfg ownFactors S_L S_R x).Nonempty
+
+theorem card_bagAssign_le_pow {n D : ℕ} (_hD : 1 ≤ D) (E_v : Finset (Fin n))
+    (F : Finset (BagAssign n D E_v)) :
+    (F.card : ℝ) ≤ (D : ℝ) ^ E_v.card := by
+  have hle_nat : F.card ≤ D ^ E_v.card := by
+    calc
+      F.card ≤ Fintype.card (BagAssign n D E_v) := Finset.card_le_univ F
+      _ = D ^ E_v.card := by simp [BagAssign]
+  exact_mod_cast hle_nat
+
+theorem one_le_pow_bag {D : ℕ} (hD : 1 ≤ D) (k : ℕ) : (1 : ℝ) ≤ (D : ℝ) ^ k :=
+  one_le_pow₀ (by exact_mod_cast hD)
+
+/-- Compiles a well-formed `FactorElimTree` with nonempty root active support into a verified
+`ContractionTree` preserving exact `quotaSum`. -/
+noncomputable def FactorElimTree.toContractionTree {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope)
+    (hS : (E.activeSep hD cfg).Nonempty) :
+    ContractionTree (E.activeSep hD cfg) := by
+  classical
+  exact match E with
+  | .leaf sep ownFactors hscope =>
+      .leaf _ hS (bagOwnLogPot hD cfg ownFactors)
+  | .elim1 (E_v := E_v) hdisj_sep_E _ ownFactors _ _ η hη child =>
+      let S_v := (FactorElimTree.elim1 hdisj_sep_E ‹_› ownFactors ‹_› ‹_› η hη child).activeSep hD cfg
+      let S_c := child.activeSep hD cfg
+      let B := elim1ActiveFiber hD hdisj_sep_E cfg ownFactors S_c
+      have hB : ∀ x ∈ S_v, (B x).Nonempty := by
+        intro x hx
+        change x ∈ Finset.univ.filter (fun x ↦ (B x).Nonempty) at hx
+        exact (Finset.mem_filter.mp hx).2
+      have hSc_ne : S_c.Nonempty := by
+        rcases hS with ⟨x₀, hx₀⟩
+        rcases hB x₀ hx₀ with ⟨z₀, hz₀⟩
+        exact ⟨(splitBagAssign hdisj_sep_E).symm (x₀, z₀), (Finset.mem_filter.mp hz₀).2.2⟩
+      let dummyR : ContractionTree ({()} : Finset Unit) :=
+        .leaf {()} (Finset.singleton_nonempty ()) (fun _ ↦ 0)
+      .joinElim2 S_v hS
+        (fun p ↦ (splitBagAssign hdisj_sep_E).symm p)
+        (fun _ ↦ ())
+        B hB
+        (fun x _ z hz ↦ (Finset.mem_filter.mp hz).2.2)
+        (fun _ _ _ _ ↦ Finset.mem_singleton_self ())
+        ((D : ℝ) ^ E_v.card) (one_le_pow_bag hD E_v.card)
+        (fun x _ ↦ card_bagAssign_le_pow hD E_v (B x))
+        (fun p ↦ bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm p))
+        η hη
+        (child.toContractionTree hD cfg hSc_ne)
+        dummyR
+  | .joinElim2 (E_v := E_v) (sepL := sepL) (sepR := sepR)
+      hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+      ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right =>
+      let S_v := (FactorElimTree.joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR
+        hdisj_bag_elimL hdisj_bag_elimR ownFactors hdisj_ownL hdisj_ownR hdisj_LR
+        hscope η hη left right).activeSep hD cfg
+      let S_L := left.activeSep hD cfg
+      let S_R := right.activeSep hD cfg
+      let B := join2ActiveFiber hD hdisj_sep_E cfg ownFactors S_L S_R
+      have hB : ∀ x ∈ S_v, (B x).Nonempty := by
+        intro x hx
+        change x ∈ Finset.univ.filter (fun x ↦ (B x).Nonempty) at hx
+        exact (Finset.mem_filter.mp hx).2
+      have hSL_ne : S_L.Nonempty := by
+        rcases hS with ⟨x₀, hx₀⟩
+        rcases hB x₀ hx₀ with ⟨z₀, hz₀⟩
+        exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.1⟩
+      have hSR_ne : S_R.Nonempty := by
+        rcases hS with ⟨x₀, hx₀⟩
+        rcases hB x₀ hx₀ with ⟨z₀, hz₀⟩
+        exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.2⟩
+      .joinElim2 S_v hS
+        (fun p ↦ projBag hD sepL ((splitBagAssign hdisj_sep_E).symm p))
+        (fun p ↦ projBag hD sepR ((splitBagAssign hdisj_sep_E).symm p))
+        B hB
+        (fun x _ z hz ↦ (Finset.mem_filter.mp hz).2.2.1)
+        (fun x _ z hz ↦ (Finset.mem_filter.mp hz).2.2.2)
+        ((D : ℝ) ^ E_v.card) (one_le_pow_bag hD E_v.card)
+        (fun x _ ↦ card_bagAssign_le_pow hD E_v (B x))
+        (fun p ↦ bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm p))
+        η hη
+        (left.toContractionTree hD cfg hSL_ne)
+        (right.toContractionTree hD cfg hSR_ne)
+
+theorem FactorElimTree.toContractionTree_quotaSum {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope)
+    (hS : (E.activeSep hD cfg).Nonempty) :
+    (E.toContractionTree hD cfg hS).quotaSum = E.quotaSum := by
+  induction E with
+  | leaf _ _ _ => rfl
+  | elim1 _ _ _ _ _ η _ child ih =>
+    simp only [FactorElimTree.toContractionTree, ContractionTree.quotaSum,
+      FactorElimTree.quotaSum, add_zero]
+    rw [ih]
+  | joinElim2 _ _ _ _ _ _ _ _ _ _ _ η _ left right ihL ihR =>
+    simp only [FactorElimTree.toContractionTree, ContractionTree.quotaSum,
+      FactorElimTree.quotaSum]
+    rw [ihL, ihR]
+
+/-- Single-step algebraic factorization of `trueSubtreeMarginal` at an `elim1` node:
+`W_v(x) = ∑_{z ∈ D^{E_v}} (∏_{j ∈ ownFactors} factorVal_j(x, z)) * W_child(x, z)`. -/
+private theorem trueSubtreeMarginal_elim1_eq {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep E_v elimC : Finset (Fin n)} {factorsC : Finset (Fin m)}
+    (hdisj_sep_E : Disjoint sep E_v)
+    (hdisj_bag_elimC : Disjoint (sep ∪ E_v) elimC)
+    (ownFactors : Finset (Fin m))
+    (hdisj_fac : Disjoint ownFactors factorsC)
+    (hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v)
+    (η : ℝ) (hη : 0 < η)
+    (child : FactorElimTree scope (sep ∪ E_v) elimC factorsC)
+    (cfg : FactorConfig n D m scope) (x_sep : BagAssign n D sep) :
+    (FactorElimTree.elim1 hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child).trueSubtreeMarginal
+        hD cfg x_sep =
+      ∑ z : BagAssign n D E_v,
+        (∏ j ∈ ownFactors,
+            cfg.factorVal j (projBag hD (scope j) ((splitBagAssign hdisj_sep_E).symm (x_sep, z)))) *
+          child.trueSubtreeMarginal hD cfg ((splitBagAssign hdisj_sep_E).symm (x_sep, z)) := by
+  have hdisj_EC : Disjoint E_v elimC :=
+    Finset.disjoint_of_subset_left Finset.subset_union_right hdisj_bag_elimC
+  unfold FactorElimTree.trueSubtreeMarginal
+  rw [← (splitBagAssign (n := n) (D := D) hdisj_EC).symm.sum_comp, Fintype.sum_prod_type]
+  refine Finset.sum_congr rfl fun z _ ↦ ?_
+  rw [Finset.mul_sum]
+  refine Finset.sum_congr rfl fun xC _ ↦ ?_
+  rw [Finset.prod_union hdisj_fac]
+  set w := (splitBagAssign hdisj_sep_E).symm (x_sep, z)
+  set y := (splitBagAssign
+    (FactorElimTree.elim1 hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child).disjoint_sep_elim).symm
+    (x_sep, (splitBagAssign hdisj_EC).symm (z, xC))
+  set yC := (splitBagAssign child.disjoint_sep_elim).symm (w, xC)
+  have hagree : ∀ {S : Finset (Fin n)}, S ⊆ (sep ∪ E_v) ∪ elimC →
+      projBag hD S y = projBag hD S yC := by
+    intro S hS
+    ext ⟨v, hvS⟩
+    have hv_all : v ∈ (sep ∪ E_v) ∪ elimC := hS hvS
+    have hv_assoc : v ∈ sep ∪ (E_v ∪ elimC) := by simp at hv_all ⊢; tauto
+    by_cases hv_sep : v ∈ sep
+    · have hv_bag : v ∈ sep ∪ E_v := Finset.mem_union_left E_v hv_sep
+      simp [y, yC, w, projBag, splitBagAssign, hv_assoc, hv_sep]
+    · by_cases hv_E : v ∈ E_v
+      · have hv_bag : v ∈ sep ∪ E_v := Finset.mem_union_right sep hv_E
+        have hv_EC : v ∈ E_v ∪ elimC := Finset.mem_union_left elimC hv_E
+        simp [y, yC, w, projBag, splitBagAssign, hv_assoc, hv_sep, hv_E]
+      · have hv_C : v ∈ elimC := by simp [hv_sep, hv_E] at hv_all; exact hv_all
+        have hv_bag : v ∉ sep ∪ E_v := by simp [hv_sep, hv_E]
+        have hv_EC : v ∈ E_v ∪ elimC := Finset.mem_union_right E_v hv_C
+        simp [y, yC, w, projBag, splitBagAssign, hv_assoc, hv_sep, hv_E]
+  congr 1
+  · refine Finset.prod_congr rfl fun j hj ↦ ?_
+    have hsub_all : scope j ⊆ (sep ∪ E_v) ∪ elimC :=
+      Finset.Subset.trans (hscope j hj) Finset.subset_union_left
+    rw [hagree hsub_all, projBag_split_left hD child.disjoint_sep_elim (hscope j hj)]
+  · refine Finset.prod_congr rfl fun j hj ↦ ?_
+    rw [hagree (child.scope_subset j hj)]
+
+/-- Single-step algebraic factorization of `trueSubtreeMarginal` at a `joinElim2` node:
+`W_v(x) = ∑_{z ∈ D^{E_v}} (∏_{j ∈ ownFactors} factorVal_j(w)) * W_L(w|_{sepL}) * W_R(w|_{sepR})`. -/
+private theorem trueSubtreeMarginal_join2_eq {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep E_v sepL elimL sepR elimR : Finset (Fin n)}
+    {factorsL factorsR : Finset (Fin m)}
+    (hdisj_sep_E : Disjoint sep E_v)
+    (hsubL : sepL ⊆ sep ∪ E_v)
+    (hsubR : sepR ⊆ sep ∪ E_v)
+    (hdisj_elimLR : Disjoint elimL elimR)
+    (hdisj_bag_elimL : Disjoint (sep ∪ E_v) elimL)
+    (hdisj_bag_elimR : Disjoint (sep ∪ E_v) elimR)
+    (ownFactors : Finset (Fin m))
+    (hdisj_ownL : Disjoint ownFactors factorsL)
+    (hdisj_ownR : Disjoint ownFactors factorsR)
+    (hdisj_LR : Disjoint factorsL factorsR)
+    (hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v)
+    (η : ℝ) (hη : 0 < η)
+    (left : FactorElimTree scope sepL elimL factorsL)
+    (right : FactorElimTree scope sepR elimR factorsR)
+    (cfg : FactorConfig n D m scope) (x_sep : BagAssign n D sep) :
+    (FactorElimTree.joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+        ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right).trueSubtreeMarginal
+        hD cfg x_sep =
+      ∑ z : BagAssign n D E_v,
+        let w := (splitBagAssign hdisj_sep_E).symm (x_sep, z)
+        (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) *
+          left.trueSubtreeMarginal hD cfg (projBag hD sepL w) *
+          right.trueSubtreeMarginal hD cfg (projBag hD sepR w) := by
+  have hdisj_E_LR : Disjoint E_v (elimL ∪ elimR) :=
+    Finset.disjoint_union_right.mpr
+      ⟨Finset.disjoint_of_subset_left Finset.subset_union_right hdisj_bag_elimL,
+       Finset.disjoint_of_subset_left Finset.subset_union_right hdisj_bag_elimR⟩
+  have hdisj_own_LR : Disjoint ownFactors (factorsL ∪ factorsR) :=
+    Finset.disjoint_union_right.mpr ⟨hdisj_ownL, hdisj_ownR⟩
+  unfold FactorElimTree.trueSubtreeMarginal
+  rw [← (splitBagAssign (n := n) (D := D) hdisj_E_LR).symm.sum_comp, Fintype.sum_prod_type]
+  refine Finset.sum_congr rfl fun z _ ↦ ?_
+  rw [← (splitBagAssign (n := n) (D := D) hdisj_elimLR).symm.sum_comp, Fintype.sum_prod_type]
+  set w := (splitBagAssign hdisj_sep_E).symm (x_sep, z)
+  dsimp only
+  rw [mul_assoc, Finset.sum_mul_sum]
+  simp_rw [Finset.mul_sum]
+  refine Finset.sum_congr rfl fun xL _ ↦ ?_
+  refine Finset.sum_congr rfl fun xR _ ↦ ?_
+  rw [Finset.prod_union hdisj_own_LR, Finset.prod_union hdisj_LR, ← mul_assoc]
+  set y := (splitBagAssign
+    (FactorElimTree.joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+      ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right).disjoint_sep_elim).symm
+    (x_sep, (splitBagAssign hdisj_E_LR).symm (z, (splitBagAssign hdisj_elimLR).symm (xL, xR)))
+  have hown_proj : ∀ j ∈ ownFactors, projBag hD (scope j) y = projBag hD (scope j) w := by
+    intro j hj
+    ext ⟨v, hv⟩
+    have hv_bag : v ∈ sep ∪ E_v := hscope j hj hv
+    have hv_all : v ∈ sep ∪ (E_v ∪ (elimL ∪ elimR)) := by simp at hv_bag ⊢; tauto
+    by_cases hv_sep : v ∈ sep
+    · simp [y, w, projBag, splitBagAssign, hv_bag, hv_all, hv_sep]
+    · have hv_E : v ∈ E_v := (Finset.mem_union.mp hv_bag).resolve_left hv_sep
+      have hv_ELR : v ∈ E_v ∪ (elimL ∪ elimR) := Finset.mem_union_left _ hv_E
+      simp [y, w, projBag, splitBagAssign, hv_bag, hv_all, hv_sep, hv_E]
+  have hL_proj : ∀ j ∈ factorsL,
+      projBag hD (scope j) y =
+        projBag hD (scope j)
+          ((splitBagAssign left.disjoint_sep_elim).symm (projBag hD sepL w, xL)) := by
+    intro j hj
+    ext ⟨v, hv⟩
+    have hv_L : v ∈ sepL ∪ elimL := left.scope_subset j hj hv
+    by_cases hv_sepL : v ∈ sepL
+    · have hv_bag : v ∈ sep ∪ E_v := hsubL hv_sepL
+      have hv_all : v ∈ sep ∪ (E_v ∪ (elimL ∪ elimR)) := by simp at hv_bag ⊢; tauto
+      by_cases hv_sep : v ∈ sep
+      · simp [y, w, projBag, splitBagAssign, hv_L, hv_sepL, hv_bag, hv_all, hv_sep]
+      · have hv_E : v ∈ E_v := (Finset.mem_union.mp hv_bag).resolve_left hv_sep
+        have hv_ELR : v ∈ E_v ∪ (elimL ∪ elimR) := Finset.mem_union_left _ hv_E
+        simp [y, w, projBag, splitBagAssign, hv_L, hv_sepL, hv_bag, hv_all, hv_sep, hv_E]
+    · have hv_eL : v ∈ elimL := (Finset.mem_union.mp hv_L).resolve_left hv_sepL
+      have hv_not_bag : v ∉ sep ∪ E_v := Finset.disjoint_left.mp hdisj_bag_elimL.symm hv_eL
+      have hv_not_sep : v ∉ sep := fun h ↦ hv_not_bag (Finset.mem_union_left _ h)
+      have hv_not_E : v ∉ E_v := fun h ↦ hv_not_bag (Finset.mem_union_right _ h)
+      have hv_LR : v ∈ elimL ∪ elimR := Finset.mem_union_left _ hv_eL
+      have hv_ELR : v ∈ E_v ∪ (elimL ∪ elimR) := Finset.mem_union_right _ hv_LR
+      have hv_all : v ∈ sep ∪ (E_v ∪ (elimL ∪ elimR)) := Finset.mem_union_right _ hv_ELR
+      simp [y, w, projBag, splitBagAssign, hv_L, hv_sepL, hv_eL, hv_not_sep, hv_not_E, hv_all]
+  have hR_proj : ∀ j ∈ factorsR,
+      projBag hD (scope j) y =
+        projBag hD (scope j)
+          ((splitBagAssign right.disjoint_sep_elim).symm (projBag hD sepR w, xR)) := by
+    intro j hj
+    ext ⟨v, hv⟩
+    have hv_R : v ∈ sepR ∪ elimR := right.scope_subset j hj hv
+    by_cases hv_sepR : v ∈ sepR
+    · have hv_bag : v ∈ sep ∪ E_v := hsubR hv_sepR
+      have hv_all : v ∈ sep ∪ (E_v ∪ (elimL ∪ elimR)) := by simp at hv_bag ⊢; tauto
+      by_cases hv_sep : v ∈ sep
+      · simp [y, w, projBag, splitBagAssign, hv_R, hv_sepR, hv_bag, hv_all, hv_sep]
+      · have hv_E : v ∈ E_v := (Finset.mem_union.mp hv_bag).resolve_left hv_sep
+        have hv_ELR : v ∈ E_v ∪ (elimL ∪ elimR) := Finset.mem_union_left _ hv_E
+        simp [y, w, projBag, splitBagAssign, hv_R, hv_sepR, hv_bag, hv_all, hv_sep, hv_E]
+    · have hv_eR : v ∈ elimR := (Finset.mem_union.mp hv_R).resolve_left hv_sepR
+      have hv_not_bag : v ∉ sep ∪ E_v := Finset.disjoint_left.mp hdisj_bag_elimR.symm hv_eR
+      have hv_not_sep : v ∉ sep := fun h ↦ hv_not_bag (Finset.mem_union_left _ h)
+      have hv_not_E : v ∉ E_v := fun h ↦ hv_not_bag (Finset.mem_union_right _ h)
+      have hv_not_eL : v ∉ elimL := Finset.disjoint_left.mp hdisj_elimLR.symm hv_eR
+      have hv_LR : v ∈ elimL ∪ elimR := Finset.mem_union_right _ hv_eR
+      have hv_ELR : v ∈ E_v ∪ (elimL ∪ elimR) := Finset.mem_union_right _ hv_LR
+      have hv_all : v ∈ sep ∪ (E_v ∪ (elimL ∪ elimR)) := Finset.mem_union_right _ hv_ELR
+      simp [y, w, projBag, splitBagAssign, hv_R, hv_sepR, hv_not_sep, hv_not_E,
+        hv_not_eL, hv_all]
+  have hown : (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) y)) =
+      ∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w) :=
+    Finset.prod_congr rfl fun j hj ↦ by rw [hown_proj j hj]
+  have hleft : (∏ j ∈ factorsL, cfg.factorVal j (projBag hD (scope j) y)) =
+      ∏ j ∈ factorsL, cfg.factorVal j (projBag hD (scope j)
+        ((splitBagAssign left.disjoint_sep_elim).symm (projBag hD sepL w, xL))) :=
+    Finset.prod_congr rfl fun j hj ↦ by rw [hL_proj j hj]
+  have hright : (∏ j ∈ factorsR, cfg.factorVal j (projBag hD (scope j) y)) =
+      ∏ j ∈ factorsR, cfg.factorVal j (projBag hD (scope j)
+        ((splitBagAssign right.disjoint_sep_elim).symm (projBag hD sepR w, xR))) :=
+    Finset.prod_congr rfl fun j hj ↦ by rw [hR_proj j hj]
+  rw [hown, hleft, hright]
+  ring
+
+/-- Core Inductive Soundness of Variable Elimination:
+1. `x ∈ E.activeSep hD cfg ↔ 0 < E.trueSubtreeMarginal hD cfg x` (zero omitted valid branches);
+2. For nonempty `E.activeSep hD cfg` and every `x ∈ E.activeSep hD cfg`,
+   `Real.exp ((E.toContractionTree hD cfg hS).evalExact x) = E.trueSubtreeMarginal hD cfg x`. -/
+theorem FactorElimTree.activeSep_and_evalExact_eq_trueSubtreeMarginal
+    {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) :
+    (∀ x : BagAssign n D sep, x ∈ E.activeSep hD cfg ↔ 0 < E.trueSubtreeMarginal hD cfg x) ∧
+    (∀ (hS : (E.activeSep hD cfg).Nonempty), ∀ x ∈ E.activeSep hD cfg,
+      Real.exp ((E.toContractionTree hD cfg hS).evalExact x) = E.trueSubtreeMarginal hD cfg x) := by
+  classical
+  induction E with
+  | leaf sep ownFactors hscope =>
+    have hempty_unique : Fintype.card (BagAssign n D ∅) = 1 := by simp [BagAssign]
+    have hval : ∀ x : BagAssign n D sep,
+        (FactorElimTree.leaf sep ownFactors hscope).trueSubtreeMarginal hD cfg x =
+          if bagOwnActive hD cfg ownFactors x then Real.exp (bagOwnLogPot hD cfg ownFactors x)
+          else 0 := by
+      intro x
+      unfold FactorElimTree.trueSubtreeMarginal
+      let e0 : BagAssign n D ∅ := fun i ↦ Finset.notMem_empty i.1 i.2 |>.elim
+      have huniv : (Finset.univ : Finset (BagAssign n D ∅)) = {e0} := by
+        symm
+        apply Finset.eq_of_subset_of_card_le (Finset.subset_univ _)
+        rw [Finset.card_univ, hempty_unique, Finset.card_singleton]
+      rw [huniv, Finset.sum_singleton]
+      have hproj : ∀ j ∈ ownFactors,
+          projBag hD (scope j)
+            ((splitBagAssign (Finset.disjoint_empty_right sep)).symm (x, e0)) =
+          projBag hD (scope j) x :=
+        fun j hj ↦ projBag_split_left hD (Finset.disjoint_empty_right sep) (hscope j hj) x e0
+      have hcongr :
+          (∏ j ∈ ownFactors,
+            cfg.factorVal j (projBag hD (scope j)
+              ((splitBagAssign (Finset.disjoint_empty_right sep)).symm (x, e0)))) =
+          ∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) x) :=
+        Finset.prod_congr rfl fun j hj ↦ by rw [hproj j hj]
+      rw [hcongr, prod_ownFactors_eq_ite_exp hD cfg ownFactors x]
+    refine ⟨?_, ?_⟩
+    · intro x
+      rw [hval x]
+      simp only [FactorElimTree.activeSep, Finset.mem_filter, Finset.mem_univ, true_and]
+      by_cases hact : bagOwnActive hD cfg ownFactors x
+      · simp [hact, Real.exp_pos]
+      · simp [hact]
+    · intro hS x hx
+      rw [hval x]
+      have hact : bagOwnActive hD cfg ownFactors x := (Finset.mem_filter.mp hx).2
+      simp [FactorElimTree.toContractionTree, ContractionTree.evalExact, hact]
+  | @elim1 sep E_v elimC factorsC hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child ih =>
+    rcases ih with ⟨ih_supp, ih_eval⟩
+    let S_c := child.activeSep hD cfg
+    let B := elim1ActiveFiber hD hdisj_sep_E cfg ownFactors S_c
+    have hterm_pos_iff : ∀ (x : BagAssign n D sep) (z : BagAssign n D _),
+        let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+        0 < (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) *
+              child.trueSubtreeMarginal hD cfg w ↔
+          z ∈ B x := by
+      intro x z
+      set w := (splitBagAssign hdisj_sep_E).symm (x, z)
+      dsimp only
+      rw [prod_ownFactors_eq_ite_exp hD cfg ownFactors w]
+      simp only [B, elim1ActiveFiber, Finset.mem_filter, Finset.mem_univ, true_and]
+      by_cases hact : bagOwnActive hD cfg ownFactors w
+      · rw [ite_eq_left hact, mul_pos_iff_of_pos_left (Real.exp_pos _), ← ih_supp w]
+        exact ⟨fun hw ↦ ⟨hact, hw⟩, fun ⟨_, hw⟩ ↦ hw⟩
+      · rw [ite_eq_right hact, zero_mul]
+        exact ⟨fun h ↦ absurd h (lt_irrefl 0), fun ⟨ha, _⟩ ↦ absurd ha hact⟩
+    have hterm_nn : ∀ (x : BagAssign n D sep) (z : BagAssign n D _),
+        let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+        0 ≤ (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) *
+              child.trueSubtreeMarginal hD cfg w := fun x z ↦
+      mul_nonneg (Finset.prod_nonneg fun j _ ↦ cfg.factorVal_nonneg j _)
+        (child.trueSubtreeMarginal_nonneg hD cfg _)
+    refine ⟨?_, ?_⟩
+    · intro x
+      rw [trueSubtreeMarginal_elim1_eq hD hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac
+        hscope η hη child cfg x]
+      simp only [FactorElimTree.activeSep, Finset.mem_filter, Finset.mem_univ, true_and]
+      change (B x).Nonempty ↔ _
+      constructor
+      · rintro ⟨z₀, hz₀⟩
+        exact lt_of_lt_of_le ((hterm_pos_iff x z₀).mpr hz₀)
+          (Finset.single_le_sum (fun z _ ↦ hterm_nn x z) (Finset.mem_univ z₀))
+      · intro hpos
+        by_contra hemp
+        rw [Finset.not_nonempty_iff_eq_empty] at hemp
+        have hzero : (∑ z, (∏ j ∈ ownFactors,
+            cfg.factorVal j (projBag hD (scope j) ((splitBagAssign hdisj_sep_E).symm (x, z)))) *
+            child.trueSubtreeMarginal hD cfg ((splitBagAssign hdisj_sep_E).symm (x, z))) = 0 := by
+          refine Finset.sum_eq_zero fun z _ ↦ ?_
+          have hz_not : z ∉ B x := by rw [hemp]; exact Finset.notMem_empty z
+          have hnot_pos := mt (hterm_pos_iff x z).mp hz_not
+          exact le_antisymm (not_lt.mp hnot_pos) (hterm_nn x z)
+        linarith
+    · intro hS x hx
+      rw [trueSubtreeMarginal_elim1_eq hD hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac
+        hscope η hη child cfg x]
+      have hBx : (B x).Nonempty := (Finset.mem_filter.mp hx).2
+      have hSc_ne : S_c.Nonempty := by
+        rcases hBx with ⟨z₀, hz₀⟩
+        exact ⟨_, (Finset.mem_filter.mp hz₀).2.2⟩
+      have hsum_restrict :
+          (∑ z : BagAssign n D _,
+            (∏ j ∈ ownFactors,
+              cfg.factorVal j (projBag hD (scope j) ((splitBagAssign hdisj_sep_E).symm (x, z)))) *
+              child.trueSubtreeMarginal hD cfg ((splitBagAssign hdisj_sep_E).symm (x, z))) =
+          ∑ z ∈ B x,
+            Real.exp (bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm (x, z)) +
+              (child.toContractionTree hD cfg hSc_ne).evalExact
+                ((splitBagAssign hdisj_sep_E).symm (x, z))) := by
+        rw [← Finset.sum_subset (Finset.subset_univ (B x))]
+        · refine Finset.sum_congr rfl fun z hz ↦ ?_
+          rcases (Finset.mem_filter.mp hz).2 with ⟨hact, hwC⟩
+          rw [prod_ownFactors_eq_ite_exp hD cfg ownFactors _, ite_eq_left hact, Real.exp_add,
+            ih_eval hSc_ne _ hwC]
+        · intro z _ hz_not
+          have hnot_pos := mt (hterm_pos_iff x z).mp hz_not
+          exact le_antisymm (not_lt.mp hnot_pos) (hterm_nn x z)
+      rw [hsum_restrict]
+      rcases hBx with ⟨z₀, hz₀⟩
+      have hpos_exp : 0 < ∑ z ∈ B x,
+          Real.exp (bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm (x, z)) +
+            (child.toContractionTree hD cfg hSc_ne).evalExact
+              ((splitBagAssign hdisj_sep_E).symm (x, z)) + 0) :=
+        lt_of_lt_of_le (Real.exp_pos _)
+          (Finset.single_le_sum (fun _ _ ↦ le_of_lt (Real.exp_pos _)) hz₀)
+      simp only [FactorElimTree.toContractionTree, ContractionTree.evalExact, lseMarginal]
+      rw [Real.exp_log hpos_exp]
+      refine Finset.sum_congr rfl fun z _ ↦ by rw [add_zero]
+  | @joinElim2 sep E_v sepL elimL sepR elimR factorsL factorsR
+      hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+      ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right ihL ihR =>
+    rcases ihL with ⟨ihL_supp, ihL_eval⟩
+    rcases ihR with ⟨ihR_supp, ihR_eval⟩
+    let S_L := left.activeSep hD cfg
+    let S_R := right.activeSep hD cfg
+    let B := join2ActiveFiber hD hdisj_sep_E cfg ownFactors S_L S_R
+    have hterm_pos_iff : ∀ (x : BagAssign n D sep) (z : BagAssign n D _),
+        let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+        0 < (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) *
+              left.trueSubtreeMarginal hD cfg (projBag hD _ w) *
+              right.trueSubtreeMarginal hD cfg (projBag hD _ w) ↔
+          z ∈ B x := by
+      intro x z
+      set w := (splitBagAssign hdisj_sep_E).symm (x, z)
+      dsimp only
+      rw [prod_ownFactors_eq_ite_exp hD cfg ownFactors w]
+      simp only [B, join2ActiveFiber, Finset.mem_filter, Finset.mem_univ, true_and]
+      by_cases hact : bagOwnActive hD cfg ownFactors w
+      · rw [ite_eq_left hact, mul_assoc, mul_pos_iff_of_pos_left (Real.exp_pos _)]
+        have hL_nn := left.trueSubtreeMarginal_nonneg hD cfg (projBag hD _ w)
+        have hR_nn := right.trueSubtreeMarginal_nonneg hD cfg (projBag hD _ w)
+        constructor
+        · intro hmul
+          have hLp : 0 < left.trueSubtreeMarginal hD cfg (projBag hD _ w) := by
+            by_contra h0
+            have hz0 : left.trueSubtreeMarginal hD cfg (projBag hD _ w) = 0 :=
+              le_antisymm (not_lt.mp h0) hL_nn
+            rw [hz0, zero_mul] at hmul
+            exact lt_irrefl 0 hmul
+          have hRp : 0 < right.trueSubtreeMarginal hD cfg (projBag hD _ w) := by
+            by_contra h0
+            have hz0 : right.trueSubtreeMarginal hD cfg (projBag hD _ w) = 0 :=
+              le_antisymm (not_lt.mp h0) hR_nn
+            rw [hz0, mul_zero] at hmul
+            exact lt_irrefl 0 hmul
+          exact ⟨hact, (ihL_supp _).mpr hLp, (ihR_supp _).mpr hRp⟩
+        · rintro ⟨_, hwL, hwR⟩
+          exact mul_pos ((ihL_supp _).mp hwL) ((ihR_supp _).mp hwR)
+      · rw [ite_eq_right hact, zero_mul, zero_mul]
+        exact ⟨fun h ↦ absurd h (lt_irrefl 0), fun ⟨ha, _, _⟩ ↦ absurd ha hact⟩
+    have hterm_nn : ∀ (x : BagAssign n D sep) (z : BagAssign n D _),
+        let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+        0 ≤ (∏ j ∈ ownFactors, cfg.factorVal j (projBag hD (scope j) w)) *
+              left.trueSubtreeMarginal hD cfg (projBag hD _ w) *
+              right.trueSubtreeMarginal hD cfg (projBag hD _ w) := fun x z ↦
+      mul_nonneg
+        (mul_nonneg (Finset.prod_nonneg fun j _ ↦ cfg.factorVal_nonneg j _)
+          (left.trueSubtreeMarginal_nonneg hD cfg _))
+        (right.trueSubtreeMarginal_nonneg hD cfg _)
+    refine ⟨?_, ?_⟩
+    · intro x
+      rw [trueSubtreeMarginal_join2_eq hD hdisj_sep_E hsubL hsubR hdisj_elimLR
+        hdisj_bag_elimL hdisj_bag_elimR ownFactors hdisj_ownL hdisj_ownR hdisj_LR
+        hscope η hη left right cfg x]
+      simp only [FactorElimTree.activeSep, Finset.mem_filter, Finset.mem_univ, true_and]
+      change (B x).Nonempty ↔ _
+      constructor
+      · rintro ⟨z₀, hz₀⟩
+        exact lt_of_lt_of_le ((hterm_pos_iff x z₀).mpr hz₀)
+          (Finset.single_le_sum (fun z _ ↦ hterm_nn x z) (Finset.mem_univ z₀))
+      · intro hpos
+        by_contra hemp
+        rw [Finset.not_nonempty_iff_eq_empty] at hemp
+        have hzero : (∑ z,
+            (∏ j ∈ ownFactors,
+              cfg.factorVal j (projBag hD (scope j) ((splitBagAssign hdisj_sep_E).symm (x, z)))) *
+              left.trueSubtreeMarginal hD cfg
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z))) *
+              right.trueSubtreeMarginal hD cfg
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z)))) = 0 := by
+          refine Finset.sum_eq_zero fun z _ ↦ ?_
+          have hz_not : z ∉ B x := by rw [hemp]; exact Finset.notMem_empty z
+          have hnot_pos := mt (hterm_pos_iff x z).mp hz_not
+          exact le_antisymm (not_lt.mp hnot_pos) (hterm_nn x z)
+        linarith
+    · intro hS x hx
+      rw [trueSubtreeMarginal_join2_eq hD hdisj_sep_E hsubL hsubR hdisj_elimLR
+        hdisj_bag_elimL hdisj_bag_elimR ownFactors hdisj_ownL hdisj_ownR hdisj_LR
+        hscope η hη left right cfg x]
+      have hBx : (B x).Nonempty := (Finset.mem_filter.mp hx).2
+      have hSL_ne : S_L.Nonempty := by
+        rcases hBx with ⟨z₀, hz₀⟩
+        exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.1⟩
+      have hSR_ne : S_R.Nonempty := by
+        rcases hBx with ⟨z₀, hz₀⟩
+        exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.2⟩
+      have hsum_restrict :
+          (∑ z : BagAssign n D _,
+            (∏ j ∈ ownFactors,
+              cfg.factorVal j (projBag hD (scope j) ((splitBagAssign hdisj_sep_E).symm (x, z)))) *
+              left.trueSubtreeMarginal hD cfg
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z))) *
+              right.trueSubtreeMarginal hD cfg
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z)))) =
+          ∑ z ∈ B x,
+            Real.exp (bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm (x, z)) +
+              (left.toContractionTree hD cfg hSL_ne).evalExact
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z))) +
+              (right.toContractionTree hD cfg hSR_ne).evalExact
+                (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z)))) := by
+        rw [← Finset.sum_subset (Finset.subset_univ (B x))]
+        · refine Finset.sum_congr rfl fun z hz ↦ ?_
+          rcases (Finset.mem_filter.mp hz).2 with ⟨hact, hwL, hwR⟩
+          rw [prod_ownFactors_eq_ite_exp hD cfg ownFactors _, ite_eq_left hact,
+            Real.exp_add, Real.exp_add, ihL_eval hSL_ne _ hwL, ihR_eval hSR_ne _ hwR]
+        · intro z _ hz_not
+          have hnot_pos := mt (hterm_pos_iff x z).mp hz_not
+          exact le_antisymm (not_lt.mp hnot_pos) (hterm_nn x z)
+      rw [hsum_restrict]
+      rcases hBx with ⟨z₀, hz₀⟩
+      have hpos_exp : 0 < ∑ z ∈ B x,
+          Real.exp (bagOwnLogPot hD cfg ownFactors ((splitBagAssign hdisj_sep_E).symm (x, z)) +
+            (left.toContractionTree hD cfg hSL_ne).evalExact
+              (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z))) +
+            (right.toContractionTree hD cfg hSR_ne).evalExact
+              (projBag hD _ ((splitBagAssign hdisj_sep_E).symm (x, z)))) :=
+        lt_of_lt_of_le (Real.exp_pos _)
+          (Finset.single_le_sum (fun _ _ ↦ le_of_lt (Real.exp_pos _)) hz₀)
+      simp only [FactorElimTree.toContractionTree, ContractionTree.evalExact, lseMarginal]
+      exact Real.exp_log hpos_exp
+
+/-- At a complete root elimination tree (`rootSep ∪ rootElim = Finset.univ`,
+`rootFactors = Finset.univ`), `E.trueSubtreeMarginal` equals the exact global marginal sum of
+`factorUnnormWeight` over `{x : Fin n → Fin D | x|_{rootSep} = r}`. -/
+theorem FactorElimTree.root_trueSubtreeMarginal_eq_global_marginal
+    {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ)
+    (huniv_facs : rootFactors = Finset.univ)
+    (cfg : FactorConfig n D m scope) (r : BagAssign n D rootSep) :
+    E.trueSubtreeMarginal hD cfg r =
+      ∑ x ∈ Finset.univ.filter (fun x : VarAssign n D ↦ restrictGlobalToBag rootSep x = r),
+        factorUnnormWeight (fun j ↦ restrictGlobalToBag (scope j))
+          cfg.globalKStat cfg.z cfg.ℓ x := by
+  classical
+  unfold FactorElimTree.trueSubtreeMarginal
+  subst huniv_facs
+  let eqv := globalSplitEquiv (D := D) E.disjoint_sep_elim huniv_vars
+  rw [Finset.sum_filter, ← eqv.symm.sum_comp, Fintype.sum_prod_type]
+  have hcollapse : ∀ (r' : BagAssign n D rootSep) (x_elim : BagAssign n D rootElim),
+      restrictGlobalToBag rootSep (eqv.symm (r', x_elim)) = r' := by
+    intro r' x_elim
+    exact congrArg Prod.fst (eqv.right_inv (r', x_elim))
+  simp_rw [hcollapse]
+  rw [Finset.sum_comm]
+  refine Finset.sum_congr rfl fun x_elim _ ↦ ?_
+  have hsingle :
+      (∑ r' : BagAssign n D rootSep,
+        if r' = r then
+          factorUnnormWeight (fun j ↦ restrictGlobalToBag (scope j)) cfg.globalKStat cfg.z cfg.ℓ
+            (eqv.symm (r', x_elim))
+        else 0) =
+      factorUnnormWeight (fun j ↦ restrictGlobalToBag (scope j)) cfg.globalKStat cfg.z cfg.ℓ
+        (eqv.symm (r, x_elim)) := by
+    simp
+  rw [hsingle, ← cfg.prod_factorVal_eq_factorUnnormWeight]
+  refine Finset.prod_congr rfl fun j _ ↦ ?_
+  rw [restrictGlobalToBag_globalSplitEquiv_symm hD E.disjoint_sep_elim huniv_vars (scope j)]
+
+/-- **Derived `hexact_tree` Theorem (Astra P1 #4 / #7)**:
+For any complete well-formed `FactorElimTree` (`rootSep ∪ rootElim = Finset.univ`,
+`rootFactors = Finset.univ`) and nonempty global active support:
+1. The tree's root active support `E.activeSep hD cfg` equals the exact projected active support
+   `(activeSupportFinset ...).image (restrictGlobalToBag rootSep)`;
+2. Softmax of the unrounded tree evaluation `(E.toContractionTree ...).evalExact` **equals the
+   exact marginal pushforward of `factorPosterior`**, deriving `hexact_tree` constructively! -/
+theorem FactorElimTree.derived_hexact_tree
+    {n D m : ℕ} (hD : 1 ≤ D) {scope : Fin m → Finset (Fin n)}
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ)
+    (huniv_facs : rootFactors = Finset.univ)
+    (cfg : FactorConfig n D m scope)
+    (hne : (activeSupportFinset (fun j ↦ restrictGlobalToBag (scope j))
+      cfg.globalKStat cfg.z).Nonempty) :
+    let proj := fun j ↦ restrictGlobalToBag (scope j)
+    let S_glob := activeSupportFinset proj cfg.globalKStat cfg.z
+    let π := restrictGlobalToBag (D := D) rootSep
+    ∃ (_ : E.activeSep hD cfg = S_glob.image π)
+      (hS_root : (E.activeSep hD cfg).Nonempty),
+      ∀ r : BagAssign n D rootSep,
+        pushforwardDist π (factorPosterior proj cfg.globalKStat cfg.z cfg.ℓ) r =
+          softmaxOn (E.activeSep hD cfg) (E.toContractionTree hD cfg hS_root).evalExact r := by
+  classical
+  intro proj S_glob π
+  rcases E.activeSep_and_evalExact_eq_trueSubtreeMarginal hD cfg with ⟨hact_iff, heval_exp⟩
+  have hsupp_eq : E.activeSep hD cfg = S_glob.image π := by
+    ext r
+    rw [hact_iff r, E.root_trueSubtreeMarginal_eq_global_marginal hD huniv_vars huniv_facs cfg r,
+      Finset.mem_image]
+    constructor
+    · intro hpos
+      by_contra hno
+      push Not at hno
+      have hzero :
+          (∑ x ∈ Finset.univ.filter (fun x : VarAssign n D ↦ π x = r),
+            factorUnnormWeight proj cfg.globalKStat cfg.z cfg.ℓ x) = 0 := by
+        refine Finset.sum_eq_zero fun x hx ↦ ?_
+        have hπ : π x = r := (Finset.mem_filter.mp hx).2
+        have hx_not : x ∉ S_glob := fun hxS ↦ hno x hxS hπ
+        exact factorUnnormWeight_eq_zero_of_not_mem proj cfg.globalKStat_nonneg cfg.z cfg.ℓ hx_not
+      linarith
+    · rintro ⟨x₀, hx₀, rfl⟩
+      have hx₀_pos : 0 < factorUnnormWeight proj cfg.globalKStat cfg.z cfg.ℓ x₀ :=
+        (factorUnnormWeight_pos_iff proj cfg.globalKStat_nonneg cfg.z cfg.ℓ x₀).mpr
+          ((mem_activeSupportFinset_iff proj cfg.globalKStat cfg.z x₀).mp hx₀)
+      exact lt_of_lt_of_le hx₀_pos
+        (Finset.single_le_sum
+          (fun x _ ↦ factorUnnormWeight_nonneg proj cfg.globalKStat_nonneg cfg.z cfg.ℓ x)
+          (Finset.mem_filter.mpr ⟨Finset.mem_univ x₀, rfl⟩))
+  have hS_root : (E.activeSep hD cfg).Nonempty := by
+    rw [hsupp_eq]
+    exact hne.image π
+  refine ⟨hsupp_eq, hS_root, fun r ↦ ?_⟩
+  let W := factorUnnormWeight proj cfg.globalKStat cfg.z cfg.ℓ
+  let Z_tot := ∑ x : VarAssign n D, W x
+  have hZ_pos : 0 < Z_tot := factorPartition_pos proj cfg.globalKStat_nonneg cfg.z cfg.ℓ hne
+  have hsum_root :
+      (∑ r' ∈ E.activeSep hD cfg, Real.exp ((E.toContractionTree hD cfg hS_root).evalExact r')) =
+        Z_tot := by
+    have hcongr :
+        (∑ r' ∈ E.activeSep hD cfg, Real.exp ((E.toContractionTree hD cfg hS_root).evalExact r')) =
+        ∑ r' ∈ E.activeSep hD cfg,
+          ∑ x ∈ Finset.univ.filter (fun x : VarAssign n D ↦ π x = r'), W x := by
+      refine Finset.sum_congr rfl fun r' hr' ↦ ?_
+      rw [heval_exp hS_root r' hr',
+        E.root_trueSubtreeMarginal_eq_global_marginal hD huniv_vars huniv_facs cfg r']
+    rw [hcongr]
+    have hfull :
+        (∑ r' ∈ E.activeSep hD cfg,
+          ∑ x ∈ Finset.univ.filter (fun x : VarAssign n D ↦ π x = r'), W x) =
+        ∑ r' : BagAssign n D rootSep,
+          ∑ x ∈ Finset.univ.filter (fun x : VarAssign n D ↦ π x = r'), W x := by
+      refine Finset.sum_subset (Finset.subset_univ _) fun r' _ hr'_not ↦ ?_
+      have hle0 : E.trueSubtreeMarginal hD cfg r' ≤ 0 := by
+        by_contra hgt
+        exact hr'_not ((hact_iff r').mpr (lt_of_not_ge hgt))
+      have heq0 := le_antisymm hle0 (E.trueSubtreeMarginal_nonneg hD cfg r')
+      rwa [E.root_trueSubtreeMarginal_eq_global_marginal hD huniv_vars huniv_facs cfg r'] at heq0
+    rw [hfull]
+    simp_rw [Finset.sum_filter]
+    rw [Finset.sum_comm]
+    refine Finset.sum_congr rfl fun x _ ↦ by simp
+  unfold pushforwardDist factorPosterior softmaxOn
+  rw [hsum_root]
+  by_cases hr : r ∈ E.activeSep hD cfg
+  · rw [ite_eq_left hr, heval_exp hS_root r hr,
+      E.root_trueSubtreeMarginal_eq_global_marginal hD huniv_vars huniv_facs cfg r]
+    simp_rw [div_eq_mul_inv]
+    rw [Finset.sum_mul]
+  · rw [ite_eq_right hr]
+    have hle0 : E.trueSubtreeMarginal hD cfg r ≤ 0 := by
+      by_contra hgt
+      exact hr ((hact_iff r).mpr (lt_of_not_ge hgt))
+    have heq0 := le_antisymm hle0 (E.trueSubtreeMarginal_nonneg hD cfg r)
+    rw [E.root_trueSubtreeMarginal_eq_global_marginal hD huniv_vars huniv_facs cfg r] at heq0
+    simp_rw [div_eq_mul_inv]
+    rw [← Finset.sum_mul, heq0, zero_mul]
+
+/-- **Constructive End-to-End Theorem 2C(2) without `hexact_tree` Assumption**:
+Composes `FactorElimTree.derived_hexact_tree` directly with `thm2C_2_global_projective_and_query_tv_bound`,
+proving `D_H ≤ Γ + 2 ζ` and `d_TV ≤ tanh((Γ + 2 ζ) / 4)` from the well-formed factor elimination tree
+alone! -/
+theorem thm2C_2_constructive_factorElim_projective_and_tv_bound
+    {n D m : ℕ} (hD : 1 ≤ D) (hm : 1 ≤ m)
+    {Q : Type} [Fintype Q] [DecidableEq Q]
+    (scope : Fin m → Finset (Fin n))
+    (K_loc : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (hK_loc : ∀ j u, 0 ≤ K_loc j u)
+    (z_traj : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℕ)
+    {Γ ζ : ℝ} (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (ℓ₀ : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (t : ℕ)
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ)
+    (huniv_facs : rootFactors = Finset.univ)
+    (hquota : E.quotaSum ≤ ζ)
+    (qMap : BagAssign n D rootSep → Q)
+    (hne : (activeSupportFinset (fun j ↦ restrictGlobalToBag (scope j))
+      (fun x : VarAssign n D ↦ ∏ j : Fin m, K_loc j (restrictGlobalToBag (scope j) x))
+      (z_traj t)).Nonempty) :
+    letI : Nonempty (Fin D) := ⟨⟨0, hD⟩⟩
+    let cfg_hat : FactorConfig n D m scope :=
+      ⟨K_loc, hK_loc, z_traj t, quantLogPot Γ ℓ₀ U_step Δ_step t⟩
+    let proj := fun j ↦ restrictGlobalToBag (scope j)
+    let π := restrictGlobalToBag (D := D) rootSep
+    let S_R := E.activeSep hD cfg_hat
+    let hS_R : S_R.Nonempty :=
+      (E.derived_hexact_tree hD huniv_vars huniv_facs cfg_hat hne).choose_spec.1
+    let p_true_marg := pushforwardDist π
+      (factorPosterior proj cfg_hat.globalKStat (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t))
+    let p_tilde := softmaxOn S_R (E.toContractionTree hD cfg_hat hS_R).evalApprox
+    AlayaFormal.SharedCost.hilbertSymDom S_R hS_R p_true_marg p_tilde ≤ Γ + 2 * ζ ∧
+      globalTvDist p_true_marg p_tilde ≤ Real.tanh ((Γ + 2 * ζ) / 4) ∧
+      globalTvDist (pushforwardDist qMap p_true_marg) (pushforwardDist qMap p_tilde) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4) := by
+  classical
+  let : Nonempty (Fin D) := ⟨⟨0, hD⟩⟩
+  intro cfg_hat proj π S_R hS_R p_true_marg p_tilde
+  have hsupp_eq : S_R = (activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π :=
+    (E.derived_hexact_tree hD huniv_vars huniv_facs cfg_hat hne).choose
+  have hexact :=
+    (E.derived_hexact_tree hD huniv_vars huniv_facs cfg_hat hne).choose_spec.2
+  let T_orig := E.toContractionTree hD cfg_hat hS_R
+  let T_cast : ContractionTree ((activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π) :=
+    hsupp_eq ▸ T_orig
+  have hcast := ContractionTree.cast_properties hsupp_eq T_orig
+  have hcast_quota : T_cast.quotaSum ≤ ζ := by
+    rw [hcast.1, E.toContractionTree_quotaSum]
+    exact hquota
+  have hcast_exact : ∀ r : BagAssign n D rootSep,
+      pushforwardDist π
+        (factorPosterior proj cfg_hat.globalKStat (z_traj t) (quantLogPot Γ ℓ₀ U_step Δ_step t)) r =
+      softmaxOn ((activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π)
+        T_cast.evalExact r := by
+    intro r
+    rw [congrFun hcast.2.1 r]
+    exact hexact r
+  have hmain := thm2C_2_global_projective_and_query_tv_bound
+    hm proj cfg_hat.globalKStat_nonneg z_traj hΓ hζ ℓ₀ U_step Δ_step t hne π qMap
+    T_cast hcast_quota hcast_exact
+  dsimp only at hmain
+  rw [hcast.2.2] at hmain
+  simpa only [← hsupp_eq] using hmain
+
+/-! ### Incremental Ancestor-Chain Cached Re-Evaluation (Counting All Changed Factors Including Zero-Masks) -/
+
+/-- Set of ALL modified factors between `cfg₁` and `cfg₂`, explicitly counting zero-mask changes,
+static weight changes, and finite log-potential changes. -/
+noncomputable def changedFactors {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    (cfg₁ cfg₂ : FactorConfig n D m scope) : Finset (Fin m) := by
+  classical
+  exact Finset.univ.filter fun j ↦
+    cfg₁.K_loc j ≠ cfg₂.K_loc j ∨ cfg₁.z j ≠ cfg₂.z j ∨ cfg₁.ℓ j ≠ cfg₂.ℓ j
+
+theorem unchanged_of_not_mem_changedFactors {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {cfg₁ cfg₂ : FactorConfig n D m scope} {j : Fin m}
+    (hj : j ∉ changedFactors cfg₁ cfg₂) :
+    cfg₁.K_loc j = cfg₂.K_loc j ∧ cfg₁.z j = cfg₂.z j ∧ cfg₁.ℓ j = cfg₂.ℓ j := by
+  classical
+  simp only [changedFactors, Finset.mem_filter, Finset.mem_univ, true_and, not_or, not_ne_iff] at hj
+  exact hj
+
+/-- Cached active-support and approximate `lseTruncated`+`roundToGrid` message tables stored at
+every node of a `FactorElimTree`. -/
+inductive CachedElimTree {n m : ℕ} (D : ℕ) {scope : Fin m → Finset (Fin n)} :
+    {sep elimVars : Finset (Fin n)} → {subFactors : Finset (Fin m)} →
+      FactorElimTree scope sep elimVars subFactors → Type where
+  | leaf {sep : Finset (Fin n)} {ownFactors : Finset (Fin m)}
+      {hscope : ∀ j ∈ ownFactors, scope j ⊆ sep}
+      (S_v : Finset (BagAssign n D sep)) (msg_v : BagAssign n D sep → ℝ) :
+      CachedElimTree D (.leaf sep ownFactors hscope)
+  | elim1 {sep E_v elimC : Finset (Fin n)} {factorsC : Finset (Fin m)}
+      {hdisj_sep_E : Disjoint sep E_v} {hdisj_bag_elimC : Disjoint (sep ∪ E_v) elimC}
+      {ownFactors : Finset (Fin m)} {hdisj_fac : Disjoint ownFactors factorsC}
+      {hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v}
+      {η : ℝ} {hη : 0 < η} {child : FactorElimTree scope (sep ∪ E_v) elimC factorsC}
+      (S_v : Finset (BagAssign n D sep)) (msg_v : BagAssign n D sep → ℝ)
+      (childCache : CachedElimTree D child) :
+      CachedElimTree D (.elim1 hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child)
+  | joinElim2 {sep E_v sepL elimL sepR elimR : Finset (Fin n)}
+      {factorsL factorsR : Finset (Fin m)}
+      {hdisj_sep_E : Disjoint sep E_v} {hsubL : sepL ⊆ sep ∪ E_v} {hsubR : sepR ⊆ sep ∪ E_v}
+      {hdisj_elimLR : Disjoint elimL elimR}
+      {hdisj_bag_elimL : Disjoint (sep ∪ E_v) elimL}
+      {hdisj_bag_elimR : Disjoint (sep ∪ E_v) elimR}
+      {ownFactors : Finset (Fin m)}
+      {hdisj_ownL : Disjoint ownFactors factorsL}
+      {hdisj_ownR : Disjoint ownFactors factorsR}
+      {hdisj_LR : Disjoint factorsL factorsR}
+      {hscope : ∀ j ∈ ownFactors, scope j ⊆ sep ∪ E_v}
+      {η : ℝ} {hη : 0 < η}
+      {left : FactorElimTree scope sepL elimL factorsL}
+      {right : FactorElimTree scope sepR elimR factorsR}
+      (S_v : Finset (BagAssign n D sep)) (msg_v : BagAssign n D sep → ℝ)
+      (leftCache : CachedElimTree D left) (rightCache : CachedElimTree D right) :
+      CachedElimTree D (.joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL
+        hdisj_bag_elimR ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right)
+
+/-- Extracts the root active separator set from a `CachedElimTree`. -/
+def CachedElimTree.rootSepSet {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    {E : FactorElimTree scope sep elimVars subFactors} :
+    CachedElimTree D E → Finset (BagAssign n D sep)
+  | .leaf S_v _ => S_v
+  | .elim1 S_v _ _ => S_v
+  | .joinElim2 S_v _ _ _ => S_v
+
+/-- Extracts the root approximate message table from a `CachedElimTree`. -/
+def CachedElimTree.rootMsg {n D m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    {E : FactorElimTree scope sep elimVars subFactors} :
+    CachedElimTree D E → (BagAssign n D sep → ℝ)
+  | .leaf _ msg_v => msg_v
+  | .elim1 _ msg_v _ => msg_v
+  | .joinElim2 _ msg_v _ _ => msg_v
+
+/-- Single-node recomputation for `elim1` from child cached `(S_c, msg_c)`. -/
+noncomputable def recomputeElim1Node {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)} {sep E_v : Finset (Fin n)}
+    (hdisj_sep_E : Disjoint sep E_v) (cfg : FactorConfig n D m scope)
+    (ownFactors : Finset (Fin m)) (η : ℝ)
+    (S_c : Finset (BagAssign n D (sep ∪ E_v)))
+    (msg_c : BagAssign n D (sep ∪ E_v) → ℝ) :
+    Finset (BagAssign n D sep) × (BagAssign n D sep → ℝ) := by
+  classical
+  let B := elim1ActiveFiber hD hdisj_sep_E cfg ownFactors S_c
+  let S_v := Finset.univ.filter fun x : BagAssign n D sep ↦ (B x).Nonempty
+  let msg_v : BagAssign n D sep → ℝ := fun x ↦
+    if hx : x ∈ S_v then
+      roundToGrid (η / 4)
+        (lseTruncated (B x) ((Finset.mem_filter.mp hx).2) ((D : ℝ) ^ E_v.card) η
+          (fun z ↦
+            let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+            bagOwnLogPot hD cfg ownFactors w + msg_c w + 0))
+    else 0
+  exact (S_v, msg_v)
+
+/-- Single-node recomputation for `joinElim2` from left and right cached `(S_L, msg_L), (S_R, msg_R)`. -/
+noncomputable def recomputeJoin2Node {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)} {sep E_v sepL sepR : Finset (Fin n)}
+    (hdisj_sep_E : Disjoint sep E_v) (cfg : FactorConfig n D m scope)
+    (ownFactors : Finset (Fin m)) (η : ℝ)
+    (S_L : Finset (BagAssign n D sepL)) (msg_L : BagAssign n D sepL → ℝ)
+    (S_R : Finset (BagAssign n D sepR)) (msg_R : BagAssign n D sepR → ℝ) :
+    Finset (BagAssign n D sep) × (BagAssign n D sep → ℝ) := by
+  classical
+  let B := join2ActiveFiber hD hdisj_sep_E cfg ownFactors S_L S_R
+  let S_v := Finset.univ.filter fun x : BagAssign n D sep ↦ (B x).Nonempty
+  let msg_v : BagAssign n D sep → ℝ := fun x ↦
+    if hx : x ∈ S_v then
+      roundToGrid (η / 4)
+        (lseTruncated (B x) ((Finset.mem_filter.mp hx).2) ((D : ℝ) ^ E_v.card) η
+          (fun z ↦
+            let w := (splitBagAssign hdisj_sep_E).symm (x, z)
+            bagOwnLogPot hD cfg ownFactors w + msg_L (projBag hD sepL w) +
+              msg_R (projBag hD sepR w)))
+    else 0
+  exact (S_v, msg_v)
+
+/-- Full bottom-up evaluation building `CachedElimTree D E` from scratch under `cfg`. -/
+noncomputable def buildElimCache {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) : CachedElimTree D E := by
+  classical
+  exact match E with
+  | .leaf _ ownFactors _ =>
+      .leaf (Finset.univ.filter fun x ↦ bagOwnActive hD cfg ownFactors x)
+        (bagOwnLogPot hD cfg ownFactors)
+  | .elim1 hdisj_sep_E _ ownFactors _ _ η _ child =>
+      let cCache := buildElimCache hD child cfg
+      let cur := recomputeElim1Node hD hdisj_sep_E cfg ownFactors η cCache.rootSepSet cCache.rootMsg
+      .elim1 cur.1 cur.2 cCache
+  | .joinElim2 hdisj_sep_E _ _ _ _ _ ownFactors _ _ _ _ η _ left right =>
+      let lCache := buildElimCache hD left cfg
+      let rCache := buildElimCache hD right cfg
+      let cur := recomputeJoin2Node hD hdisj_sep_E cfg ownFactors η
+        lCache.rootSepSet lCache.rootMsg rCache.rootSepSet rCache.rootMsg
+      .joinElim2 cur.1 cur.2 lCache rCache
+
+/-- Incremental ancestor-chain re-evaluation: skips clean subtrees (`Disjoint subFactors dirtySet`,
+incurring `0` recomputed local/message table entries; achieving `O(1)` wall-time skip requires an
+indexed dirty-flag representation rather than finite-set disjointness scanning) and recomputes ONLY
+ancestor nodes of `dirtySet`. -/
+noncomputable def incrementalElimUpdate {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cache : CachedElimTree D E)
+    (cfg' : FactorConfig n D m scope)
+    (dirtySet : Finset (Fin m)) : CachedElimTree D E := by
+  classical
+  exact if Disjoint subFactors dirtySet then
+    cache
+  else
+    match cache with
+    | .leaf (ownFactors := ownFactors) _ _ =>
+        .leaf (Finset.univ.filter fun x ↦ bagOwnActive hD cfg' ownFactors x)
+          (bagOwnLogPot hD cfg' ownFactors)
+    | .elim1 (hdisj_sep_E := hdisj_sep_E) (ownFactors := ownFactors)
+        (η := η) (child := child) _ _ childCache =>
+        let cCache' := incrementalElimUpdate hD child childCache cfg' dirtySet
+        let cur := recomputeElim1Node hD hdisj_sep_E cfg' ownFactors η
+          cCache'.rootSepSet cCache'.rootMsg
+        .elim1 cur.1 cur.2 cCache'
+    | .joinElim2 (hdisj_sep_E := hdisj_sep_E) (ownFactors := ownFactors)
+        (η := η) (left := left) (right := right) _ _ leftCache rightCache =>
+        let lCache' := incrementalElimUpdate hD left leftCache cfg' dirtySet
+        let rCache' := incrementalElimUpdate hD right rightCache cfg' dirtySet
+        let cur := recomputeJoin2Node hD hdisj_sep_E cfg' ownFactors η
+          lCache'.rootSepSet lCache'.rootMsg rCache'.rootSepSet rCache'.rootMsg
+        .joinElim2 cur.1 cur.2 lCache' rCache'
+
+/-- Exact count of node message-table recomputations executed by `incrementalElimUpdate`. -/
+def incrementalRecompCount {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (dirtySet : Finset (Fin m)) : ℕ :=
+  if Disjoint subFactors dirtySet then
+    0
+  else
+    match E with
+    | .leaf _ _ _ => 1
+    | .elim1 _ _ _ _ _ _ _ child => 1 + incrementalRecompCount child dirtySet
+    | .joinElim2 _ _ _ _ _ _ _ _ _ _ _ _ _ left right =>
+        1 + incrementalRecompCount left dirtySet + incrementalRecompCount right dirtySet
+
+theorem buildElimCache_congr_on_subFactors {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    {cfg₁ cfg₂ : FactorConfig n D m scope}
+    (hagree : ∀ j ∈ subFactors,
+      cfg₁.K_loc j = cfg₂.K_loc j ∧ cfg₁.z j = cfg₂.z j ∧ cfg₁.ℓ j = cfg₂.ℓ j) :
+    buildElimCache hD E cfg₁ = buildElimCache hD E cfg₂ := by
+  classical
+  induction E with
+  | leaf sep ownFactors _ =>
+    have hact : ∀ x : BagAssign n D sep,
+        bagOwnActive hD cfg₁ ownFactors x ↔ bagOwnActive hD cfg₂ ownFactors x := by
+      intro x
+      unfold bagOwnActive FactorConfig.factorActive
+      exact ⟨fun h j hj ↦ by rcases hagree j hj with ⟨hK, hz, _⟩; rw [← hK, ← hz]; exact h j hj,
+             fun h j hj ↦ by rcases hagree j hj with ⟨hK, hz, _⟩; rw [hK, hz]; exact h j hj⟩
+    have hpot : bagOwnLogPot hD cfg₁ ownFactors (B_v := sep) =
+        bagOwnLogPot hD cfg₂ ownFactors (B_v := sep) := by
+      ext x
+      unfold bagOwnLogPot
+      refine Finset.sum_congr rfl fun j hj ↦ ?_
+      rcases hagree j hj with ⟨hK, _, hℓ⟩
+      rw [hK, hℓ]
+    simp only [buildElimCache, hact, hpot]
+  | elim1 hdisj_sep_E _ ownFactors _ _ η _ child ih =>
+    have hc : buildElimCache hD child cfg₁ = buildElimCache hD child cfg₂ :=
+      ih fun j hj ↦ hagree j (Finset.mem_union_right _ hj)
+    have hown : ∀ {B_v : Finset (Fin n)} (w : BagAssign n D B_v),
+        (bagOwnActive hD cfg₁ ownFactors w ↔ bagOwnActive hD cfg₂ ownFactors w) ∧
+        bagOwnLogPot hD cfg₁ ownFactors w = bagOwnLogPot hD cfg₂ ownFactors w := by
+      intro B_v w
+      refine ⟨?_, ?_⟩
+      · unfold bagOwnActive FactorConfig.factorActive
+        exact ⟨fun h j hj ↦ by
+                rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, hz, _⟩
+                rw [← hK, ← hz]; exact h j hj,
+               fun h j hj ↦ by
+                rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, hz, _⟩
+                rw [hK, hz]; exact h j hj⟩
+      · unfold bagOwnLogPot
+        refine Finset.sum_congr rfl fun j hj ↦ ?_
+        rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, _, hℓ⟩
+        rw [hK, hℓ]
+    have hfib : elim1ActiveFiber hD hdisj_sep_E cfg₁ ownFactors
+        (buildElimCache hD child cfg₁).rootSepSet =
+        elim1ActiveFiber hD hdisj_sep_E cfg₂ ownFactors
+          (buildElimCache hD child cfg₂).rootSepSet := by
+      ext x z
+      rw [hc]
+      simp only [elim1ActiveFiber, Finset.mem_filter, Finset.mem_univ, true_and]
+      rw [(hown _).1]
+    have hnode : recomputeElim1Node hD hdisj_sep_E cfg₁ ownFactors η
+        (buildElimCache hD child cfg₁).rootSepSet (buildElimCache hD child cfg₁).rootMsg =
+        recomputeElim1Node hD hdisj_sep_E cfg₂ ownFactors η
+          (buildElimCache hD child cfg₂).rootSepSet (buildElimCache hD child cfg₂).rootMsg := by
+      unfold recomputeElim1Node
+      simp_rw [hfib, hc, (hown _).2]
+    simp only [buildElimCache]
+    rw [hnode, hc]
+  | joinElim2 hdisj_sep_E _ _ _ _ _ ownFactors _ _ _ _ η _ left right ihL ihR =>
+    have hL : buildElimCache hD left cfg₁ = buildElimCache hD left cfg₂ :=
+      ihL fun j hj ↦ hagree j (Finset.mem_union_right _ (Finset.mem_union_left _ hj))
+    have hR : buildElimCache hD right cfg₁ = buildElimCache hD right cfg₂ :=
+      ihR fun j hj ↦ hagree j (Finset.mem_union_right _ (Finset.mem_union_right _ hj))
+    have hown : ∀ {B_v : Finset (Fin n)} (w : BagAssign n D B_v),
+        (bagOwnActive hD cfg₁ ownFactors w ↔ bagOwnActive hD cfg₂ ownFactors w) ∧
+        bagOwnLogPot hD cfg₁ ownFactors w = bagOwnLogPot hD cfg₂ ownFactors w := by
+      intro B_v w
+      refine ⟨?_, ?_⟩
+      · unfold bagOwnActive FactorConfig.factorActive
+        exact ⟨fun h j hj ↦ by
+                rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, hz, _⟩
+                rw [← hK, ← hz]; exact h j hj,
+               fun h j hj ↦ by
+                rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, hz, _⟩
+                rw [hK, hz]; exact h j hj⟩
+      · unfold bagOwnLogPot
+        refine Finset.sum_congr rfl fun j hj ↦ ?_
+        rcases hagree j (Finset.mem_union_left _ hj) with ⟨hK, _, hℓ⟩
+        rw [hK, hℓ]
+    have hfib : join2ActiveFiber hD hdisj_sep_E cfg₁ ownFactors
+        (buildElimCache hD left cfg₁).rootSepSet (buildElimCache hD right cfg₁).rootSepSet =
+        join2ActiveFiber hD hdisj_sep_E cfg₂ ownFactors
+          (buildElimCache hD left cfg₂).rootSepSet (buildElimCache hD right cfg₂).rootSepSet := by
+      ext x z
+      rw [hL, hR]
+      simp only [join2ActiveFiber, Finset.mem_filter, Finset.mem_univ, true_and]
+      rw [(hown _).1]
+    have hnode : recomputeJoin2Node hD hdisj_sep_E cfg₁ ownFactors η
+        (buildElimCache hD left cfg₁).rootSepSet (buildElimCache hD left cfg₁).rootMsg
+        (buildElimCache hD right cfg₁).rootSepSet (buildElimCache hD right cfg₁).rootMsg =
+        recomputeJoin2Node hD hdisj_sep_E cfg₂ ownFactors η
+          (buildElimCache hD left cfg₂).rootSepSet (buildElimCache hD left cfg₂).rootMsg
+          (buildElimCache hD right cfg₂).rootSepSet (buildElimCache hD right cfg₂).rootMsg := by
+      unfold recomputeJoin2Node
+      simp_rw [hfib, hL, hR, (hown _).2]
+    simp only [buildElimCache]
+    rw [hnode, hL, hR]
+
+/-- Full bottom-up `buildElimCache` agrees identically with `(E.activeSep, (E.toContractionTree ...).evalApprox)`. -/
+theorem buildElimCache_root_eq_toContractionTree {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg : FactorConfig n D m scope) :
+    (buildElimCache hD E cfg).rootSepSet = E.activeSep hD cfg ∧
+    ∀ (hS : (E.activeSep hD cfg).Nonempty),
+      (buildElimCache hD E cfg).rootMsg = (E.toContractionTree hD cfg hS).evalApprox := by
+  classical
+  induction E with
+  | leaf _ _ _ =>
+    exact ⟨rfl, fun _ ↦ rfl⟩
+  | elim1 hdisj_sep_E _ ownFactors _ _ η _ child ih =>
+    rcases ih with ⟨ih_sep, ih_msg⟩
+    have hsep : (buildElimCache hD (.elim1 hdisj_sep_E ‹_› ownFactors ‹_› ‹_› η ‹_› child) cfg).rootSepSet =
+        (FactorElimTree.elim1 hdisj_sep_E ‹_› ownFactors ‹_› ‹_› η ‹_› child).activeSep hD cfg := by
+      change (recomputeElim1Node hD hdisj_sep_E cfg ownFactors η
+        (buildElimCache hD child cfg).rootSepSet (buildElimCache hD child cfg).rootMsg).1 = _
+      dsimp only [recomputeElim1Node, FactorElimTree.activeSep]
+      rw [ih_sep]
+    refine ⟨hsep, fun hS ↦ ?_⟩
+    have hSc_ne : (child.activeSep hD cfg).Nonempty := by
+      rcases hS with ⟨x₀, hx₀⟩
+      rcases (Finset.mem_filter.mp hx₀).2 with ⟨z₀, hz₀⟩
+      exact ⟨_, (Finset.mem_filter.mp hz₀).2.2⟩
+    ext x
+    change (recomputeElim1Node hD hdisj_sep_E cfg ownFactors η
+      (buildElimCache hD child cfg).rootSepSet (buildElimCache hD child cfg).rootMsg).2 x = _
+    rw [ih_sep, ih_msg hSc_ne]
+    dsimp only [recomputeElim1Node, FactorElimTree.toContractionTree,
+      ContractionTree.evalApprox]
+    simp only [FactorElimTree.activeSep, Finset.mem_filter, Finset.mem_univ, true_and]
+    split_ifs with h₁ h₂ h₃
+    · simp only [Finset.mem_filter, Finset.mem_univ, true_and, h₁, ↓reduceDIte]
+    · exact False.elim (h₂ (by
+        simpa only [Finset.mem_filter, Finset.mem_univ, true_and] using h₁))
+    · exact False.elim (h₁ (by
+        simpa only [Finset.mem_filter, Finset.mem_univ, true_and] using h₃))
+    · simp only [Finset.mem_filter, Finset.mem_univ, true_and, h₁, ↓reduceDIte]
+  | joinElim2 hdisj_sep_E _ _ _ _ _ ownFactors _ _ _ _ η _ left right ihL ihR =>
+    rcases ihL with ⟨ihL_sep, ihL_msg⟩
+    rcases ihR with ⟨ihR_sep, ihR_msg⟩
+    have hsep : (buildElimCache hD (.joinElim2 hdisj_sep_E ‹_› ‹_› ‹_› ‹_› ‹_› ownFactors
+          ‹_› ‹_› ‹_› ‹_› η ‹_› left right) cfg).rootSepSet =
+        (FactorElimTree.joinElim2 hdisj_sep_E ‹_› ‹_› ‹_› ‹_› ‹_› ownFactors
+          ‹_› ‹_› ‹_› ‹_› η ‹_› left right).activeSep hD cfg := by
+      change (recomputeJoin2Node hD hdisj_sep_E cfg ownFactors η
+        (buildElimCache hD left cfg).rootSepSet (buildElimCache hD left cfg).rootMsg
+        (buildElimCache hD right cfg).rootSepSet (buildElimCache hD right cfg).rootMsg).1 = _
+      dsimp only [recomputeJoin2Node, FactorElimTree.activeSep]
+      rw [ihL_sep, ihR_sep]
+    refine ⟨hsep, fun hS ↦ ?_⟩
+    have hSL_ne : (left.activeSep hD cfg).Nonempty := by
+      rcases hS with ⟨x₀, hx₀⟩
+      rcases (Finset.mem_filter.mp hx₀).2 with ⟨z₀, hz₀⟩
+      exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.1⟩
+    have hSR_ne : (right.activeSep hD cfg).Nonempty := by
+      rcases hS with ⟨x₀, hx₀⟩
+      rcases (Finset.mem_filter.mp hx₀).2 with ⟨z₀, hz₀⟩
+      exact ⟨_, (Finset.mem_filter.mp hz₀).2.2.2⟩
+    ext x
+    change (recomputeJoin2Node hD hdisj_sep_E cfg ownFactors η
+      (buildElimCache hD left cfg).rootSepSet (buildElimCache hD left cfg).rootMsg
+      (buildElimCache hD right cfg).rootSepSet (buildElimCache hD right cfg).rootMsg).2 x = _
+    rw [ihL_sep, ihR_sep, ihL_msg hSL_ne, ihR_msg hSR_ne]
+    dsimp only [recomputeJoin2Node, FactorElimTree.toContractionTree,
+      ContractionTree.evalApprox]
+    simp only [FactorElimTree.activeSep, Finset.mem_filter, Finset.mem_univ, true_and]
+    split_ifs with h₁ h₂ h₃
+    · simp only [Finset.mem_filter, Finset.mem_univ, true_and, h₁, ↓reduceDIte]
+    · exact False.elim (h₂ (by
+        simpa only [Finset.mem_filter, Finset.mem_univ, true_and] using h₁))
+    · exact False.elim (h₁ (by
+        simpa only [Finset.mem_filter, Finset.mem_univ, true_and] using h₃))
+    · simp only [Finset.mem_filter, Finset.mem_univ, true_and, h₁, ↓reduceDIte]
+
+/-- **Exact Incremental Ancestor-Chain Equivalence & Recomputation Bound**:
+Whenever `changedFactors cfg₁ cfg₂ ⊆ dirtySet` (counting ALL changed factors including zero-mask
+changes):
+1. `incrementalElimUpdate` produces the **exact same cached tree and root message table** as a full
+   bottom-up `buildElimCache` from `cfg₂`;
+2. It recomputes at most `(subFactors ∩ dirtySet).card * (E.treeDepth + 1) ≤ dirtySet.card * (E.treeDepth + 1)`
+   ancestor nodes! -/
+theorem incrementalElimUpdate_exact_and_recomp_bound {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg₁ cfg₂ : FactorConfig n D m scope)
+    {dirtySet : Finset (Fin m)} (hdirty : changedFactors cfg₁ cfg₂ ⊆ dirtySet) :
+    incrementalElimUpdate hD E (buildElimCache hD E cfg₁) cfg₂ dirtySet =
+        buildElimCache hD E cfg₂ ∧
+      incrementalRecompCount E dirtySet ≤
+        (subFactors ∩ dirtySet).card * (E.treeDepth + 1) ∧
+      incrementalRecompCount E dirtySet ≤
+        dirtySet.card * (E.treeDepth + 1) := by
+  classical
+  have hexact :
+      incrementalElimUpdate hD E (buildElimCache hD E cfg₁) cfg₂ dirtySet =
+        buildElimCache hD E cfg₂ := by
+    induction E with
+    | leaf sep ownFactors hscope =>
+      unfold incrementalElimUpdate
+      split_ifs with hdisj
+      · exact buildElimCache_congr_on_subFactors hD (.leaf sep ownFactors hscope) fun j hj ↦
+          unchanged_of_not_mem_changedFactors
+            (fun hmem ↦ Finset.disjoint_left.mp hdisj hj (hdirty hmem))
+      · rfl
+    | elim1 hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child ih =>
+      unfold incrementalElimUpdate
+      split_ifs with hdisj
+      · exact buildElimCache_congr_on_subFactors hD
+          (.elim1 hdisj_sep_E hdisj_bag_elimC ownFactors hdisj_fac hscope η hη child) fun j hj ↦
+          unchanged_of_not_mem_changedFactors
+            (fun hmem ↦ Finset.disjoint_left.mp hdisj hj (hdirty hmem))
+      · simp only [buildElimCache]
+        rw [ih]
+    | joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+        ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right ihL ihR =>
+      unfold incrementalElimUpdate
+      split_ifs with hdisj
+      · exact buildElimCache_congr_on_subFactors hD
+          (.joinElim2 hdisj_sep_E hsubL hsubR hdisj_elimLR hdisj_bag_elimL hdisj_bag_elimR
+            ownFactors hdisj_ownL hdisj_ownR hdisj_LR hscope η hη left right) fun j hj ↦
+          unchanged_of_not_mem_changedFactors
+            (fun hmem ↦ Finset.disjoint_left.mp hdisj hj (hdirty hmem))
+      · simp only [buildElimCache]
+        rw [ihL, ihR]
+  have hbound :
+      incrementalRecompCount E dirtySet ≤
+        (subFactors ∩ dirtySet).card * (E.treeDepth + 1) := by
+    clear hexact
+    induction E with
+    | leaf _ ownFactors _ =>
+      simp only [incrementalRecompCount, FactorElimTree.treeDepth, zero_add, Nat.mul_one]
+      split_ifs with hdisj
+      · exact Nat.zero_le _
+      · rw [Finset.not_disjoint_iff] at hdisj
+        rcases hdisj with ⟨j, hj₁, hj₂⟩
+        have hpos : 1 ≤ (ownFactors ∩ dirtySet).card :=
+          Finset.card_pos.mpr ⟨j, Finset.mem_inter.mpr ⟨hj₁, hj₂⟩⟩
+        omega
+    | @elim1 _ _ _ factorsC _ _ ownFactors hdisj_fac _ _ _ child ih =>
+      unfold incrementalRecompCount FactorElimTree.treeDepth
+      split_ifs with hdisj
+      · exact Nat.zero_le _
+      · rw [Finset.not_disjoint_iff] at hdisj
+        rcases hdisj with ⟨j, hj₁, hj₂⟩
+        have hk_pos : 1 ≤ ((ownFactors ∪ factorsC) ∩ dirtySet).card :=
+          Finset.card_pos.mpr ⟨j, Finset.mem_inter.mpr ⟨hj₁, hj₂⟩⟩
+        have hsub_inter : (factorsC ∩ dirtySet) ⊆ ((ownFactors ∪ factorsC) ∩ dirtySet) :=
+          Finset.inter_subset_inter_right Finset.subset_union_right
+        have hkc_le : (factorsC ∩ dirtySet).card ≤ ((ownFactors ∪ factorsC) ∩ dirtySet).card :=
+          Finset.card_le_card hsub_inter
+        calc
+          1 + incrementalRecompCount child dirtySet
+            ≤ 1 + (factorsC ∩ dirtySet).card * (child.treeDepth + 1) := Nat.add_le_add_left ih 1
+          _ ≤ ((ownFactors ∪ factorsC) ∩ dirtySet).card +
+                ((ownFactors ∪ factorsC) ∩ dirtySet).card * (child.treeDepth + 1) :=
+              Nat.add_le_add hk_pos (Nat.mul_le_mul_right _ hkc_le)
+          _ = ((ownFactors ∪ factorsC) ∩ dirtySet).card * (1 + child.treeDepth + 1) := by ring
+    | @joinElim2 _ _ _ _ _ _ factorsL factorsR
+        _ _ _ _ _ _ ownFactors hdisj_ownL hdisj_ownR hdisj_LR _ _ _ left right ihL ihR =>
+      unfold incrementalRecompCount FactorElimTree.treeDepth
+      split_ifs with hdisj
+      · exact Nat.zero_le _
+      · rw [Finset.not_disjoint_iff] at hdisj
+        rcases hdisj with ⟨j, hj₁, hj₂⟩
+        set allF := ownFactors ∪ (factorsL ∪ factorsR)
+        have hk_pos : 1 ≤ (allF ∩ dirtySet).card :=
+          Finset.card_pos.mpr ⟨j, Finset.mem_inter.mpr ⟨hj₁, hj₂⟩⟩
+        have hdisj_interLR : Disjoint (factorsL ∩ dirtySet) (factorsR ∩ dirtySet) :=
+          Finset.disjoint_of_subset_left Finset.inter_subset_left
+            (Finset.disjoint_of_subset_right Finset.inter_subset_left hdisj_LR)
+        have hsum_LR : (factorsL ∩ dirtySet).card + (factorsR ∩ dirtySet).card ≤ (allF ∩ dirtySet).card := by
+          rw [← Finset.card_union_of_disjoint hdisj_interLR]
+          refine Finset.card_le_card fun x hx ↦ ?_
+          rcases Finset.mem_union.mp hx with hxL | hxR
+          · rcases Finset.mem_inter.mp hxL with ⟨h1, h2⟩
+            exact Finset.mem_inter.mpr ⟨Finset.mem_union_right _ (Finset.mem_union_left _ h1), h2⟩
+          · rcases Finset.mem_inter.mp hxR with ⟨h1, h2⟩
+            exact Finset.mem_inter.mpr ⟨Finset.mem_union_right _ (Finset.mem_union_right _ h1), h2⟩
+        set d := 1 + max left.treeDepth right.treeDepth
+        have hdL : left.treeDepth + 1 ≤ d := by dsimp [d]; omega
+        have hdR : right.treeDepth + 1 ≤ d := by dsimp [d]; omega
+        calc
+          1 + incrementalRecompCount left dirtySet + incrementalRecompCount right dirtySet
+            ≤ 1 + (factorsL ∩ dirtySet).card * (left.treeDepth + 1) +
+                (factorsR ∩ dirtySet).card * (right.treeDepth + 1) :=
+              Nat.add_le_add (Nat.add_le_add_left ihL 1) ihR
+          _ ≤ 1 + (factorsL ∩ dirtySet).card * d + (factorsR ∩ dirtySet).card * d :=
+              Nat.add_le_add (Nat.add_le_add_left (Nat.mul_le_mul_left _ hdL) 1)
+                (Nat.mul_le_mul_left _ hdR)
+          _ = 1 + ((factorsL ∩ dirtySet).card + (factorsR ∩ dirtySet).card) * d := by ring
+          _ ≤ (allF ∩ dirtySet).card + (allF ∩ dirtySet).card * d :=
+              Nat.add_le_add hk_pos (Nat.mul_le_mul_right d hsum_LR)
+          _ = (allF ∩ dirtySet).card * (d + 1) := by ring
+  refine ⟨hexact, hbound, le_trans hbound ?_⟩
+  exact Nat.mul_le_mul_right _ (Finset.card_le_card Finset.inter_subset_right)
+
+/-- Per-node shape contract for arithmetic table-entry work: bounded bag size,
+owned factors, and incoming child messages. -/
+def FactorElimTree.TableShapeBound {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)}
+    (maxOwnedFactors maxChildren w : ℕ) : FactorElimTree scope sep elimVars subFactors → Prop
+  | .leaf sep own _ => own.card ≤ maxOwnedFactors ∧ sep.card ≤ w + 1
+  | .elim1 (sep := sep) (E_v := E_v) _ _ own _ _ _ _ child =>
+      own.card ≤ maxOwnedFactors ∧ 1 ≤ maxChildren ∧ (sep ∪ E_v).card ≤ w + 1 ∧
+        child.TableShapeBound maxOwnedFactors maxChildren w
+  | .joinElim2 (sep := sep) (E_v := E_v) _ _ _ _ _ _ own _ _ _ _ _ _ left right =>
+      own.card ≤ maxOwnedFactors ∧ 2 ≤ maxChildren ∧ (sep ∪ E_v).card ≤ w + 1 ∧
+        left.TableShapeBound maxOwnedFactors maxChildren w ∧
+        right.TableShapeBound maxOwnedFactors maxChildren w
+
+/-- Table-entry arithmetic charge: for each recomputed bag assignment, inspect
+each owned factor and incoming child message once. Unchanged subtrees cost zero. -/
+def incrementalTableEntryOps {n m : ℕ} {scope : Fin m → Finset (Fin n)}
+    {sep elimVars : Finset (Fin n)} {subFactors : Finset (Fin m)} (D : ℕ)
+    (E : FactorElimTree scope sep elimVars subFactors) (dirty : Finset (Fin m)) : ℕ :=
+  if Disjoint subFactors dirty then 0 else
+    match E with
+    | .leaf sep own _ => own.card * D ^ sep.card
+    | .elim1 (sep := sep) (E_v := E_v) _ _ own _ _ _ _ child =>
+        (own.card + 1) * D ^ (sep ∪ E_v).card + incrementalTableEntryOps D child dirty
+    | .joinElim2 (sep := sep) (E_v := E_v) _ _ _ _ _ _ own _ _ _ _ _ _ left right =>
+        (own.card + 2) * D ^ (sep ∪ E_v).card +
+          incrementalTableEntryOps D left dirty + incrementalTableEntryOps D right dirty
+
+theorem incrementalTableEntryOps_le_recomp {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)} {sep elimVars : Finset (Fin n)}
+    {subFactors : Finset (Fin m)} (E : FactorElimTree scope sep elimVars subFactors)
+    (dirty : Finset (Fin m)) {maxOwnedFactors maxChildren w : ℕ}
+    (hshape : E.TableShapeBound maxOwnedFactors maxChildren w) :
+    incrementalTableEntryOps D E dirty ≤ incrementalRecompCount E dirty *
+      ((maxOwnedFactors + maxChildren) * D ^ (w + 1)) := by
+  induction E with
+  | leaf sep own hscope =>
+    simp only [incrementalTableEntryOps, incrementalRecompCount]
+    split_ifs
+    · simp
+    · simpa only [one_mul] using Nat.mul_le_mul
+        (hshape.1.trans (Nat.le_add_right _ _)) (Nat.pow_le_pow_right hD hshape.2)
+  | elim1 _ _ own _ _ _ _ child ih =>
+    rcases hshape with ⟨ho, hc, hb, hchild⟩
+    have hl := Nat.mul_le_mul (Nat.add_le_add ho hc) (Nat.pow_le_pow_right hD hb)
+    have hi := ih hchild
+    simp only [incrementalTableEntryOps, incrementalRecompCount]
+    split_ifs
+    · simp
+    · calc _ ≤ _ + _ := Nat.add_le_add hl hi
+           _ = _ := by ring
+  | joinElim2 _ _ _ _ _ _ own _ _ _ _ _ _ left right ihl ihr =>
+    rcases hshape with ⟨ho, hc, hb, hleft, hright⟩
+    have hl := Nat.mul_le_mul (Nat.add_le_add ho hc) (Nat.pow_le_pow_right hD hb)
+    have hL := ihl hleft
+    have hR := ihr hright
+    simp only [incrementalTableEntryOps, incrementalRecompCount]
+    split_ifs
+    · simp
+    · calc _ ≤ _ + _ + _ := Nat.add_le_add (Nat.add_le_add hl hL) hR
+           _ = _ := by ring
+
+/-- Ancestor count times the explicit per-node table-entry bound. -/
+theorem thm2C_2_incremental_arithmetic_table_entry_bound {n D m : ℕ} (hD : 1 ≤ D)
+    {scope : Fin m → Finset (Fin n)} {sep elimVars : Finset (Fin n)}
+    {subFactors : Finset (Fin m)} (E : FactorElimTree scope sep elimVars subFactors)
+    (cfg₁ cfg₂ : FactorConfig n D m scope) (dirty : Finset (Fin m))
+    (hdirty : changedFactors cfg₁ cfg₂ ⊆ dirty) {maxOwnedFactors maxChildren w : ℕ}
+    (hshape : E.TableShapeBound maxOwnedFactors maxChildren w) :
+    incrementalTableEntryOps D E dirty ≤ dirty.card * (E.treeDepth + 1) *
+      ((maxOwnedFactors + maxChildren) * D ^ (w + 1)) :=
+  (incrementalTableEntryOps_le_recomp hD E dirty hshape).trans
+    (Nat.mul_le_mul_right _ (incrementalElimUpdate_exact_and_recomp_bound
+      hD E cfg₁ cfg₂ hdirty).2.2)
+
+end ConstructiveFactorElimination
+
+/-! ## §8. Positive-Event Conditioning Hilbert/TV Stability & `H`-Step Safe Planning Regret Bound -/
+
+section PositiveConditioningAndSafePlanning
+
+/-- Conditional probability distribution `p(· | E)` on a finite event `E : Finset R`. -/
+noncomputable def condEventDist {R : Type} [DecidableEq R] (E : Finset R)
+    (p : R → ℝ) (r : R) : ℝ :=
+  if r ∈ E then p r / (∑ r' ∈ E, p r') else 0
+
+/-- **Positive-Event Conditioning Hilbert Projective Non-Expansiveness & TV Contraction**:
+If `p, q` share active support `S` and `E : Finset R` satisfies `(S ∩ E).Nonempty` (positive
+event probability under both `p` and `q`), then:
+1. `condEventDist E p` and `condEventDist E q` are valid probability distributions with exact
+   common support `S ∩ E`;
+2. `D_H(p(· | E), q(· | E)) ≤ D_H(p, q)` (zero rare-event amplification!);
+3. Whenever `D_H(p, q) ≤ B`, `d_TV(p(· | E), q(· | E)) ≤ tanh(B / 4)`. -/
+theorem condEventDist_hilbert_and_tv_bound {R : Type} [Fintype R] [DecidableEq R]
+    (S E : Finset R) (hS : S.Nonempty) (hSE : (S ∩ E).Nonempty)
+    {p q : R → ℝ}
+    (hp_pos : ∀ r ∈ S, 0 < p r) (hp_zero : ∀ r ∉ S, p r = 0)
+    (hq_pos : ∀ r ∈ S, 0 < q r) (hq_zero : ∀ r ∉ S, q r = 0)
+    {B : ℝ} (hB : AlayaFormal.SharedCost.hilbertSymDom S hS p q ≤ B) :
+    (∀ r ∈ S ∩ E, 0 < condEventDist E p r) ∧
+      (∀ r ∉ S ∩ E, condEventDist E p r = 0) ∧
+      (∑ r : R, condEventDist E p r) = 1 ∧
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+        (condEventDist E p) (condEventDist E q) ≤
+        AlayaFormal.SharedCost.hilbertSymDom S hS p q ∧
+      globalTvDist (condEventDist E p) (condEventDist E q) ≤ Real.tanh (B / 4) := by
+  have hvalid : ∀ (μ : R → ℝ), (∀ r ∈ S, 0 < μ r) → (∀ r ∉ S, μ r = 0) →
+      0 < (∑ r' ∈ E, μ r') ∧
+      (∀ r ∈ S ∩ E, 0 < condEventDist E μ r) ∧
+      (∀ r ∉ S ∩ E, condEventDist E μ r = 0) ∧
+      (∑ r : R, condEventDist E μ r) = 1 := by
+    intro μ hμ_pos hμ_zero
+    have hsum_eq : (∑ r' ∈ E, μ r') = ∑ r' ∈ S ∩ E, μ r' := by
+      symm
+      refine Finset.sum_subset Finset.inter_subset_right fun r hrE hnot ↦ ?_
+      have hr_notS : r ∉ S := fun hrS ↦ hnot (Finset.mem_inter.mpr ⟨hrS, hrE⟩)
+      exact hμ_zero r hr_notS
+    rcases hSE with ⟨r₀, hr₀⟩
+    have hZ_pos : 0 < ∑ r' ∈ E, μ r' := by
+      rw [hsum_eq]
+      exact lt_of_lt_of_le (hμ_pos r₀ (Finset.mem_inter.mp hr₀).1)
+        (Finset.single_le_sum
+          (fun r hr ↦ le_of_lt (hμ_pos r (Finset.mem_inter.mp hr).1)) hr₀)
+    refine ⟨hZ_pos, ?_, ?_, ?_⟩
+    · intro r hr
+      rcases Finset.mem_inter.mp hr with ⟨hrS, hrE⟩
+      unfold condEventDist
+      rw [ite_eq_left hrE]
+      exact div_pos (hμ_pos r hrS) hZ_pos
+    · intro r hr
+      unfold condEventDist
+      by_cases hrE : r ∈ E
+      · have hr_notS : r ∉ S := fun hrS ↦ hr (Finset.mem_inter.mpr ⟨hrS, hrE⟩)
+        rw [ite_eq_left hrE, hμ_zero r hr_notS, zero_div]
+      · rw [ite_eq_right hrE]
+    · have hsub : (∑ r : R, condEventDist E μ r) = ∑ r ∈ E, (μ r / ∑ r' ∈ E, μ r') := by
+        rw [← Finset.sum_subset (Finset.subset_univ E)]
+        · exact Finset.sum_congr rfl fun r hrE ↦ by unfold condEventDist; rw [ite_eq_left hrE]
+        · intro r _ hrE
+          unfold condEventDist; rw [ite_eq_right hrE]
+      rw [hsub]
+      simp_rw [div_eq_mul_inv]
+      rw [← Finset.sum_mul, mul_inv_cancel₀ (ne_of_gt hZ_pos)]
+  rcases hvalid p hp_pos hp_zero with ⟨hZp, hcp_pos, hcp_zero, hcp_sum⟩
+  rcases hvalid q hq_pos hq_zero with ⟨hZq, hcq_pos, hcq_zero, hcq_sum⟩
+  have hdh_cond :
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+        (condEventDist E p) (condEventDist E q) ≤
+      AlayaFormal.SharedCost.hilbertSymDom S hS p q := by
+    refine hilbertSymDom_le_of_pairwise (S ∩ E) hSE fun r₁ hr₁ r₂ hr₂ ↦ ?_
+    rcases Finset.mem_inter.mp hr₁ with ⟨hr₁S, hr₁E⟩
+    rcases Finset.mem_inter.mp hr₂ with ⟨hr₂S, hr₂E⟩
+    let Zp := ∑ r' ∈ E, p r'
+    let Zq := ∑ r' ∈ E, q r'
+    have hrat₁ : condEventDist E p r₁ / condEventDist E q r₁ = (Zq / Zp) * (p r₁ / q r₁) := by
+      unfold condEventDist
+      rw [ite_eq_left hr₁E, ite_eq_left hr₁E]
+      change (p r₁ / Zp) / (q r₁ / Zq) = (Zq / Zp) * (p r₁ / q r₁)
+      field_simp [ne_of_gt hZp, ne_of_gt hZq, ne_of_gt (hq_pos r₁ hr₁S)]
+    have hrat₂ : condEventDist E q r₂ / condEventDist E p r₂ = (Zp / Zq) * (q r₂ / p r₂) := by
+      unfold condEventDist
+      rw [ite_eq_left hr₂E, ite_eq_left hr₂E]
+      change (q r₂ / Zq) / (p r₂ / Zp) = (Zp / Zq) * (q r₂ / p r₂)
+      field_simp [ne_of_gt hZp, ne_of_gt hZq, ne_of_gt (hp_pos r₂ hr₂S)]
+    rw [hrat₁, hrat₂,
+      Real.log_mul (ne_of_gt (div_pos hZq hZp)) (ne_of_gt (div_pos (hp_pos r₁ hr₁S) (hq_pos r₁ hr₁S))),
+      Real.log_mul (ne_of_gt (div_pos hZp hZq)) (ne_of_gt (div_pos (hq_pos r₂ hr₂S) (hp_pos r₂ hr₂S)))]
+    have hZcancel : Real.log (Zq / Zp) + Real.log (Zp / Zq) = 0 := by
+      rw [← Real.log_mul (ne_of_gt (div_pos hZq hZp)) (ne_of_gt (div_pos hZp hZq))]
+      have h1 : (Zq / Zp) * (Zp / Zq) = 1 := by
+        have hp0 : Zp ≠ 0 := ne_of_gt hZp
+        have hq0 : Zq ≠ 0 := ne_of_gt hZq
+        field_simp [hp0, hq0]
+      rw [h1, Real.log_one]
+    have hle₁ : Real.log (p r₁ / q r₁) ≤ AlayaFormal.SharedCost.directedLogDom S hS p q :=
+      Finset.le_sup' (fun u ↦ Real.log (p u / q u)) hr₁S
+    have hle₂ : Real.log (q r₂ / p r₂) ≤ AlayaFormal.SharedCost.directedLogDom S hS q p :=
+      Finset.le_sup' (fun u ↦ Real.log (q u / p u)) hr₂S
+    unfold AlayaFormal.SharedCost.hilbertSymDom
+    linarith
+  have htv : globalTvDist (condEventDist E p) (condEventDist E q) ≤ Real.tanh (B / 4) :=
+    tvDist_le_tanh_quarter_of_hilbert_le (S ∩ E) hSE
+      hcp_pos hcp_zero hcp_sum hcq_pos hcq_zero hcq_sum (le_trans hdh_cond hB)
+  exact ⟨hcp_pos, hcp_zero, hcp_sum, hdh_cond, htv⟩
+
+/-- Condition on the JOINT positive support before taking an arbitrary query marginal.
+The event may depend on variables discarded by the query. Its positive mass is used only to
+establish nonempty joint support, never as a divisor in either error bound. -/
+theorem joint_conditioning_then_query_pushforward_bound
+    {X Q : Type} [Fintype X] [DecidableEq X] [Fintype Q] [DecidableEq Q]
+    (S E : Finset X) (hS : S.Nonempty) (π : X → Q) {p q : X → ℝ}
+    (hp_pos : ∀ x ∈ S, 0 < p x) (hp_zero : ∀ x ∉ S, p x = 0)
+    (hq_pos : ∀ x ∈ S, 0 < q x) (hq_zero : ∀ x ∉ S, q x = 0)
+    (hE : 0 < ∑ x ∈ E, p x) {B : ℝ}
+    (hB : AlayaFormal.SharedCost.hilbertSymDom S hS p q ≤ B) :
+    ∃ hSE : (S ∩ E).Nonempty,
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+          (condEventDist E p) (condEventDist E q) ≤
+        AlayaFormal.SharedCost.hilbertSymDom S hS p q ∧
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+          (condEventDist E p) (condEventDist E q) ≤ B ∧
+      globalTvDist (pushforwardDist π (condEventDist E p))
+          (pushforwardDist π (condEventDist E q)) ≤
+        globalTvDist (condEventDist E p) (condEventDist E q) ∧
+      globalTvDist (condEventDist E p) (condEventDist E q) ≤ Real.tanh (B / 4) ∧
+      globalTvDist (pushforwardDist π (condEventDist E p))
+          (pushforwardDist π (condEventDist E q)) ≤ Real.tanh (B / 4) := by
+  have hSE : (S ∩ E).Nonempty := by
+    by_contra hnone
+    have hz : (∑ x ∈ E, p x) = 0 := by
+      apply Finset.sum_eq_zero
+      intro x hx
+      apply hp_zero x
+      intro hxS
+      exact hnone ⟨x, Finset.mem_inter.mpr ⟨hxS, hx⟩⟩
+    linarith
+  obtain ⟨_, _, _, hdh, htv⟩ :=
+    condEventDist_hilbert_and_tv_bound S E hS hSE hp_pos hp_zero hq_pos hq_zero hB
+  have hmarg := tvDist_pushforward_le π (condEventDist E p) (condEventDist E q)
+  exact ⟨hSE, hdh, hdh.trans hB, hmarg, htv, hmarg.trans htv⟩
+
+/-- The horizon-free factor posterior supplies the joint Hilbert premise constructively. Events
+may inspect the entire world, and query projections are applied only after joint conditioning. -/
+theorem thm2C_1_joint_conditioning_query_bound
+    {X Q : Type} [Fintype X] [DecidableEq X] [Fintype Q] [DecidableEq Q]
+    {m : ℕ} (hm : 1 ≤ m) {D : Fin m → Type*}
+    [∀ j, Fintype (D j)] [∀ j, Nonempty (D j)]
+    (proj : (j : Fin m) → X → D j) {K_stat : X → ℝ} (hK : ∀ x, 0 ≤ K_stat x)
+    (z_traj : ℕ → (j : Fin m) → D j → ℕ) {Γ : ℝ} (hΓ : 0 < Γ)
+    (ℓ₀ : (j : Fin m) → D j → ℝ) (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → D j → ℝ) (t : ℕ)
+    (hne : (activeSupportFinset proj K_stat (z_traj t)).Nonempty)
+    (E : Finset X) (π : X → Q)
+    (hE : 0 < ∑ x ∈ E,
+      factorPosterior proj K_stat (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t) x) :
+    let p := factorPosterior proj K_stat (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t)
+    let q := factorPosterior proj K_stat (z_traj t) (quantLogPot Γ ℓ₀ U_step Δ_step t)
+    let S := activeSupportFinset proj K_stat (z_traj t)
+    ∃ hSE : (S ∩ E).Nonempty,
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+          (condEventDist E p) (condEventDist E q) ≤
+        AlayaFormal.SharedCost.hilbertSymDom S hne p q ∧
+      AlayaFormal.SharedCost.hilbertSymDom (S ∩ E) hSE
+          (condEventDist E p) (condEventDist E q) ≤ Γ ∧
+      globalTvDist (pushforwardDist π (condEventDist E p))
+          (pushforwardDist π (condEventDist E q)) ≤ Real.tanh (Γ / 4) := by
+  intro p q S
+  obtain ⟨hp, hpz, _, _⟩ :=
+    factorPosterior_valid proj hK (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t) hne
+  obtain ⟨hq, hqz, _, _⟩ :=
+    factorPosterior_valid proj hK (z_traj t) (quantLogPot Γ ℓ₀ U_step Δ_step t) hne
+  obtain ⟨_, _, _, hdh, _⟩ :=
+    thm2C_1_horizon_free_projective_and_tv_bound hm proj hK z_traj hΓ ℓ₀ U_step Δ_step t hne
+  obtain ⟨hSE, hnonexp, hbound, _, _, hquery⟩ :=
+    joint_conditioning_then_query_pushforward_bound S E hne π hp hpz hq hqz hE (le_of_lt hdh)
+  exact ⟨hSE, hnonexp, hbound, hquery⟩
+
+/-- Theorem 2C(2) Positive-Event Conditioning Corollary (`d_TV(p(· | E), p̃(· | E)) ≤ tanh((Γ + 2 ζ)/4)`):
+Conditioning the contraction-tree marginal on a positive-probability event over retained root
+variables preserves projective error `≤ Γ + 2 ζ` and TV error `≤ tanh((Γ + 2 ζ) / 4)`.
+An event involving eliminated variables must instead be conditioned on the joint support before
+query projection, as in `joint_conditioning_then_query_pushforward_bound`. -/
+theorem thm2C_2_positive_event_conditioning_tv_bound
+    {n D m : ℕ} (hD : 1 ≤ D) (hm : 1 ≤ m)
+    (scope : Fin m → Finset (Fin n))
+    (K_loc : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (hK_loc : ∀ j u, 0 ≤ K_loc j u)
+    (z_traj : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℕ)
+    {Γ ζ : ℝ} (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (ℓ₀ : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (t : ℕ)
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ)
+    (huniv_facs : rootFactors = Finset.univ)
+    (hquota : E.quotaSum ≤ ζ)
+    (hne : (activeSupportFinset (fun j ↦ restrictGlobalToBag (scope j))
+      (fun x : VarAssign n D ↦ ∏ j : Fin m, K_loc j (restrictGlobalToBag (scope j) x))
+      (z_traj t)).Nonempty)
+    :
+    letI : Nonempty (Fin D) := ⟨⟨0, hD⟩⟩
+    ∀ (Ev : Finset (BagAssign n D rootSep))
+    (hEv : ((E.activeSep hD ⟨K_loc, hK_loc, z_traj t, quantLogPot Γ ℓ₀ U_step Δ_step t⟩) ∩ Ev).Nonempty),
+    let cfg_hat : FactorConfig n D m scope :=
+      ⟨K_loc, hK_loc, z_traj t, quantLogPot Γ ℓ₀ U_step Δ_step t⟩
+    let proj := fun j ↦ restrictGlobalToBag (scope j)
+    let π := restrictGlobalToBag (D := D) rootSep
+    let S_R := E.activeSep hD cfg_hat
+    let hS_R : S_R.Nonempty :=
+      (E.derived_hexact_tree hD huniv_vars huniv_facs cfg_hat hne).choose_spec.1
+    let p_true_marg := pushforwardDist π
+      (factorPosterior proj cfg_hat.globalKStat (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t))
+    let p_tilde := softmaxOn S_R (E.toContractionTree hD cfg_hat hS_R).evalApprox
+    AlayaFormal.SharedCost.hilbertSymDom (S_R ∩ Ev) hEv
+        (condEventDist Ev p_true_marg) (condEventDist Ev p_tilde) ≤ Γ + 2 * ζ ∧
+      globalTvDist (condEventDist Ev p_true_marg) (condEventDist Ev p_tilde) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4) := by
+  classical
+  let : Nonempty (Fin D) := ⟨⟨0, hD⟩⟩
+  intro Ev hEv cfg_hat proj π S_R hS_R p_true_marg p_tilde
+  have hdh := (thm2C_2_constructive_factorElim_projective_and_tv_bound
+    hD hm scope K_loc hK_loc z_traj hΓ hζ ℓ₀ U_step Δ_step t
+    E huniv_vars huniv_facs hquota id hne).1
+  have hsupp_eq : S_R = (activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π :=
+    (E.derived_hexact_tree hD huniv_vars huniv_facs cfg_hat hne).choose
+  rcases factorPosterior_valid proj cfg_hat.globalKStat_nonneg (z_traj t)
+      (trueLogPot ℓ₀ U_step Δ_step t) hne with ⟨hpt_pos, hpt_zero, hpt_sum, _⟩
+  rcases factorPosterior_valid proj cfg_hat.globalKStat_nonneg (z_traj t)
+      (quantLogPot Γ ℓ₀ U_step Δ_step t) hne with ⟨hph_pos, hph_zero, _, _⟩
+  rcases pushforwardDist_valid_and_hilbert_le _ hne π hpt_pos hpt_zero hpt_sum hph_pos hph_zero with
+    ⟨hptm_pos, hptm_zero, _, _⟩
+  change ∀ r ∈ (activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π,
+    0 < p_true_marg r at hptm_pos
+  change ∀ r ∉ (activeSupportFinset proj cfg_hat.globalKStat (z_traj t)).image π,
+    p_true_marg r = 0 at hptm_zero
+  rw [← hsupp_eq] at hptm_pos hptm_zero
+  rcases softmaxOn_valid S_R hS_R (E.toContractionTree hD cfg_hat hS_R).evalApprox with
+    ⟨hptilde_pos, hptilde_zero, _⟩
+  rcases condEventDist_hilbert_and_tv_bound S_R Ev hS_R hEv
+      hptm_pos hptm_zero hptilde_pos hptilde_zero hdh with ⟨_, _, _, hdh_c, htv_c⟩
+  exact ⟨le_trans hdh_c hdh, htv_c⟩
+
+/-- Install evidence at its owning factor before any elimination. The existing
+zero-mask channel carries the clamp, so rounding never changes the event. -/
+noncomputable def clampEvidenceMask {J : Type*} [DecidableEq J] {D : J → Type*}
+    (z : (j : J) → D j → ℕ) (owner : J) (Ev : Finset (D owner)) : (j : J) → D j → ℕ := by
+  classical
+  exact Function.update z owner (fun u ↦ z owner u + if u ∈ Ev then 0 else 1)
+
+theorem clampEvidenceMask_zero_iff {X J : Type*} [DecidableEq J] {D : J → Type*}
+    (proj : (j : J) → X → D j) (z : (j : J) → D j → ℕ)
+    (owner : J) (Ev : Finset (D owner)) (x : X) :
+    (∀ j, clampEvidenceMask z owner Ev j (proj j x) = 0) ↔
+      (∀ j, z j (proj j x) = 0) ∧ proj owner x ∈ Ev := by
+  classical
+  constructor
+  · intro h
+    have howner := h owner
+    have hEv : proj owner x ∈ Ev := by
+      by_contra hn
+      simp [clampEvidenceMask, hn] at howner
+    refine ⟨fun j ↦ ?_, hEv⟩
+    by_cases hj : j = owner
+    · subst j
+      simpa [clampEvidenceMask, hEv] using howner
+    · simpa [clampEvidenceMask, hj] using h j
+  · rintro ⟨h, he⟩ j
+    by_cases hj : j = owner
+    · subst j
+      simp [clampEvidenceMask, h owner, he]
+    · simpa [clampEvidenceMask, hj] using h j
+
+/-- Installing a local event in the owning zero-mask produces the exact joint
+conditional posterior, before root projection discards any variable. -/
+theorem factorPosterior_preElimination_clamp_eq_conditioning
+    {X : Type} {J : Type*} [Fintype X] [DecidableEq X] [Fintype J] [DecidableEq J] {D : J → Type*}
+    (proj : (j : J) → X → D j) {K : X → ℝ} (hK : ∀ x, 0 ≤ K x)
+    (z : (j : J) → D j → ℕ) (ℓ : (j : J) → D j → ℝ)
+    (hne : (activeSupportFinset proj K z).Nonempty)
+    (owner : J) [DecidableEq (D owner)] (Ev : Finset (D owner)) :
+    factorPosterior proj K (clampEvidenceMask z owner Ev) ℓ =
+      condEventDist (Finset.univ.filter fun x ↦ proj owner x ∈ Ev)
+        (factorPosterior proj K z ℓ) := by
+  classical
+  let W := factorUnnormWeight proj K z ℓ
+  let event : Finset X := Finset.univ.filter fun x ↦ proj owner x ∈ Ev
+  have hweight x : factorUnnormWeight proj K (clampEvidenceMask z owner Ev) ℓ x =
+      if x ∈ event then W x else 0 := by
+    simp only [factorUnnormWeight, clampEvidenceMask_zero_iff]
+    by_cases he : proj owner x ∈ Ev <;> by_cases hz : ∀ j, z j (proj j x) = 0 <;>
+      simp [event, W, factorUnnormWeight, he, hz]
+  have hsum : (∑ x, factorUnnormWeight proj K (clampEvidenceMask z owner Ev) ℓ x) =
+      ∑ x ∈ event, W x := by
+    simp_rw [hweight]
+    rw [← Finset.sum_filter]
+    simp
+  have hZ : (∑ x, W x) ≠ 0 := ne_of_gt (factorPartition_pos proj hK z ℓ hne)
+  funext x
+  unfold factorPosterior condEventDist
+  rw [hweight, hsum]
+  change (if x ∈ event then W x else 0) / (∑ x ∈ event, W x) =
+    if x ∈ event then (W x / ∑ x, W x) / (∑ x ∈ event, W x / ∑ x, W x) else 0
+  by_cases hx : x ∈ event
+  · simp only [hx, ↓reduceIte, ← Finset.sum_div]
+    by_cases hs : (∑ x ∈ event, W x) = 0
+    · simp [hs]
+    · field_simp [hZ, hs]
+  · simp [hx]
+
+/-- Two joint laws retain the same `X` marginal but yield opposite `X` posteriors
+after observing the eliminated variable `Y = true`. -/
+theorem eliminated_evidence_equal_marginal_opposite_posteriors :
+    let p : Bool × Bool → ℝ := fun xy ↦ if xy.1 = xy.2 then 1 / 2 else 0
+    let q : Bool × Bool → ℝ := fun xy ↦ if xy.1 ≠ xy.2 then 1 / 2 else 0
+    let Ev : Finset (Bool × Bool) := Finset.univ.filter fun xy ↦ xy.2 = true
+    (∀ xy, 0 ≤ p xy ∧ 0 ≤ q xy) ∧
+      (∑ xy, p xy) = 1 ∧ (∑ xy, q xy) = 1 ∧
+      (∀ x, pushforwardDist Prod.fst p x = 1 / 2 ∧ pushforwardDist Prod.fst q x = 1 / 2) ∧
+      pushforwardDist Prod.fst (condEventDist Ev p) true = 1 ∧
+      pushforwardDist Prod.fst (condEventDist Ev q) true = 0 := by
+  intro p q Ev
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rintro ⟨x, y⟩
+    cases x <;> cases y <;> norm_num [p, q]
+  · norm_num [p, Fintype.sum_prod_type, Fintype.sum_bool]
+  · norm_num [q, Fintype.sum_prod_type, Fintype.sum_bool]
+  · intro x
+    cases x <;> norm_num [pushforwardDist, p, q, Fintype.sum_prod_type, Fintype.sum_bool,
+      Finset.sum_filter]
+  · norm_num [pushforwardDist, condEventDist, Ev, p, Fintype.sum_prod_type, Fintype.sum_bool,
+      Finset.sum_filter]
+  · norm_num [pushforwardDist, condEventDist, Ev, q, Fintype.sum_prod_type, Fintype.sum_bool,
+      Finset.sum_filter]
+
+/-- Exact safety-interface finite-horizon planning tree coupled with contraction-tree approximate
+observation predictions (Vol. I §3.2 Theorem 2C(2), Vol. III §C.4(2)). -/
+structure FactorBeliefSafePlanModel (K BState Act Obs : Type) [Fintype Obs] where
+  admAct          : K → Finset Act
+  admAct_nonempty : ∀ κ, (admAct κ).Nonempty
+  stepInterface   : K → Act → Obs → K
+  stepBelief      : BState → K → Act → Obs → BState
+  trueObsDist     : BState → K → Act → Obs → ℝ
+  trueObs_nonneg  : ∀ b κ a y, 0 ≤ trueObsDist b κ a y
+  trueObs_sum_one : ∀ b κ a, ∑ y : Obs, trueObsDist b κ a y = 1
+  tildeObsDist    : BState → K → Act → Obs → ℝ
+  tildeObs_nonneg : ∀ b κ a y, 0 ≤ tildeObsDist b κ a y
+  tildeObs_sum_one : ∀ b κ a, ∑ y : Obs, tildeObsDist b κ a y = 1
+  termUtil        : K → ℝ
+  termUtil_bounds : ∀ κ, 0 ≤ termUtil κ ∧ termUtil κ ≤ 1
+
+/-- Finite-horizon adaptive execution policy tree of depth `rem`. -/
+inductive SafePlanPolicy (Act Obs : Type) : ℕ → Type
+  | stop : SafePlanPolicy Act Obs 0
+  | step {rem : ℕ} (a : Act) (next : Obs → SafePlanPolicy Act Obs rem) :
+      SafePlanPolicy Act Obs (rem + 1)
+
+/-- Pathwise zero-slack hard-safety admissibility governed exclusively by exact interface `κ`. -/
+def SafePlanPolicy.AllPathsSafe {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs) :
+    {rem : ℕ} → K → SafePlanPolicy Act Obs rem → Prop
+  | 0, _, .stop => True
+  | _ + 1, κ, .step a next =>
+      a ∈ M.admAct κ ∧ ∀ y : Obs, (next y).AllPathsSafe M (M.stepInterface κ a y)
+
+/-- True expected terminal utility of `rem`-step policy `π` from `(b, κ)`. -/
+def FactorBeliefSafePlanModel.evalTruePolicy {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs) :
+    {rem : ℕ} → BState → K → SafePlanPolicy Act Obs rem → ℝ
+  | 0, _, κ, .stop => M.termUtil κ
+  | _ + 1, b, κ, .step a next =>
+      ∑ y : Obs, M.trueObsDist b κ a y *
+        M.evalTruePolicy (M.stepBelief b κ a y) (M.stepInterface κ a y) (next y)
+
+/-- True backward Bellman optimal expected terminal utility `V*` over `rem` steps. -/
+noncomputable def FactorBeliefSafePlanModel.trueOptVal {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs) :
+    ℕ → BState → K → ℝ
+  | 0, _, κ => M.termUtil κ
+  | rem + 1, b, κ =>
+      (M.admAct κ).sup' (M.admAct_nonempty κ) fun a ↦
+        ∑ y : Obs, M.trueObsDist b κ a y *
+          M.trueOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+
+/-- Approximate contraction-tree backward Bellman optimal value `Ṽ*` over `rem` steps. -/
+noncomputable def FactorBeliefSafePlanModel.tildeOptVal {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs) :
+    ℕ → BState → K → ℝ
+  | 0, _, κ => M.termUtil κ
+  | rem + 1, b, κ =>
+      (M.admAct κ).sup' (M.admAct_nonempty κ) fun a ↦
+        ∑ y : Obs, M.tildeObsDist b κ a y *
+          M.tildeOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+
+/-- Greedy contraction-tree DP policy maximizing `tildeOptVal` over admissible actions `M.admAct κ`. -/
+noncomputable def FactorBeliefSafePlanModel.tildeGreedyPolicy {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs) :
+    (rem : ℕ) → BState → K → SafePlanPolicy Act Obs rem
+  | 0, _, _ => .stop
+  | rem + 1, b, κ =>
+      let Q : Act → ℝ := fun a ↦
+        ∑ y : Obs, M.tildeObsDist b κ a y *
+          M.tildeOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+      let a_star := Classical.choose (Finset.exists_mem_eq_sup' (M.admAct_nonempty κ) Q)
+      .step a_star fun y ↦
+        M.tildeGreedyPolicy rem (M.stepBelief b κ a_star y) (M.stepInterface κ a_star y)
+
+theorem abs_expect_sub_le_globalTvDist {Obs : Type} [Fintype Obs]
+    {P Q f : Obs → ℝ} (hsum : (∑ y, P y) = ∑ y, Q y)
+    (hf : ∀ y, 0 ≤ f y ∧ f y ≤ 1) :
+    |(∑ y : Obs, P y * f y) - ∑ y : Obs, Q y * f y| ≤ globalTvDist P Q := by
+  have hshift : (∑ y : Obs, P y * f y) - (∑ y : Obs, Q y * f y) =
+      ∑ y : Obs, (P y - Q y) * (f y - 1 / 2) := by
+    have hzero : ∑ y : Obs, (P y - Q y) * (1 / 2 : ℝ) = 0 := by
+      rw [← Finset.sum_mul, Finset.sum_sub_distrib, hsum, sub_self, zero_mul]
+    rw [← sub_zero ((∑ y, P y * f y) - ∑ y, Q y * f y), ← hzero,
+      ← Finset.sum_sub_distrib, ← Finset.sum_sub_distrib]
+    refine Finset.sum_congr rfl fun y _ ↦ by ring
+  rw [hshift]
+  unfold globalTvDist
+  calc
+    |∑ y : Obs, (P y - Q y) * (f y - 1 / 2)|
+      ≤ ∑ y : Obs, |(P y - Q y) * (f y - 1 / 2)| := Finset.abs_sum_le_sum_abs _ _
+    _ = ∑ y : Obs, |P y - Q y| * |f y - 1 / 2| :=
+        Finset.sum_congr rfl fun y _ ↦ abs_mul _ _
+    _ ≤ ∑ y : Obs, |P y - Q y| * (1 / 2) := by
+        refine Finset.sum_le_sum fun y _ ↦ mul_le_mul_of_nonneg_left ?_ (abs_nonneg _)
+        rw [abs_le]
+        exact ⟨by linarith [(hf y).1], by linarith [(hf y).2]⟩
+    _ = (1 / 2 : ℝ) * ∑ y : Obs, |P y - Q y| := by rw [← Finset.sum_mul]; ring
+
+/-- Predictive observation kernel non-expansiveness: for any stochastic observation channel
+`L : R → Obs → ℝ` (`0 ≤ L r y`, `∑_y L r y = 1`), predictive observation TV error is bounded by
+posterior marginal TV error `d_TV(p, p̃) ≤ tanh((Γ + 2 ζ) / 4)`. -/
+theorem tvDist_predictiveObs_le {R Obs : Type} [Fintype R] [Fintype Obs]
+    (L : R → Obs → ℝ) (hL_nn : ∀ r y, 0 ≤ L r y) (hL_sum : ∀ r, ∑ y : Obs, L r y = 1)
+    (p q : R → ℝ) :
+    globalTvDist (fun y ↦ ∑ r : R, p r * L r y) (fun y ↦ ∑ r : R, q r * L r y) ≤
+      globalTvDist p q := by
+  unfold globalTvDist
+  refine mul_le_mul_of_nonneg_left ?_ (by norm_num)
+  calc
+    (∑ y : Obs, |(∑ r : R, p r * L r y) - ∑ r : R, q r * L r y|)
+      = ∑ y : Obs, |∑ r : R, (p r - q r) * L r y| := by
+        refine Finset.sum_congr rfl fun y _ ↦ ?_
+        rw [← Finset.sum_sub_distrib]
+        apply congrArg abs
+        exact Finset.sum_congr rfl fun r _ ↦ by ring
+    _ ≤ ∑ y : Obs, ∑ r : R, |(p r - q r) * L r y| :=
+        Finset.sum_le_sum fun y _ ↦ Finset.abs_sum_le_sum_abs _ _
+    _ = ∑ r : R, ∑ y : Obs, |p r - q r| * L r y := by
+        rw [Finset.sum_comm]
+        refine Finset.sum_congr rfl fun r _ ↦ Finset.sum_congr rfl fun y _ ↦ ?_
+        rw [abs_mul, abs_of_nonneg (hL_nn r y)]
+    _ = ∑ r : R, |p r - q r| := by
+        refine Finset.sum_congr rfl fun r _ ↦ ?_
+        rw [← Finset.mul_sum, hL_sum r, mul_one]
+
+/-- Normalized root predictions with a checked projective-to-TV certificate.
+The constructive elimination constructor below supplies all fields from the tree. -/
+structure CertifiedFactorPrediction (R : Type) [Fintype R] (Γ ζ : ℝ) where
+  trueLaw : R → ℝ
+  roundedLaw : R → ℝ
+  true_nonneg : ∀ x, 0 ≤ trueLaw x
+  rounded_nonneg : ∀ x, 0 ≤ roundedLaw x
+  true_sum : ∑ x, trueLaw x = 1
+  rounded_sum : ∑ x, roundedLaw x = 1
+  tv_bound : globalTvDist trueLaw roundedLaw ≤ Real.tanh ((Γ + 2 * ζ) / 4)
+
+/-- Construct actual predictions from rounded factor elimination, without a
+caller-supplied observation-error premise. -/
+noncomputable def certifiedFactorElimPrediction
+    {n D m : ℕ} (hD : 1 ≤ D) (hm : 1 ≤ m)
+    (scope : Fin m → Finset (Fin n))
+    (K_loc : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (hK_loc : ∀ j u, 0 ≤ K_loc j u)
+    (z_traj : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℕ)
+    {Γ ζ : ℝ} (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (ℓ₀ : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℝ) (t : ℕ)
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ) (huniv_facs : rootFactors = Finset.univ)
+    (hquota : E.quotaSum ≤ ζ)
+    (hne : (activeSupportFinset (fun j ↦ restrictGlobalToBag (scope j))
+      (fun x : VarAssign n D ↦ ∏ j : Fin m, K_loc j (restrictGlobalToBag (scope j) x))
+      (z_traj t)).Nonempty) : CertifiedFactorPrediction (BagAssign n D rootSep) Γ ζ := by
+  classical
+  letI : Nonempty (Fin D) := ⟨⟨0, hD⟩⟩
+  let cfg : FactorConfig n D m scope :=
+    ⟨K_loc, hK_loc, z_traj t, quantLogPot Γ ℓ₀ U_step Δ_step t⟩
+  let proj := fun j ↦ restrictGlobalToBag (D := D) (scope j)
+  let π := restrictGlobalToBag (D := D) rootSep
+  let S := activeSupportFinset proj cfg.globalKStat (z_traj t)
+  let S_R := E.activeSep hD cfg
+  have hS_R : S_R.Nonempty :=
+    (E.derived_hexact_tree hD huniv_vars huniv_facs cfg hne).choose_spec.1
+  let p := factorPosterior proj cfg.globalKStat (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t)
+  let q := softmaxOn S_R (E.toContractionTree hD cfg hS_R).evalApprox
+  obtain ⟨hp, hpz, hpsum, _⟩ := factorPosterior_valid proj cfg.globalKStat_nonneg
+    (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t) hne
+  obtain ⟨hq, hqz, hqsum⟩ := softmaxOn_valid S_R hS_R
+    (E.toContractionTree hD cfg hS_R).evalApprox
+  have hpnn x : 0 ≤ p x := by
+    by_cases hx : x ∈ S
+    · exact (hp x hx).le
+    · exact (hpz x hx).ge
+  refine ⟨pushforwardDist π p, q,
+    (fun r ↦ Finset.sum_nonneg fun x _ ↦ hpnn x), ?_, ?_, hqsum, ?_⟩
+  · intro r
+    by_cases hr : r ∈ S_R
+    · exact (hq r hr).le
+    · exact (hqz r hr).ge
+  · unfold pushforwardDist
+    simp_rw [Finset.sum_filter]
+    rw [Finset.sum_comm]
+    simpa using hpsum
+  · exact (thm2C_2_constructive_factorElim_projective_and_tv_bound hD hm scope
+      K_loc hK_loc z_traj hΓ hζ ℓ₀ U_step Δ_step t E huniv_vars huniv_facs hquota id hne).2.1
+
+noncomputable def CertifiedFactorPrediction.observation {R Act Obs : Type}
+    [Fintype R] [Fintype Obs] {Γ ζ : ℝ} (P : CertifiedFactorPrediction R Γ ζ)
+    (emit : R → Act → Obs → ℝ) (a : Act) : (Obs → ℝ) × (Obs → ℝ) :=
+  (fun y ↦ ∑ x, P.trueLaw x * emit x a y,
+    fun y ↦ ∑ x, P.roundedLaw x * emit x a y)
+
+theorem CertifiedFactorPrediction.observation_valid_and_tv {R Act Obs : Type}
+    [Fintype R] [Fintype Obs] {Γ ζ : ℝ} (P : CertifiedFactorPrediction R Γ ζ)
+    (emit : R → Act → Obs → ℝ) (hnn : ∀ x a y, 0 ≤ emit x a y)
+    (hsum : ∀ x a, ∑ y, emit x a y = 1) (a : Act) :
+    let obs := P.observation emit a
+    (∀ y, 0 ≤ obs.1 y ∧ 0 ≤ obs.2 y) ∧
+      (∑ y, obs.1 y) = 1 ∧ (∑ y, obs.2 y) = 1 ∧
+      globalTvDist obs.1 obs.2 ≤ Real.tanh ((Γ + 2 * ζ) / 4) := by
+  intro obs
+  refine ⟨fun y ↦ ⟨Finset.sum_nonneg fun x _ ↦ mul_nonneg (P.true_nonneg x) (hnn x a y),
+    Finset.sum_nonneg fun x _ ↦ mul_nonneg (P.rounded_nonneg x) (hnn x a y)⟩, ?_, ?_, ?_⟩
+  · dsimp [obs, CertifiedFactorPrediction.observation]
+    rw [Finset.sum_comm]
+    simp_rw [← Finset.mul_sum, hsum, mul_one]
+    exact P.true_sum
+  · dsimp [obs, CertifiedFactorPrediction.observation]
+    rw [Finset.sum_comm]
+    simp_rw [← Finset.mul_sum, hsum, mul_one]
+    exact P.rounded_sum
+  · exact (tvDist_predictiveObs_le (fun x y ↦ emit x a y) (fun x y ↦ hnn x a y)
+      (fun x ↦ hsum x a) P.trueLaw P.roundedLaw).trans P.tv_bound
+
+/-- Concrete stochastic-emission instantiation of the planning model. -/
+noncomputable def FactorBeliefSafePlanModel.ofFactorPrediction {R K BState Act Obs : Type}
+    [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (pred : BState → K → CertifiedFactorPrediction R Γ ζ)
+    (adm : K → Finset Act) (hne : ∀ κ, (adm κ).Nonempty)
+    (stepK : K → Act → Obs → K) (stepB : BState → K → Act → Obs → BState)
+    (emit : R → Act → Obs → ℝ) (hnn : ∀ x a y, 0 ≤ emit x a y)
+    (hsum : ∀ x a, ∑ y, emit x a y = 1)
+    (util : K → ℝ) (hu : ∀ κ, 0 ≤ util κ ∧ util κ ≤ 1) :
+    FactorBeliefSafePlanModel K BState Act Obs where
+  admAct := adm
+  admAct_nonempty := hne
+  stepInterface := stepK
+  stepBelief := stepB
+  trueObsDist b κ a := ((pred b κ).observation emit a).1
+  trueObs_nonneg b κ a y := ((pred b κ).observation_valid_and_tv emit hnn hsum a).1 y |>.1
+  trueObs_sum_one b κ a := ((pred b κ).observation_valid_and_tv emit hnn hsum a).2.1
+  tildeObsDist b κ a := ((pred b κ).observation emit a).2
+  tildeObs_nonneg b κ a y := ((pred b κ).observation_valid_and_tv emit hnn hsum a).1 y |>.2
+  tildeObs_sum_one b κ a := ((pred b κ).observation_valid_and_tv emit hnn hsum a).2.2.1
+  termUtil := util
+  termUtil_bounds := hu
+
+/-- **Theorem 2C(2) `H`-Step Safe Planning Regret Bound (`≤ min 1 (2 H tanh((Γ + 2 ζ) / 4))`)**:
+When step predictive observation TV error is uniformly bounded by `tanh((Γ + 2 ζ) / 4)` (from
+Theorem 2C(2)'s horizon-free contraction-tree evaluation) while admissibility is enforced by exact
+interface `κ`:
+1. `M.tildeGreedyPolicy H b₀ κ₀` satisfies pathwise hard-safety zero-slack along EVERY trajectory;
+2. `M.trueOptVal H b₀ κ₀` dominates every pathwise-safe policy;
+3. `0 ≤ V* - V^{π̃} ≤ min 1 (2 * H * tanh((Γ + 2 ζ) / 4))`. -/
+theorem thm2C_2_safe_planning_regret_bound
+    {K BState Act Obs : Type} [Fintype Obs]
+    (M : FactorBeliefSafePlanModel K BState Act Obs)
+    {Γ ζ : ℝ} (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (htv_obs : ∀ b κ, ∀ a ∈ M.admAct κ,
+      globalTvDist (M.trueObsDist b κ a) (M.tildeObsDist b κ a) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4))
+    (H : ℕ) (b₀ : BState) (κ₀ : K) :
+    let π_tilde := M.tildeGreedyPolicy H b₀ κ₀
+    let V_star := M.trueOptVal H b₀ κ₀
+    let V_pi := M.evalTruePolicy b₀ κ₀ π_tilde
+    π_tilde.AllPathsSafe M κ₀ ∧
+      (∀ π : SafePlanPolicy Act Obs H, π.AllPathsSafe M κ₀ →
+        M.evalTruePolicy b₀ κ₀ π ≤ V_star) ∧
+      0 ≤ V_star - V_pi ∧
+      V_star - V_pi ≤ min 1 (2 * (H : ℝ) * Real.tanh ((Γ + 2 * ζ) / 4)) := by
+  set δ := Real.tanh ((Γ + 2 * ζ) / 4)
+  have hsafe : ∀ (rem : ℕ) (b : BState) (κ : K),
+      (M.tildeGreedyPolicy rem b κ).AllPathsSafe M κ := by
+    intro rem
+    induction rem with
+    | zero => intro _ _; trivial
+    | succ rem ih =>
+      intro b κ
+      simp only [FactorBeliefSafePlanModel.tildeGreedyPolicy, SafePlanPolicy.AllPathsSafe]
+      refine ⟨(Classical.choose_spec (Finset.exists_mem_eq_sup' (M.admAct_nonempty κ) _)).1,
+        fun y ↦ ih _ _⟩
+  have hdom : ∀ (rem : ℕ) (b : BState) (κ : K) (π : SafePlanPolicy Act Obs rem),
+      π.AllPathsSafe M κ → M.evalTruePolicy b κ π ≤ M.trueOptVal rem b κ := by
+    intro rem
+    induction rem with
+    | zero =>
+      intro b κ π _
+      cases π
+      exact le_rfl
+    | succ rem ih =>
+      intro b κ π hπ
+      cases π with
+      | step a next =>
+        rcases hπ with ⟨ha, hnext⟩
+        simp only [FactorBeliefSafePlanModel.evalTruePolicy, FactorBeliefSafePlanModel.trueOptVal]
+        refine le_trans ?_ (Finset.le_sup'
+          (fun a' ↦ ∑ y : Obs, M.trueObsDist b κ a' y *
+            M.trueOptVal rem (M.stepBelief b κ a' y) (M.stepInterface κ a' y)) ha)
+        refine Finset.sum_le_sum fun y _ ↦
+          mul_le_mul_of_nonneg_left (ih _ _ (next y) (hnext y)) (M.trueObs_nonneg b κ a y)
+  have htilde_bds : ∀ (rem : ℕ) (b : BState) (κ : K),
+      0 ≤ M.tildeOptVal rem b κ ∧ M.tildeOptVal rem b κ ≤ 1 := by
+    intro rem
+    induction rem with
+    | zero => intro _ κ; exact M.termUtil_bounds κ
+    | succ rem ih =>
+      intro b κ
+      simp only [FactorBeliefSafePlanModel.tildeOptVal]
+      rcases M.admAct_nonempty κ with ⟨a₀, ha₀⟩
+      constructor
+      · refine le_trans ?_ (Finset.le_sup'
+          (fun a ↦ ∑ y, M.tildeObsDist b κ a y * M.tildeOptVal rem _ _) ha₀)
+        exact Finset.sum_nonneg fun y _ ↦
+          mul_nonneg (M.tildeObs_nonneg b κ a₀ y) (ih _ _).1
+      · refine Finset.sup'_le (M.admAct_nonempty κ) _ fun a _ ↦ ?_
+        calc
+          (∑ y : Obs, M.tildeObsDist b κ a y * M.tildeOptVal rem _ _)
+            ≤ ∑ y : Obs, M.tildeObsDist b κ a y * 1 :=
+              Finset.sum_le_sum fun y _ ↦
+                mul_le_mul_of_nonneg_left (ih _ _).2 (M.tildeObs_nonneg b κ a y)
+          _ = 1 := by simp_rw [mul_one]; exact M.tildeObs_sum_one b κ a
+  have htrue_bds : ∀ (rem : ℕ) (b : BState) (κ : K),
+      0 ≤ M.trueOptVal rem b κ ∧ M.trueOptVal rem b κ ≤ 1 := by
+    intro rem
+    induction rem with
+    | zero => intro _ κ; exact M.termUtil_bounds κ
+    | succ rem ih =>
+      intro b κ
+      simp only [FactorBeliefSafePlanModel.trueOptVal]
+      rcases M.admAct_nonempty κ with ⟨a₀, ha₀⟩
+      constructor
+      · refine le_trans ?_ (Finset.le_sup'
+          (fun a ↦ ∑ y, M.trueObsDist b κ a y * M.trueOptVal rem _ _) ha₀)
+        exact Finset.sum_nonneg fun y _ ↦
+          mul_nonneg (M.trueObs_nonneg b κ a₀ y) (ih _ _).1
+      · refine Finset.sup'_le (M.admAct_nonempty κ) _ fun a _ ↦ ?_
+        calc
+          (∑ y : Obs, M.trueObsDist b κ a y * M.trueOptVal rem _ _)
+            ≤ ∑ y : Obs, M.trueObsDist b κ a y * 1 :=
+              Finset.sum_le_sum fun y _ ↦
+                mul_le_mul_of_nonneg_left (ih _ _).2 (M.trueObs_nonneg b κ a y)
+          _ = 1 := by simp_rw [mul_one]; exact M.trueObs_sum_one b κ a
+  have heval_bds : ∀ (rem : ℕ) (b : BState) (κ : K) (π : SafePlanPolicy Act Obs rem),
+      0 ≤ M.evalTruePolicy b κ π ∧ M.evalTruePolicy b κ π ≤ 1 := by
+    intro rem
+    induction rem with
+    | zero =>
+      intro _ κ π; cases π; exact M.termUtil_bounds κ
+    | succ rem ih =>
+      intro b κ π
+      cases π with
+      | step a next =>
+        simp only [FactorBeliefSafePlanModel.evalTruePolicy]
+        constructor
+        · exact Finset.sum_nonneg fun y _ ↦
+            mul_nonneg (M.trueObs_nonneg b κ a y) (ih _ _ (next y)).1
+        · calc
+            (∑ y : Obs, M.trueObsDist b κ a y * M.evalTruePolicy _ _ (next y))
+              ≤ ∑ y : Obs, M.trueObsDist b κ a y * 1 :=
+                Finset.sum_le_sum fun y _ ↦
+                  mul_le_mul_of_nonneg_left (ih _ _ (next y)).2 (M.trueObs_nonneg b κ a y)
+            _ = 1 := by simp_rw [mul_one]; exact M.trueObs_sum_one b κ a
+  have hbellman_err : ∀ (rem : ℕ) (b : BState) (κ : K),
+      |M.trueOptVal rem b κ - M.tildeOptVal rem b κ| ≤ (rem : ℝ) * δ ∧
+      |M.evalTruePolicy b κ (M.tildeGreedyPolicy rem b κ) - M.tildeOptVal rem b κ| ≤
+        (rem : ℝ) * δ := by
+    intro rem
+    induction rem with
+    | zero =>
+      intro b κ
+      simp [FactorBeliefSafePlanModel.trueOptVal, FactorBeliefSafePlanModel.tildeOptVal,
+        FactorBeliefSafePlanModel.tildeGreedyPolicy, FactorBeliefSafePlanModel.evalTruePolicy]
+    | succ rem ih =>
+      intro b κ
+      push_cast
+      have hact : ∀ a ∈ M.admAct κ,
+          let fHat := fun y : Obs ↦ M.tildeOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+          |(∑ y : Obs, M.trueObsDist b κ a y *
+              M.trueOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)) -
+            ∑ y : Obs, M.tildeObsDist b κ a y * fHat y| ≤ ((rem : ℝ) + 1) * δ ∧
+          |(∑ y : Obs, M.trueObsDist b κ a y *
+              M.evalTruePolicy (M.stepBelief b κ a y) (M.stepInterface κ a y)
+                (M.tildeGreedyPolicy rem (M.stepBelief b κ a y) (M.stepInterface κ a y))) -
+            ∑ y : Obs, M.tildeObsDist b κ a y * fHat y| ≤ ((rem : ℝ) + 1) * δ := by
+        intro a ha
+        set fHat := fun y : Obs ↦ M.tildeOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+        have hker : |(∑ y : Obs, M.trueObsDist b κ a y * fHat y) -
+            ∑ y : Obs, M.tildeObsDist b κ a y * fHat y| ≤ δ := by
+          refine le_trans (abs_expect_sub_le_globalTvDist ?_ ?_) (htv_obs b κ a ha)
+          · rw [M.trueObs_sum_one, M.tildeObs_sum_one]
+          · intro y; exact htilde_bds rem _ _
+        have hcomb : ∀ g : Obs → ℝ,
+            (∀ y : Obs, |g y - fHat y| ≤ (rem : ℝ) * δ) →
+            |(∑ y : Obs, M.trueObsDist b κ a y * g y) -
+              ∑ y : Obs, M.tildeObsDist b κ a y * fHat y| ≤ ((rem : ℝ) + 1) * δ := by
+          intro g hg
+          have h1 : |(∑ y : Obs, M.trueObsDist b κ a y * g y) -
+              ∑ y : Obs, M.trueObsDist b κ a y * fHat y| ≤ (rem : ℝ) * δ := by
+            calc
+              |(∑ y, M.trueObsDist b κ a y * g y) - ∑ y, M.trueObsDist b κ a y * fHat y|
+                = |∑ y, M.trueObsDist b κ a y * (g y - fHat y)| := by
+                    rw [← Finset.sum_sub_distrib]
+                    apply congrArg abs
+                    exact Finset.sum_congr rfl fun y _ ↦ by ring
+              _ ≤ ∑ y, |M.trueObsDist b κ a y * (g y - fHat y)| :=
+                    Finset.abs_sum_le_sum_abs _ _
+              _ = ∑ y, M.trueObsDist b κ a y * |g y - fHat y| :=
+                    Finset.sum_congr rfl fun y _ ↦ by
+                      rw [abs_mul, abs_of_nonneg (M.trueObs_nonneg b κ a y)]
+              _ ≤ ∑ y, M.trueObsDist b κ a y * ((rem : ℝ) * δ) :=
+                    Finset.sum_le_sum fun y _ ↦
+                      mul_le_mul_of_nonneg_left (hg y) (M.trueObs_nonneg b κ a y)
+              _ = (rem : ℝ) * δ := by
+                    rw [← Finset.sum_mul, M.trueObs_sum_one, one_mul]
+          have htri := abs_sub_le
+            (∑ y, M.trueObsDist b κ a y * g y)
+            (∑ y, M.trueObsDist b κ a y * fHat y)
+            (∑ y, M.tildeObsDist b κ a y * fHat y)
+          linarith
+        exact ⟨hcomb _ (fun y ↦ (ih _ _).1), hcomb _ (fun y ↦ (ih _ _).2)⟩
+      constructor
+      · simp only [FactorBeliefSafePlanModel.trueOptVal, FactorBeliefSafePlanModel.tildeOptVal]
+        exact abs_sup'_sub_sup'_le (M.admAct κ) (M.admAct_nonempty κ)
+          (fun a ha ↦ (hact a ha).1)
+      · simp only [FactorBeliefSafePlanModel.tildeGreedyPolicy,
+          FactorBeliefSafePlanModel.evalTruePolicy]
+        set Q : Act → ℝ := fun a ↦
+          ∑ y : Obs, M.tildeObsDist b κ a y *
+            M.tildeOptVal rem (M.stepBelief b κ a y) (M.stepInterface κ a y)
+        rcases Classical.choose_spec (Finset.exists_mem_eq_sup' (M.admAct_nonempty κ) Q) with
+          ⟨ha_mem, ha_eq⟩
+        rw [show M.tildeOptVal (rem + 1) b κ = Q _ from ha_eq]
+        exact (hact _ ha_mem).2
+  have _ : 0 < Γ + 2 * ζ := by linarith
+  intro π_tilde V_star V_pi
+  have hsafe0 := hsafe H b₀ κ₀
+  have hv_le := hdom H b₀ κ₀ π_tilde hsafe0
+  have h1 : V_star - V_pi ≤ 1 := by
+    linarith [(htrue_bds H b₀ κ₀).2, (heval_bds H b₀ κ₀ π_tilde).1]
+  have h2 : V_star - V_pi ≤ 2 * (H : ℝ) * δ := by
+    have he1 := (abs_le.mp (hbellman_err H b₀ κ₀).1).2
+    have he2 := (abs_le.mp (hbellman_err H b₀ κ₀).2).1
+    linarith
+  exact ⟨hsafe0, hdom H b₀ κ₀, by linarith, le_min h1 h2⟩
+
+/-- Posterior-driven terminal actions extend the original ABI without changing it. -/
+structure PosteriorTerminalPlanModel (R K BState Act Obs Term : Type)
+    [Fintype R] [Fintype Obs] (Γ ζ : ℝ) where
+  base : FactorBeliefSafePlanModel K BState Act Obs
+  prediction : BState → K → CertifiedFactorPrediction R Γ ζ
+  termAct : K → Finset Term
+  termAct_nonempty : ∀ κ, (termAct κ).Nonempty
+  utility : K → R → Term → ℝ
+  utility_bounds : ∀ κ x a, 0 ≤ utility κ x a ∧ utility κ x a ≤ 1
+
+/-- Bernoulli readout encodes an expected terminal utility exactly as an extra
+observation. It adds one Bellman stage, without observing the hidden root state. -/
+def terminalUtilityEmission {R Term : Type} (u : R → Term → ℝ)
+    (x : R) (a : Term) (y : Bool) : ℝ := if y then u x a else 1 - u x a
+
+theorem terminalUtilityEmission_stochastic {R Term : Type} (u : R → Term → ℝ)
+    (hu : ∀ x a, 0 ≤ u x a ∧ u x a ≤ 1) :
+    (∀ x a y, 0 ≤ terminalUtilityEmission u x a y) ∧
+      (∀ x a, ∑ y : Bool, terminalUtilityEmission u x a y = 1) := by
+  constructor
+  · intro x a y
+    cases y <;> simp only [terminalUtilityEmission, Bool.false_eq_true, ↓reduceIte]
+    · exact sub_nonneg.mpr (hu x a).2
+    · exact (hu x a).1
+  · intro x a
+    simp [terminalUtilityEmission]
+
+noncomputable def PosteriorTerminalPlanModel.withTerminalDecision
+    {R K BState Act Obs Term : Type} [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (M : PosteriorTerminalPlanModel R K BState Act Obs Term Γ ζ) :
+    FactorBeliefSafePlanModel (ℕ × K × Bool) BState (Act ⊕ Term) (Obs ⊕ Bool) := by
+  classical
+  let terminalObs (b : BState) (κ : K) (a : Term) :=
+    (M.prediction b κ).observation (terminalUtilityEmission (M.utility κ)) a
+  have ht b κ a := (M.prediction b κ).observation_valid_and_tv
+    (terminalUtilityEmission (M.utility κ))
+    (terminalUtilityEmission_stochastic (M.utility κ) (M.utility_bounds κ)).1
+    (terminalUtilityEmission_stochastic (M.utility κ) (M.utility_bounds κ)).2 a
+  refine {
+    admAct := fun st ↦ if st.1 = 0 then (M.termAct st.2.1).image Sum.inr
+      else (M.base.admAct st.2.1).image Sum.inl
+    admAct_nonempty := ?_
+    stepInterface := fun st a y ↦ match a, y with
+      | .inl a, .inl y => (st.1 - 1, M.base.stepInterface st.2.1 a y, false)
+      | .inr _, .inr y => (0, st.2.1, y)
+      | _, _ => (0, st.2.1, false)
+    stepBelief := fun b st a y ↦ match a, y with
+      | .inl a, .inl y => M.base.stepBelief b st.2.1 a y
+      | _, _ => b
+    trueObsDist := fun b st a y ↦ match a, y with
+      | .inl a, .inl y => M.base.trueObsDist b st.2.1 a y
+      | .inr a, .inr y => (terminalObs b st.2.1 a).1 y
+      | _, _ => 0
+    trueObs_nonneg := ?_
+    trueObs_sum_one := ?_
+    tildeObsDist := fun b st a y ↦ match a, y with
+      | .inl a, .inl y => M.base.tildeObsDist b st.2.1 a y
+      | .inr a, .inr y => (terminalObs b st.2.1 a).2 y
+      | _, _ => 0
+    tildeObs_nonneg := ?_
+    tildeObs_sum_one := ?_
+    termUtil := fun st ↦ if st.2.2 then 1 else 0
+    termUtil_bounds := ?_ }
+  · intro st
+    split_ifs
+    · exact (M.termAct_nonempty st.2.1).image _
+    · exact (M.base.admAct_nonempty st.2.1).image _
+  · intro b st a y
+    cases a <;> cases y
+    · exact M.base.trueObs_nonneg _ _ _ _
+    · exact le_rfl
+    · exact le_rfl
+    · exact (ht _ _ _).1 _ |>.1
+  · intro b st a
+    cases a with
+    | inl a => simpa [Fintype.sum_sum_type] using M.base.trueObs_sum_one b st.2.1 a
+    | inr a => simpa [Fintype.sum_sum_type] using (ht b st.2.1 a).2.1
+  · intro b st a y
+    cases a <;> cases y
+    · exact M.base.tildeObs_nonneg _ _ _ _
+    · exact le_rfl
+    · exact le_rfl
+    · exact (ht _ _ _).1 _ |>.2
+  · intro b st a
+    cases a with
+    | inl a => simpa [Fintype.sum_sum_type] using M.base.tildeObs_sum_one b st.2.1 a
+    | inr a => simpa [Fintype.sum_sum_type] using (ht b st.2.1 a).2.2.1
+  · intro st
+    cases st.2.2 <;> norm_num
+
+/-- The final-stage action value is exactly posterior expected utility. -/
+theorem PosteriorTerminalPlanModel.terminal_action_value
+    {R K BState Act Obs Term : Type} [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (M : PosteriorTerminalPlanModel R K BState Act Obs Term Γ ζ)
+    (b : BState) (κ : K) (a : Term) :
+    let P := M.withTerminalDecision
+    (∑ y : Obs ⊕ Bool, P.trueObsDist b (0, κ, false) (.inr a) y *
+      P.termUtil (P.stepInterface (0, κ, false) (.inr a) y)) =
+        ∑ x, (M.prediction b κ).trueLaw x * M.utility κ x a ∧
+    (∑ y : Obs ⊕ Bool, P.tildeObsDist b (0, κ, false) (.inr a) y *
+      P.termUtil (P.stepInterface (0, κ, false) (.inr a) y)) =
+        ∑ x, (M.prediction b κ).roundedLaw x * M.utility κ x a := by
+  simp [withTerminalDecision, CertifiedFactorPrediction.observation,
+    terminalUtilityEmission, Fintype.sum_sum_type]
+
+/-- At horizon zero of the original experiment, the extra stage chooses an
+admissible terminal action maximizing utility under the rounded posterior. -/
+theorem PosteriorTerminalPlanModel.terminal_greedy_argmax
+    {R K BState Act Obs Term : Type} [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (M : PosteriorTerminalPlanModel R K BState Act Obs Term Γ ζ) (b : BState) (κ : K) :
+    let P := M.withTerminalDecision
+    ∃ a ∈ M.termAct κ, ∃ next : Obs ⊕ Bool → SafePlanPolicy (Act ⊕ Term) (Obs ⊕ Bool) 0,
+      P.tildeGreedyPolicy 1 b (0, κ, false) = .step (.inr a) next ∧
+      ∀ a' ∈ M.termAct κ,
+        (∑ x, (M.prediction b κ).roundedLaw x * M.utility κ x a') ≤
+          ∑ x, (M.prediction b κ).roundedLaw x * M.utility κ x a := by
+  classical
+  intro P
+  let Q : Act ⊕ Term → ℝ := fun a ↦ ∑ y : Obs ⊕ Bool,
+    P.tildeObsDist b (0, κ, false) a y *
+      P.tildeOptVal 0 (P.stepBelief b (0, κ, false) a y) (P.stepInterface (0, κ, false) a y)
+  let pick := Classical.choose (Finset.exists_mem_eq_sup' (P.admAct_nonempty (0, κ, false)) Q)
+  have hpick := Classical.choose_spec (Finset.exists_mem_eq_sup' (P.admAct_nonempty (0, κ, false)) Q)
+  have hmem : pick ∈ (M.termAct κ).image Sum.inr := by
+    have hmem0 : pick ∈ P.admAct (0, κ, false) := hpick.1
+    exact hmem0
+  obtain ⟨a, ha, hea⟩ := Finset.mem_image.mp hmem
+  have hQ a : Q (.inr a) = ∑ x, (M.prediction b κ).roundedLaw x * M.utility κ x a := by
+    simpa [Q, FactorBeliefSafePlanModel.tildeOptVal] using (M.terminal_action_value b κ a).2
+  refine ⟨a, ha, (fun _ ↦ .stop), ?_, fun a' ha' ↦ ?_⟩
+  · change SafePlanPolicy.step pick (fun _ ↦ .stop) = SafePlanPolicy.step (.inr a) (fun _ ↦ .stop)
+    rw [hea]
+  · rw [← hQ a', ← hQ a, hea]
+    calc Q (.inr a') ≤ (P.admAct (0, κ, false)).sup' (P.admAct_nonempty _) Q :=
+        Finset.le_sup' Q (by exact Finset.mem_image_of_mem Sum.inr ha')
+      _ = Q pick := hpick.2
+
+/-- Adding the posterior-driven terminal decision yields the `H + 1` bound. -/
+theorem thm2C_2_posterior_terminal_safe_planning_regret_bound
+    {R K BState Act Obs Term : Type} [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (M : PosteriorTerminalPlanModel R K BState Act Obs Term Γ ζ)
+    (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (htv : ∀ b κ, ∀ a ∈ M.base.admAct κ,
+      globalTvDist (M.base.trueObsDist b κ a) (M.base.tildeObsDist b κ a) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4)) (H : ℕ) (b : BState) (κ : K) :
+    let P := M.withTerminalDecision
+    let st := (H, κ, false)
+    let π := P.tildeGreedyPolicy (H + 1) b st
+    π.AllPathsSafe P st ∧
+      (∀ π' : SafePlanPolicy (Act ⊕ Term) (Obs ⊕ Bool) (H + 1), π'.AllPathsSafe P st →
+        P.evalTruePolicy b st π' ≤ P.trueOptVal (H + 1) b st) ∧
+      0 ≤ P.trueOptVal (H + 1) b st - P.evalTruePolicy b st π ∧
+      P.trueOptVal (H + 1) b st - P.evalTruePolicy b st π ≤
+        min 1 (2 * ((H : ℝ) + 1) * Real.tanh ((Γ + 2 * ζ) / 4)) := by
+  classical
+  intro P st π
+  have hpred b st a (ha : a ∈ P.admAct st) :
+      globalTvDist (P.trueObsDist b st a) (P.tildeObsDist b st a) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4) := by
+    cases a with
+    | inl a =>
+      have ha' : a ∈ M.base.admAct st.2.1 := by
+        by_cases hz : st.1 = 0
+        · simp [P, PosteriorTerminalPlanModel.withTerminalDecision, hz] at ha
+        · simpa [P, PosteriorTerminalPlanModel.withTerminalDecision, hz] using ha
+      simpa [P, PosteriorTerminalPlanModel.withTerminalDecision, globalTvDist,
+        Fintype.sum_sum_type] using htv b st.2.1 a ha'
+    | inr a =>
+      have ht := (M.prediction b st.2.1).observation_valid_and_tv
+        (terminalUtilityEmission (M.utility st.2.1))
+        (terminalUtilityEmission_stochastic _ (M.utility_bounds st.2.1)).1
+        (terminalUtilityEmission_stochastic _ (M.utility_bounds st.2.1)).2 a
+      simpa [P, PosteriorTerminalPlanModel.withTerminalDecision, globalTvDist,
+        Fintype.sum_sum_type] using ht.2.2.2
+  simpa only [Nat.cast_add, Nat.cast_one] using
+    thm2C_2_safe_planning_regret_bound P hΓ hζ hpred (H + 1) b st
+
+/-- The terminal extension with actual certified root predictions and stochastic
+emissions has no black-box observation-TV hypothesis. Use
+`certifiedFactorElimPrediction` for each history's constructive certificate. -/
+theorem thm2C_2_constructive_emission_terminal_planning_regret_bound
+    {R K BState Act Obs Term : Type} [Fintype R] [Fintype Obs] {Γ ζ : ℝ}
+    (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (pred : BState → K → CertifiedFactorPrediction R Γ ζ)
+    (adm : K → Finset Act) (hne : ∀ κ, (adm κ).Nonempty)
+    (stepK : K → Act → Obs → K) (stepB : BState → K → Act → Obs → BState)
+    (emit : R → Act → Obs → ℝ) (hnn : ∀ x a y, 0 ≤ emit x a y)
+    (hsum : ∀ x a, ∑ y, emit x a y = 1)
+    (termAct : K → Finset Term) (hterm : ∀ κ, (termAct κ).Nonempty)
+    (u : K → R → Term → ℝ) (hu : ∀ κ x a, 0 ≤ u κ x a ∧ u κ x a ≤ 1)
+    (H : ℕ) (b : BState) (κ : K) :
+    let M : PosteriorTerminalPlanModel R K BState Act Obs Term Γ ζ :=
+      ⟨FactorBeliefSafePlanModel.ofFactorPrediction pred adm hne stepK stepB emit hnn hsum
+        (fun _ ↦ 0) (fun _ ↦ ⟨le_rfl, by norm_num⟩), pred, termAct, hterm, u, hu⟩
+    let P := M.withTerminalDecision
+    let st := (H, κ, false)
+    let π := P.tildeGreedyPolicy (H + 1) b st
+    π.AllPathsSafe P st ∧
+      0 ≤ P.trueOptVal (H + 1) b st - P.evalTruePolicy b st π ∧
+      P.trueOptVal (H + 1) b st - P.evalTruePolicy b st π ≤
+        min 1 (2 * ((H : ℝ) + 1) * Real.tanh ((Γ + 2 * ζ) / 4)) := by
+  intro M P st π
+  have ht b κ a (_ha : a ∈ M.base.admAct κ) :
+      globalTvDist (M.base.trueObsDist b κ a) (M.base.tildeObsDist b κ a) ≤
+        Real.tanh ((Γ + 2 * ζ) / 4) :=
+    ((pred b κ).observation_valid_and_tv emit hnn hsum a).2.2.2
+  have h := thm2C_2_posterior_terminal_safe_planning_regret_bound M hΓ hζ ht H b κ
+  exact ⟨h.1, h.2.2⟩
+
+/-- Pre-elimination evidence may mention variables absent from the root separator.
+The owning factor's mask is clamped first; constructive elimination then certifies
+the conditioned root law with the full `Γ + 2 ζ` TV bound. -/
+theorem thm2C_2_preElimination_evidence_conditioned_tv_bound
+    {n D m : ℕ} (hD : 1 ≤ D) (hm : 1 ≤ m)
+    (scope : Fin m → Finset (Fin n))
+    (K_loc : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (hK_loc : ∀ j u, 0 ≤ K_loc j u)
+    (z_traj : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℕ)
+    {Γ ζ : ℝ} (hΓ : 0 < Γ) (hζ : 0 ≤ ζ)
+    (ℓ₀ : (j : Fin m) → BagAssign n D (scope j) → ℝ)
+    (U_step : ℕ → Finset (Fin m))
+    (Δ_step : ℕ → (j : Fin m) → BagAssign n D (scope j) → ℝ) (t : ℕ)
+    {rootSep rootElim : Finset (Fin n)} {rootFactors : Finset (Fin m)}
+    (E : FactorElimTree scope rootSep rootElim rootFactors)
+    (huniv_vars : rootSep ∪ rootElim = Finset.univ) (huniv_facs : rootFactors = Finset.univ)
+    (hquota : E.quotaSum ≤ ζ) (owner : Fin m) (Ev : Finset (BagAssign n D (scope owner)))
+    (hpositive : ((activeSupportFinset (fun j ↦ restrictGlobalToBag (scope j))
+      (fun x : VarAssign n D ↦ ∏ j : Fin m, K_loc j (restrictGlobalToBag (scope j) x))
+      (z_traj t)).filter fun x ↦ restrictGlobalToBag (scope owner) x ∈ Ev).Nonempty) :
+    let proj := fun j ↦ restrictGlobalToBag (D := D) (scope j)
+    let K := fun x : VarAssign n D ↦ ∏ j : Fin m, K_loc j (proj j x)
+    let z_clamped := fun s ↦ clampEvidenceMask (z_traj s) owner Ev
+    ∃ hclamped : (activeSupportFinset proj K (z_clamped t)).Nonempty,
+      let P := certifiedFactorElimPrediction hD hm scope K_loc hK_loc z_clamped hΓ hζ
+        ℓ₀ U_step Δ_step t E huniv_vars huniv_facs hquota hclamped
+      P.trueLaw = pushforwardDist (restrictGlobalToBag rootSep)
+        (condEventDist (Finset.univ.filter fun x ↦ proj owner x ∈ Ev)
+          (factorPosterior proj K (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t))) ∧
+        globalTvDist P.trueLaw P.roundedLaw ≤ Real.tanh ((Γ + 2 * ζ) / 4) := by
+  classical
+  intro proj K z_clamped
+  rcases hpositive with ⟨x, hx⟩
+  obtain ⟨hxS, hxE⟩ := Finset.mem_filter.mp hx
+  have hclamped : (activeSupportFinset proj K (z_clamped t)).Nonempty := by
+    refine ⟨x, (mem_activeSupportFinset_iff _ _ _ _).mpr ?_⟩
+    obtain ⟨hKx, hzx⟩ := (mem_activeSupportFinset_iff _ _ _ _).mp hxS
+    exact ⟨hKx, (clampEvidenceMask_zero_iff proj (z_traj t) owner Ev x).mpr ⟨hzx, hxE⟩⟩
+  refine ⟨hclamped, ?_, ?_⟩
+  · change pushforwardDist (restrictGlobalToBag rootSep)
+      (factorPosterior proj K (clampEvidenceMask (z_traj t) owner Ev)
+        (trueLogPot ℓ₀ U_step Δ_step t)) = _
+    rw [factorPosterior_preElimination_clamp_eq_conditioning proj
+      (fun x ↦ Finset.prod_nonneg fun j _ ↦ hK_loc j (proj j x))
+      (z_traj t) (trueLogPot ℓ₀ U_step Δ_step t) ⟨x, hxS⟩ owner Ev]
+  · exact CertifiedFactorPrediction.tv_bound _
+
+end PositiveConditioningAndSafePlanning
 
 end AlayaFormal.OnlineState

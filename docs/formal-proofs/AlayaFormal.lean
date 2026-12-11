@@ -15,6 +15,8 @@ public import AlayaFormal.OnlineState.DynamicFactorBelief
 public import AlayaFormal.OnlineState.LinearPullbackClosure
 public import AlayaFormal.OnlineState.MemoryDecisionPullback
 public import AlayaFormal.OnlineState.SimulationCoverAndRecovery
+public import AlayaFormal.OnlineState.SpaceObservationTimeTradeoff
+public import AlayaFormal.OnlineState.UnifiedMemoryLoop
 public import AlayaFormal.Sequential.PersistentCostBridge
 public import AlayaFormal.Sequential.TreeBindingApprox
 public import AlayaFormal.Sequential.MinimaxExperimentTree

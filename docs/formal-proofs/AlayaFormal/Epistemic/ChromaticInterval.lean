@@ -4,6 +4,7 @@ public import Mathlib.Data.Finset.Card
 public import Mathlib.Data.Fintype.Card
 public import Mathlib.Combinatorics.SimpleGraph.Coloring.Vertex
 public import Mathlib.Combinatorics.SimpleGraph.Clique
+public import Mathlib.Combinatorics.SimpleGraph.Finite
 
 @[expose] public section
 
@@ -11,6 +12,10 @@ public import Mathlib.Combinatorics.SimpleGraph.Clique
 # Identity Quotient Graph Chromatic Count Intervals and Mycielskian Gap
 
 Formalizes Volume I §1.6 (Proposition 3.1) and Volume III §I.2 (§B.4):
+- World-incompatibility graph derived from interpretation satisfaction; under explicit 2-Helly
+  extension, the minimum consistent world-partition equals the exact chromatic number, between
+  clique number and maximum degree plus one. Independent-set worlds realize `C₅`; a three-item
+  hypergraph conflict proves why the 2-Helly assumption cannot be dropped.
 - **Proposition 3.1(1)**: Exact contiguous interval of feasible distinct instance counts
   `[k_min, min(|V|, |I|)]` on any finite `(E, Δ)` quotient graph `G`, and complete-graph
   uniqueness criterion (`|f(V)| = |V|` uniquely iff `G = ⊤`).
@@ -18,9 +23,180 @@ Formalizes Volume I §1.6 (Proposition 3.1) and Volume III §I.2 (§B.4):
   `c`-coloring, explicit five-cycle `C₅` witness (`CliqueFree 3`, `¬ Colorable 2`, `Colorable 3`),
   and the full **Mycielskian triangle-free sequence** `mycielskiSeq m` proving an unbounded gap
   between clique size `ω = 2` (`CliqueFree 3` with edges) and minimum instance count `χ = m + 2`.
+The prescribed module owns the world-model/coloring bridge and its existing graph constructions;
+the fixed four-file ownership boundary keeps their proofs together here.
 -/
 
 namespace AlayaFormal.Epistemic
+
+/-- Distinct evidence items conflict precisely when no interpretation satisfies both. -/
+def worldConflictGraph {World EvidenceItem : Type*}
+    (satisfies : World → EvidenceItem → Prop) : SimpleGraph EvidenceItem where
+  Adj e f := e ≠ f ∧ ¬ ∃ w, satisfies w e ∧ satisfies w f
+  symm := ⟨fun _ _ h ↦ ⟨h.1.symm, fun ⟨w, hw⟩ ↦ h.2 ⟨w, hw.2, hw.1⟩⟩⟩
+  loopless := ⟨fun _ h ↦ h.1 rfl⟩
+
+/-- A 2-Helly extension contract includes empty and singleton subsets explicitly. -/
+def PairwiseWorldExtension {World E : Type*} (satisfies : World → E → Prop) : Prop :=
+  ∀ S : Set E, (∀ e ∈ S, ∀ f ∈ S, ∃ w, satisfies w e ∧ satisfies w f) →
+    ∃ w, ∀ e ∈ S, satisfies w e
+
+/-- A partition into at most `k` labeled, world-consistent classes; empty classes are harmless. -/
+def ConsistentWorldPartition {World E : Type*} (satisfies : World → E → Prop) (k : ℕ) : Prop :=
+  ∃ c : E → Fin k, ∀ j, ∃ w, ∀ e, c e = j → satisfies w e
+
+/-- Exact minimum class count, rather than a clique lower-bound surrogate. -/
+noncomputable def worldPartitionNumber {World E : Type*}
+    (satisfies : World → E → Prop) : ℕ := sInf {k | ConsistentWorldPartition satisfies k}
+
+theorem world_partition_iff_colorable {World E : Type*} (satisfies : World → E → Prop)
+    (individual : ∀ e, ∃ w, satisfies w e) (helly : PairwiseWorldExtension satisfies) (k : ℕ) :
+    ConsistentWorldPartition satisfies k ↔ (worldConflictGraph satisfies).Colorable k := by
+  classical
+  constructor
+  · rintro ⟨c, hc⟩
+    refine ⟨SimpleGraph.Coloring.mk c ?_⟩
+    intro e f hconf heq
+    obtain ⟨w, hw⟩ := hc (c f)
+    exact hconf.2 ⟨w, hw e heq, hw f rfl⟩
+  · rintro ⟨c⟩
+    refine ⟨c, fun j ↦ ?_⟩
+    obtain ⟨w, hw⟩ := helly {e | c e = j} (by
+      intro e he f hf
+      by_cases h : e = f
+      · subst f
+        obtain ⟨w, hw⟩ := individual e
+        exact ⟨w, hw, hw⟩
+      · by_contra hno
+        exact c.valid ⟨h, hno⟩ (he.trans hf.symm))
+    exact ⟨w, fun e he ↦ hw e he⟩
+
+/-- The world-partition minimum is the actual Mathlib chromatic number under 2-Helly. -/
+theorem world_partition_number_eq_chromatic {World E : Type*} [Fintype E]
+    (satisfies : World → E → Prop) (individual : ∀ e, ∃ w, satisfies w e)
+    (helly : PairwiseWorldExtension satisfies) :
+    (worldPartitionNumber satisfies : ℕ∞) = (worldConflictGraph satisfies).chromaticNumber := by
+  have hset : {k | ConsistentWorldPartition satisfies k} =
+      {k | (worldConflictGraph satisfies).Colorable k} := by
+    ext k
+    exact world_partition_iff_colorable satisfies individual helly k
+  rw [(worldConflictGraph satisfies).colorable_of_fintype.chromaticNumber_eq_sInf,
+    worldPartitionNumber, hset]
+
+/-- Constructive greedy coloring: at a newly inserted vertex at most `Δ` colors are blocked. -/
+theorem colorable_degree_bound {V : Type*} [Fintype V] (G : SimpleGraph V) (Δ : ℕ)
+    [DecidableRel G.Adj]
+    (hΔ : ∀ v, G.degree v ≤ Δ) : G.Colorable (Δ + 1) := by
+  classical
+  have extend (s : Finset V) : ∃ c : V → Fin (Δ + 1),
+      ∀ u ∈ s, ∀ v ∈ s, G.Adj u v → c u ≠ c v := by
+    induction s using Finset.induction_on with
+    | empty => exact ⟨fun _ ↦ 0, by simp⟩
+    | @insert a s _ha ih =>
+      obtain ⟨c, hc⟩ := ih
+      let used := ((G.neighborFinset a).filter (· ∈ s)).image c
+      have hused : used.card ≤ Δ :=
+        (Finset.card_image_le.trans (Finset.card_filter_le _ _)).trans (hΔ a)
+      have hex : ∃ j : Fin (Δ + 1), j ∉ used := by
+        by_contra h
+        have hall : Finset.univ ⊆ used := fun j _ ↦ by simpa using not_exists.mp h j
+        have hcard := Finset.card_le_card hall
+        simp only [Finset.card_univ, Fintype.card_fin] at hcard
+        omega
+      obtain ⟨j, hj⟩ := hex
+      refine ⟨Function.update c a j, ?_⟩
+      intro u hu v hv huv
+      by_cases hua : u = a
+      · subst u
+        have hva : v ≠ a := (G.ne_of_adj huv).symm
+        rw [Function.update_self, Function.update_of_ne hva]
+        intro heq
+        exact hj (heq ▸ Finset.mem_image_of_mem c (Finset.mem_filter.mpr
+          ⟨(G.mem_neighborFinset _ v).mpr huv, (Finset.mem_insert.mp hv).resolve_left hva⟩))
+      · by_cases hva : v = a
+        · subst v
+          rw [Function.update_of_ne hua, Function.update_self]
+          intro heq
+          exact hj (heq.symm ▸ Finset.mem_image_of_mem c (Finset.mem_filter.mpr
+            ⟨(G.mem_neighborFinset _ u).mpr huv.symm,
+              (Finset.mem_insert.mp hu).resolve_left hua⟩))
+        · rw [Function.update_of_ne hua, Function.update_of_ne hva]
+          exact hc u ((Finset.mem_insert.mp hu).resolve_left hua)
+            v ((Finset.mem_insert.mp hv).resolve_left hva) huv
+  obtain ⟨c, hc⟩ := extend Finset.univ
+  exact ⟨SimpleGraph.Coloring.mk c (fun {u v} h ↦ hc u (Finset.mem_univ _)
+    v (Finset.mem_univ _) h)⟩
+
+/-- `ω(G) ≤ k* = χ(G) ≤ Δ(G)+1`, with all quantities tied to the world model. -/
+theorem world_partition_chromatic_sandwich {World E : Type*} [Fintype E]
+    (satisfies : World → E → Prop) [DecidableRel (worldConflictGraph satisfies).Adj]
+    (individual : ∀ e, ∃ w, satisfies w e) (helly : PairwiseWorldExtension satisfies) :
+    ((worldConflictGraph satisfies).cliqueNum : ℕ∞) ≤ worldPartitionNumber satisfies ∧
+      (worldPartitionNumber satisfies : ℕ∞) = (worldConflictGraph satisfies).chromaticNumber ∧
+      (worldPartitionNumber satisfies : ℕ∞) ≤ (worldConflictGraph satisfies).maxDegree + 1 := by
+  have heq := world_partition_number_eq_chromatic satisfies individual helly
+  refine ⟨heq ▸ (worldConflictGraph satisfies).cliqueNum_le_chromaticNumber, heq, ?_⟩
+  rw [heq]
+  exact (colorable_degree_bound (worldConflictGraph satisfies) _
+    (worldConflictGraph satisfies).degree_le_maxDegree).chromaticNumber_le
+
+/-- Without 2-Helly, three individually/pairwise satisfiable items can require two
+world classes while their conflict graph has chromatic number one. -/
+theorem three_way_conflict_without_helly :
+    let sat : Fin 3 → Fin 3 → Prop := fun w e ↦ w ≠ e
+    (∀ e, ∃ w, sat w e) ∧
+      worldConflictGraph sat = ⊥ ∧
+      ¬ PairwiseWorldExtension sat ∧
+      ¬ ConsistentWorldPartition sat 1 ∧ ConsistentWorldPartition sat 2 := by
+  dsimp only
+  have hp : ∀ e f : Fin 3, ∃ w : Fin 3, w ≠ e ∧ w ≠ f := by decide
+  refine ⟨fun e ↦ (hp e e).imp (fun _ h ↦ h.1), ?_, ?_, ?_, ?_⟩
+  · ext e f
+    simp only [worldConflictGraph, SimpleGraph.bot_adj, iff_false, not_and]
+    exact fun _ ↦ not_not.mpr (hp e f)
+  · intro h
+    obtain ⟨w, hw⟩ := h Set.univ (fun e _ f _ ↦ hp e f)
+    exact hw w trivial rfl
+  · rintro ⟨c, hc⟩
+    obtain ⟨w, hw⟩ := hc 0
+    exact hw w (Subsingleton.elim _ _) rfl
+  · refine ⟨fun e ↦ if e = 0 then 0 else 1, ?_⟩
+    intro j
+    by_cases hj : j = 0
+    · subst j
+      refine ⟨1, fun e he ↦ ?_⟩
+      by_cases h : e = 0
+      · subst e; decide
+      · simp [h] at he
+    · refine ⟨0, fun e he hzero ↦ ?_⟩
+      subst e
+      exact hj (by simpa using he.symm)
+
+theorem three_way_world_partition_exceeds_chromatic :
+    let sat : Fin 3 → Fin 3 → Prop := fun w e ↦ w ≠ e
+    worldPartitionNumber sat = 2 ∧ (worldConflictGraph sat).chromaticNumber = 1 := by
+  dsimp only
+  let sat : Fin 3 → Fin 3 → Prop := fun w e ↦ w ≠ e
+  have h := three_way_conflict_without_helly
+  dsimp only at h
+  have htwo : ConsistentWorldPartition sat 2 := h.2.2.2.2
+  have hne : {k | ConsistentWorldPartition sat k}.Nonempty := ⟨2, htwo⟩
+  have hmem := Nat.sInf_mem hne
+  have hle : worldPartitionNumber sat ≤ 2 := Nat.sInf_le htwo
+  have hzero : ¬ ConsistentWorldPartition sat 0 := by
+    rintro ⟨c, _⟩
+    exact Fin.elim0 (c 0)
+  have heq : worldPartitionNumber sat = 2 := by
+    have hnotone := h.2.2.2.1
+    change ConsistentWorldPartition sat (worldPartitionNumber sat) at hmem
+    by_contra hn
+    have hor : worldPartitionNumber sat = 0 ∨ worldPartitionNumber sat = 1 := by omega
+    rcases hor with hz | ho
+    · exact hzero (hz ▸ hmem)
+    · exact hnotone (ho ▸ hmem)
+  refine ⟨heq, ?_⟩
+  rw [h.2.1]
+  exact SimpleGraph.chromaticNumber_bot
 
 section Proposition31
 
@@ -268,6 +444,73 @@ theorem cycle5_gap_two_vs_three :
     have hval := congrArg Fin.val hEq
     dsimp at hval
     split_ifs at hval <;> omega
+
+/-- A world is an independent set of evidence items; all correlations remain in that set. -/
+def IndependentEvidenceWorld {E : Type*} (G : SimpleGraph E) :=
+  {S : Set E // ∀ e ∈ S, ∀ f ∈ S, ¬ G.Adj e f}
+
+def independentWorldSatisfies {E : Type*} (G : SimpleGraph E)
+    (w : IndependentEvidenceWorld G) (e : E) : Prop := e ∈ w.val
+
+theorem independent_world_pair {E : Type*} (G : SimpleGraph E) (e f : E)
+    (hef : ¬ G.Adj e f) :
+    ∃ w, independentWorldSatisfies G w e ∧ independentWorldSatisfies G w f := by
+  refine ⟨⟨{e, f}, ?_⟩, Or.inl rfl, Or.inr rfl⟩
+  rintro a (rfl | rfl) b (rfl | rfl)
+  · exact G.loopless.irrefl _
+  · exact hef
+  · exact fun h ↦ hef h.symm
+  · exact G.loopless.irrefl _
+
+theorem independent_world_model_realizes_graph {E : Type*} (G : SimpleGraph E) :
+    worldConflictGraph (independentWorldSatisfies G) = G ∧
+      (∀ e, ∃ w, independentWorldSatisfies G w e) ∧
+      PairwiseWorldExtension (independentWorldSatisfies G) := by
+  classical
+  refine ⟨?_, fun e ↦ (independent_world_pair G e e (G.loopless.irrefl e)).imp
+    (fun _ h ↦ h.1), ?_⟩
+  · ext e f
+    constructor
+    · intro h
+      by_contra hn
+      exact h.2 (independent_world_pair G e f hn)
+    · intro h
+      exact ⟨G.ne_of_adj h, fun ⟨w, he, hf⟩ ↦ w.property e he f hf h⟩
+  · intro S hp
+    refine ⟨⟨S, ?_⟩, fun _ he ↦ he⟩
+    intro e he f hf
+    obtain ⟨w, hwe, hwf⟩ := hp e he f hf
+    exact w.property e hwe f hwf
+
+/-- Concrete `C₅` epistemic model: every independent evidence set is a world, so
+`ω = 2 < χ = 3 = k*`. The triangle-free certificate is accompanied by an actual edge. -/
+theorem cycle5_world_model_exact_gap :
+    worldConflictGraph (independentWorldSatisfies cycle5) = cycle5 ∧
+      cycle5.cliqueNum = 2 ∧ cycle5.chromaticNumber = 3 ∧
+      worldPartitionNumber (independentWorldSatisfies cycle5) = 3 := by
+  have hmodel := independent_world_model_realizes_graph cycle5
+  have hχ : cycle5.chromaticNumber = 3 := by
+    exact cycle5.chromaticNumber_eq_iff_colorable_not_colorable.mpr
+      ⟨cycle5_gap_two_vs_three.2.2, cycle5_gap_two_vs_three.2.1⟩
+  have hω : cycle5.cliqueNum = 2 := by
+    have hedge : cycle5.IsClique ({0, 1} : Finset (Fin 5)) := by
+      have hpair : cycle5.IsClique ({0, 1} : Set (Fin 5)) :=
+        SimpleGraph.isClique_pair.mpr (fun _ ↦ Or.inl rfl)
+      simpa using hpair
+    have hl : 2 ≤ cycle5.cliqueNum := by
+      simpa using hedge.card_le_cliqueNum
+    obtain ⟨s, hs⟩ := cycle5.exists_isNClique_cliqueNum
+    have hle : s.card ≤ 2 := by
+      by_contra h
+      obtain ⟨t, hts, htcard⟩ := Finset.exists_subset_card_eq (by omega : 3 ≤ s.card)
+      exact cycle5_gap_two_vs_three.1 t
+        ⟨SimpleGraph.IsClique.subset (fun _ hx ↦ hts hx) hs.1, htcard⟩
+    exact le_antisymm (hs.2 ▸ hle) hl
+  refine ⟨hmodel.1, hω, hχ, ?_⟩
+  have heq := world_partition_number_eq_chromatic (independentWorldSatisfies cycle5)
+    hmodel.2.1 hmodel.2.2
+  rw [hmodel.1, hχ] at heq
+  exact_mod_cast heq
 
 /-! ### Mycielskian Construction: Unbounded Triangle-Free Chromatic Gap (`ω = 2`, `χ = m + 2`) -/
 

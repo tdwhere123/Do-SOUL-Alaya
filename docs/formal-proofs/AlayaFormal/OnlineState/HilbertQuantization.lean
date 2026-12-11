@@ -2570,6 +2570,207 @@ theorem thm2b_part3_infinite_horizon_impossibility
   change condBayesRegret p h ((A.atHorizon H).guess ((A.atHorizon H).eval h)) ≤ ε at hle
   linarith
 
+/-! ### Constructive Clocked Binary Count Machine & Matching `Θ(H)` Upper-and-Lower Bound -/
+
+/-- Explicit clocked binary count machine over horizon `H`:
+- Layer `t` has `t + 1` states `Fin (t + 1)` tracking `#a ∈ {0, ..., t}` (maximum layer cardinality
+  `H + 1` across `0 ≤ t ≤ H`);
+- Terminal deterministic majority rule outputs `1` iff `H < 2 * #a` (and `0` otherwise). -/
+def clockedBinaryCountMachine (H : ℕ) : ClockedBinaryAutomaton H where
+  State t := Fin (t + 1)
+  fintypeState _ := inferInstance
+  init := ⟨0, Nat.zero_lt_one⟩
+  step _ c obs := if obs then ⟨c.val + 1, by omega⟩ else ⟨c.val, by omega⟩
+  guess c := if H < 2 * c.val then 1 else 0
+  guess_nonneg c := by split_ifs <;> norm_num
+  guess_le_one c := by split_ifs <;> norm_num
+
+theorem clockedBinaryCountMachine_layer_card (H t : ℕ) :
+    Fintype.card ((clockedBinaryCountMachine H).State t) = t + 1 :=
+  Fintype.card_fin (t + 1)
+
+theorem clockedBinaryCountMachine_max_layer_card (H : ℕ) :
+    (∀ t ≤ H, Fintype.card ((clockedBinaryCountMachine H).State t) ≤ H + 1) ∧
+    Fintype.card ((clockedBinaryCountMachine H).State H) = H + 1 :=
+  ⟨fun t ht ↦ by rw [clockedBinaryCountMachine_layer_card]; omega,
+   clockedBinaryCountMachine_layer_card H H⟩
+
+theorem runClockedStream_countMachine_eq_range_filter (H : ℕ) (stream : ℕ → Bool) (t : ℕ) :
+    (runClockedStream (clockedBinaryCountMachine H).init
+      (clockedBinaryCountMachine H).step stream t).val =
+    ((Finset.range t).filter (fun k ↦ stream k = true)).card := by
+  induction t with
+  | zero => rfl
+  | succ s ih =>
+    dsimp only [clockedBinaryCountMachine] at ih
+    have hrange : Finset.range (s + 1) = insert s (Finset.range s) := by
+      ext k
+      simp only [Finset.mem_range, Finset.mem_insert]
+      omega
+    have hs_not : s ∉ Finset.range s := by simp
+    simp only [runClockedStream, clockedBinaryCountMachine]
+    cases hs : stream s
+    · simp only [Bool.false_eq_true, ↓reduceIte, ih, hrange, Finset.filter_insert, hs]
+    · simp only [↓reduceIte, ih, hrange, Finset.filter_insert, hs]
+      rw [Finset.card_insert_of_notMem (fun hmem ↦ hs_not (Finset.mem_filter.mp hmem).1)]
+
+/-- At horizon `H`, `clockedBinaryCountMachine H` evaluates to the exact `#a` count `countTrue h`. -/
+theorem clockedBinaryCountMachine_eval_val {H : ℕ} (h : Fin H → Bool) :
+    ((clockedBinaryCountMachine H).eval h).val = countTrue h := by
+  unfold ClockedBinaryAutomaton.eval countTrue
+  rw [runClockedStream_countMachine_eq_range_filter]
+  refine Finset.card_bij
+    (fun (k : ℕ) hk ↦ (⟨k, Finset.mem_range.mp (Finset.mem_filter.mp hk).1⟩ : Fin H))
+    (fun k hk ↦ ?_)
+    (fun k₁ _ k₂ _ heq ↦ congrArg Fin.val heq)
+    (fun i hi ↦ ⟨i.val, ?_, Fin.ext rfl⟩)
+  · rcases Finset.mem_filter.mp hk with ⟨hk_r, hk_t⟩
+    have hlt : k < H := Finset.mem_range.mp hk_r
+    simp only [extendFinHist, hlt, ↓reduceDIte] at hk_t
+    exact Finset.mem_filter.mpr ⟨Finset.mem_univ _, hk_t⟩
+  · have hi_t : h i = true := (Finset.mem_filter.mp hi).2
+    refine Finset.mem_filter.mpr ⟨Finset.mem_range.mpr i.isLt, ?_⟩
+    simp [extendFinHist, i.isLt, hi_t]
+
+/-- **Bayes-Optimal Zero Conditional Regret of `clockedBinaryCountMachine`**:
+For every `p ∈ (1/2, 1)`, every horizon `H : ℕ`, and **every** observation history `h : Fin H → Bool`,
+`clockedBinaryCountMachine H` makes a deterministic terminal decision `∈ {0, 1}` achieving exact
+zero conditional Bayes regret `condBayesRegret p h (guess (eval h)) = 0`! -/
+theorem clockedBinaryCountMachine_zero_regret {H : ℕ} {p : ℝ}
+    (hp_half : 1 / 2 < p) (hp1 : p < 1) (h : Fin H → Bool) :
+    ((clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h) = 0 ∨
+      (clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h) = 1) ∧
+    condBayesRegret p h
+      ((clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h)) = 0 := by
+  have hp0 : 0 < p := by linarith
+  have h1mp : 0 < 1 - p := by linarith
+  have hdet :
+      (clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h) = 0 ∨
+      (clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h) = 1 := by
+    simp only [clockedBinaryCountMachine]
+    split_ifs <;> [exact Or.inr rfl; exact Or.inl rfl]
+  refine ⟨hdet, ?_⟩
+  have heval := clockedBinaryCountMachine_eval_val h
+  set na := countTrue h
+  set nb := countFalse h
+  have hsum_ab : na + nb = H := countTrue_add_countFalse h
+  have hden_pos : 0 < likFalse p h + likTrue p h := by
+    unfold likFalse likTrue
+    positivity
+  have hone_sub_post : 1 - postTrue p h = likFalse p h / (likFalse p h + likTrue p h) := by
+    unfold postTrue
+    field_simp [ne_of_gt hden_pos]
+    ring
+  have hpow_strict : ∀ {k : ℕ}, 1 ≤ k → (1 - p) ^ k < p ^ k := by
+    intro k hk
+    have hsplit : k = (k - 1) + 1 := by omega
+    rw [hsplit, pow_succ, pow_succ]
+    have hbase_le : (1 - p) ^ (k - 1) ≤ p ^ (k - 1) :=
+      pow_le_pow_left₀ (le_of_lt h1mp) (by linarith) (k - 1)
+    have hpk_pos : 0 < p ^ (k - 1) := pow_pos hp0 (k - 1)
+    calc
+      (1 - p) ^ (k - 1) * (1 - p)
+        ≤ p ^ (k - 1) * (1 - p) := mul_le_mul_of_nonneg_right hbase_le (le_of_lt h1mp)
+      _ < p ^ (k - 1) * p := mul_lt_mul_of_pos_left (by linarith) hpk_pos
+  have hguess_eq :
+      (clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h) =
+        if H < 2 * na then 1 else 0 := by
+    change (if H < 2 * ((clockedBinaryCountMachine H).eval h).val then (1 : ℝ) else 0) = _
+    rw [heval]
+  rw [hguess_eq]
+  rcases lt_trichotomy H (2 * na) with hgt | htie | hlt
+  · simp only [hgt, ↓reduceIte]
+    have hnb_lt : nb < na := by omega
+    have hna_split : na = nb + (na - nb) := by omega
+    have hk1 : 1 ≤ na - nb := by omega
+    have hlik_lt : likFalse p h < likTrue p h := by
+      unfold likFalse likTrue
+      change (1 - p) ^ na * p ^ nb < p ^ na * (1 - p) ^ nb
+      rw [hna_split, pow_add, pow_add]
+      have hC_pos : 0 < p ^ nb * (1 - p) ^ nb := by positivity
+      calc
+        ((1 - p) ^ nb * (1 - p) ^ (na - nb)) * p ^ nb
+          = (1 - p) ^ (na - nb) * (p ^ nb * (1 - p) ^ nb) := by ring
+        _ < p ^ (na - nb) * (p ^ nb * (1 - p) ^ nb) :=
+            mul_lt_mul_of_pos_right (hpow_strict hk1) hC_pos
+        _ = (p ^ nb * p ^ (na - nb)) * (1 - p) ^ nb := by ring
+    have hpost_gt : 1 - postTrue p h < postTrue p h := by
+      rw [hone_sub_post]
+      unfold postTrue
+      exact div_lt_div_of_pos_right hlik_lt hden_pos
+    unfold condBayesRegret condBayesOptAcc condBayesGuessAcc
+    rw [max_eq_left (le_of_lt hpost_gt)]
+    ring
+  · have hnot : ¬ (H < 2 * na) := by omega
+    simp only [hnot, ↓reduceIte]
+    have hnb_eq : nb = na := by omega
+    have hlik_eq : likFalse p h = likTrue p h := by
+      unfold likFalse likTrue
+      change (1 - p) ^ na * p ^ nb = p ^ na * (1 - p) ^ nb
+      rw [hnb_eq, mul_comm]
+    have hpost_eq : 1 - postTrue p h = postTrue p h := by
+      rw [hone_sub_post]
+      unfold postTrue
+      rw [hlik_eq]
+    unfold condBayesRegret condBayesOptAcc condBayesGuessAcc
+    rw [max_eq_right (le_of_eq hpost_eq.symm)]
+    ring
+  · have hnot : ¬ (H < 2 * na) := by omega
+    simp only [hnot, ↓reduceIte]
+    have hna_lt : na < nb := by omega
+    have hnb_split : nb = na + (nb - na) := by omega
+    have hk1 : 1 ≤ nb - na := by omega
+    have hlik_lt : likTrue p h < likFalse p h := by
+      unfold likTrue likFalse
+      change p ^ na * (1 - p) ^ nb < (1 - p) ^ na * p ^ nb
+      rw [hnb_split, pow_add, pow_add]
+      have hC_pos : 0 < p ^ na * (1 - p) ^ na := by positivity
+      calc
+        p ^ na * ((1 - p) ^ na * (1 - p) ^ (nb - na))
+          = (1 - p) ^ (nb - na) * (p ^ na * (1 - p) ^ na) := by ring
+        _ < p ^ (nb - na) * (p ^ na * (1 - p) ^ na) :=
+            mul_lt_mul_of_pos_right (hpow_strict hk1) hC_pos
+        _ = (1 - p) ^ na * (p ^ na * p ^ (nb - na)) := by ring
+    have hpost_lt : postTrue p h < 1 - postTrue p h := by
+      rw [hone_sub_post]
+      unfold postTrue
+      exact div_lt_div_of_pos_right hlik_lt hden_pos
+    unfold condBayesRegret condBayesOptAcc condBayesGuessAcc
+    rw [max_eq_right (le_of_lt hpost_lt)]
+    ring
+
+/-- **Theorem 2B(3) Exact Matching `Θ(H)` State Upper-and-Lower Bound (Count Machine + C45)**:
+Pairs the constructive `clockedBinaryCountMachine H` (`t + 1` states at step `t ≤ H`, maximum layer
+cardinality `H + 1`, deterministic majority rule achieving `0` conditional Bayes regret on **every**
+history) with the C45 lower bound on odd horizons `H = 2m + 1` (any clocked machine with per-layer
+state bound `M` achieving conditional regret `< (2p - 1) / 2` on all positive-probability histories
+must satisfy `H + 1 ≤ 2 * M`, and `< 2p - 1` deterministically also forces `H + 1 ≤ 2 * M`). -/
+theorem thm2b_part3_clocked_count_matching_bounds {H m : ℕ} (hH : H = 2 * m + 1)
+    {p : ℝ} (hp_half : 1 / 2 < p) (hp1 : p < 1) :
+    ((∀ t ≤ H,
+        Fintype.card ((clockedBinaryCountMachine H).State t) = t + 1 ∧
+        Fintype.card ((clockedBinaryCountMachine H).State t) ≤ H + 1) ∧
+      Fintype.card ((clockedBinaryCountMachine H).State H) = H + 1 ∧
+      (∀ h : Fin H → Bool,
+        condBayesRegret p h
+          ((clockedBinaryCountMachine H).guess ((clockedBinaryCountMachine H).eval h)) = 0)) ∧
+    (∀ (M : ℕ) (A : ClockedBinaryAutomaton H),
+      (∀ t ≤ H, Fintype.card (A.State t) ≤ M) →
+      (∀ h : Fin H → Bool, 0 < histProb p h →
+        condBayesRegret p h (A.guess (A.eval h)) < (2 * p - 1) / 2) →
+      H + 1 ≤ 2 * M) := by
+  refine ⟨⟨fun t ht ↦ ⟨clockedBinaryCountMachine_layer_card H t,
+    (clockedBinaryCountMachine_max_layer_card H).1 t ht⟩,
+    (clockedBinaryCountMachine_max_layer_card H).2,
+    fun h ↦ (clockedBinaryCountMachine_zero_regret hp_half hp1 h).2⟩, ?_⟩
+  intro M A hcard hsmall
+  by_contra hlt
+  have hHM : 2 * M + 1 ≤ H := by omega
+  rcases (thm2b_part3_c45_clocked_state_lower_bound hH hHM hp_half hp1 A hcard).1 with
+    ⟨h, hpos, hge⟩
+  have hlt_reg := hsmall h hpos
+  linarith
+
 end ClockedTwoWorldLowerBound
 
 end AlayaFormal.OnlineState

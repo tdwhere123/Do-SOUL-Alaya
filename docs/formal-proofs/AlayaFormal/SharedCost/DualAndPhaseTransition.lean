@@ -4,6 +4,8 @@ public import Mathlib.Analysis.SpecialFunctions.Log.Basic
 public import Mathlib.Data.Finset.Powerset
 public import Mathlib.Data.Finset.Lattice.Fold
 public import Mathlib.Algebra.BigOperators.Group.Finset.Basic
+public import Mathlib.Order.WithBot
+public import Mathlib.MeasureTheory.Integral.Bochner.Set
 public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.Ring
 
@@ -166,6 +168,125 @@ theorem hilbertSymDom_nonneg_symm_and_scale_invariant {ι : Type*} (S : Finset �
       rw [h1, Real.log_one]
     linarith
 
+/-- The directed triangle inequalities add to the Hilbert pseudometric triangle inequality. -/
+theorem hilbertSymDom_triangle {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    {p q r : ι → ℝ} (hp : ∀ v ∈ S, 0 < p v) (hq : ∀ v ∈ S, 0 < q v)
+    (hr : ∀ v ∈ S, 0 < r v) :
+    hilbertSymDom S hS p r ≤ hilbertSymDom S hS p q + hilbertSymDom S hS q r := by
+  have hforward := directedLogDom_triangle S hS hp hq hr
+  have hbackward := directedLogDom_triangle S hS hr hq hp
+  unfold hilbertSymDom
+  linarith
+
+/-- Vol. I Eq. (0.6): Bilateral directed sum `hilbertSymDom` equals the max-minus-min log-ratio
+projective spread `sup'_{x ∈ S} log(p x / q x) - inf'_{x ∈ S} log(p x / q x)`. -/
+theorem hilbertSymDom_eq_sup_sub_inf {ι : Type*} (S : Finset ι) (hS : S.Nonempty)
+    (p q : ι → ℝ) :
+    hilbertSymDom S hS p q =
+      S.sup' hS (fun x ↦ Real.log (p x / q x)) -
+        S.inf' hS (fun x ↦ Real.log (p x / q x)) := by
+  have hlog_swap : ∀ x : ι, Real.log (q x / p x) = -Real.log (p x / q x) := by
+    intro x
+    rw [← inv_div, Real.log_inv]
+  have hsup_neg :
+      S.sup' hS (fun x ↦ Real.log (q x / p x)) =
+        -S.inf' hS (fun x ↦ Real.log (p x / q x)) := by
+    apply le_antisymm
+    · refine Finset.sup'_le hS _ fun x hx ↦ ?_
+      rw [hlog_swap x]
+      exact neg_le_neg (Finset.inf'_le (fun u ↦ Real.log (p u / q u)) hx)
+    · rcases Finset.exists_mem_eq_inf' hS (fun u ↦ Real.log (p u / q u)) with ⟨x₀, hx₀, heq⟩
+      rw [heq, ← hlog_swap x₀]
+      exact Finset.le_sup' (fun u ↦ Real.log (q u / p u)) hx₀
+  unfold hilbertSymDom directedLogDom
+  rw [hsup_neg, ← sub_eq_add_neg]
+
+/-- Lower-envelope cost profile `Φ_ℳ(v) = min_{A ∈ ℳ} Φ_A(v)` over a nonempty menu `ℳ`
+(Vol. I §0.3(2)). -/
+noncomputable def lowerEnvelope {Cand ι : Type*} (ℳ : Finset Cand) (hℳ : ℳ.Nonempty)
+    (Φ : Cand → ι → ℝ) (v : ι) : ℝ :=
+  ℳ.inf' hℳ fun A ↦ Φ A v
+
+theorem lowerEnvelope_pos {Cand ι : Type*} {ℳ : Finset Cand} (hℳ : ℳ.Nonempty)
+    {S : Finset ι} {Φ : Cand → ι → ℝ}
+    (hpos : ∀ A ∈ ℳ, ∀ v ∈ S, 0 < Φ A v) :
+    ∀ v ∈ S, 0 < lowerEnvelope ℳ hℳ Φ v := by
+  intro v hv
+  rcases Finset.exists_mem_eq_inf' hℳ (fun A ↦ Φ A v) with ⟨A₀, hA₀, heq⟩
+  unfold lowerEnvelope
+  rw [heq]
+  exact hpos A₀ hA₀ v hv
+
+/-- Menu-level `α`-`UR` equivalence on positive cost profiles (Vol. I §0.3(2)):
+`ℛ ⊆ ℱ` achieves `α`-`UR` across `S` iff `ℛ` forms a `log α` directed domination net under
+`directedLogDom` (and equivalently under `weakFunkDom`). -/
+theorem menu_ur_iff_directedLogDom {Cand ι : Type*}
+    (S : Finset ι) (hS : S.Nonempty)
+    {ℱ ℛ : Finset Cand} (hsub : ℛ ⊆ ℱ)
+    {Φ : Cand → ι → ℝ} (hpos : ∀ B ∈ ℱ, ∀ v ∈ S, 0 < Φ B v)
+    {α : ℝ} (hα : 1 ≤ α) :
+    ((∀ B ∈ ℱ, ∃ A ∈ ℛ, ∀ v ∈ S, Φ A v ≤ α * Φ B v) ↔
+      (∀ B ∈ ℱ, ∃ A ∈ ℛ, directedLogDom S hS (Φ A) (Φ B) ≤ Real.log α)) ∧
+    ((∀ B ∈ ℱ, ∃ A ∈ ℛ, ∀ v ∈ S, Φ A v ≤ α * Φ B v) ↔
+      (∀ B ∈ ℱ, ∃ A ∈ ℛ, weakFunkDom S hS (Φ A) (Φ B) ≤ Real.log α)) := by
+  refine ⟨⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · intro hur B hB
+    rcases hur B hB with ⟨A, hA, hdom⟩
+    exact ⟨A, hA,
+      (multiplicative_dom_iff_directedLogDom S hS (hpos A (hsub hA)) (hpos B hB) hα).1.mp hdom⟩
+  · intro hnet B hB
+    rcases hnet B hB with ⟨A, hA, hle⟩
+    exact ⟨A, hA,
+      (multiplicative_dom_iff_directedLogDom S hS (hpos A (hsub hA)) (hpos B hB) hα).1.mpr hle⟩
+  · intro hur B hB
+    rcases hur B hB with ⟨A, hA, hdom⟩
+    have hm := multiplicative_dom_iff_directedLogDom S hS (hpos A (hsub hA)) (hpos B hB) hα
+    exact ⟨A, hA, hm.2.mpr (hm.1.mp hdom)⟩
+  · intro hnet B hB
+    rcases hnet B hB with ⟨A, hA, hle⟩
+    have hm := multiplicative_dom_iff_directedLogDom S hS (hpos A (hsub hA)) (hpos B hB) hα
+    exact ⟨A, hA, hm.1.mpr (hm.2.mp hle)⟩
+
+/-- Menu-level `α`-`OE` equivalence on positive cost profiles (Vol. I §0.3(2)):
+`ℛ ⊆ ℱ` (`ℛ.Nonempty`) achieves `α`-`OE` across `S` iff its lower envelope `lowerEnvelope ℛ`
+satisfies `directedLogDom S hS (lowerEnvelope ℛ) (lowerEnvelope ℱ) ≤ log α` (and equivalently
+under `weakFunkDom`). -/
+theorem menu_oe_iff_lowerEnvelope_directedLogDom {Cand ι : Type*}
+    (S : Finset ι) (hS : S.Nonempty)
+    {ℱ ℛ : Finset Cand} (hℛ : ℛ.Nonempty) (hsub : ℛ ⊆ ℱ)
+    {Φ : Cand → ι → ℝ} (hpos : ∀ B ∈ ℱ, ∀ v ∈ S, 0 < Φ B v)
+    {α : ℝ} (hα : 1 ≤ α) :
+    let hℱ : ℱ.Nonempty := hℛ.mono hsub
+    ((∀ v ∈ S, ∃ A ∈ ℛ, ∀ B ∈ ℱ, Φ A v ≤ α * Φ B v) ↔
+      (∀ v ∈ S, lowerEnvelope ℛ hℛ Φ v ≤ α * lowerEnvelope ℱ hℱ Φ v)) ∧
+    ((∀ v ∈ S, ∃ A ∈ ℛ, ∀ B ∈ ℱ, Φ A v ≤ α * Φ B v) ↔
+      directedLogDom S hS (lowerEnvelope ℛ hℛ Φ) (lowerEnvelope ℱ hℱ Φ) ≤ Real.log α) ∧
+    ((∀ v ∈ S, ∃ A ∈ ℛ, ∀ B ∈ ℱ, Φ A v ≤ α * Φ B v) ↔
+      weakFunkDom S hS (lowerEnvelope ℛ hℛ Φ) (lowerEnvelope ℱ hℱ Φ) ≤ Real.log α) := by
+  intro hℱ
+  have h_env :
+      (∀ v ∈ S, ∃ A ∈ ℛ, ∀ B ∈ ℱ, Φ A v ≤ α * Φ B v) ↔
+        (∀ v ∈ S, lowerEnvelope ℛ hℛ Φ v ≤ α * lowerEnvelope ℱ hℱ Φ v) := by
+    constructor
+    · intro hoe v hv
+      rcases hoe v hv with ⟨A, hA, hAB⟩
+      rcases Finset.exists_mem_eq_inf' hℱ (fun B ↦ Φ B v) with ⟨B₀, hB₀, hminB⟩
+      unfold lowerEnvelope
+      rw [hminB]
+      exact le_trans (Finset.inf'_le (fun A' ↦ Φ A' v) hA) (hAB B₀ hB₀)
+    · intro henv v hv
+      rcases Finset.exists_mem_eq_inf' hℛ (fun A ↦ Φ A v) with ⟨A₀, hA₀, hminA⟩
+      refine ⟨A₀, hA₀, fun B hB ↦ ?_⟩
+      have hle := henv v hv
+      unfold lowerEnvelope at hle
+      rw [hminA] at hle
+      exact le_trans hle (mul_le_mul_of_nonneg_left
+        (Finset.inf'_le (fun B' ↦ Φ B' v) hB) (le_trans zero_le_one hα))
+  have hposℛ := lowerEnvelope_pos hℛ (fun A hA ↦ hpos A (hsub hA))
+  have hposℱ := lowerEnvelope_pos hℱ hpos
+  have hm := multiplicative_dom_iff_directedLogDom S hS hposℛ hposℱ hα
+  exact ⟨h_env, h_env.trans hm.1, h_env.trans (hm.1.trans hm.2.symm)⟩
+
 end DirectedLogDomination
 
 /-! ## Theorem 3(1) & Corollaries 3a–4a: Downward-Closed Shared-Union Cost Duality -/
@@ -300,6 +421,81 @@ theorem thm3_downward_closed_duality {U : Type*} [DecidableEq U]
       ring
     rw [← hExact]
     exact Finset.le_sup' (fun V ↦ setCost w (A ∪ V) - α * setCost w (B ∪ V)) hI₀_mem
+
+/-- Rank-bounded specialization of Eq. (4.2), with an attained maximizing reuse witness.
+Intersecting an arbitrary downward-closed family with the rank constraint preserves
+downward closure; nonemptiness of both restricted maxima follows from the empty set. -/
+theorem thm3_rank_bounded_downward_closed_duality {U : Type*} [DecidableEq U]
+    {w : U → ℝ} (hw : ∀ u, 0 ≤ w u) (A B J : Finset U)
+    (𝒱 : Finset (Finset U)) (hne : 𝒱.Nonempty)
+    (hsub : ∀ V ∈ 𝒱, V ⊆ J)
+    (hdown : ∀ V ∈ 𝒱, ∀ I ⊆ V, I ∈ 𝒱)
+    (ℓ : ℕ) {α : ℝ} (hα : 1 ≤ α) :
+    ∃ I ∈ 𝒱, I.card ≤ ℓ ∧ I ⊆ (B ∩ J) \ (A ∩ J) ∧
+      (∀ V ∈ 𝒱, V.card ≤ ℓ →
+        setCost w (A ∪ V) - α * setCost w (B ∪ V) ≤
+          setCost w A - α * setCost w B + setCost w I) ∧
+      setCost w (A ∪ I) - α * setCost w (B ∪ I) =
+        setCost w A - α * setCost w B + setCost w I := by
+  classical
+  let 𝒲 := 𝒱.filter fun V ↦ V.card ≤ ℓ
+  have hempty : (∅ : Finset U) ∈ 𝒱 := by
+    rcases hne with ⟨V, hV⟩
+    exact hdown V hV ∅ (Finset.empty_subset _)
+  have h𝒲 : 𝒲.Nonempty := ⟨∅, by simp [𝒲, hempty]⟩
+  have h𝒲sub : ∀ V ∈ 𝒲, V ⊆ J := fun V hV ↦ hsub V (Finset.mem_filter.mp hV).1
+  have h𝒲down : ∀ V ∈ 𝒲, ∀ I ⊆ V, I ∈ 𝒲 := by
+    intro V hV I hIV
+    rcases Finset.mem_filter.mp hV with ⟨hV, hcard⟩
+    exact Finset.mem_filter.mpr ⟨hdown V hV I hIV, (Finset.card_le_card hIV).trans hcard⟩
+  have hIne : (𝒲.filter (· ⊆ (B ∩ J) \ (A ∩ J))).Nonempty :=
+    ⟨∅, by simp [𝒲, hempty]⟩
+  have hdual := thm3_downward_closed_duality hw A B J 𝒲 h𝒲 h𝒲sub h𝒲down hIne hα
+  rcases Finset.exists_mem_eq_sup' hIne (setCost w) with ⟨I, hI, hmax⟩
+  rcases Finset.mem_filter.mp hI with ⟨hI𝒲, hIsub⟩
+  rcases Finset.mem_filter.mp hI𝒲 with ⟨hI𝒱, hIcard⟩
+  have hIB : I ⊆ B := fun u hu ↦ (Finset.mem_inter.mp (Finset.mem_sdiff.mp (hIsub hu)).1).1
+  have hAI : Disjoint A I := by
+    rw [Finset.disjoint_left]
+    intro u huA huI
+    have hu := Finset.mem_sdiff.mp (hIsub huI)
+    exact hu.2 (Finset.mem_inter.mpr ⟨huA, (Finset.mem_inter.mp hu.1).2⟩)
+  refine ⟨I, hI𝒱, hIcard, hIsub, ?_, ?_⟩
+  · intro V hV hcard
+    have hle := Finset.le_sup'
+      (fun V ↦ setCost w (A ∪ V) - α * setCost w (B ∪ V))
+      (Finset.mem_filter.mpr ⟨hV, hcard⟩ : V ∈ 𝒲)
+    rwa [hdual, hmax] at hle
+  · rw [Finset.union_eq_left.mpr hIB]
+    have hcost : setCost w (A ∪ I) = setCost w A + setCost w I := Finset.sum_union hAI
+    rw [hcost]
+    ring
+
+/-- A positive two-component instance has nonzero reuse excess even at rank one. -/
+theorem thm3_rank_one_positive_witness :
+    let w : Fin 2 → ℝ := fun _ ↦ 1
+    let A : Finset (Fin 2) := {0}
+    let B : Finset (Fin 2) := {1}
+    let J : Finset (Fin 2) := Finset.univ
+    (∀ u, 0 < w u) ∧
+      ∃ I ∈ J.powerset, I.card ≤ 1 ∧ I ⊆ (B ∩ J) \ (A ∩ J) ∧
+        0 < setCost w I ∧
+        ∀ V ∈ J.powerset, V.card ≤ 1 →
+          setCost w (A ∪ V) - setCost w (B ∪ V) ≤ setCost w I := by
+  intro w A B J
+  have h := thm3_rank_bounded_downward_closed_duality
+    (w := w) (by intro u; norm_num [w]) A B J J.powerset
+    (by simp [J]) (fun _ hv ↦ Finset.mem_powerset.mp hv)
+    (fun _ hv _ hi ↦ Finset.mem_powerset.mpr (hi.trans (Finset.mem_powerset.mp hv)))
+    1 (α := 1) le_rfl
+  rcases h with ⟨I, hI, hcard, hsub, hbound, _⟩
+  have hpos := hbound B (by simp [J]) (by simp [B])
+  norm_num [setCost, w, A, B] at hpos
+  refine ⟨by intro u; norm_num [w], I, hI, hcard, hsub, ?_, ?_⟩
+  · exact Finset.sum_pos (fun u _ ↦ by norm_num [w]) hpos
+  · intro V hV hVcard
+    have hb := hbound V hV hVcard
+    simpa [setCost, w, A, B] using hb
 
 /-- Theorem 3(1b) (Vol. I Eq. 4.3): Canonical worst-case reuse set `V* = B_sh \ A_sh` on `2^J`
 and exact componentwise `(1 + ε)`-domination equivalence. -/
@@ -473,6 +669,31 @@ theorem cor3a_4a_stateful_dominance_and_c31b {Cand Cont Dim : Type*}
   refine ⟨fun v ⟨hrep, hbud⟩ ↦ ⟨h_obl v hrep, fun j ↦ le_trans (h_cost v hrep j) (hbud j)⟩, ?_⟩
   exact ⟨10, 101 / 10, 10, 1 / 100, by norm_num, by norm_num, by norm_num, by norm_num⟩
 
+/-- Corollary 4a with old-candidate budget-feasibility guard (Vol. I §2.2):
+`A` only needs to preserve replay obligations and dominate `encCost` on continuations `v` that are
+**budget-feasible for the old candidate `B`** (`∀ j, encCost B v j ≤ budget j`); over-budget
+continuations where `B` already breaches `budget` need neither replay nor cost domination. -/
+theorem cor4a_budget_guarded_stateful_dominance {Cand Cont Dim : Type*}
+    (ReplayOk : Cand → Cont → Prop)
+    (encCost : Cand → Cont → Dim → ℝ) (budget : Dim → ℝ)
+    {A B : Cand}
+    (h_obl : ∀ v : Cont, ReplayOk B v → (∀ j : Dim, encCost B v j ≤ budget j) → ReplayOk A v)
+    (h_cost : ∀ v : Cont, ReplayOk B v → (∀ j : Dim, encCost B v j ≤ budget j) →
+      ∀ j : Dim, encCost A v j ≤ encCost B v j) :
+    (∀ v : Cont, (ReplayOk B v ∧ ∀ j, encCost B v j ≤ budget j) →
+      (ReplayOk A v ∧ ∀ j, encCost A v j ≤ budget j)) ∧
+    ∃ (cA cB : Bool → ℝ) (B_hard : ℝ),
+      (∀ v : Bool, cB v ≤ B_hard → cA v ≤ cB v) ∧
+      (cB false ≤ B_hard ∧ cA false ≤ B_hard) ∧
+      (B_hard < cB true ∧ cB true < cA true) := by
+  refine ⟨fun v ⟨hrep, hbud⟩ ↦
+    ⟨h_obl v hrep hbud, fun j ↦ le_trans (h_cost v hrep hbud j) (hbud j)⟩, ?_⟩
+  refine ⟨fun b ↦ if b then 20 else 8, fun b ↦ if b then 15 else 9, 10, ?_, ?_, ?_⟩
+  · intro b hb
+    cases b <;> dsimp at hb ⊢ <;> linarith
+  · norm_num
+  · norm_num
+
 end Theorem3Duality
 
 /-! ## Propositions 4.1 & 4.2: Shareable-Cost Ratio `(1 + ρ)` and Hard-Budget Boundary Decomposition -/
@@ -640,6 +861,161 @@ theorem prop4_2_three_way_decomposition {c_all c_pool c_R B S_R : ℝ}
   have h1 := hmono hc_pool
   have h2 := hmono hc_R
   exact ⟨by linarith, by linarith, by linarith, by ring⟩
+
+/-- Extended `WithTop ℝ` minimum package cost `c*(q) = min_{P ∈ ℳ} c(P)` with empty family mapped
+to `⊤` (`+∞`, Vol. I Proposition 4.2). -/
+noncomputable def minPkgCost {P : Type*} (cost : P → ℝ) (ℳ : Finset P) : WithTop ℝ :=
+  if h : ℳ.Nonempty then ((ℳ.inf' h cost : ℝ) : WithTop ℝ) else ⊤
+
+/-- Extended hard-budget feasibility indicator `1[c ≤ B]` on `WithTop ℝ` (`0` at `⊤`). -/
+noncomputable def feasIndTop (c : WithTop ℝ) (B : ℝ) : ℝ := by
+  classical
+  exact if c ≤ (B : WithTop ℝ) then 1 else 0
+
+/-- Extended hard-budget boundary band indicator `1[B / (1 + ε) < c ≤ B]` on `WithTop ℝ`. -/
+noncomputable def boundaryBandTop (c : WithTop ℝ) (B ε : ℝ) : ℝ := by
+  classical
+  exact if ((B / (1 + ε) : ℝ) : WithTop ℝ) < c ∧ c ≤ (B : WithTop ℝ) then 1 else 0
+
+theorem minPkgCost_anti {P : Type*} (cost : P → ℝ) {ℛ ℱ : Finset P} (hsub : ℛ ⊆ ℱ) :
+    minPkgCost cost ℱ ≤ minPkgCost cost ℛ := by
+  unfold minPkgCost
+  by_cases hℛ : ℛ.Nonempty
+  · have hℱ : ℱ.Nonempty := hℛ.mono hsub
+    rw [dite_eq_left hℱ, dite_eq_left hℛ, WithTop.coe_le_coe]
+    refine Finset.le_inf' hℛ _ fun p hp ↦ Finset.inf'_le cost (hsub hp)
+  · rw [dite_eq_right hℛ]
+    exact le_top
+
+/-- Proposition 4.2(1) `WithTop ℝ` empty-family and feasibility-guarded loss bound:
+Handles `c_star = ⊤` (`ℱ_q = ∅`) and `c_R = ⊤` (`ℛ_q = ∅`) uniformly, and only requires the
+`(1 + ε)` approximation bound when `c_star` is finite AND budget-feasible (`x ≤ B`). -/
+theorem prop4_2_withtop_hard_budget_loss_band {c_star c_R : WithTop ℝ} {B ε : ℝ}
+    (hB : 0 < B) (hε : 0 ≤ ε)
+    (hle : c_star ≤ c_R)
+    (h_guarded_approx : ∀ x : ℝ, c_star = (x : WithTop ℝ) → x ≤ B →
+      ∃ y : ℝ, c_R = (y : WithTop ℝ) ∧ y ≤ (1 + ε) * x) :
+    0 ≤ feasIndTop c_star B - feasIndTop c_R B ∧
+      feasIndTop c_star B - feasIndTop c_R B ≤ boundaryBandTop c_star B ε := by
+  classical
+  cases c_star with
+  | top =>
+    have hcR_top : c_R = ⊤ := top_le_iff.mp hle
+    subst hcR_top
+    simp [feasIndTop, boundaryBandTop]
+  | coe x =>
+    by_cases hxB : x ≤ B
+    · rcases h_guarded_approx x rfl hxB with ⟨y, rfl, hy_ub⟩
+      have hxy : x ≤ y := WithTop.coe_le_coe.mp hle
+      have hfin := prop4_2_hard_budget_loss_band hB hε ⟨hxy, hy_ub⟩
+      have hf1 : feasIndTop (x : WithTop ℝ) B = feasInd x B := by
+        simp [feasIndTop, feasInd]
+      have hf2 : feasIndTop (y : WithTop ℝ) B = feasInd y B := by
+        simp [feasIndTop, feasInd]
+      have hband : boundaryBandTop (x : WithTop ℝ) B ε =
+          (if B / (1 + ε) < x ∧ x ≤ B then (1 : ℝ) else 0) := by
+        simp [boundaryBandTop]
+      rw [hf1, hf2, hband]
+      exact hfin
+    · have hnot_star : ¬ ((x : WithTop ℝ) ≤ (B : WithTop ℝ)) := by
+        simpa using hxB
+      have hnot_R : ¬ (c_R ≤ (B : WithTop ℝ)) := fun h ↦ hnot_star (le_trans hle h)
+      have hf1 : feasIndTop (x : WithTop ℝ) B = 0 := by simp [feasIndTop, hnot_star]
+      have hf2 : feasIndTop c_R B = 0 := by simp [feasIndTop, hnot_R]
+      have hband : boundaryBandTop (x : WithTop ℝ) B ε = 0 := by
+        simp [boundaryBandTop, hxB]
+      rw [hf1, hf2, hband]
+      norm_num
+
+/-- Proposition 4.2(1), Eq. (4.5d): Finite task-distribution expectation bound for hard-budget
+completion rate `Feas_ℱ(B) - Feas_ℛ(B) ≤ Pr_{q ~ D_Q}[B / (1 + ε) < c*(q) ≤ B]`, uniformly
+supporting empty proof families (`ℱ_q = ∅` or `ℛ_q = ∅`) and feasibility-guarded approximation. -/
+theorem prop4_2_task_dist_feasibility_loss_bound {Q P : Type*}
+    (Q_support : Finset Q) (μ : Q → ℝ) (hμ_nn : ∀ q ∈ Q_support, 0 ≤ μ q)
+    (ℱ ℛ : Q → Finset P) (hsub : ∀ q ∈ Q_support, ℛ q ⊆ ℱ q)
+    (cost : P → ℝ) {B ε : ℝ} (hB : 0 < B) (hε : 0 ≤ ε)
+    (h_rep : ∀ q ∈ Q_support, ∀ p ∈ ℱ q, cost p ≤ B →
+      ∃ r ∈ ℛ q, cost r ≤ (1 + ε) * cost p) :
+    let feasRate (ℳ : Q → Finset P) : ℝ :=
+      ∑ q ∈ Q_support, μ q * feasIndTop (minPkgCost cost (ℳ q)) B
+    let boundaryMass : ℝ :=
+      ∑ q ∈ Q_support, μ q * boundaryBandTop (minPkgCost cost (ℱ q)) B ε
+    (∀ q ∈ Q_support, minPkgCost cost (ℱ q) ≤ minPkgCost cost (ℛ q)) ∧
+      0 ≤ feasRate ℱ - feasRate ℛ ∧
+      feasRate ℱ - feasRate ℛ ≤ boundaryMass := by
+  intro feasRate boundaryMass
+  have hpoint : ∀ q ∈ Q_support,
+      0 ≤ feasIndTop (minPkgCost cost (ℱ q)) B - feasIndTop (minPkgCost cost (ℛ q)) B ∧
+        feasIndTop (minPkgCost cost (ℱ q)) B - feasIndTop (minPkgCost cost (ℛ q)) B ≤
+          boundaryBandTop (minPkgCost cost (ℱ q)) B ε := by
+    intro q hq
+    refine prop4_2_withtop_hard_budget_loss_band hB hε (minPkgCost_anti cost (hsub q hq)) ?_
+    intro x hx hxB
+    unfold minPkgCost at hx
+    by_cases hℱ_ne : (ℱ q).Nonempty
+    · rw [dite_eq_left hℱ_ne] at hx
+      have hx_eq : (ℱ q).inf' hℱ_ne cost = x := WithTop.coe_inj.mp hx
+      rcases Finset.exists_mem_eq_inf' hℱ_ne cost with ⟨p₀, hp₀, hp₀_eq⟩
+      have hp₀_cost : cost p₀ = x := hp₀_eq.symm.trans hx_eq
+      rcases h_rep q hq p₀ hp₀ (hp₀_cost.le.trans hxB) with ⟨r₀, hr₀, hr₀_ub⟩
+      have hℛ_ne : (ℛ q).Nonempty := ⟨r₀, hr₀⟩
+      refine ⟨(ℛ q).inf' hℛ_ne cost, ?_, ?_⟩
+      · simp [minPkgCost, hℛ_ne]
+      · exact le_trans (Finset.inf'_le cost hr₀) (hp₀_cost ▸ hr₀_ub)
+    · rw [dite_eq_right hℱ_ne] at hx
+      exact (WithTop.top_ne_coe hx).elim
+  have hdiff_sum :
+      feasRate ℱ - feasRate ℛ =
+        ∑ q ∈ Q_support,
+          μ q * (feasIndTop (minPkgCost cost (ℱ q)) B - feasIndTop (minPkgCost cost (ℛ q)) B) := by
+    dsimp [feasRate]
+    rw [← Finset.sum_sub_distrib]
+    refine Finset.sum_congr rfl fun q _ ↦ ?_
+    ring
+  refine ⟨fun q hq ↦ minPkgCost_anti cost (hsub q hq), ?_, ?_⟩
+  · rw [hdiff_sum]
+    exact Finset.sum_nonneg fun q hq ↦ mul_nonneg (hμ_nn q hq) (hpoint q hq).1
+  · rw [hdiff_sum]
+    exact Finset.sum_le_sum fun q hq ↦
+      mul_le_mul_of_nonneg_left (hpoint q hq).2 (hμ_nn q hq)
+
+/-- Eq. (4.5d) on an arbitrary measurable task space, including finite measures
+and probability laws. Approximation is required only for feasible finite costs. -/
+theorem prop4_2_measure_feasibility_loss_bound {Q : Type*} [MeasurableSpace Q]
+    (μ : MeasureTheory.Measure Q) [MeasureTheory.IsFiniteMeasure μ]
+    (c_F c_R : Q → WithTop ℝ) {B ε : ℝ} (hB : 0 < B) (hε : 0 ≤ ε)
+    (hle : ∀ q, c_F q ≤ c_R q)
+    (happrox : ∀ q (x : ℝ), c_F q = (x : WithTop ℝ) → x ≤ B →
+      ∃ y : ℝ, c_R q = (y : WithTop ℝ) ∧ y ≤ (1 + ε) * x)
+    (hF : MeasureTheory.Integrable (fun q ↦ feasIndTop (c_F q) B) μ)
+    (hR : MeasureTheory.Integrable (fun q ↦ feasIndTop (c_R q) B) μ)
+    (hband : MeasureTheory.Integrable (fun q ↦ boundaryBandTop (c_F q) B ε) μ) :
+    0 ≤ (∫ q, feasIndTop (c_F q) B ∂μ) - (∫ q, feasIndTop (c_R q) B ∂μ) ∧
+      (∫ q, feasIndTop (c_F q) B ∂μ) - (∫ q, feasIndTop (c_R q) B ∂μ) ≤
+        ∫ q, boundaryBandTop (c_F q) B ε ∂μ := by
+  have hp q := prop4_2_withtop_hard_budget_loss_band hB hε (hle q) (happrox q)
+  rw [← MeasureTheory.integral_sub hF hR]
+  exact ⟨MeasureTheory.integral_nonneg (fun q ↦ (hp q).1),
+    MeasureTheory.integral_mono (hF.sub hR) hband (fun q ↦ (hp q).2)⟩
+
+/-- The boundary integral is precisely the real measure of the finite-cost band. -/
+theorem prop4_2_measure_boundary_mass {Q : Type*} [MeasurableSpace Q]
+    (μ : MeasureTheory.Measure Q) [MeasureTheory.IsFiniteMeasure μ]
+    (c_F : Q → WithTop ℝ) (B ε : ℝ)
+    (hs : MeasurableSet {q | ∃ x : ℝ, c_F q = (x : WithTop ℝ) ∧
+      B / (1 + ε) < x ∧ x ≤ B}) :
+    (∫ q, boundaryBandTop (c_F q) B ε ∂μ) =
+      μ.real {q | ∃ x : ℝ, c_F q = (x : WithTop ℝ) ∧ B / (1 + ε) < x ∧ x ≤ B} := by
+  classical
+  have heq : (fun q ↦ boundaryBandTop (c_F q) B ε) =
+      {q | ∃ x : ℝ, c_F q = (x : WithTop ℝ) ∧ B / (1 + ε) < x ∧ x ≤ B}.indicator
+        (fun _ ↦ (1 : ℝ)) := by
+    funext q
+    cases hc : c_F q with
+    | top => simp [boundaryBandTop, hc, Set.indicator]
+    | coe x => simp [boundaryBandTop, hc, Set.indicator]
+  rw [heq, MeasureTheory.integral_indicator hs]
+  simp
 
 end Propositions41And42
 

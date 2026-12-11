@@ -597,6 +597,102 @@ theorem thm2e_part2_post_conditioning_coord_error
     _ ≤ 2 * (C_e * δ + 2 * ξ_e) / β_e :=
         div_le_div_of_nonneg_left hnum_nn hβ_pos hqq
 
+/-- **Theorem 2E(2b-iii) (Derived Post-Conditioning Basis Coordinate Error from Approximate Kernel Closure)**:
+Composes `thm2e_part2_basis_approx_test_error` on both `K_e *ᵥ b_j` (`j : Fin r`) and `K_e *ᵥ 1`
+to **derive** the numerator bound `|N_p(j) - N_q(j)| ≤ C_e * δ + 2 * ξ_e`, the denominator bound
+`|q_p - q_q| ≤ C_e * δ + 2 * ξ_e`, and `0 ≤ N_p(j) ≤ q_p`, feeding them directly into
+`thm2e_part2_post_conditioning_coord_error` to bound post-conditioning memory coordinates
+`|(p_post ᵥ* B)_j - (q_post ᵥ* B)_j| ≤ 2 * (C_e * δ + 2 * ξ_e) / β_e`! -/
+theorem thm2e_part2_derived_post_conditioning_basis_coord_error {m r : ℕ}
+    (B : Matrix (Fin m) (Fin r) ℝ)
+    (K_e : Matrix (Fin m) (Fin m) ℝ)
+    {p q : Fin m → ℝ}
+    {a_e : Fin r → Fin r → ℝ} {u_e : Fin r → Fin m → ℝ}
+    {a_one : Fin r → ℝ} {u_one : Fin m → ℝ}
+    {δ C_e ξ_e β_e : ℝ}
+    (hp_nn : ∀ i, 0 ≤ p i) (hp_sum : ∑ i, p i = 1)
+    (hq_nn : ∀ i, 0 ≤ q i) (hq_sum : ∑ i, q i = 1)
+    (hB_bounds : ∀ k j, 0 ≤ B k j ∧ B k j ≤ 1)
+    (hKe_nn : ∀ i k, 0 ≤ K_e i k)
+    (hδ : 0 ≤ δ) (hξ : 0 ≤ ξ_e)
+    (hcoord : ∀ j, |(B.vecMul p) j - (B.vecMul q) j| ≤ δ)
+    (hKb : ∀ j i, (K_e.mulVec (fun k ↦ B k j)) i = (B.mulVec (a_e j)) i + u_e j i)
+    (ha_e : ∀ j, (∑ l, |a_e j l|) ≤ C_e)
+    (hu_e : ∀ j i, |u_e j i| ≤ ξ_e)
+    (hK1 : ∀ i, (K_e.mulVec (fun _ ↦ (1 : ℝ))) i = (B.mulVec a_one) i + u_one i)
+    (ha_one : (∑ l, |a_one l|) ≤ C_e)
+    (hu_one : ∀ i, |u_one i| ≤ ξ_e)
+    (hβ_pos : 0 < β_e)
+    (hqp_lb : β_e ≤ ∑ k, (K_e.vecMul p) k)
+    (hqq_lb : β_e ≤ ∑ k, (K_e.vecMul q) k) :
+    let q_p := ∑ k, (K_e.vecMul p) k
+    let q_q := ∑ k, (K_e.vecMul q) k
+    let p_post : Fin m → ℝ := fun k ↦ (K_e.vecMul p) k / q_p
+    let q_post : Fin m → ℝ := fun k ↦ (K_e.vecMul q) k / q_q
+    (|q_p - q_q| ≤ C_e * δ + 2 * ξ_e) ∧
+    (∀ j : Fin r,
+      |(B.vecMul (K_e.vecMul p)) j - (B.vecMul (K_e.vecMul q)) j| ≤ C_e * δ + 2 * ξ_e ∧
+      |(B.vecMul p_post) j - (B.vecMul q_post) j| ≤ 2 * (C_e * δ + 2 * ξ_e) / β_e) := by
+  intro q_p q_q p_post q_post
+  have hvec_assoc : ∀ (μ : Fin m → ℝ) (v : Fin m → ℝ),
+      (∑ k, (K_e.vecMul μ) k * v k) = ∑ i, μ i * (K_e.mulVec v) i := by
+    intro μ v
+    simp only [Matrix.vecMul, Matrix.mulVec, dotProduct]
+    simp_rw [Finset.sum_mul, Finset.mul_sum, mul_assoc]
+    exact Finset.sum_comm
+  have hq_diff_eq : q_p - q_q = ∑ i, (p i - q i) * (K_e.mulVec (fun _ ↦ (1 : ℝ))) i := by
+    have hqp1 : q_p = ∑ i, p i * (K_e.mulVec (fun _ ↦ (1 : ℝ))) i := by
+      have h := hvec_assoc p (fun _ ↦ (1 : ℝ))
+      simpa only [mul_one] using h
+    have hqq1 : q_q = ∑ i, q i * (K_e.mulVec (fun _ ↦ (1 : ℝ))) i := by
+      have h := hvec_assoc q (fun _ ↦ (1 : ℝ))
+      simpa only [mul_one] using h
+    rw [hqp1, hqq1, ← Finset.sum_sub_distrib]
+    refine Finset.sum_congr rfl fun i _ ↦ by ring
+  have hq_diff : |q_p - q_q| ≤ C_e * δ + 2 * ξ_e := by
+    rw [hq_diff_eq]
+    exact thm2e_part2_basis_approx_test_error B hp_nn hp_sum hq_nn hq_sum hδ hξ hcoord
+      hK1 ha_one hu_one
+  refine ⟨hq_diff, fun j ↦ ?_⟩
+  let N_p := (B.vecMul (K_e.vecMul p)) j
+  let N_q := (B.vecMul (K_e.vecMul q)) j
+  have hN_diff_eq : N_p - N_q = ∑ i, (p i - q i) * (K_e.mulVec (fun k ↦ B k j)) i := by
+    have hNp1 : N_p = ∑ i, p i * (K_e.mulVec (fun k ↦ B k j)) i :=
+      hvec_assoc p (fun k ↦ B k j)
+    have hNq1 : N_q = ∑ i, q i * (K_e.mulVec (fun k ↦ B k j)) i :=
+      hvec_assoc q (fun k ↦ B k j)
+    rw [hNp1, hNq1, ← Finset.sum_sub_distrib]
+    refine Finset.sum_congr rfl fun i _ ↦ by ring
+  have hN_diff : |N_p - N_q| ≤ C_e * δ + 2 * ξ_e := by
+    rw [hN_diff_eq]
+    exact thm2e_part2_basis_approx_test_error B hp_nn hp_sum hq_nn hq_sum hδ hξ hcoord
+      (hKb j) (ha_e j) (hu_e j)
+  have hpK_nn : ∀ k, 0 ≤ (K_e.vecMul p) k := by
+    intro k
+    change 0 ≤ ∑ i, p i * K_e i k
+    exact Finset.sum_nonneg fun i _ ↦ mul_nonneg (hp_nn i) (hKe_nn i k)
+  have hNp_nn : 0 ≤ N_p := by
+    change 0 ≤ ∑ k, (K_e.vecMul p) k * B k j
+    exact Finset.sum_nonneg fun k _ ↦ mul_nonneg (hpK_nn k) (hB_bounds k j).1
+  have hNp_le : N_p ≤ q_p := by
+    dsimp [N_p, q_p, Matrix.vecMul, dotProduct]
+    refine Finset.sum_le_sum fun k _ ↦ ?_
+    calc
+      (∑ i, p i * K_e i k) * B k j
+        ≤ (∑ i, p i * K_e i k) * 1 :=
+          mul_le_mul_of_nonneg_left (hB_bounds k j).2 (hpK_nn k)
+      _ = ∑ i, p i * K_e i k := mul_one _
+  have hpost_p : (B.vecMul p_post) j = N_p / q_p := by
+    dsimp [p_post, N_p, Matrix.vecMul, dotProduct]
+    simp_rw [div_mul_eq_mul_div, ← Finset.sum_div]
+  have hpost_q : (B.vecMul q_post) j = N_q / q_q := by
+    dsimp [q_post, N_q, Matrix.vecMul, dotProduct]
+    simp_rw [div_mul_eq_mul_div, ← Finset.sum_div]
+  refine ⟨hN_diff, ?_⟩
+  rw [hpost_p, hpost_q]
+  exact thm2e_part2_post_conditioning_coord_error
+    hNp_nn hNp_le hβ_pos hqp_lb hqq_lb hN_diff hq_diff
+
 /-- Three-state prior `p = (1 - ε, ε, 0)` for Counterexample C60(a). -/
 def c60aPriorP (ε : ℝ) : Fin 3 → ℝ
   | ⟨0, _⟩ => 1 - ε
@@ -1267,6 +1363,176 @@ theorem thm2e_part2_ais_lifted_regret_bound {X Z Act : Type*}
     (fun j hj ↦ hδ_bounds j (Finset.mem_Ico.mp hj).2)
   exact ⟨le_min h1 h2, min_le_min_left 1 (by linarith)⟩
 
+/-- Support-aware single-step maximal-coupling expectation bound: requires `|V x' - V̂(φ' x')| ≤ e`
+**only on positive-probability successor states** (`0 < P x'`), preventing unreachable bad states
+from inflating the coupling error `e`! -/
+theorem ais_one_step_coupling_bound_on_support {X Z : Type*}
+    [Fintype X] [Fintype Z] [DecidableEq Z]
+    (φ' : X → Z) {P : X → ℝ} {Phat : Z → ℝ} {V : X → ℝ} {Vhat : Z → ℝ} {δ e : ℝ}
+    (hP_nn : ∀ x', 0 ≤ P x') (hP_sum : ∑ x', P x' = 1)
+    (hPhat_nn : ∀ z', 0 ≤ Phat z') (hPhat_sum : ∑ z', Phat z' = 1)
+    (hV : ∀ x', 0 ≤ V x' ∧ V x' ≤ 1)
+    (hVhat : ∀ z', 0 ≤ Vhat z' ∧ Vhat z' ≤ 1)
+    (he0 : 0 ≤ e) (he1 : e ≤ 1)
+    (hdiff : ∀ x', 0 < P x' → |V x' - Vhat (φ' x')| ≤ e)
+    (htv : tvDist Finset.univ
+      (fun z' ↦ ∑ x' ∈ Finset.univ.filter (fun x' ↦ φ' x' = z'), P x') Phat ≤ δ) :
+    |(∑ x', P x' * V x') - (∑ z', Phat z' * Vhat z')| ≤ δ + (1 - δ) * e := by
+  classical
+  let V_mod : X → ℝ := fun x' ↦ if 0 < P x' then V x' else Vhat (φ' x')
+  have hV_mod_bounds : ∀ x', 0 ≤ V_mod x' ∧ V_mod x' ≤ 1 := by
+    intro x'
+    dsimp [V_mod]
+    split_ifs
+    · exact hV x'
+    · exact hVhat (φ' x')
+  have hV_mod_diff : ∀ x', |V_mod x' - Vhat (φ' x')| ≤ e := by
+    intro x'
+    dsimp [V_mod]
+    split_ifs with hpos
+    · exact hdiff x' hpos
+    · simpa using he0
+  have hsum_eq : (∑ x', P x' * V x') = ∑ x', P x' * V_mod x' := by
+    refine Finset.sum_congr rfl fun x' _ ↦ ?_
+    dsimp [V_mod]
+    split_ifs with hpos
+    · rfl
+    · have h0 : P x' = 0 := le_antisymm (not_lt.mp hpos) (hP_nn x')
+      rw [h0, zero_mul, zero_mul]
+  rw [hsum_eq]
+  exact ais_one_step_coupling_bound φ' hP_nn hP_sum hPhat_nn hPhat_sum
+    hV_mod_bounds hVhat he0 he1 hV_mod_diff htv
+
+/-- **Theorem 2E(2c-v) (Forward-Closed Reachable-Set AIS Value & Lifted Policy Bounds)**:
+Given a forward-closed reachable-set family `Reach : Fin (M.H + 1) → Set X` (`S₀ ⊆ Reach 0`,
+positive-probability transitions under admissible actions map `Reach t` into `Reach (t + 1)`),
+requiring terminal reward error `≤ η` **only on `Reach H`** and stepwise pushforward TV `≤ δ_t`
+**only on `Reach t`** suffices to guarantee `|V_t*(x) - V̂_t*(φ_t x)| ≤ e_t` and
+`|V_t^{π ∘ φ}(x) - V̂_t^π(φ_t x)| ≤ e_t` on every `x ∈ Reach t` (so unreachable bad states do not
+force `η = 1`)! -/
+theorem thm2e_part2_reachable_ais_value_bounds {X Z Act : Type*}
+    [Fintype X] [Fintype Z] [DecidableEq Z]
+    (M : FiniteHorizonAIS X Z Act)
+    (Reach : Fin (M.H + 1) → Set X)
+    {η : ℝ} {δ : ℕ → ℝ}
+    (hη0 : 0 ≤ η) (hη1 : η ≤ 1)
+    (hδ_bounds : ∀ j < M.H, 0 ≤ δ j ∧ δ j ≤ 1)
+    (hClosed : ∀ (t : Fin M.H), ∀ x ∈ Reach t.castSucc,
+      ∀ a ∈ M.admAct t.val (M.φ t.val x), ∀ x' : X, 0 < M.P t.val x a x' → x' ∈ Reach t.succ)
+    (hterm_reach : ∀ x ∈ Reach (Fin.last M.H), |M.g x - M.ghat (M.φ M.H x)| ≤ η)
+    (hstep_tv_reach : ∀ (t : Fin M.H), ∀ x ∈ Reach t.castSucc,
+      ∀ a ∈ M.admAct t.val (M.φ t.val x),
+        tvDist Finset.univ (M.pushforwardP t.val x a) (M.Phat t.val (M.φ t.val x) a) ≤ δ t.val)
+    {π : ℕ → Z → Act} (hπ_adm : ∀ t < M.H, ∀ z, π t z ∈ M.admAct t z)
+    (t : Fin (M.H + 1)) {x : X} (hx : x ∈ Reach t) :
+    |M.VStar t.val x - M.VHatStar t.val (M.φ t.val x)| ≤ aisErr η δ M.H t.val ∧
+    |M.VLiftedPi π t.val x - M.VHatPi π t.val (M.φ t.val x)| ≤ aisErr η δ M.H t.val := by
+  suffices hrem : ∀ (rem : ℕ) (hrem_le : rem ≤ M.H),
+      ∀ y ∈ Reach ⟨M.H - rem, by omega⟩,
+        |M.vStarRem rem y - M.vHatStarRem rem (M.φ (M.H - rem) y)| ≤ aisErrRem η δ M.H rem ∧
+        |M.vLiftedPiRem π rem y - M.vHatPiRem π rem (M.φ (M.H - rem) y)| ≤ aisErrRem η δ M.H rem by
+    have ht_le : t.val ≤ M.H := Nat.le_of_lt_succ t.isLt
+    have ht_fin : (⟨M.H - (M.H - t.val), by omega⟩ : Fin (M.H + 1)) = t := by
+      ext; simp [Nat.sub_sub_self ht_le]
+    have h := hrem (M.H - t.val) (Nat.sub_le M.H t.val) x (by rwa [ht_fin])
+    simpa only [FiniteHorizonAIS.VStar, FiniteHorizonAIS.VHatStar,
+      FiniteHorizonAIS.VLiftedPi, FiniteHorizonAIS.VHatPi, aisErr,
+      Nat.sub_sub_self ht_le] using h
+  intro rem
+  induction rem with
+  | zero =>
+    intro _ y hy
+    have hlast : (⟨M.H - 0, by omega⟩ : Fin (M.H + 1)) = Fin.last M.H := by ext; simp
+    rw [hlast] at hy
+    have hb := hterm_reach y hy
+    exact ⟨by simpa [FiniteHorizonAIS.vStarRem, FiniteHorizonAIS.vHatStarRem, aisErrRem] using hb,
+           by simpa [FiniteHorizonAIS.vLiftedPiRem, FiniteHorizonAIS.vHatPiRem, aisErrRem] using hb⟩
+  | succ rem ih =>
+    intro hle y hy
+    simp only [FiniteHorizonAIS.vStarRem, FiniteHorizonAIS.vHatStarRem,
+      FiniteHorizonAIS.vLiftedPiRem, FiniteHorizonAIS.vHatPiRem, aisErrRem]
+    set s := M.H - (rem + 1)
+    have hs_lt : s < M.H := by omega
+    have hs_succ : s + 1 = M.H - rem := by omega
+    let t_fin : Fin M.H := ⟨s, hs_lt⟩
+    have hy_cast : y ∈ Reach t_fin.castSucc := hy
+    have he_bounds : 0 ≤ aisErrRem η δ M.H rem ∧ aisErrRem η δ M.H rem ≤ 1 := by
+      have hb := aisErr_bounds (by omega : M.H - rem ≤ M.H) hη0 hη1
+        (fun j hj ↦ hδ_bounds j (Finset.mem_Ico.mp hj).2)
+      rwa [aisErr, Nat.sub_sub_self (by omega : rem ≤ M.H)] at hb
+    have hnext_reach : ∀ a ∈ M.admAct s (M.φ s y), ∀ y' : X,
+        0 < M.P s y a y' → y' ∈ Reach ⟨M.H - rem, by omega⟩ := by
+      intro a ha y' hpos
+      have hmem_succ := hClosed t_fin y hy_cast a ha y' hpos
+      have hsucc_eq : t_fin.succ = ⟨M.H - rem, by omega⟩ := by
+        ext; dsimp [t_fin]; omega
+      rwa [← hsucc_eq]
+    constructor
+    · refine abs_sup'_sub_sup'_le (M.admAct s (M.φ s y)) (M.admAct_nonempty s (M.φ s y))
+        fun a ha ↦ ?_
+      refine ais_one_step_coupling_bound_on_support (M.φ (s + 1))
+        (M.P_nonneg s y a) (M.P_sum_one s y a)
+        (M.Phat_nonneg s (M.φ s y) a) (M.Phat_sum_one s (M.φ s y) a)
+        (M.vStarRem_bounds rem) (M.vHatStarRem_bounds rem)
+        he_bounds.1 he_bounds.2
+        (fun y' hpos ↦ by
+          rw [hs_succ]
+          exact (ih (by omega) y' (hnext_reach a ha y' hpos)).1)
+        (hstep_tv_reach t_fin y hy_cast a ha)
+    · have ha_pi : π s (M.φ s y) ∈ M.admAct s (M.φ s y) := hπ_adm s hs_lt (M.φ s y)
+      refine ais_one_step_coupling_bound_on_support (M.φ (s + 1))
+        (M.P_nonneg s y (π s (M.φ s y))) (M.P_sum_one s y (π s (M.φ s y)))
+        (M.Phat_nonneg s (M.φ s y) (π s (M.φ s y))) (M.Phat_sum_one s (M.φ s y) (π s (M.φ s y)))
+        (M.vLiftedPiRem_bounds π rem) (M.vHatPiRem_bounds π rem)
+        he_bounds.1 he_bounds.2
+        (fun y' hpos ↦ by
+          rw [hs_succ]
+          exact (ih (by omega) y' (hnext_reach _ ha_pi y' hpos)).2)
+        (hstep_tv_reach t_fin y hy_cast _ ha_pi)
+
+/-- **Theorem 2E(2c-vi) (Forward-Closed Reachable-Set AIS Lifted Regret Theorem)**:
+For any initial state set `S₀ ⊆ Reach 0`, forward-closed `Reach : Fin (M.H + 1) → Set X`,
+terminal error `≤ η` only on `Reach H`, and stepwise pushforward TV `≤ δ_t` only on `Reach t`,
+any admissible abstract optimal policy `π_hat` (e.g., `M.optAbsPolicy`) achieves concrete regret
+`V_0*(x₀) - V_0^{π_hat ∘ φ}(x₀) ≤ min 1 (2 * e_0) ≤ min 1 (2 * η + 2 * ∑_{j < H} δ_j)` for every
+`x₀ ∈ S₀`! -/
+theorem thm2e_part2_reachable_ais_lifted_regret_bound {X Z Act : Type*}
+    [Fintype X] [Fintype Z] [DecidableEq Z]
+    (M : FiniteHorizonAIS X Z Act)
+    (S₀ : Set X) (Reach : Fin (M.H + 1) → Set X)
+    (hInit : S₀ ⊆ Reach 0)
+    {η : ℝ} {δ : ℕ → ℝ}
+    (hη0 : 0 ≤ η) (hη1 : η ≤ 1)
+    (hδ_bounds : ∀ j < M.H, 0 ≤ δ j ∧ δ j ≤ 1)
+    (hClosed : ∀ (t : Fin M.H), ∀ x ∈ Reach t.castSucc,
+      ∀ a ∈ M.admAct t.val (M.φ t.val x), ∀ x' : X, 0 < M.P t.val x a x' → x' ∈ Reach t.succ)
+    (hterm_reach : ∀ x ∈ Reach (Fin.last M.H), |M.g x - M.ghat (M.φ M.H x)| ≤ η)
+    (hstep_tv_reach : ∀ (t : Fin M.H), ∀ x ∈ Reach t.castSucc,
+      ∀ a ∈ M.admAct t.val (M.φ t.val x),
+        tvDist Finset.univ (M.pushforwardP t.val x a) (M.Phat t.val (M.φ t.val x) a) ≤ δ t.val)
+    {π_hat : ℕ → Z → Act} (hπ_adm : ∀ t < M.H, ∀ z, π_hat t z ∈ M.admAct t z)
+    (hπ_opt : ∀ z, M.VHatPi π_hat 0 z = M.VHatStar 0 z)
+    {x₀ : X} (hx₀ : x₀ ∈ S₀) :
+    M.VStar 0 x₀ - M.VLiftedPi π_hat 0 x₀ ≤ min 1 (2 * aisErr η δ M.H 0) ∧
+    min 1 (2 * aisErr η δ M.H 0) ≤ min 1 (2 * η + 2 * ∑ j ∈ Finset.Ico 0 M.H, δ j) := by
+  have hx₀_reach : x₀ ∈ Reach 0 := hInit hx₀
+  have h1 : M.VStar 0 x₀ - M.VLiftedPi π_hat 0 x₀ ≤ 1 := by
+    have hb1 := M.vStarRem_bounds (M.H - 0) x₀
+    have hb2 := M.vLiftedPiRem_bounds π_hat (M.H - 0) x₀
+    dsimp only [FiniteHorizonAIS.VStar, FiniteHorizonAIS.VLiftedPi]
+    linarith
+  rcases thm2e_part2_reachable_ais_value_bounds M Reach hη0 hη1 hδ_bounds
+      hClosed hterm_reach hstep_tv_reach hπ_adm 0 hx₀_reach with ⟨hopt_err, hpi_err⟩
+  simp only [Fin.val_zero] at hopt_err hpi_err
+  have h2 : M.VStar 0 x₀ - M.VLiftedPi π_hat 0 x₀ ≤ 2 * aisErr η δ M.H 0 := by
+    have he1 := (abs_le.mp hopt_err).2
+    have he2 := (abs_le.mp hpi_err).1
+    have heq := hπ_opt (M.φ 0 x₀)
+    linarith
+  have hadd := thm2e_part2_aisErr_additive_le (Nat.zero_le M.H) hη0 hη1
+    (fun j hj ↦ hδ_bounds j (Finset.mem_Ico.mp hj).2)
+  exact ⟨le_min h1 h2, min_le_min_left 1 (by linarith)⟩
+
 /-! ## Section 3: Theorem 2E(3) — Non-Diagonal Positive Kernel & Model-Mismatch Hilbert Stability -/
 
 /-- Full row-kernel action `(p K)(j) = ∑ i, p i * K i j` on finite domain `α`. -/
@@ -1636,5 +1902,38 @@ theorem thm2e_part3_trajectory_tvDist_le {α : Type*} [Fintype α]
     hzero hosc hp_step hround
   have htv := tvDist_le_tanh_hilbertDist_div_four (I t) (hI t le_rfl) hp_prob hphat_prob
   exact le_trans htv (tanh_monotone (by linarith))
+
+/-- Strict positivity alone gives no common equilibrium for an inhomogeneous kernel sequence.
+Both row-stochastic kernels erase the input completely, yet alternating them alternates between
+two different strictly positive laws. A common limit needs assumptions beyond contraction of
+two trajectories subjected to the same kernel at each step. -/
+theorem positive_kernels_can_have_distinct_reset_laws :
+    ∃ K₀ K₁ : Bool → Bool → ℝ,
+      (∀ i j, 0 < K₀ i j ∧ 0 < K₁ i j) ∧
+      (∀ i, (∑ j, K₀ i j) = 1 ∧ (∑ j, K₁ i j) = 1) ∧
+      (∀ p : Bool → ℝ, (∑ i, p i) = 1 →
+        kernelPush p K₀ = (fun j ↦ if j then 3 / 4 else 1 / 4) ∧
+        kernelPush p K₁ = (fun j ↦ if j then 1 / 4 else 3 / 4)) ∧
+      ¬ ∃ p : Bool → ℝ, (∑ i, p i) = 1 ∧
+        kernelPush p K₀ = p ∧ kernelPush p K₁ = p := by
+  let K₀ : Bool → Bool → ℝ := fun _ j ↦ if j then 3 / 4 else 1 / 4
+  let K₁ : Bool → Bool → ℝ := fun _ j ↦ if j then 1 / 4 else 3 / 4
+  have hreset (p : Bool → ℝ) (hp : (∑ i, p i) = 1) :
+      kernelPush p K₀ = (fun j ↦ if j then 3 / 4 else 1 / 4) ∧
+      kernelPush p K₁ = (fun j ↦ if j then 1 / 4 else 3 / 4) := by
+    constructor <;> ext j
+    · change (∑ i, p i * (if j then 3 / 4 else 1 / 4)) = _
+      rw [← Finset.sum_mul, hp, one_mul]
+    · change (∑ i, p i * (if j then 1 / 4 else 3 / 4)) = _
+      rw [← Finset.sum_mul, hp, one_mul]
+  refine ⟨K₀, K₁, ?_, ?_, hreset, ?_⟩
+  · intro i j
+    cases j <;> norm_num [K₀, K₁]
+  · intro i
+    norm_num [K₀, K₁, Fintype.sum_bool]
+  · rintro ⟨p, hp, h₀, h₁⟩
+    obtain ⟨hr₀, hr₁⟩ := hreset p hp
+    have heq := congrFun (hr₀.symm.trans (h₀.trans (h₁.symm.trans hr₁))) true
+    norm_num at heq
 
 end AlayaFormal.OnlineState.MemoryDecisionPullback

@@ -1,12 +1,12 @@
 module
 
+public import Mathlib.Analysis.SpecialFunctions.ExpDeriv
 public import Mathlib.Data.Finset.Basic
 public import Mathlib.Data.Finset.Card
 public import Mathlib.Data.Finset.Lattice.Fold
 public import Mathlib.Data.Fintype.Card
 public import Mathlib.Data.Fintype.BigOperators
 public import Mathlib.Data.Fintype.Prod
-public import Mathlib.Basic.Real.Basic
 public import Mathlib.Algebra.BigOperators.Group.Finset.Basic
 public import Mathlib.Algebra.BigOperators.Ring.Finset
 public import Mathlib.Algebra.Order.BigOperators.Group.Finset
@@ -14,6 +14,7 @@ public import Mathlib.Tactic.Linarith
 public import Mathlib.Tactic.NormNum
 public import Mathlib.Tactic.Ring
 public import Mathlib.Tactic.Positivity
+public import Mathlib.Tactic.FunProp
 
 @[expose] public section
 
@@ -22,31 +23,37 @@ public import Mathlib.Tactic.Positivity
 
 Formalizes Volume I §4.2 (Proposition 7C(1)–(2), Eqs. 6.7–6.8), Volume III Part I §G.4, and
 Volume IV §3–§4 (Counterexample C65(b)):
-- **Proposition 7C(1) (Eq. 6.7)**: Persistent shared-component incremental billing
-  `c(e | U) = ∑_{j ∈ J_e \ U} w_j`, inductive adaptive pure-observation experiment trees
-  `ExpTree E Y A`, horizon/budget admissibility `ExpTree.Admissible`, realized worst-case candidate
-  regret `ExpTree.maxRegret`, dynamic-programming Bellman recursion `bellmanMinimax`, and both
-  soundness (`bellmanMinimax ≤ T.maxRegret`) and attainability (`∃ T*, T*.maxRegret = bellmanMinimax`).
-- **Counterexample C65(b)**: On the 8-world 3-bit space `Bool × Bool × Bool` (`(u, v, w)`) with
-  target `u ⊕ v` and unit-cost bit reads `{readU, readV, readW}`, the exact deterministic minimax
-  regret table across budgets `(0, 1, 2)` is `(1, 1, 0)` and randomized-terminal minimax regret
-  table is `(1/2, 1/2, 0)`: reading `(u, v)` at budget `2` achieves `0` regret while leaving every
-  posterior fiber of size `|V_{u,v}| = 2` (`w` unidentified), whereas reading `w` first halves `|V|`
-  from `8` to `4` yet degrades remaining budget-`1` minimax regret to `1` (randomized `1/2`).
-- **Proposition 7C(2) (Eq. 6.8)**: Within-budget total-variation indistinguishability
-  `tvDist P₀ P₁ ≤ ν` on two complementary-action mechanisms `θ₀, θ₁` forces risk sum `≥ 1 - ν` and
-  worst-case expected regret `≥ (1 - ν) / 2` for every randomized terminal decision kernel `κ`,
-  with `ν = 0` complete-indistinguishability corollaries (`≥ 1/2` randomized, `= 1` deterministic).
-
-Cohesion note: Proposition 7C(1), its structural tightness counterexample C65(b), and Proposition
-7C(2) form a single self-contained formalization of Volume I §4.2 / Volume III §G.4.
+- **Proposition 7C(1) (Eq. 6.7)**:
+  - Persistent shared-component incremental billing `c(e | U) = ∑_{j ∈ J_e \ U} w_j`, inductive
+    adaptive pure-observation experiment trees `ExpTree E Y A`, horizon/budget admissibility
+    `ExpTree.Admissible`, deterministic Bellman recursion `bellmanMinimax`, soundness and exact
+    attainment;
+  - Probability simplex `IsProbSimplex A lam`, randomized terminal minimax LP epigraph
+    characterization on `IsProbSimplex A lam`, compactness / Weierstrass attainment of
+    `randStopRegret A r V`, and general randomized-leaf Bellman recursion `bellmanRandMinimax`
+    (`F_h_rand`) with soundness and exact attainment over `ExpTree.SimplexLeaves A`.
+- **Counterexample C65(b)**:
+  - On the 8-world 3-bit space `Bool × Bool × Bool` (`(u, v, w)`) with target `u ⊕ v` and unit-cost
+    bit reads `{readU, readV, readW}`, `xorRandBellman` is defined directly as an instance of the
+    general `bellmanRandMinimax` recursion (`A = Finset.univ : Finset Bool`, `r = xorRegret`),
+    proved equal to the finite `{0, 1/2, 1}` saddle Bellman recursion, yielding exact deterministic
+    table `(1, 1, 0)` and randomized table `(1/2, 1/2, 0)` across budgets `(0, 1, 2)` and the
+    irrelevant-bit `readW` degradation.
+- **Proposition 7C(2) (Eq. 6.8)**:
+  - Genuine normalized probability distributions `IsTranscriptPMF` (`0 ≤ P t` and `∑ t, P t = 1`),
+    admissible shared-cost budgeted randomized observation strategies `BudgetedObsStrategy`
+    inducing normalized visible transcript laws `π.transcriptLaw` (including internal random seed),
+    minimax expected-regret lower bound `(1 - ν) / 2` over all randomized terminal decision kernels
+    `κ : Transcript → [0, 1]` whenever `tvDist ≤ ν`, and the explicit **fair-coin vs. point-mass
+    transcript witness** at `ν = 0` (`1/2` for deterministic decoder `d = id` on identical fair-coin
+    transcripts vs. `1` on every deterministic/point-mass transcript law).
 -/
 
 namespace AlayaFormal.Sequential.MinimaxExperimentTree
 
 open scoped BigOperators
 
-/-! ## Section 1: Proposition 7C(1) — Shared-Cost Deterministic Adaptive Experiment Trees -/
+/-! ## Section 1: Proposition 7C(1) — Shared-Cost Deterministic & Randomized Experiment Trees -/
 
 /-- Incremental shared-component cost `c(e | U) = ∑_{j ∈ req \ U} w_j` given already-paid set `U`. -/
 def incCost {J : Type*} [DecidableEq J] (w : J → ℝ) (req U : Finset J) : ℝ :=
@@ -90,8 +97,8 @@ theorem nonemptyFibers_eq_image {Θ E Y : Type*} [Fintype Y] [DecidableEq Y]
   ext y
   simp only [Finset.mem_filter, Finset.mem_univ, true_and, obsFiber_nonempty_iff]
 
-/-- Stopping minimax regret `R_stop(V) = min_{a ∈ A} max_{θ ∈ V} r_θ(a)` on nonempty `V : Finset Θ`
-(conventionally `0` on `∅`). -/
+/-- Deterministic stopping minimax regret `R_stop(V) = min_{a ∈ A} max_{θ ∈ V} r_θ(a)` on nonempty
+`V : Finset Θ` (conventionally `0` on `∅`). -/
 noncomputable def stopRegret {Θ A : Type*} [Fintype A] [Nonempty A]
     (r : Θ → A → ℝ) (V : Finset Θ) : ℝ :=
   if hV : V.Nonempty then
@@ -448,6 +455,336 @@ theorem prop7C_1_bellman_exact_identity {Θ E Y A J : Type*}
   ⟨prop7C_1_bellman_soundness obs reqComp w r h hV U b,
    prop7C_1_bellman_optimality obs reqComp w r h hV U b⟩
 
+/-! ### Simplex Randomized Stopping LP & General Randomized-Leaf Bellman Recursion `F_h_rand` -/
+
+/-- Probability simplex over finite action subset `A : Finset Act`: nonnegative on `A`, supported
+on `A` (`0` outside `A`), and summing to `1` across `A`. -/
+def IsProbSimplex {Act : Type*} (A : Finset Act) (lam : Act → ℝ) : Prop :=
+  (∀ a ∈ A, 0 ≤ lam a) ∧ (∀ a ∉ A, lam a = 0) ∧ ∑ a ∈ A, lam a = 1
+
+/-- Point-mass simplex distribution `δ_{a₀}` for any `a₀ ∈ A`. -/
+def simplexPointMass {Act : Type*} [DecidableEq Act] (a₀ : Act) (a : Act) : ℝ :=
+  if a = a₀ then 1 else 0
+
+theorem isProbSimplex_pointMass {Act : Type*} [DecidableEq Act]
+    {A : Finset Act} {a₀ : Act} (ha₀ : a₀ ∈ A) :
+    IsProbSimplex A (simplexPointMass a₀) := by
+  refine ⟨fun a _ ↦ by dsimp [simplexPointMass]; split_ifs <;> norm_num,
+          fun a ha ↦ ?_, by simp [simplexPointMass, ha₀]⟩
+  dsimp [simplexPointMass]
+  split_ifs with heq
+  · exact False.elim (ha (heq ▸ ha₀))
+  · rfl
+
+theorem IsProbSimplex.mem_Icc {Act : Type*} {A : Finset Act} {lam : Act → ℝ}
+    (h : IsProbSimplex A lam) (a : Act) :
+    0 ≤ lam a ∧ lam a ≤ 1 := by
+  classical
+  by_cases ha : a ∈ A
+  · exact ⟨h.1 a ha, (Finset.single_le_sum (fun b hb ↦ h.1 b hb) ha).trans (le_of_eq h.2.2)⟩
+  · rw [h.2.1 a ha]; norm_num
+
+/-- Expected candidate regret `∑_{a ∈ A} λ_a r_θ(a)` of mixed action `lam` under mechanism `θ`. -/
+def mixedActRegret {Θ Act : Type*} (A : Finset Act) (r : Θ → Act → ℝ)
+    (θ : Θ) (lam : Act → ℝ) : ℝ :=
+  ∑ a ∈ A, lam a * r θ a
+
+/-- **Randomized Terminal Minimax LP Epigraph Characterization** (Vol. I §3.4 Theorem 2F(2) &
+§4.2 Prop. 7C(1)):
+A mixed action `lam` lies on the probability simplex `IsProbSimplex A lam` with worst-case candidate
+regret `≤ ρ` iff `(lam, ρ)` satisfies the linear program constraints on `A × V`. -/
+theorem prop7C_1_simplex_lp_epigraph_iff {Θ Act : Type*}
+    (V : Finset Θ) (hV : V.Nonempty) (A : Finset Act)
+    (r : Θ → Act → ℝ) (lam : Act → ℝ) (ρ : ℝ) :
+    (IsProbSimplex A lam ∧ (V.sup' hV fun θ ↦ mixedActRegret A r θ lam) ≤ ρ) ↔
+      ((∀ a ∈ A, 0 ≤ lam a) ∧ (∀ a ∉ A, lam a = 0) ∧ (∑ a ∈ A, lam a = 1) ∧
+        ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ) := by
+  rw [Finset.sup'_le_iff hV]
+  dsimp [IsProbSimplex, mixedActRegret]
+  tauto
+
+/-- Optimal randomized stopping regret `R_stop_rand(V) = inf_{λ ∈ Δ(A)} max_{θ ∈ V} ∑_{a ∈ A} λ_a r_θ(a)`
+on nonempty `V` (conventionally `0` on `∅`). -/
+noncomputable def randStopRegret {Θ Act : Type*}
+    (A : Finset Act) (r : Θ → Act → ℝ) (V : Finset Θ) : ℝ :=
+  if hV : V.Nonempty then
+    sInf ((fun lam : Act → ℝ ↦ V.sup' hV fun θ ↦ mixedActRegret A r θ lam) ''
+      {lam | IsProbSimplex A lam})
+  else 0
+
+/-- **Randomized Stopping LP Compactness Attainment, Infimum & Epigraph Theorem**:
+For any nonempty finite candidate set `V` and nonempty finite action set `A`:
+1. `randStopRegret A r V` is attained by an optimal simplex distribution `lamStar` (`IsProbSimplex A lamStar`);
+2. `randStopRegret A r V ≤ V.sup' hV (fun θ ↦ mixedActRegret A r θ lam)` for every `IsProbSimplex A lam`;
+3. `randStopRegret A r V ≤ ρ` iff the terminal minimax LP is feasible at threshold `ρ`. -/
+theorem prop7C_1_randStopRegret_attained_and_lp {Θ Act : Type*}
+    {V : Finset Θ} (hV : V.Nonempty) {A : Finset Act} (hA : A.Nonempty)
+    (r : Θ → Act → ℝ) :
+    (∃ lamStar : Act → ℝ,
+      IsProbSimplex A lamStar ∧
+      (V.sup' hV fun θ ↦ mixedActRegret A r θ lamStar) = randStopRegret A r V) ∧
+    (∀ lam : Act → ℝ, IsProbSimplex A lam →
+      randStopRegret A r V ≤ V.sup' hV fun θ ↦ mixedActRegret A r θ lam) ∧
+    (∀ ρ : ℝ, randStopRegret A r V ≤ ρ ↔
+      ∃ lam : Act → ℝ,
+        (∀ a ∈ A, 0 ≤ lam a) ∧ (∀ a ∉ A, lam a = 0) ∧ (∑ a ∈ A, lam a = 1) ∧
+        ∀ θ ∈ V, (∑ a ∈ A, lam a * r θ a) ≤ ρ) := by
+  classical
+  let obj (lam : Act → ℝ) : ℝ := V.sup' hV fun θ ↦ mixedActRegret A r θ lam
+  let K : Set (Act → ℝ) := {lam | IsProbSimplex A lam}
+  let box : Set (Act → ℝ) :=
+    Set.pi Set.univ fun a : Act ↦ if a ∈ A then Set.Icc (0 : ℝ) 1 else Set.Icc (0 : ℝ) 0
+  have hbox_compact : IsCompact box :=
+    isCompact_univ_pi fun a ↦ by split_ifs <;> exact isCompact_Icc
+  have hsum_closed : IsClosed {lam : Act → ℝ | (∑ a ∈ A, lam a) = 1} :=
+    isClosed_eq (by fun_prop) continuous_const
+  have hK_eq : K = box ∩ {lam : Act → ℝ | (∑ a ∈ A, lam a) = 1} := by
+    ext lam
+    simp only [K, Set.mem_ofPred_eq, Set.mem_inter_iff, box, Set.mem_univ_pi]
+    constructor
+    · intro h
+      refine ⟨fun a ↦ ?_, h.2.2⟩
+      by_cases ha : a ∈ A
+      · simp only [ha, ↓reduceIte, Set.mem_Icc]
+        exact h.mem_Icc a
+      · simp [ha, h.2.1 a ha]
+    · rintro ⟨hbox_mem, hsum⟩
+      refine ⟨fun a ha ↦ ?_, fun a ha ↦ ?_, hsum⟩
+      · have h := hbox_mem a; simp only [ha, ↓reduceIte, Set.mem_Icc] at h; exact h.1
+      · have h := hbox_mem a; simp only [ha, ↓reduceIte, Set.mem_Icc] at h
+        exact le_antisymm h.2 h.1
+  have hK_compact : IsCompact K := by
+    rw [hK_eq]; exact hbox_compact.inter_right hsum_closed
+  rcases hA with ⟨a₀, ha₀⟩
+  have hK_ne : K.Nonempty := ⟨simplexPointMass a₀, isProbSimplex_pointMass ha₀⟩
+  have hobj_cont : Continuous obj := by
+    dsimp [obj]
+    clear hK_compact hK_eq hbox_compact box K hK_ne
+    revert hV
+    induction V using Finset.induction_on with
+    | empty => intro h; exact False.elim (Finset.not_nonempty_empty h)
+    | @insert θ₀ S _ ih =>
+      intro hVS
+      have hlin : Continuous (fun lam : Act → ℝ ↦ mixedActRegret A r θ₀ lam) :=
+        by unfold mixedActRegret; fun_prop
+      by_cases hS : S.Nonempty
+      · have hrew : (fun lam : Act → ℝ ↦ (insert θ₀ S).sup' hVS fun θ ↦ mixedActRegret A r θ lam) =
+            fun lam ↦ max (mixedActRegret A r θ₀ lam) (S.sup' hS fun θ ↦ mixedActRegret A r θ lam) := by
+          ext lam; exact Finset.sup'_insert hS _
+        rw [hrew]
+        exact hlin.max (ih hS)
+      · have hSe : S = ∅ := Finset.not_nonempty_iff_eq_empty.mp hS
+        subst hSe; simpa using hlin
+  obtain ⟨lamStar, hStar_mem, hStar_min⟩ :=
+    hK_compact.exists_isMinOn hK_ne hobj_cont.continuousOn
+  have hmin_all : ∀ lam ∈ K, obj lamStar ≤ obj lam := isMinOn_iff.mp hStar_min
+  have hrand_eq : randStopRegret A r V = obj lamStar := by
+    simp only [randStopRegret, hV, ↓reduceDIte]
+    have hmem_img : obj lamStar ∈ obj '' K := ⟨lamStar, hStar_mem, rfl⟩
+    have hlb_img : ∀ y ∈ obj '' K, obj lamStar ≤ y := by
+      rintro _ ⟨lam, hlam, rfl⟩; exact hmin_all lam hlam
+    exact le_antisymm (csInf_le ⟨obj lamStar, hlb_img⟩ hmem_img) (le_csInf ⟨_, hmem_img⟩ hlb_img)
+  refine ⟨⟨lamStar, hStar_mem, hrand_eq.symm⟩,
+    fun lam hlam ↦ by rw [hrand_eq]; exact hmin_all lam hlam,
+    fun ρ ↦ ⟨fun hle ↦ ?_, fun ⟨lam, h1, h2, h3, h4⟩ ↦ ?_⟩⟩
+  · rw [hrand_eq] at hle
+    rcases (prop7C_1_simplex_lp_epigraph_iff V hV A r lamStar ρ).mp ⟨hStar_mem, hle⟩ with
+      ⟨h1, h2, h3, h4⟩
+    exact ⟨lamStar, h1, h2, h3, h4⟩
+  · rcases (prop7C_1_simplex_lp_epigraph_iff V hV A r lam ρ).mpr ⟨h1, h2, h3, h4⟩ with
+      ⟨hsimp, hsup⟩
+    rw [hrand_eq]
+    exact (hmin_all lam hsimp).trans hsup
+
+theorem randStopRegret_le_stopRegret {Θ Act : Type*} [Fintype Act] [Nonempty Act]
+    (r : Θ → Act → ℝ) (V : Finset Θ) :
+    randStopRegret (Finset.univ : Finset Act) r V ≤ stopRegret r V := by
+  classical
+  by_cases hV : V.Nonempty
+  · rcases Finset.exists_mem_eq_inf' Finset.univ_nonempty
+      (fun a : Act ↦ V.sup' hV fun θ ↦ r θ a) with ⟨aStar, haStar, hEq⟩
+    rw [stopRegret_eq r hV, hEq]
+    have hle := (prop7C_1_randStopRegret_attained_and_lp hV Finset.univ_nonempty r).2.1
+      (simplexPointMass aStar) (isProbSimplex_pointMass haStar)
+    have hpt : (V.sup' hV fun θ ↦ mixedActRegret Finset.univ r θ (simplexPointMass aStar)) =
+        V.sup' hV fun θ ↦ r θ aStar := by
+      congr 1; funext θ
+      simp [mixedActRegret, simplexPointMass]
+    rwa [hpt] at hle
+  · simp [randStopRegret, stopRegret, hV]
+
+/-- Leaf validity predicate requiring every terminal leaf of `T : ExpTree E Y (Act → ℝ)` to belong
+to the probability simplex `IsProbSimplex A`. -/
+def ExpTree.SimplexLeaves {E Y Act : Type*} (A : Finset Act) :
+    ExpTree E Y (Act → ℝ) → Prop
+  | .stop lam => IsProbSimplex A lam
+  | .run _ k => ∀ y, (k y).SimplexLeaves A
+
+/-- Shared-cost randomized-terminal experiment-tree minimax Bellman recursion `F_h_rand(V, U, b)`
+(Proposition 7C(1) with Theorem 2F(2) LP stopping leaves `randStopRegret A r V`). -/
+noncomputable def bellmanRandMinimax {Θ E Y Act J : Type*}
+    [Fintype E] [DecidableEq Y] [DecidableEq J]
+    (obs : E → Θ → Y) (reqComp : E → Finset J) (w : J → ℝ)
+    (A : Finset Act) (r : Θ → Act → ℝ) :
+    ℕ → Finset Θ → Finset J → ℝ → ℝ
+  | 0, V, _, _ => randStopRegret A r V
+  | h + 1, V, U, b =>
+      if hV : V.Nonempty then
+        let feas := feasibleExps reqComp w U b
+        if hFeas : feas.Nonempty then
+          min (randStopRegret A r V)
+            (feas.inf' hFeas fun e ↦
+              (V.image (obs e)).sup' (hV.image (obs e)) fun y ↦
+                bellmanRandMinimax obs reqComp w A r h
+                  (obsFiber obs V e y) (U ∪ reqComp e) (b - incCost w (reqComp e) U))
+        else
+          randStopRegret A r V
+      else
+        0
+
+theorem bellmanRandMinimax_le_randStopRegret {Θ E Y Act J : Type*}
+    [Fintype E] [DecidableEq Y] [DecidableEq J]
+    (obs : E → Θ → Y) (reqComp : E → Finset J) (w : J → ℝ)
+    (A : Finset Act) (r : Θ → Act → ℝ)
+    (h : ℕ) {V : Finset Θ} (hV : V.Nonempty) (U : Finset J) (b : ℝ) :
+    bellmanRandMinimax obs reqComp w A r h V U b ≤ randStopRegret A r V := by
+  cases h with
+  | zero => exact le_refl _
+  | succ _ =>
+    simp only [bellmanRandMinimax, hV, ↓reduceDIte]
+    split_ifs
+    · exact min_le_left _ _
+    · exact le_refl _
+
+/-- **Proposition 7C(1-Rand) Exact Bellman Minimax Identity for Randomized Terminal Leaves**:
+`bellmanRandMinimax` (`F_h_rand`) is both a universal lower bound on every admissible
+`SimplexLeaves A` experiment tree and attained by an optimal admissible `SimplexLeaves A` tree. -/
+theorem prop7C_1_bellmanRand_exact_identity {Θ E Y Act J : Type*}
+    [Fintype E] [DecidableEq Y] [DecidableEq J]
+    (obs : E → Θ → Y) (reqComp : E → Finset J) (w : J → ℝ)
+    {A : Finset Act} (hA : A.Nonempty) (r : Θ → Act → ℝ)
+    (h : ℕ) {V : Finset Θ} (hV : V.Nonempty) (U : Finset J) (b : ℝ) :
+    (∀ T : ExpTree E Y (Act → ℝ),
+      T.Admissible obs reqComp w h U b V → T.SimplexLeaves A →
+      bellmanRandMinimax obs reqComp w A r h V U b ≤
+        T.maxRegret obs (mixedActRegret A r) V) ∧
+    (∃ T : ExpTree E Y (Act → ℝ),
+      T.Admissible obs reqComp w h U b V ∧ T.SimplexLeaves A ∧
+      T.maxRegret obs (mixedActRegret A r) V =
+        bellmanRandMinimax obs reqComp w A r h V U b) := by
+  have hSound : ∀ (k : ℕ) {V' : Finset Θ} (hV' : V'.Nonempty) (U' : Finset J) (b' : ℝ)
+      (T : ExpTree E Y (Act → ℝ)),
+      T.Admissible obs reqComp w k U' b' V' → T.SimplexLeaves A →
+      bellmanRandMinimax obs reqComp w A r k V' U' b' ≤
+        T.maxRegret obs (mixedActRegret A r) V' := by
+    intro k
+    induction k with
+    | zero =>
+      intro V' hV' U' b' T hAdm hSimp
+      cases T with
+      | stop lam =>
+        rw [show bellmanRandMinimax obs reqComp w A r 0 V' U' b' = randStopRegret A r V' from rfl,
+            ExpTree.maxRegret_stop obs (mixedActRegret A r) lam hV']
+        exact (prop7C_1_randStopRegret_attained_and_lp hV' hA r).2.1 lam hSimp
+      | run _ _ => exact False.elim hAdm
+    | succ k ih =>
+      intro V' hV' U' b' T hAdm hSimp
+      cases T with
+      | stop lam =>
+        refine le_trans (bellmanRandMinimax_le_randStopRegret obs reqComp w A r (k + 1) hV' U' b') ?_
+        rw [ExpTree.maxRegret_stop obs (mixedActRegret A r) lam hV']
+        exact (prop7C_1_randStopRegret_attained_and_lp hV' hA r).2.1 lam hSimp
+      | run e fn =>
+        rcases hAdm with ⟨hcost, hcont⟩
+        have he_feas : e ∈ feasibleExps reqComp w U' b' :=
+          (mem_feasibleExps reqComp w U' b' e).mpr hcost
+        have hFeas : (feasibleExps reqComp w U' b').Nonempty := ⟨e, he_feas⟩
+        simp only [bellmanRandMinimax, hV', hFeas, ↓reduceDIte]
+        refine le_trans (min_le_right _ _) (le_trans (Finset.inf'_le _ he_feas) ?_)
+        rw [ExpTree.maxRegret_run obs (mixedActRegret A r) e fn hV']
+        refine Finset.sup'_le (hV'.image (obs e)) _ fun y hy ↦ ?_
+        have hfib := (obsFiber_nonempty_iff obs V' e y).mpr hy
+        exact le_trans
+          (ih hfib (U' ∪ reqComp e) (b' - incCost w (reqComp e) U') (fn y) (hcont y hfib) (hSimp y))
+          (Finset.le_sup' (fun y' ↦ (fn y').maxRegret obs (mixedActRegret A r)
+            (obsFiber obs V' e y')) hy)
+  have hOpt : ∀ (k : ℕ) {V' : Finset Θ} (hV' : V'.Nonempty) (U' : Finset J) (b' : ℝ),
+      ∃ T : ExpTree E Y (Act → ℝ),
+        T.Admissible obs reqComp w k U' b' V' ∧ T.SimplexLeaves A ∧
+        T.maxRegret obs (mixedActRegret A r) V' =
+          bellmanRandMinimax obs reqComp w A r k V' U' b' := by
+    intro k
+    induction k with
+    | zero =>
+      intro V' hV' U' b'
+      obtain ⟨lamStar, hStarSimp, hStarEq⟩ := (prop7C_1_randStopRegret_attained_and_lp hV' hA r).1
+      refine ⟨.stop lamStar, trivial, hStarSimp, ?_⟩
+      rw [ExpTree.maxRegret_stop obs (mixedActRegret A r) lamStar hV']
+      exact hStarEq
+    | succ k ih =>
+      intro V' hV' U' b'
+      obtain ⟨lamStar, hStarSimp, hStarEq⟩ := (prop7C_1_randStopRegret_attained_and_lp hV' hA r).1
+      have hStopEq : (ExpTree.stop lamStar : ExpTree E Y (Act → ℝ)).maxRegret
+          obs (mixedActRegret A r) V' = randStopRegret A r V' := by
+        rw [ExpTree.maxRegret_stop obs (mixedActRegret A r) lamStar hV']; exact hStarEq
+      let feas := feasibleExps reqComp w U' b'
+      by_cases hFeas : feas.Nonempty
+      · let branchVal (e : E) : ℝ :=
+          (V'.image (obs e)).sup' (hV'.image (obs e)) fun y ↦
+            bellmanRandMinimax obs reqComp w A r k
+              (obsFiber obs V' e y) (U' ∪ reqComp e) (b' - incCost w (reqComp e) U')
+        have hBell : bellmanRandMinimax obs reqComp w A r (k + 1) V' U' b' =
+            min (randStopRegret A r V') (feas.inf' hFeas branchVal) := by
+          have hFeas' : (feasibleExps reqComp w U' b').Nonempty := hFeas
+          simp only [bellmanRandMinimax, hV', hFeas', ↓reduceDIte, feas, branchVal]
+        by_cases hle : randStopRegret A r V' ≤ feas.inf' hFeas branchVal
+        · exact ⟨.stop lamStar, trivial, hStarSimp, by rw [hBell, min_eq_left hle, hStopEq]⟩
+        · rcases Finset.exists_mem_eq_inf' hFeas branchVal with ⟨eStar, heStar, heEq⟩
+          have hcost : incCost w (reqComp eStar) U' ≤ b' :=
+            (mem_feasibleExps reqComp w U' b' eStar).mp heStar
+          let fn (y : Y) : ExpTree E Y (Act → ℝ) :=
+            if hy : (obsFiber obs V' eStar y).Nonempty then
+              Classical.choose (ih hy (U' ∪ reqComp eStar) (b' - incCost w (reqComp eStar) U'))
+            else .stop lamStar
+          have hfnEq : ∀ y (hy : (obsFiber obs V' eStar y).Nonempty),
+              fn y = Classical.choose
+                (ih hy (U' ∪ reqComp eStar) (b' - incCost w (reqComp eStar) U')) :=
+            fun y hy ↦ by simp only [fn, hy, ↓reduceDIte]
+          have hfnAdm : ∀ y, (obsFiber obs V' eStar y).Nonempty →
+              (fn y).Admissible obs reqComp w k (U' ∪ reqComp eStar)
+                (b' - incCost w (reqComp eStar) U') (obsFiber obs V' eStar y) := fun y hy ↦ by
+            rw [hfnEq y hy]; exact (Classical.choose_spec (ih hy _ _)).1
+          have hfnSimp : ∀ y, (fn y).SimplexLeaves A := fun y ↦ by
+            by_cases hy : (obsFiber obs V' eStar y).Nonempty
+            · rw [hfnEq y hy]; exact (Classical.choose_spec (ih hy _ _)).2.1
+            · simp only [fn, hy, ↓reduceDIte, ExpTree.SimplexLeaves]; exact hStarSimp
+          have hfnVal : ∀ y ∈ V'.image (obs eStar),
+              (fn y).maxRegret obs (mixedActRegret A r) (obsFiber obs V' eStar y) =
+                bellmanRandMinimax obs reqComp w A r k (obsFiber obs V' eStar y)
+                  (U' ∪ reqComp eStar) (b' - incCost w (reqComp eStar) U') := fun y hy ↦ by
+            have hfib := (obsFiber_nonempty_iff obs V' eStar y).mpr hy
+            rw [hfnEq y hfib]; exact (Classical.choose_spec (ih hfib _ _)).2.2
+          refine ⟨.run eStar fn, ⟨hcost, hfnAdm⟩, hfnSimp, ?_⟩
+          rw [hBell, min_eq_right (le_of_not_ge hle), heEq,
+              ExpTree.maxRegret_run obs (mixedActRegret A r) eStar fn hV']
+          dsimp only [branchVal]
+          exact le_antisymm
+            (Finset.sup'_le (hV'.image (obs eStar)) _ fun y hy ↦ by
+              rw [hfnVal y hy]
+              exact Finset.le_sup' (fun y' ↦ bellmanRandMinimax obs reqComp w A r k
+                (obsFiber obs V' eStar y') (U' ∪ reqComp eStar)
+                (b' - incCost w (reqComp eStar) U')) hy)
+            (Finset.sup'_le (hV'.image (obs eStar)) _ fun y hy ↦ by
+              rw [← hfnVal y hy]
+              exact Finset.le_sup'
+                (fun y' ↦ (fn y').maxRegret obs (mixedActRegret A r)
+                  (obsFiber obs V' eStar y')) hy)
+      · refine ⟨.stop lamStar, trivial, hStarSimp, ?_⟩
+        have hFeas' : ¬ (feasibleExps reqComp w U' b').Nonempty := hFeas
+        simpa only [bellmanRandMinimax, hV', hFeas', ↓reduceDIte] using hStopEq
+  exact ⟨hSound h hV U b, hOpt h hV U b⟩
+
+
 /-! ## Section 2: Counterexample C65(b) — 3-Bit `(u, v, w)` XOR Irrelevant-Variable Separation -/
 
 /-- 3-bit candidate world `(u, v, w) ∈ Bool × Bool × Bool` (`|Θ| = 8`). -/
@@ -477,6 +814,25 @@ theorem xorMixedRegret_nonneg (θ : XorWorld) {p : ℝ} (hp : 0 ≤ p ∧ p ≤ 
   unfold xorMixedRegret
   nlinarith [(xorRegret_bounds θ true).1, (xorRegret_bounds θ false).1, hp.1, hp.2]
 
+/-- Binary simplex distribution on `Bool` assigning probability `p` to `true` and `1 - p` to `false`. -/
+def boolSimplexOfProb (p : ℝ) (b : Bool) : ℝ :=
+  if b then p else 1 - p
+
+theorem isProbSimplex_boolSimplexOfProb {p : ℝ} (hp : 0 ≤ p ∧ p ≤ 1) :
+    IsProbSimplex (Finset.univ : Finset Bool) (boolSimplexOfProb p) := by
+  refine ⟨fun b _ ↦ ?_, fun _ hnot ↦ False.elim (hnot (Finset.mem_univ _)), ?_⟩
+  · cases b <;> dsimp [boolSimplexOfProb] <;> linarith
+  · simp [boolSimplexOfProb]
+
+theorem mixedActRegret_bool_eq {θ : XorWorld} {lam : Bool → ℝ}
+    (hlam : IsProbSimplex (Finset.univ : Finset Bool) lam) :
+    mixedActRegret (Finset.univ : Finset Bool) xorRegret θ lam = xorMixedRegret θ (lam true) := by
+  have hsum : lam true + lam false = 1 := by
+    have hs := hlam.2.2
+    simpa [Fintype.sum_bool] using hs
+  have hfalse : lam false = 1 - lam true := by linarith
+  simp [mixedActRegret, xorMixedRegret, hfalse]
+
 /-- Three unit-cost single-bit observation experiments `{readU, readV, readW}`. -/
 inductive BitExp : Type
   | readU | readV | readW
@@ -496,7 +852,7 @@ def bitReqComp (e : BitExp) : Finset BitExp := {e}
 
 def unitBitWeight (_ : BitExp) : ℝ := 1
 
-/-- Leaf validity predicate `0 ≤ p ≤ 1` for arbitrary continuous randomized-terminal trees. -/
+/-- Leaf validity predicate `0 ≤ p ≤ 1` for binary `[0, 1]`-valued randomized-terminal trees. -/
 def ExpTree.ProbLeaves {E Y : Type*} : ExpTree E Y ℝ → Prop
   | .stop p => 0 ≤ p ∧ p ≤ 1
   | .run _ k => ∀ y, (k y).ProbLeaves
@@ -508,7 +864,7 @@ theorem ExpTree.ProbLeaves.eval_mem {Θ E Y : Type*} (obs : E → Θ → Y)
   | stop _ => exact hProb
   | run e _ ih => exact ih (obs e θ) (hProb (obs e θ))
 
-/-- Saddle-point basis `{0, 1/2, 1}` realizing the continuous `[0, 1]` terminal LP on `XorWorld`. -/
+/-- Saddle-point basis `{0, 1/2, 1}` realizing the binary simplex LP on `XorWorld`. -/
 inductive XorSaddleAct : Type
   | zero | half | one
   deriving DecidableEq, Repr
@@ -531,12 +887,12 @@ theorem XorSaddleAct.toProb_mem (a : XorSaddleAct) :
 noncomputable def xorSaddleRegret (θ : XorWorld) (a : XorSaddleAct) : ℝ :=
   xorMixedRegret θ a.toProb
 
-/-- Randomized-terminal Bellman minimax value on `XorWorld`, defined via the canonical
-`bellmanMinimax` authority and proved below to match the exact minimax over all continuous
-`[0, 1]`-valued terminal probability trees `ExpTree BitExp Bool ℝ`. -/
+/-- Randomized-terminal Bellman minimax value on `XorWorld`, defined directly as an instance of
+the general simplex-leaf Bellman recursion `bellmanRandMinimax` (`F_h_rand`) with
+`A = Finset.univ : Finset Bool` and `r = xorRegret`. -/
 noncomputable abbrev xorRandBellman (h : ℕ) (V : Finset XorWorld)
     (U : Finset BitExp) (b : ℝ) : ℝ :=
-  bellmanMinimax bitObs bitReqComp unitBitWeight xorSaddleRegret h V U b
+  bellmanRandMinimax bitObs bitReqComp unitBitWeight (Finset.univ : Finset Bool) xorRegret h V U b
 
 theorem stopRegret_xorSaddle_le_continuous {V : Finset XorWorld} (hV : V.Nonempty)
     {p : ℝ} (hp : 0 ≤ p ∧ p ≤ 1) :
@@ -574,6 +930,65 @@ theorem stopRegret_xorSaddle_le_continuous {V : Finset XorWorld} (hV : V.Nonempt
       exact le_trans hone (le_trans (xorMixedRegret_nonneg θ₀ hp)
         (Finset.le_sup' (fun θ ↦ xorMixedRegret θ p) hθ₀))
 
+theorem randStopRegret_xor_eq_stopRegret_saddle (V : Finset XorWorld) :
+    randStopRegret (Finset.univ : Finset Bool) xorRegret V = stopRegret xorSaddleRegret V := by
+  by_cases hV : V.Nonempty
+  · have hA : (Finset.univ : Finset Bool).Nonempty := Finset.univ_nonempty
+    obtain ⟨⟨lamStar, hStarSimp, hStarEq⟩, hLb, _⟩ :=
+      prop7C_1_randStopRegret_attained_and_lp hV hA xorRegret
+    refine le_antisymm ?_ ?_
+    · rcases Finset.exists_mem_eq_inf' Finset.univ_nonempty
+        (fun a : XorSaddleAct ↦ V.sup' hV fun θ ↦ xorSaddleRegret θ a) with ⟨aStar, _, haEq⟩
+      rw [stopRegret_eq xorSaddleRegret hV, haEq]
+      have hsimp := isProbSimplex_boolSimplexOfProb aStar.toProb_mem
+      have hle := hLb (boolSimplexOfProb aStar.toProb) hsimp
+      have hcongr : (V.sup' hV fun θ ↦ mixedActRegret Finset.univ xorRegret θ
+          (boolSimplexOfProb aStar.toProb)) = V.sup' hV fun θ ↦ xorSaddleRegret θ aStar := by
+        congr 1; funext θ
+        rw [mixedActRegret_bool_eq hsimp]
+        rfl
+      rwa [hcongr] at hle
+    · rw [← hStarEq]
+      have hp : 0 ≤ lamStar true ∧ lamStar true ≤ 1 := hStarSimp.mem_Icc true
+      have hle := stopRegret_xorSaddle_le_continuous hV hp
+      have hcongr : (V.sup' hV fun θ ↦ xorMixedRegret θ (lamStar true)) =
+          V.sup' hV fun θ ↦ mixedActRegret Finset.univ xorRegret θ lamStar := by
+        congr 1; funext θ
+        exact (mixedActRegret_bool_eq hStarSimp).symm
+      rwa [hcongr] at hle
+  · simp [randStopRegret, stopRegret, hV]
+
+/-- Exact equivalence between the general simplex-leaf Bellman value `xorRandBellman`
+(`= bellmanRandMinimax ... Finset.univ xorRegret`) and the finite `{0, 1/2, 1}` saddle Bellman
+recursion. -/
+theorem xorRandBellman_eq_saddle_bellman (h : ℕ) (V : Finset XorWorld)
+    (U : Finset BitExp) (b : ℝ) :
+    xorRandBellman h V U b =
+      bellmanMinimax bitObs bitReqComp unitBitWeight xorSaddleRegret h V U b := by
+  induction h generalizing V U b with
+  | zero => exact randStopRegret_xor_eq_stopRegret_saddle V
+  | succ h ih =>
+    unfold xorRandBellman
+    simp only [bellmanRandMinimax, bellmanMinimax]
+    by_cases hV : V.Nonempty
+    · simp only [hV, ↓reduceDIte, randStopRegret_xor_eq_stopRegret_saddle V]
+      by_cases hFeas : (feasibleExps bitReqComp unitBitWeight U b).Nonempty
+      · simp only [hFeas, ↓reduceDIte]
+        congr 1
+        have hfn : (fun e : BitExp ↦ (V.image (bitObs e)).sup' (hV.image (bitObs e)) fun y ↦
+            bellmanRandMinimax bitObs bitReqComp unitBitWeight Finset.univ xorRegret h
+              (obsFiber bitObs V e y) (U ∪ bitReqComp e) (b - incCost unitBitWeight (bitReqComp e) U)) =
+          (fun e : BitExp ↦ (V.image (bitObs e)).sup' (hV.image (bitObs e)) fun y ↦
+            bellmanMinimax bitObs bitReqComp unitBitWeight xorSaddleRegret h
+              (obsFiber bitObs V e y) (U ∪ bitReqComp e) (b - incCost unitBitWeight (bitReqComp e) U)) := by
+          funext e
+          congr 1
+          funext y
+          exact ih _ _ _
+        rw [hfn]
+      · simp only [hFeas, ↓reduceDIte]
+    · simp only [hV, ↓reduceDIte]
+
 /-- Exact continuous `[0, 1]` soundness and attainability of `xorRandBellman`. -/
 theorem xorRandBellman_continuous_exact (h : ℕ) {V : Finset XorWorld} (hV : V.Nonempty)
     (U : Finset BitExp) (b : ℝ) :
@@ -583,46 +998,54 @@ theorem xorRandBellman_continuous_exact (h : ℕ) {V : Finset XorWorld} (hV : V.
     (∃ T : ExpTree BitExp Bool ℝ,
       T.Admissible bitObs bitReqComp unitBitWeight h U b V ∧ T.ProbLeaves ∧
       T.maxRegret bitObs xorMixedRegret V = xorRandBellman h V U b) := by
-  refine ⟨?_, ?_⟩
-  · intro T hAdm hProb
-    induction h generalizing V U b T with
-    | zero =>
-      cases T with
-      | stop p =>
-        unfold xorRandBellman
-        rw [bellmanMinimax_zero, ExpTree.maxRegret_stop bitObs xorMixedRegret p hV]
-        exact stopRegret_xorSaddle_le_continuous hV hProb
-      | run _ _ => exact False.elim hAdm
-    | succ h ih =>
-      cases T with
-      | stop p =>
-        unfold xorRandBellman
-        refine le_trans (bellmanMinimax_le_stopRegret _ _ _ _ (h + 1) hV U b) ?_
-        rw [ExpTree.maxRegret_stop bitObs xorMixedRegret p hV]
-        exact stopRegret_xorSaddle_le_continuous hV hProb
-      | run e k =>
-        rcases hAdm with ⟨hcost, hcont⟩
-        have he_feas : e ∈ feasibleExps bitReqComp unitBitWeight U b :=
-          (mem_feasibleExps bitReqComp unitBitWeight U b e).mpr hcost
-        have hFeas : (feasibleExps bitReqComp unitBitWeight U b).Nonempty := ⟨e, he_feas⟩
-        unfold xorRandBellman
-        rw [bellmanMinimax_succ_of_nonempty _ _ _ _ h hV U b hFeas]
-        refine le_trans (min_le_right _ _) (le_trans (Finset.inf'_le _ he_feas) ?_)
-        rw [ExpTree.maxRegret_run bitObs xorMixedRegret e k hV]
-        refine Finset.sup'_le (hV.image (bitObs e)) _ fun y hy ↦ ?_
-        have hfib := (obsFiber_nonempty_iff bitObs V e y).mpr hy
-        exact le_trans (ih hfib _ _ (k y) (hcont y hfib) (hProb y))
-          (Finset.le_sup' (fun y' ↦ (k y').maxRegret bitObs xorMixedRegret
-            (obsFiber bitObs V e y')) hy)
-  · obtain ⟨Ts, hAdmS, hEqS⟩ := prop7C_1_bellman_optimality bitObs bitReqComp unitBitWeight
-      xorSaddleRegret h hV U b
-    refine ⟨Ts.mapAct XorSaddleAct.toProb,
-      (ExpTree.admissible_mapAct _ _ _ _ h U b V Ts).mpr hAdmS, ?_, ?_⟩
-    · clear hAdmS hEqS
-      induction Ts with
-      | stop a => exact a.toProb_mem
-      | run _ _ ih => intro y; exact ih y
-    · rw [ExpTree.maxRegret_mapAct]; exact hEqS
+  have hId := prop7C_1_bellmanRand_exact_identity bitObs bitReqComp unitBitWeight
+    (Finset.univ_nonempty : (Finset.univ : Finset Bool).Nonempty) xorRegret h hV U b
+  refine ⟨fun T hAdm hProb ↦ ?_, ?_⟩
+  · let Tsimp : ExpTree BitExp Bool (Bool → ℝ) := T.mapAct boolSimplexOfProb
+    have hAdmS : Tsimp.Admissible bitObs bitReqComp unitBitWeight h U b V :=
+      (ExpTree.admissible_mapAct _ _ _ _ h U b V T).mpr hAdm
+    have hSimpS : Tsimp.SimplexLeaves (Finset.univ : Finset Bool) := by
+      dsimp [Tsimp]
+      clear hAdmS hAdm hId Tsimp
+      induction T with
+      | stop p => exact isProbSimplex_boolSimplexOfProb hProb
+      | run _ _ ih => intro y; exact ih y (hProb y)
+    have hle := hId.1 Tsimp hAdmS hSimpS
+    have hEqReg : Tsimp.maxRegret bitObs (mixedActRegret Finset.univ xorRegret) V =
+        T.maxRegret bitObs xorMixedRegret V := by
+      dsimp [Tsimp]
+      rw [ExpTree.maxRegret_mapAct]
+      unfold ExpTree.maxRegret
+      simp only [hV, ↓reduceDIte]
+      congr 1; funext θ
+      have hp := hProb.eval_mem bitObs θ
+      exact mixedActRegret_bool_eq (isProbSimplex_boolSimplexOfProb hp)
+    rwa [hEqReg] at hle
+  · obtain ⟨Tsimp, hAdmS, hSimpS, hEqS⟩ := hId.2
+    let Tprob : ExpTree BitExp Bool ℝ := Tsimp.mapAct (fun lam ↦ lam true)
+    have hAdmP : Tprob.Admissible bitObs bitReqComp unitBitWeight h U b V :=
+      (ExpTree.admissible_mapAct _ _ _ _ h U b V Tsimp).mpr hAdmS
+    have hProbP : Tprob.ProbLeaves := by
+      clear hAdmS hEqS hAdmP hId
+      induction Tsimp with
+      | stop lam => exact hSimpS.mem_Icc true
+      | run _ _ ih => intro y; exact ih y (hSimpS y)
+    have hSimpEval : ∀ θ : XorWorld,
+        IsProbSimplex (Finset.univ : Finset Bool) (Tsimp.eval bitObs θ) := by
+      clear hAdmS hEqS hAdmP hProbP hId
+      induction Tsimp with
+      | stop _ => intro _; exact hSimpS
+      | run e _ ih => intro θ; exact ih (bitObs e θ) (hSimpS (bitObs e θ)) θ
+    refine ⟨Tprob, hAdmP, hProbP, ?_⟩
+    change Tprob.maxRegret bitObs xorMixedRegret V =
+      bellmanRandMinimax bitObs bitReqComp unitBitWeight Finset.univ xorRegret h V U b
+    rw [← hEqS]
+    dsimp [Tprob]
+    rw [ExpTree.maxRegret_mapAct]
+    unfold ExpTree.maxRegret
+    simp only [hV, ↓reduceDIte]
+    congr 1; funext θ
+    exact (mixedActRegret_bool_eq (hSimpEval θ)).symm
 
 private theorem bitIncCost_eq_one_of_notMem {e : BitExp} {U : Finset BitExp} (he : e ∉ U) :
     incCost unitBitWeight (bitReqComp e) U = 1 := by
@@ -803,6 +1226,7 @@ private theorem xor_four_world_bellman_values (h : ℕ) (wVal : Bool)
       xor_four_world_eval_collision h wVal U hU hb V hfour T hAdm
     rw [← hEq]; exact det_regret_ge_one_of_collision hθ₀ hθ₁ hp₀ hp₁ hev
   have hRandLe : xorRandBellman h V U b ≤ 1 / 2 := by
+    rw [xorRandBellman_eq_saddle_bellman]
     refine le_trans (bellmanMinimax_le_stopRegret _ _ _ _ h hV U b) ?_
     rw [stopRegret_eq xorSaddleRegret hV]
     refine le_trans (Finset.inf'_le _ (Finset.mem_univ XorSaddleAct.half))
@@ -931,7 +1355,16 @@ theorem counterexample_C65b_irrelevant_bit_separation (h : ℕ) :
     exact rand_regret_ge_half_of_collision (T := .run .readW k) hθ₀U hθ₁U hp₀ hp₁
       (by simp [ExpTree.eval, hobs₀, hobs₁, hev])
 
-/-! ## Section 3: Proposition 7C(2) — Within-Budget TV-Indistinguishability Lower Bound -/
+/-! ## Section 3: Proposition 7C(2) — Normalized Transcript Laws & Within-Budget TV Lower Bound -/
+
+/-- Genuine probability mass function on finite transcript space `T`: pointwise nonnegative and
+summing to `1`. -/
+def IsTranscriptPMF {T : Type*} [Fintype T] (P : T → ℝ) : Prop :=
+  (∀ t : T, 0 ≤ P t) ∧ (∑ t : T, P t) = 1
+
+theorem IsTranscriptPMF.le_one {T : Type*} [Fintype T] {P : T → ℝ}
+    (hP : IsTranscriptPMF P) (t : T) : P t ≤ 1 :=
+  (Finset.single_le_sum (fun t' _ ↦ hP.1 t') (Finset.mem_univ t)).trans (le_of_eq hP.2)
 
 /-- Total variation distance `TV(P₀, P₁) = (1 / 2) * ∑_{t ∈ T} |P₀(t) - P₁(t)|` on finite
 transcript space `T`. -/
@@ -940,6 +1373,20 @@ noncomputable def tvDist {T : Type*} [Fintype T] (P₀ P₁ : T → ℝ) : ℝ :
 
 theorem tvDist_nonneg {T : Type*} [Fintype T] (P₀ P₁ : T → ℝ) : 0 ≤ tvDist P₀ P₁ :=
   mul_nonneg (by norm_num) (Finset.sum_nonneg fun t _ ↦ abs_nonneg (P₀ t - P₁ t))
+
+theorem tvDist_le_one {T : Type*} [Fintype T] {P₀ P₁ : T → ℝ}
+    (hP₀ : IsTranscriptPMF P₀) (hP₁ : IsTranscriptPMF P₁) :
+    tvDist P₀ P₁ ≤ 1 := by
+  unfold tvDist
+  have hsum : (∑ t : T, |P₀ t - P₁ t|) ≤ ∑ t : T, (P₀ t + P₁ t) := by
+    refine Finset.sum_le_sum fun t _ ↦ ?_
+    have h0 := hP₀.1 t
+    have h1 := hP₁.1 t
+    rcases le_total (P₀ t) (P₁ t) with hle | hle
+    · rw [abs_of_nonpos (sub_nonpos.mpr hle)]; linarith
+    · rw [abs_of_nonneg (sub_nonneg.mpr hle)]; linarith
+  rw [Finset.sum_add_distrib, hP₀.2, hP₁.2] at hsum
+  linarith
 
 theorem tvDist_eq_zero_iff {T : Type*} [Fintype T] (P₀ P₁ : T → ℝ) :
     tvDist P₀ P₁ = 0 ↔ P₀ = P₁ := by
@@ -968,12 +1415,13 @@ theorem binaryExpectedLoss_complementary {Θ A T : Type*} [Fintype T]
   refine ⟨?_, ?_⟩ <;> unfold binaryExpectedLoss <;> simp [h00, h01, h10, h11]
 
 /-- **Proposition 7C(2) (Within-Budget TV-Indistinguishability Minimax Lower Bound, Eq. 6.8)**:
-For any probability distributions `P₀, P₁ : T → ℝ` with `tvDist P₀ P₁ ≤ ν` and any randomized
-terminal decision kernel `κ : T → ℝ` (`0 ≤ κ t ≤ 1`), the two complementary error risks sum to at
-least `1 - ν`, forcing worst-case expected regret `≥ (1 - ν) / 2`. -/
+For any genuine probability distributions `P₀, P₁ : T → ℝ` (`IsTranscriptPMF P₀`, `IsTranscriptPMF P₁`)
+with `tvDist P₀ P₁ ≤ ν` and any randomized terminal decision kernel `κ : T → ℝ` (`0 ≤ κ t ≤ 1`),
+the two complementary error risks sum to at least `1 - ν`, forcing worst-case expected regret
+`≥ (1 - ν) / 2`. -/
 theorem prop7C_2_tv_minimax_lower_bound {T : Type*} [Fintype T]
     (P₀ P₁ : T → ℝ)
-    (hP₀_sum : (∑ t : T, P₀ t) = 1) (hP₁_sum : (∑ t : T, P₁ t) = 1)
+    (hP₀ : IsTranscriptPMF P₀) (hP₁ : IsTranscriptPMF P₁)
     {ν : ℝ} (htv : tvDist P₀ P₁ ≤ ν)
     (κ : T → ℝ) (hκ : ∀ t : T, 0 ≤ κ t ∧ κ t ≤ 1) :
     1 - ν ≤ (∑ t : T, P₀ t * (1 - κ t)) + (∑ t : T, P₁ t * κ t) ∧
@@ -993,7 +1441,7 @@ theorem prop7C_2_tv_minimax_lower_bound {T : Type*} [Fintype T]
       ∑ t : T, (P₀ t * (1 - κ t) + P₁ t * κ t) :=
     Finset.sum_le_sum fun t _ ↦ hpt t
   have hlhs : (∑ t : T, (1 / 2 : ℝ) * (P₀ t + P₁ t - |P₀ t - P₁ t|)) = 1 - tvDist P₀ P₁ := by
-    rw [← Finset.mul_sum, Finset.sum_sub_distrib, Finset.sum_add_distrib, hP₀_sum, hP₁_sum]
+    rw [← Finset.mul_sum, Finset.sum_sub_distrib, Finset.sum_add_distrib, hP₀.2, hP₁.2]
     unfold tvDist; ring
   have hrhs : (∑ t : T, (P₀ t * (1 - κ t) + P₁ t * κ t)) =
       (∑ t : T, P₀ t * (1 - κ t)) + (∑ t : T, P₁ t * κ t) :=
@@ -1007,7 +1455,7 @@ theorem prop7C_2_tv_minimax_lower_bound {T : Type*} [Fintype T]
 kernel `κ*(t) = 1` if `P₁(t) ≤ P₀(t)` else `0`. -/
 theorem prop7C_2_likelihood_test_attains_sum_bound {T : Type*} [Fintype T]
     (P₀ P₁ : T → ℝ)
-    (hP₀_sum : (∑ t : T, P₀ t) = 1) (hP₁_sum : (∑ t : T, P₁ t) = 1) :
+    (hP₀ : IsTranscriptPMF P₀) (hP₁ : IsTranscriptPMF P₁) :
     let mlKernel (t : T) : ℝ := if P₁ t ≤ P₀ t then 1 else 0
     (∀ t : T, 0 ≤ mlKernel t ∧ mlKernel t ≤ 1) ∧
     (∑ t : T, P₀ t * (1 - mlKernel t)) + (∑ t : T, P₁ t * mlKernel t) =
@@ -1023,21 +1471,182 @@ theorem prop7C_2_likelihood_test_attains_sum_bound {T : Type*} [Fintype T]
     · rw [abs_of_nonneg (sub_nonneg.mpr hle)]; ring
     · rw [abs_of_nonpos (sub_nonpos.mpr (le_of_not_ge hle))]; ring
   simp_rw [hpt, ← Finset.mul_sum, Finset.sum_sub_distrib, Finset.sum_add_distrib,
-    hP₀_sum, hP₁_sum]
+    hP₀.2, hP₁.2]
   unfold tvDist; ring
 
-/-- **Proposition 7C(2) Candidate-Set Policy-Family Form (Eq. 6.8)**:
-If `θ₀, θ₁ ∈ V` have complementary unique zero-loss actions `a₀, a₁`, then for every within-budget
-observation policy `π : Pol` whose induced transcript distributions satisfy
-`tvDist (P π θ₀) (P π θ₁) ≤ ν` and every randomized terminal kernel `κ : T → ℝ`, the worst-case
-candidate expected regret across `θ ∈ V` is at least `(1 - ν) / 2`. -/
+/-- Universal branchwise shared-cost budget and step-horizon admissibility for observation trees
+under stochastic experiment outcomes (`obsKernel : E → Θ → Y → ℝ`). -/
+def ExpTree.BudgetAdmissible {E Y L J : Type*} [DecidableEq J]
+    (reqComp : E → Finset J) (w : J → ℝ) :
+    ℕ → Finset J → ℝ → ExpTree E Y L → Prop
+  | _, _, _, .stop _ => True
+  | 0, _, _, .run _ _ => False
+  | h + 1, U, b, .run e k =>
+      incCost w (reqComp e) U ≤ b ∧
+      ∀ y : Y, (k y).BudgetAdmissible reqComp w h (U ∪ reqComp e)
+        (b - incCost w (reqComp e) U)
+
+theorem ExpTree.BudgetAdmissible.toAdmissible {Θ E Y L J : Type*}
+    [DecidableEq Y] [DecidableEq J]
+    (obs : E → Θ → Y) {reqComp : E → Finset J} {w : J → ℝ}
+    {h : ℕ} {U : Finset J} {b : ℝ} (V : Finset Θ) {T : ExpTree E Y L}
+    (hB : T.BudgetAdmissible reqComp w h U b) :
+    T.Admissible obs reqComp w h U b V := by
+  induction h generalizing U b V T with
+  | zero =>
+    cases T with
+    | stop _ => trivial
+    | run _ _ => exact False.elim hB
+  | succ h ih =>
+    cases T with
+    | stop _ => trivial
+    | run e k =>
+      rcases hB with ⟨hcost, hcont⟩
+      exact ⟨hcost, fun y _ ↦ ih (obsFiber obs V e y) (hcont y)⟩
+
+/-- Terminal leaf-transcript probability distribution induced by observation tree `T` under
+stochastic observation kernel `obsKernel : E → Θ → Y → ℝ`. -/
+def ExpTree.leafProb {Θ E Y L : Type*} [Fintype Y] [DecidableEq L]
+    (obsKernel : E → Θ → Y → ℝ) : ExpTree E Y L → Θ → L → ℝ
+  | .stop l₀, _, l => if l = l₀ then 1 else 0
+  | .run e k, θ, l => ∑ y : Y, obsKernel e θ y * (k y).leafProb obsKernel θ l
+
+theorem ExpTree.leafProb_isTranscriptPMF {Θ E Y L : Type*}
+    [Fintype Y] [Fintype L] [DecidableEq L]
+    {obsKernel : E → Θ → Y → ℝ} (hK : ∀ e θ, IsTranscriptPMF (obsKernel e θ))
+    (T : ExpTree E Y L) (θ : Θ) :
+    IsTranscriptPMF (T.leafProb obsKernel θ) := by
+  induction T with
+  | stop l₀ =>
+    refine ⟨fun l ↦ by dsimp [ExpTree.leafProb]; split_ifs <;> norm_num, ?_⟩
+    simp [ExpTree.leafProb]
+  | run e k ih =>
+    refine ⟨fun l ↦ Finset.sum_nonneg fun y _ ↦ mul_nonneg ((hK e θ).1 y) ((ih y).1 l), ?_⟩
+    dsimp [ExpTree.leafProb]
+    rw [Finset.sum_comm]
+    have hrow : ∀ y : Y,
+        (∑ l : L, obsKernel e θ y * (k y).leafProb obsKernel θ l) = obsKernel e θ y := fun y ↦ by
+      rw [← Finset.mul_sum, (ih y).2, mul_one]
+    simp_rw [hrow]
+    exact (hK e θ).2
+
+/-- Canonical embedding of a deterministic observation map `obs : E → Θ → Y` as a stochastic
+observation kernel. -/
+def detObsKernel {Θ E Y : Type*} [DecidableEq Y] (obs : E → Θ → Y)
+    (e : E) (θ : Θ) (y : Y) : ℝ :=
+  if obs e θ = y then 1 else 0
+
+theorem detObsKernel_isTranscriptPMF {Θ E Y : Type*} [Fintype Y] [DecidableEq Y]
+    (obs : E → Θ → Y) (e : E) (θ : Θ) :
+    IsTranscriptPMF (detObsKernel obs e θ) :=
+  ⟨fun _ ↦ by dsimp [detObsKernel]; split_ifs <;> norm_num, by simp [detObsKernel]⟩
+
+/-- A complete sequence of experiment choices and returned observations leading to leaf `l`. -/
+inductive ExpTree.TraceTo {E Y L : Type*} :
+    ExpTree E Y L → List (E × Y) → L → Prop where
+  | stop (l : L) : TraceTo (.stop l) [] l
+  | run (e : E) (k : Y → ExpTree E Y L) (y : Y) (tr : List (E × Y)) (l : L) :
+      TraceTo (k y) tr l → TraceTo (.run e k) ((e, y) :: tr) l
+
+/-- Leaf labels retain the full observation history, rather than an arbitrary lossy statistic. -/
+def ExpTree.RecordsFullHistory {E Y L : Type*} (T : ExpTree E Y L) : Prop :=
+  ∀ tr tr' l, T.TraceTo tr l → T.TraceTo tr' l → tr = tr'
+
+theorem ExpTree.recordsFullHistory_stop {E Y L : Type*} (l : L) :
+    (ExpTree.stop l : ExpTree E Y L).RecordsFullHistory := by
+  intro tr tr' a h h'
+  cases h
+  cases h'
+  rfl
+
+/-- Admissible randomized shared-cost budgeted observation strategy at `(h, U, b)` with internal
+random seed `s : Seed` (`seedLaw` normalized) and seed-indexed admissible observation trees
+`treeOfSeed s : ExpTree E Y L`. Leaf labels must identify the full experiment/observation path. -/
+structure BudgetedObsStrategy (E Y J Seed L : Type*) [Fintype Seed] [DecidableEq J]
+    (reqComp : E → Finset J) (w : J → ℝ) (h : ℕ) (U : Finset J) (b : ℝ) where
+  seedLaw     : Seed → ℝ
+  seedLaw_pmf : IsTranscriptPMF seedLaw
+  treeOfSeed  : Seed → ExpTree E Y L
+  admissible  : ∀ s : Seed, (treeOfSeed s).BudgetAdmissible reqComp w h U b
+  recordsFullHistory : ∀ s : Seed, (treeOfSeed s).RecordsFullHistory
+
+/-- Induced probability distribution `P_θ^π` on the complete visible transcript `(s, l) : Seed × L`
+(including internal random seed `s` and realized leaf transcript `l`, Vol. I §4.2 Prop. 7C(2)). -/
+def BudgetedObsStrategy.transcriptLaw {Θ E Y J Seed L : Type*}
+    [Fintype Y] [Fintype Seed] [DecidableEq L] [DecidableEq J]
+    {reqComp : E → Finset J} {w : J → ℝ} {h : ℕ} {U : Finset J} {b : ℝ}
+    (π : BudgetedObsStrategy E Y J Seed L reqComp w h U b)
+    (obsKernel : E → Θ → Y → ℝ) (θ : Θ) (tl : Seed × L) : ℝ :=
+  π.seedLaw tl.1 * (π.treeOfSeed tl.1).leafProb obsKernel θ tl.2
+
+theorem BudgetedObsStrategy.transcriptLaw_isTranscriptPMF {Θ E Y J Seed L : Type*}
+    [Fintype Y] [Fintype Seed] [Fintype L] [DecidableEq L] [DecidableEq J]
+    {reqComp : E → Finset J} {w : J → ℝ} {h : ℕ} {U : Finset J} {b : ℝ}
+    (π : BudgetedObsStrategy E Y J Seed L reqComp w h U b)
+    {obsKernel : E → Θ → Y → ℝ} (hK : ∀ e θ, IsTranscriptPMF (obsKernel e θ)) (θ : Θ) :
+    IsTranscriptPMF (π.transcriptLaw obsKernel θ) := by
+  refine ⟨fun tl ↦ mul_nonneg (π.seedLaw_pmf.1 tl.1)
+    ((ExpTree.leafProb_isTranscriptPMF hK (π.treeOfSeed tl.1) θ).1 tl.2), ?_⟩
+  dsimp [BudgetedObsStrategy.transcriptLaw]
+  rw [Fintype.sum_prod_type]
+  have hrow : ∀ s : Seed,
+      (∑ l : L, π.seedLaw s * (π.treeOfSeed s).leafProb obsKernel θ l) = π.seedLaw s := fun s ↦ by
+    rw [← Finset.mul_sum, (ExpTree.leafProb_isTranscriptPMF hK (π.treeOfSeed s) θ).2, mul_one]
+  simp_rw [hrow]
+  exact π.seedLaw_pmf.2
+
+/-- **Proposition 7C(2) Admissible Shared-Cost Budgeted-Strategy Minimax Lower Bound (Eq. 6.8)**:
+If `θ₀, θ₁ ∈ V` have complementary unique zero-loss actions `a₀, a₁` and every admissible
+shared-cost budgeted observation strategy `π` at `(h, U, b)` satisfies
+`tvDist (π.transcriptLaw obsKernel θ₀) (π.transcriptLaw obsKernel θ₁) ≤ ν`, then EVERY admissible
+budgeted strategy `π` combined with EVERY randomized terminal decision kernel
+`κ : Seed × L → ℝ` (`0 ≤ κ t ≤ 1`) incurs worst-case expected regret `≥ (1 - ν) / 2`. -/
+theorem prop7C_2_budgeted_strategy_minimax_lower_bound
+    {Θ A E Y J Seed L : Type*}
+    [Fintype Y] [Fintype Seed] [Fintype L] [DecidableEq L] [DecidableEq J]
+    (reqComp : E → Finset J) (w : J → ℝ) (h : ℕ) (U : Finset J) (b : ℝ)
+    {obsKernel : E → Θ → Y → ℝ} (hK : ∀ e θ, IsTranscriptPMF (obsKernel e θ))
+    (loss : Θ → A → ℝ) {V : Finset Θ} {θ₀ θ₁ : Θ} (hθ₀ : θ₀ ∈ V) (hθ₁ : θ₁ ∈ V)
+    {a₀ a₁ : A}
+    (h00 : loss θ₀ a₀ = 0) (h01 : loss θ₀ a₁ = 1)
+    (h10 : loss θ₁ a₀ = 1) (h11 : loss θ₁ a₁ = 0)
+    {ν : ℝ}
+    (htv : ∀ π : BudgetedObsStrategy E Y J Seed L reqComp w h U b,
+      tvDist (π.transcriptLaw obsKernel θ₀) (π.transcriptLaw obsKernel θ₁) ≤ ν)
+    (π : BudgetedObsStrategy E Y J Seed L reqComp w h U b)
+    (κ : Seed × L → ℝ) (hκ : ∀ t : Seed × L, 0 ≤ κ t ∧ κ t ≤ 1) :
+    1 - ν ≤ binaryExpectedLoss loss a₀ a₁ θ₀ (π.transcriptLaw obsKernel θ₀) κ +
+            binaryExpectedLoss loss a₀ a₁ θ₁ (π.transcriptLaw obsKernel θ₁) κ ∧
+    (1 - ν) / 2 ≤ max
+      (binaryExpectedLoss loss a₀ a₁ θ₀ (π.transcriptLaw obsKernel θ₀) κ)
+      (binaryExpectedLoss loss a₀ a₁ θ₁ (π.transcriptLaw obsKernel θ₁) κ) ∧
+    (1 - ν) / 2 ≤
+      V.sup' ⟨θ₀, hθ₀⟩ fun θ ↦
+        binaryExpectedLoss loss a₀ a₁ θ (π.transcriptLaw obsKernel θ) κ := by
+  have hP₀ := π.transcriptLaw_isTranscriptPMF hK θ₀
+  have hP₁ := π.transcriptLaw_isTranscriptPMF hK θ₁
+  obtain ⟨heq₀, heq₁⟩ := binaryExpectedLoss_complementary loss h00 h01 h10 h11
+    (π.transcriptLaw obsKernel θ₀) (π.transcriptLaw obsKernel θ₁) κ
+  obtain ⟨hsum, hmax⟩ := prop7C_2_tv_minimax_lower_bound
+    (π.transcriptLaw obsKernel θ₀) (π.transcriptLaw obsKernel θ₁) hP₀ hP₁ (htv π) κ hκ
+  rw [← heq₀, ← heq₁] at hsum hmax
+  have hle₀ := Finset.le_sup'
+    (fun θ ↦ binaryExpectedLoss loss a₀ a₁ θ (π.transcriptLaw obsKernel θ) κ) hθ₀
+  have hle₁ := Finset.le_sup'
+    (fun θ ↦ binaryExpectedLoss loss a₀ a₁ θ (π.transcriptLaw obsKernel θ) κ) hθ₁
+  exact ⟨hsum, hmax, hmax.trans (max_le hle₀ hle₁)⟩
+
+/-- **Proposition 7C(2) General Normalized Policy-Family Form (Eq. 6.8)**:
+For any strategy index type `Pol` whose induced transcript distributions `P π θ` are genuine
+probability distributions (`IsTranscriptPMF (P π θ)`) with `tvDist (P π θ₀) (P π θ₁) ≤ ν`,
+worst-case candidate expected regret across `θ ∈ V` is at least `(1 - ν) / 2`. -/
 theorem prop7C_2_candidate_set_minimax_lower_bound {Θ A Pol T : Type*} [Fintype T]
     (loss : Θ → A → ℝ) {V : Finset Θ} {θ₀ θ₁ : Θ} (hθ₀ : θ₀ ∈ V) (hθ₁ : θ₁ ∈ V)
     {a₀ a₁ : A}
     (h00 : loss θ₀ a₀ = 0) (h01 : loss θ₀ a₁ = 1)
     (h10 : loss θ₁ a₀ = 1) (h11 : loss θ₁ a₁ = 0)
     (P : Pol → Θ → T → ℝ)
-    (hP_sum : ∀ (π : Pol) (θ : Θ), θ ∈ V → (∑ t : T, P π θ t) = 1)
+    (hP_pmf : ∀ (π : Pol) (θ : Θ), θ ∈ V → IsTranscriptPMF (P π θ))
     {ν : ℝ} (htv : ∀ π : Pol, tvDist (P π θ₀) (P π θ₁) ≤ ν)
     (π : Pol) (κ : T → ℝ) (hκ : ∀ t : T, 0 ≤ κ t ∧ κ t ≤ 1) :
     (1 - ν) / 2 ≤
@@ -1045,60 +1654,59 @@ theorem prop7C_2_candidate_set_minimax_lower_bound {Θ A Pol T : Type*} [Fintype
   obtain ⟨heq₀, heq₁⟩ :=
     binaryExpectedLoss_complementary loss h00 h01 h10 h11 (P π θ₀) (P π θ₁) κ
   have hlb := (prop7C_2_tv_minimax_lower_bound (P π θ₀) (P π θ₁)
-    (hP_sum π θ₀ hθ₀) (hP_sum π θ₁ hθ₁) (htv π) κ hκ).2
+    (hP_pmf π θ₀ hθ₀) (hP_pmf π θ₁ hθ₁) (htv π) κ hκ).2
   have hle₀ := Finset.le_sup' (fun θ ↦ binaryExpectedLoss loss a₀ a₁ θ (P π θ) κ) hθ₀
   have hle₁ := Finset.le_sup' (fun θ ↦ binaryExpectedLoss loss a₀ a₁ θ (P π θ) κ) hθ₁
   rw [heq₀] at hle₀; rw [heq₁] at hle₁
   exact le_trans hlb (max_le hle₀ hle₁)
 
 /-- **`ν = 0` Complete-Indistinguishability Corollary (Randomized Terminal Decision)**:
-When `tvDist P₀ P₁ = 0` (equivalently `P₀ = P₁`), every randomized terminal decision kernel
-`κ : T → ℝ` (`0 ≤ κ t ≤ 1`) incurs worst-case expected regret `≥ 1 / 2`, and `κ ≡ 1 / 2` attains
-`1 / 2`. -/
+When `tvDist P₀ P₁ = 0` (`P₀ = P₁`) for genuine distributions `IsTranscriptPMF P₀, P₁`, every
+randomized terminal decision kernel `κ : T → ℝ` (`0 ≤ κ t ≤ 1`) incurs worst-case expected regret
+`≥ 1 / 2`, and `κ ≡ 1 / 2` attains `1 / 2`. -/
 theorem prop7C_2_zero_tv_randomized {T : Type*} [Fintype T]
     (P₀ P₁ : T → ℝ)
-    (hP₀_sum : (∑ t : T, P₀ t) = 1) (hP₁_sum : (∑ t : T, P₁ t) = 1)
+    (hP₀ : IsTranscriptPMF P₀) (hP₁ : IsTranscriptPMF P₁)
     (htv0 : tvDist P₀ P₁ = 0) :
     (∀ κ : T → ℝ, (∀ t : T, 0 ≤ κ t ∧ κ t ≤ 1) →
       (1 / 2 : ℝ) ≤ max (∑ t : T, P₀ t * (1 - κ t)) (∑ t : T, P₁ t * κ t)) ∧
     max (∑ t : T, P₀ t * (1 - (1 / 2 : ℝ))) (∑ t : T, P₁ t * (1 / 2 : ℝ)) = 1 / 2 := by
   refine ⟨fun κ hκ ↦ ?_, ?_⟩
-  · linarith [(prop7C_2_tv_minimax_lower_bound P₀ P₁ hP₀_sum hP₁_sum (le_of_eq htv0) κ hκ).2]
+  · linarith [(prop7C_2_tv_minimax_lower_bound P₀ P₁ hP₀ hP₁ (le_of_eq htv0) κ hκ).2]
   · have h0 : (∑ t : T, P₀ t * (1 - (1 / 2 : ℝ))) = 1 / 2 := by
       have : (∑ t : T, P₀ t * (1 - (1 / 2 : ℝ))) = (∑ t : T, P₀ t) * (1 / 2 : ℝ) := by
         rw [← Finset.sum_mul]; norm_num
-      rw [this, hP₀_sum]; ring
-    have h1 : (∑ t : T, P₁ t * (1 / 2 : ℝ)) = 1 / 2 := by rw [← Finset.sum_mul, hP₁_sum]; ring
+      rw [this, hP₀.2]; ring
+    have h1 : (∑ t : T, P₁ t * (1 / 2 : ℝ)) = 1 / 2 := by rw [← Finset.sum_mul, hP₁.2]; ring
     rw [h0, h1, max_self]
 
 private theorem sum_point_mass_eq {T : Type*} [Fintype T] (P : T → ℝ)
-    (hP_nn : ∀ t : T, 0 ≤ P t) (hP_sum : (∑ t : T, P t) = 1)
-    {t₀ : T} (ht₀ : P t₀ = 1) (f : T → ℝ) :
+    (hP : IsTranscriptPMF P) {t₀ : T} (ht₀ : P t₀ = 1) (f : T → ℝ) :
     (∑ t : T, P t * f t) = f t₀ := by
   classical
   have herase_sum : (∑ t ∈ Finset.univ.erase t₀, P t) = 0 := by
     have hadd := Finset.add_sum_erase Finset.univ P (Finset.mem_univ t₀)
-    linarith
+    linarith [hP.2]
   have herase_zero : ∀ t ∈ Finset.univ.erase t₀, P t = 0 :=
-    (Finset.sum_eq_zero_iff_of_nonneg fun t _ ↦ hP_nn t).mp herase_sum
+    (Finset.sum_eq_zero_iff_of_nonneg fun t _ ↦ hP.1 t).mp herase_sum
   rw [← Finset.add_sum_erase Finset.univ (fun t ↦ P t * f t) (Finset.mem_univ t₀)]
   have htail : (∑ t ∈ Finset.univ.erase t₀, P t * f t) = 0 :=
     Finset.sum_eq_zero fun t ht ↦ by rw [herase_zero t ht, zero_mul]
   rw [htail, ht₀, one_mul, add_zero]
 
 /-- **`ν = 0` Complete-Indistinguishability Corollary (Deterministic Decision & Transcript)**:
-When `P₀ = P₁` (`tvDist P₀ P₁ = 0`) and the terminal decision kernel is deterministic
-(`∀ t, κ t = 0 ∨ κ t = 1`):
-1. If the observation transcript is deterministic (`∃ t₀, P₀ t₀ = 1` under `P₀ = P₁`), worst-case
-   regret is **identically `= 1`** (hence `≥ 1`);
+When `P₀ = P₁` (`tvDist P₀ P₁ = 0`, `IsTranscriptPMF P₀`) and the terminal decision kernel is
+deterministic (`∀ t, κ t = 0 ∨ κ t = 1`):
+1. If the observation transcript is deterministic / point-mass (`∃ t₀, P₀ t₀ = 1`), worst-case
+   regret is **identically `= 1`**;
 2. If `κ` chooses a transcript-independent deterministic action (`(∀ t, κ t = 0) ∨ (∀ t, κ t = 1)`),
-   worst-case expected regret is **identically `= 1`** (hence `≥ 1`);
+   worst-case expected regret is **identically `= 1`**;
 3. For any identical distribution `P₀ = P₁`, the risk sum equals `1` and there exists a
    positive-probability transcript `t` (`0 < P₀ t`) on which realized conditional worst-case regret
    `max (1 - κ t) (κ t) = 1`. -/
 theorem prop7C_2_zero_tv_deterministic {T : Type*} [Fintype T]
     (P₀ P₁ : T → ℝ)
-    (hP₀_nn : ∀ t : T, 0 ≤ P₀ t) (hP₀_sum : (∑ t : T, P₀ t) = 1)
+    (hP₀ : IsTranscriptPMF P₀)
     (heq : P₀ = P₁)
     (κ : T → ℝ) (hκ : ∀ t : T, κ t = 0 ∨ κ t = 1) :
     ((∃ t₀ : T, P₀ t₀ = 1) →
@@ -1111,25 +1719,119 @@ theorem prop7C_2_zero_tv_deterministic {T : Type*} [Fintype T]
       ∃ t : T, 0 < P₀ t ∧ max (1 - κ t) (κ t) = 1) := by
   subst heq
   refine ⟨fun ⟨t₀, ht₀⟩ ↦ ?_, fun hconst ↦ ?_, ?_⟩
-  · rw [sum_point_mass_eq P₀ hP₀_nn hP₀_sum ht₀ (fun t ↦ 1 - κ t),
-      sum_point_mass_eq P₀ hP₀_nn hP₀_sum ht₀ κ]
+  · rw [sum_point_mass_eq P₀ hP₀ ht₀ (fun t ↦ 1 - κ t),
+      sum_point_mass_eq P₀ hP₀ ht₀ κ]
     have hval : max (1 - κ t₀) (κ t₀) = 1 := by
       rcases hκ t₀ with hk0 | hk1 <;> [rw [hk0]; rw [hk1]] <;> norm_num
     exact ⟨hval, le_of_eq hval.symm⟩
   · have hval : max (∑ t : T, P₀ t * (1 - κ t)) (∑ t : T, P₀ t * κ t) = 1 := by
-      rcases hconst with hall0 | hall1 <;> [simp_rw [hall0]; simp_rw [hall1]] <;> simp [hP₀_sum]
+      rcases hconst with hall0 | hall1 <;> [simp_rw [hall0]; simp_rw [hall1]] <;> simp [hP₀.2]
     exact ⟨hval, le_of_eq hval.symm⟩
   · refine ⟨?_, ?_⟩
     · rw [← Finset.sum_add_distrib]
       have hpt : ∀ t : T, P₀ t * (1 - κ t) + P₀ t * κ t = P₀ t := fun _ ↦ by ring
-      simp_rw [hpt, hP₀_sum]
+      simp_rw [hpt, hP₀.2]
     · have hex : ∃ t : T, 0 < P₀ t := Classical.byContradiction fun hnot ↦ by
         have hall0 : ∀ t ∈ (Finset.univ : Finset T), P₀ t = 0 := fun t _ ↦
-          le_antisymm (le_of_not_gt fun hpos ↦ hnot ⟨t, hpos⟩) (hP₀_nn t)
+          le_antisymm (le_of_not_gt fun hpos ↦ hnot ⟨t, hpos⟩) (hP₀.1 t)
         have hzero : (∑ t : T, P₀ t) = 0 := Finset.sum_eq_zero hall0
-        linarith
+        linarith [hP₀.2]
       rcases hex with ⟨t, ht_pos⟩
       refine ⟨t, ht_pos, ?_⟩
       rcases hκ t with hk0 | hk1 <;> [rw [hk0]; rw [hk1]] <;> norm_num
+
+/-- Fair-coin transcript distribution `P(false) = P(true) = 1/2` on `Bool`. -/
+noncomputable def fairCoinTranscriptLaw : Bool → ℝ :=
+  fun _ ↦ 1 / 2
+
+theorem fairCoinTranscriptLaw_isTranscriptPMF : IsTranscriptPMF fairCoinTranscriptLaw :=
+  ⟨fun _ ↦ by norm_num [fairCoinTranscriptLaw], by simp [fairCoinTranscriptLaw]⟩
+
+/-- A genuine budget-zero strategy exposing an independent fair seed in its complete transcript. -/
+noncomputable def fairCoinStoppingStrategy :
+    BudgetedObsStrategy Empty Unit Unit Bool Unit
+      (fun e ↦ Empty.elim e) (fun _ ↦ 1) 0 ∅ 0 where
+  seedLaw := fairCoinTranscriptLaw
+  seedLaw_pmf := fairCoinTranscriptLaw_isTranscriptPMF
+  treeOfSeed := fun _ ↦ .stop ()
+  admissible := fun _ ↦ by trivial
+  recordsFullHistory := fun _ ↦ ExpTree.recordsFullHistory_stop ()
+
+/-- The strategy-induced full transcript law is fair under both hypotheses, without any
+assumption about an externally supplied transcript distribution. -/
+theorem fairCoinStoppingStrategy_transcriptLaw (θ s : Bool) :
+    fairCoinStoppingStrategy.transcriptLaw
+      (detObsKernel (fun e : Empty ↦ (Empty.elim e : Bool → Unit))) θ (s, ()) = 1 / 2 := by
+  simp [BudgetedObsStrategy.transcriptLaw, fairCoinStoppingStrategy,
+    ExpTree.leafProb, fairCoinTranscriptLaw]
+
+/-- Complementary 0-1 binary loss on `Bool` (`a₀ = false` optimal for `θ₀ = false`,
+`a₁ = true` optimal for `θ₁ = true`). -/
+def compBinaryLoss (θ a : Bool) : ℝ :=
+  if a = θ then 0 else 1
+
+/-- Deterministic `{0, 1}`-valued decision kernel induced by a deterministic decoder `d : T → Bool`
+(`1` when `d t = false` selects `a₀ = false`, `0` when `d t = true` selects `a₁ = true`). -/
+def detDecoderKernel {T : Type*} (d : T → Bool) (t : T) : ℝ :=
+  if d t = false then 1 else 0
+
+/-- Conditional on every realized transcript, a deterministic binary decoder has worst-case
+loss one. This does not interchange the model maximum with expectation over a random transcript. -/
+theorem prop7C_2_deterministic_decoder_conditional_worst_case {T : Type*}
+    (d : T → Bool) (t : T) :
+    max (compBinaryLoss false (d t)) (compBinaryLoss true (d t)) = 1 := by
+  cases d t <;> norm_num [compBinaryLoss]
+
+/-- **Explicit Fair-Coin vs. Point-Mass Transcript Witness at `ν = 0`**:
+1. On an identical fair-coin transcript law (`P₀ = P₁ = fairCoinTranscriptLaw`, `IsTranscriptPMF`,
+   `tvDist = 0`), a **deterministic** transcript decoder `d = id : Bool → Bool` extracts the
+   transcript's internal coin flip to achieve expected regret **`1 / 2`** under both mechanisms
+   (`max = 1 / 2 < 1`);
+2. Conversely, on **any** identical deterministic / point-mass transcript law
+   (`IsTranscriptPMF P`, `∃ t₀, P t₀ = 1`, `tvDist P P = 0`), **every** deterministic decoder
+   `d : T → Bool` is forced to suffer worst-case expected regret **identically `= 1`**. -/
+theorem prop7C_2_fair_coin_vs_point_mass_witness :
+    IsTranscriptPMF fairCoinTranscriptLaw ∧
+    tvDist fairCoinTranscriptLaw fairCoinTranscriptLaw = 0 ∧
+    (∀ t : Bool, detDecoderKernel (id : Bool → Bool) t = 0 ∨
+                 detDecoderKernel (id : Bool → Bool) t = 1) ∧
+    binaryExpectedLoss compBinaryLoss false true false
+      fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool)) = 1 / 2 ∧
+    binaryExpectedLoss compBinaryLoss false true true
+      fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool)) = 1 / 2 ∧
+    max
+      (binaryExpectedLoss compBinaryLoss false true false
+        fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool)))
+      (binaryExpectedLoss compBinaryLoss false true true
+        fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool))) = 1 / 2 ∧
+    (∀ {T : Type} [Fintype T] (P : T → ℝ),
+      IsTranscriptPMF P → (∃ t₀ : T, P t₀ = 1) →
+      ∀ d : T → Bool,
+        max
+          (binaryExpectedLoss compBinaryLoss false true false P (detDecoderKernel d))
+          (binaryExpectedLoss compBinaryLoss false true true P (detDecoderKernel d)) = 1) := by
+  have hpmf : IsTranscriptPMF fairCoinTranscriptLaw := fairCoinTranscriptLaw_isTranscriptPMF
+  have htv0 : tvDist fairCoinTranscriptLaw fairCoinTranscriptLaw = 0 :=
+    (tvDist_eq_zero_iff _ _).mpr rfl
+  have hdet_id : ∀ t : Bool,
+      detDecoderKernel (id : Bool → Bool) t = 0 ∨ detDecoderKernel (id : Bool → Bool) t = 1 :=
+    fun t ↦ by cases t <;> simp [detDecoderKernel]
+  have hloss0 : binaryExpectedLoss compBinaryLoss false true false
+      fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool)) = 1 / 2 := by
+    simp [binaryExpectedLoss, fairCoinTranscriptLaw, detDecoderKernel,
+      compBinaryLoss]
+  have hloss1 : binaryExpectedLoss compBinaryLoss false true true
+      fairCoinTranscriptLaw (detDecoderKernel (id : Bool → Bool)) = 1 / 2 := by
+    simp [binaryExpectedLoss, fairCoinTranscriptLaw, detDecoderKernel,
+      compBinaryLoss]
+  refine ⟨hpmf, htv0, hdet_id, hloss0, hloss1, by rw [hloss0, hloss1, max_self], ?_⟩
+  intro T _ P hP hpt d
+  obtain ⟨heq₀, heq₁⟩ := binaryExpectedLoss_complementary compBinaryLoss
+    (θ₀ := false) (θ₁ := true) (a₀ := false) (a₁ := true)
+    rfl rfl rfl rfl P P (detDecoderKernel d)
+  rw [heq₀, heq₁]
+  have hdet_d : ∀ t : T, detDecoderKernel d t = 0 ∨ detDecoderKernel d t = 1 := fun t ↦ by
+    dsimp [detDecoderKernel]; cases d t <;> simp
+  exact ((prop7C_2_zero_tv_deterministic P P hP rfl (detDecoderKernel d) hdet_d).1 hpt).1
 
 end AlayaFormal.Sequential.MinimaxExperimentTree
