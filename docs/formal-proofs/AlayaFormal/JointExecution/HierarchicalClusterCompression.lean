@@ -306,7 +306,7 @@ state. Following that subtree can save an abstract decision. All other actions
 must strictly decrease the rank on every supported observation. -/
 structure DecisionRank (E : CausalExecModel p) where
   rank : E.X → ℕ
-  progress : ∀ x a, (∃ y ∈ E.support x a, E.successor x a y = x) ∨
+  progress : ∀ x a, E.terminal x = false → (∃ y ∈ E.support x a, E.successor x a y = x) ∨
     ∀ y ∈ E.support x a, rank (E.successor x a y) < rank x
 
 theorem DecisionRank.normalize {E : CausalExecModel p} (r : DecisionRank E)
@@ -318,8 +318,8 @@ theorem DecisionRank.normalize {E : CausalExecModel p} (r : DecisionRank E)
     cases h with
     | zero => exact False.elim legal
     | succ h =>
-      choose q hq using fun y (hy : y ∈ E.support x a) => ih y _ h (legal y hy)
-      rcases r.progress x a with ⟨y,hy,he⟩ | decrease
+      choose q hq using fun y (hy : y ∈ E.support x a) => ih y _ h (legal.2 y hy)
+      rcases r.progress x a legal.1 with ⟨y,hy,he⟩ | decrease
       · obtain ⟨hl,hb,hm,hu⟩ := hq y hy
         rw [he] at hl hb hm hu
         refine ⟨q y hy, hl, fun i => ?_, ?_, ?_⟩
@@ -339,7 +339,7 @@ theorem DecisionRank.normalize {E : CausalExecModel p} (r : DecisionRank E)
         obtain ⟨k,hk⟩ := Nat.exists_eq_succ_of_ne_zero (show r.rank x ≠ 0 by omega)
         refine ⟨.act a child, ?_⟩
         rw [hk]
-        apply certified_act E x a child k _ _ _
+        apply certified_act E x a child k _ _ _ legal.1
           (CausalPolicy.resource_nonneg _ _) (CausalPolicy.worstLoss_nonneg _ _)
         intro y hy
         simp only [child, dite_eq_left hy]
@@ -388,11 +388,12 @@ theorem replay_certified (δpos : ∀ i, 0 ≤ δ i) (ηpos : 0 ≤ η)
     | zero => exact False.elim legal
     | succ h =>
       apply certified_act
+      · exact legal.1
       · intro i
         exact add_nonneg (CausalPolicy.resource_nonneg _ _ _) (mul_nonneg (Nat.cast_nonneg _) (δpos i))
       · exact add_nonneg (CausalPolicy.worstLoss_nonneg _ _) ηpos
       · intro y hy
-        obtain ⟨hl,hb,hm,hu⟩ := ih y _ h (legal y hy)
+        obtain ⟨hl,hb,hm,hu⟩ := ih y _ h (legal.2 y hy)
         have bm := CausalPolicy.branch_memory (E := F) x a next y hy
         have bu := CausalPolicy.branch_loss (E := F) x a next y hy
         refine ⟨hl, fun i => ?_, ?_, ?_, hu.trans (add_le_add bu le_rfl)⟩
@@ -416,7 +417,14 @@ clock. With identical clocks ordinary replay needs no rank. -/
 structure WeakClusterPair (I : Type) {m : ℕ} (L : Fin m → Type)
     (E A : CausalExecModel p) (δ : Resource p) (Δ : ℕ) (η : ℚ) (clock : ℕ) where
   carrier : A.X ≃ HierConfig I L
+  concrete : E.X ≃ GlobalConfig I L
+  empty : ∀ j, L j
+  memIf : I → ℕ
+  memLoc : ∀ j, L j → ℕ
+  empty_free : ∀ j, memLoc j (empty j) = 0
   compression : MacroCompressionMorphism A E
+  represents_iff : ∀ h x, compression.represents h x ↔ concrete x = embed empty (carrier h)
+  active_peak : ∀ h, hierMem memIf memLoc (carrier h) ≤ compression.peakBound
   relaxation : SimulationRelaxMorphism E (couplingRelaxation A δ Δ η clock)
   cost_nonneg : ∀ i, 0 ≤ δ i
   loss_nonneg : 0 ≤ η
@@ -442,76 +450,117 @@ theorem WeakClusterPair.transfer (pair : WeakClusterPair I L E A δ Δ η clock)
   exact ⟨⟨CouplingCredit.replay q, ha, fun i => (rb i).trans ((add_le_add (hr i) le_rfl).trans (hb i)),
     rm.trans ((Nat.add_le_add_right hmem _).trans hm)⟩, ru.trans (add_le_add hu le_rfl)⟩
 
-/-- Exact slack accounting uses rational subtraction for resources and guarded natural
-subtraction for memory. The guard excludes underflow in both reservations. -/
+theorem WeakClusterPair.represents_embed (pair : WeakClusterPair I L E A δ Δ η clock) (h : A.X) :
+    pair.compression.represents h (pair.concrete.symm (embed pair.empty (pair.carrier h))) :=
+  (pair.represents_iff _ _).mpr (pair.concrete.apply_symm_apply _)
+
+/-- At every macro boundary the concrete cache contains only the active local state. -/
+theorem WeakClusterPair.represented_peak (pair : WeakClusterPair I L E A δ Δ η clock)
+    {h x} (rep : pair.compression.represents h x) :
+    globalMem pair.memIf pair.memLoc (pair.concrete x) ≤ pair.compression.peakBound := by
+  rw [(pair.represents_iff h x).mp rep, activeCluster_embed_eliminates_cross_peak
+    pair.empty pair.memIf pair.memLoc pair.empty_free]
+  exact pair.active_peak h
+
+/-- The declared planning peak and the resident initial snapshot with its control
+memory must both fit. Guarded subtraction reserves the per-decision credit. -/
 structure ClusterReserve (pair : WeakClusterPair I L E A δ Δ η clock)
-    (B P : Resource p) (M ctrl : ℕ) : Prop where
-  paid : ∀ i, 0 ≤ P i
+    (floor : ControlFloor p) (P : Resource p) (M ctrl planningPeak : ℕ) : Prop where
+  covered : floor.Covered P ctrl planningPeak
   fits : ctrl + Δ ≤ M
   peak : pair.compression.peakBound + ctrl ≤ M
+  planning : planningPeak ≤ M
+
+private theorem finite_relaxed_value {B : Resource p} {M : ℕ} {u : ℝ}
+    (hu : VRel E B M ≤ u) : ((VRel E B M).toReal : EReal) = VRel E B M :=
+  EReal.coe_toReal (ne_of_lt (hu.trans_lt (EReal.coe_lt_top _)))
+    (ne_of_gt ((EReal.bot_lt_coe (0 : ℝ)).trans_le zero_lower_bound))
 
 theorem thmOP1A_hierarchical_resource_slack_frontier_sandwich
-    (pair : WeakClusterPair I L E A δ Δ η clock)
-    (B P : Resource p) (M ctrl : ℕ) (res : ClusterReserve pair B P M ctrl)
+    (pair : WeakClusterPair I L E A δ Δ η clock) (floor : ControlFloor p)
+    (B P : Resource p) (M ctrl planningPeak : ℕ) (res : ClusterReserve pair floor P M ctrl planningPeak)
     (feas : RelaxedController F (fun i => B i - P i - A.horizon * δ i) (M - ctrl - Δ)) :
-    VRel F B M ≤ VRel E B M ∧ VRel E B M ≤ VTot E B M ∧
-    VTot E B M ≤ VRel A (B - P) (M - ctrl) ∧
+    VRel F B M ≤ VRel E B M ∧ VRel E B M ≤ VTot E floor B M ∧
+    VTot E floor B M ≤ VRel A (B - P) (M - ctrl) ∧
     VRel A (B - P) (M - ctrl) ≤
-      VRel F (fun i => B i - P i - A.horizon * δ i) (M - ctrl - Δ) + η := by
+      VRel F (fun i => B i - P i - A.horizon * δ i) (M - ctrl - Δ) + ((η : ℝ) : EReal) ∧
+    ∀ h x, pair.compression.represents h x →
+      globalMem pair.memIf pair.memLoc (pair.concrete x) + ctrl ≤ M := by
   let tight := fun i => B i - P i - A.horizon * δ i
   have lift (c : RelaxedController F tight (M-ctrl-Δ)) := pair.transfer (b' := B-P)
     (m' := M-ctrl) c (fun i => by change _ ≤ B i - P i; dsimp [tight]; linarith)
     (by have := res.fits; omega)
-  have pay (a : RelaxedController A (B-P) (M-ctrl)) :
-      ∃ c : FullResourceController E B M, c.policy.worstLoss E.initial ≤ a.policy.worstLoss A.initial := by
+  have fits {h x} (rep : pair.compression.represents h x) :
+      globalMem pair.memIf pair.memLoc (pair.concrete x) + ctrl ≤ M :=
+    (Nat.add_le_add_right (pair.represented_peak rep) ctrl).trans res.peak
+  refine ⟨pair.relaxation.value_le, optimistic_control_free_le_total, ?_, ?_, fun _ _ rep => fits rep⟩
+  · apply le_iInf
+    intro a
     let f := pair.compression
     obtain ⟨hl,hr,hm,hu⟩ := f.expand_sound a.policy _ _ A.horizon (B-P)
       (a.policy.worstLoss A.initial) f.initial a.legal a.budget le_rfl
-    exact ⟨⟨f.expand a.policy A.initial E.initial, P, res.paid, ctrl, ctrl, E.initial, rfl,
-      PolicyDAG.legal_mono _ _ hl f.horizon, fun i => by
+    let resident := globalMem pair.memIf pair.memLoc (pair.concrete E.initial) + ctrl
+    let c : FullResourceController E floor B M := {
+      policy := f.expand a.policy A.initial E.initial
+      paid := P
+      controlMemory := ctrl
+      planningPeak := max planningPeak resident
+      covers := ⟨res.covered.1, res.covered.2.1, res.covered.2.2.trans (le_max_left _ _)⟩
+      afterPlanning := E.initial
+      preserves_initial := rfl
+      legal := PolicyDAG.legal_mono _ _ hl f.horizon
+      budget := fun i => by
         have h := hr i
         change _ ≤ B i - P i at h
-        linarith,
-      (Nat.add_le_add_right hm _).trans res.peak, by have := res.fits; omega⟩, hu⟩
-  obtain ⟨a,_⟩ := lift feas
-  obtain ⟨c,_⟩ := pay a
-  refine ⟨pair.relaxation.value_le c.strip, optimistic_control_free_le_total c, ?_, ?_⟩
-  · apply le_csInf (s := relaxedLosses A (B-P) (M-ctrl)) ⟨_,a,rfl⟩
-    rintro u ⟨b,rfl⟩
-    obtain ⟨z,hz⟩ := pay b
-    exact (csInf_le (total_bdd E B M) ⟨z,rfl⟩).trans (by exact_mod_cast hz)
-  · apply sub_le_iff_le_add.mp
-    apply le_csInf (s := relaxedLosses F tight (M-ctrl-Δ)) ⟨_,feas,rfl⟩
-    rintro u ⟨b,rfl⟩
-    obtain ⟨z,hz⟩ := lift b
-    have lo : VRel A (B-P) (M-ctrl) ≤ (z.policy.worstLoss A.initial : ℝ) :=
-      csInf_le (relaxed_bdd _ _ _) ⟨z,rfl⟩
-    have hu : (z.policy.worstLoss A.initial : ℝ) ≤ (b.policy.worstLoss (F).initial : ℝ) + η := by
-      exact_mod_cast hz
-    linarith
+        linarith
+      memory := (Nat.add_le_add_right hm _).trans res.peak
+      planning_coexistence := max_le res.planning (fits f.initial) }
+    exact (VTot_le_loss c).trans (by exact_mod_cast hu)
+  · obtain ⟨a,_⟩ := lift feas
+    let v := (VRel A (B-P) (M-ctrl)).toReal
+    have hv : (v : EReal) = VRel A (B-P) (M-ctrl) := finite_relaxed_value (VRel_le_loss a)
+    have lower : ((v - (η : ℝ) : ℝ) : EReal) ≤ VRel F tight (M-ctrl-Δ) := by
+      apply le_iInf
+      intro b
+      obtain ⟨z,hz⟩ := lift b
+      have h := VRel_le_loss z
+      rw [← hv] at h
+      apply EReal.coe_le_coe_iff.mpr
+      have bound := EReal.coe_le_coe_iff.mp h
+      have hz' : (z.policy.worstLoss A.initial : ℝ) ≤ (b.policy.worstLoss (F).initial : ℝ) + η := by
+        exact_mod_cast hz
+      linarith
+    rw [← hv, ← sub_add_cancel v (η : ℝ), EReal.coe_add]
+    exact add_le_add lower le_rfl
 
 theorem thmOP1A_zero_coupling_exact_closure
     (pair : WeakClusterPair I L E A 0 0 0 clock) (B : Resource p) (M : ℕ)
     (peak : pair.compression.peakBound ≤ M)
     (feas : RelaxedController (couplingRelaxation A 0 0 0 clock) B M) :
     VRel (couplingRelaxation A 0 0 0 clock) B M = VRel E B M ∧ VRel A B M = VRel E B M := by
-  have h := thmOP1A_hierarchical_resource_slack_frontier_sandwich pair B 0 M 0
-    ⟨fun _ => le_rfl, by simp, by simpa using peak⟩ (by simpa using feas)
-  simp only [Pi.zero_apply, sub_zero, mul_zero, Nat.sub_zero, Rat.cast_zero, add_zero] at h
-  obtain ⟨h₁,h₂,h₃,h₄⟩ := h
+  have h := thmOP1A_hierarchical_resource_slack_frontier_sandwich pair (zeroFloor p) B 0 M 0 0
+    ⟨⟨fun _ => le_rfl, le_rfl, le_rfl⟩, by simp, by simpa using peak, Nat.zero_le _⟩
+    (by simpa using feas)
+  simp only [Pi.zero_apply, sub_zero, mul_zero, Nat.sub_zero, Rat.cast_zero, EReal.coe_zero, add_zero] at h
+  obtain ⟨h₁,h₂,h₃,h₄,_⟩ := h
   exact ⟨le_antisymm h₁ (h₂.trans (h₃.trans h₄)), le_antisymm (h₄.trans h₁) (h₂.trans h₃)⟩
 
 theorem thmOP1A_explicit_additive_gap_under_sensitivity
-    (pair : WeakClusterPair I L E A δ Δ η clock)
-    (B P : Resource p) (M ctrl : ℕ) (res : ClusterReserve pair B P M ctrl)
+    (pair : WeakClusterPair I L E A δ Δ η clock) (floor : ControlFloor p)
+    (B P : Resource p) (M ctrl planningPeak : ℕ) (res : ClusterReserve pair floor P M ctrl planningPeak)
     (feas : RelaxedController F (fun i => B i - P i - A.horizon * δ i) (M-ctrl-Δ))
     (U lower Λ : ℝ) (upperCert : VRel A (B-P) (M-ctrl) ≤ U) (lowerCert : lower ≤ VRel F B M)
     (sensitivity :
-      VRel F (fun i => B i - P i - A.horizon * δ i) (M-ctrl-Δ) - VRel F B M ≤
+      (VRel F (fun i => B i - P i - A.horizon * δ i) (M-ctrl-Δ)).toReal - (VRel F B M).toReal ≤
         Λ * ∑ i, ((B i - (B i - P i - A.horizon * δ i) : ℚ) : ℝ)) :
-    0 ≤ U - lower ∧ U - lower ≤ (U - VRel A (B-P) (M-ctrl)) + (VRel F B M - lower) +
+    0 ≤ U - lower ∧ U - lower ≤ (U - (VRel A (B-P) (M-ctrl)).toReal) + ((VRel F B M).toReal - lower) +
       η + Λ * ∑ i, ((P i + A.horizon * δ i : ℚ) : ℝ) := by
-  obtain ⟨h₁,h₂,h₃,h⟩ := thmOP1A_hierarchical_resource_slack_frontier_sandwich pair B P M ctrl res feas
+  obtain ⟨h₁,h₂,h₃,h,_⟩ := thmOP1A_hierarchical_resource_slack_frontier_sandwich pair floor B P M ctrl
+    planningPeak res feas
+  have chain := h₁.trans (h₂.trans h₃)
+  have endpoints := EReal.coe_le_coe_iff.mp (lowerCert.trans (chain.trans upperCert))
+  rw [← finite_relaxed_value upperCert, ← finite_relaxed_value (VRel_le_loss feas), ← EReal.coe_add] at h
+  have gap := EReal.coe_le_coe_iff.mp h
   have bill (i : Fin p) : B i - (B i - P i - A.horizon * δ i) = P i + A.horizon * δ i := by ring
   simp_rw [bill] at sensitivity
   constructor <;> linarith
@@ -540,16 +589,23 @@ abbrev Hier := HierConfig (Fin 2) Local
 def empty (j : Fin 2) : Local j := 0
 def start (i : Fin 2) : Hier := (i, ⟨0,1⟩)
 def goal (i : Fin 2) : Hier := (i, ⟨1,1⟩)
-def ready (x : Full) : Bool := decide (x.2 1 ≠ 0)
-def observe (x : Full) : Hier := if ready x then goal x.1 else start x.1
+def abandoned (i : Fin 2) : Hier := (i, ⟨1,2⟩)
+def ready (x : Full) : Bool := decide (x.2 1 = 1)
+def finished (x : Full) : Bool := decide (x.2 1 ≠ 0)
+def observe (x : Full) : Hier :=
+  if ready x then goal x.1 else if finished x then abandoned x.1 else start x.1
+def onlineView (x : Full) : Hier := if ready x then goal x.1 else start x.1
 def resident (h : Hier) := ready (embed empty h)
 
 /-- Eviction releases the old cluster, retaining the interface and any recovery already
 present. Installation is disabled until the old cluster is empty; a direct shortcut
 can recover in one step without first clearing the old cluster. -/
-inductive Atomic | evict | install | shortcut deriving DecidableEq
+inductive Atomic | evict | install | shortcut | abandon deriving DecidableEq
+inductive Decision | wait | recover | abandon deriving DecidableEq
 
-instance : Fintype Atomic := ⟨{.evict,.install,.shortcut}, by intro a; cases a <;> decide⟩
+instance : Fintype Decision := ⟨{.wait,.recover,.abandon}, by intro a; cases a <;> decide⟩
+
+instance : Fintype Atomic := ⟨{.evict,.install,.shortcut,.abandon}, by intro a; cases a <;> decide⟩
 
 def clear (x : Full) : Full := (x.1, Function.update x.2 0 0)
 
@@ -557,6 +613,17 @@ def next (x : Full) : Atomic → Full
   | .evict => clear x
   | .install => if x.2 0 = 0 then embed empty (goal x.1) else x
   | .shortcut => embed empty (goal x.1)
+  | .abandon => embed empty (abandoned x.1)
+
+/-- The cache budget counts occupied local slots. The interface is a control label. -/
+def slotMem (_ : Fin 2) (s : Fin 3) : ℕ := if s = 0 then 0 else 1
+
+def atomicCharge (credit : Bool) : Atomic → ℕ
+  | .evict => if credit then 1 else 0
+  | .install | .shortcut => 1
+  | .abandon => 0
+
+def cachePeak (x y : Full) := max (globalMem (fun _ => 0) slotMem x) (globalMem (fun _ => 0) slotMem y)
 
 noncomputable abbrev physical (credit : Bool) : CausalExecModel 1 where
   X := Full
@@ -572,13 +639,10 @@ noncomputable abbrev physical (credit : Bool) : CausalExecModel 1 where
   support _ _ := Finset.univ
   support_nonempty _ _ := Finset.univ_nonempty
   successor x a _ := next x a
-  cost _ a _ _ := match a with
-    | .evict => if credit then 1 else 0
-    | .install | .shortcut => 1
-  cost_nonneg _ a _ _ := by cases a <;> cases credit <;> decide
-  peak x a _ := max (globalMem Fin.val (fun _ s => if s = 0 then 0 else 1) x)
-    (globalMem Fin.val (fun _ s => if s = 0 then 0 else 1) (next x a))
-  terminal _ := true
+  cost _ a _ _ := atomicCharge credit a
+  cost_nonneg _ _ _ _ := Nat.cast_nonneg _
+  peak x a _ := cachePeak x (next x a)
+  terminal := finished
   loss x := if ready x then 0 else 1
   loss_nonneg x := by split <;> decide
   horizon := 2
@@ -588,7 +652,7 @@ def creditRate (credit : Bool) : Resource 1 := fun _ => if credit then 1 else 0
 
 abbrev executable (credit : Bool) : CausalExecModel 1 where
   X := Hier
-  A := Bool
+  A := Decision
   Y := Unit
   finiteX := inferInstance
   finiteA := inferInstance
@@ -599,11 +663,14 @@ abbrev executable (credit : Bool) : CausalExecModel 1 where
   initial := start 0
   support _ _ := Finset.univ
   support_nonempty _ _ := Finset.univ_nonempty
-  successor h recover _ := if recover then goal h.1 else h
-  cost _ recover _ _ := if recover then quote credit else 0
+  successor h a _ := match a with
+    | .wait => h
+    | .recover => goal h.1
+    | .abandon => abandoned h.1
+  cost _ a _ _ := if a = .recover then quote credit else 0
   cost_nonneg _ a _ _ := by cases a <;> cases credit <;> decide
-  peak h recover _ := if recover then h.1.val + 1 else 0
-  terminal _ := true
+  peak _ a _ := if a = .wait then 0 else 1
+  terminal h := finished (embed empty h)
   loss h := if resident h then 0 else 1
   loss_nonneg h := by split <;> decide
   horizon := 1
@@ -620,37 +687,46 @@ theorem switch_states (i : Fin 2) :
     next (embed empty (start i)) .shortcut = embed empty (goal i) := by
   fin_cases i <;> decide
 
-private theorem evict_safe : ∀ h : Hier, (physical false).peak (embed empty h) .evict () ≤ 2 := by
+private theorem evict_safe : ∀ h : Hier, (physical false).peak (embed empty h) .evict () ≤ 1 := by
   decide +kernel
-private theorem install_safe : ∀ h : Hier, (physical false).peak (clear (embed empty h)) .install () ≤ 2 := by
+private theorem install_safe : ∀ h : Hier, (physical false).peak (clear (embed empty h)) .install () ≤ 1 := by
   decide +kernel
 
 def compression (b : Bool) : MacroCompressionMorphism (executable b) (physical b) where
   represents h x := x = embed empty h
   initial := rfl
   span := 2
-  peakBound := 2
-  fragment _ _ a := if (a : Bool) then switchTree b else .exit ()
-  fragment_verified h x a hx := by
+  peakBound := 1
+  fragment _ _ a := match a with
+    | .wait => .exit ()
+    | .recover => switchTree b
+    | .abandon => .act .abandon (fun _ => .exit ())
+  fragment_verified h x a hx active := by
     subst x
     cases a with
-    | false => exact ⟨Finset.mem_univ _, rfl, by decide, fun _ => le_rfl⟩
-    | true =>
-      intro _ _
-      refine ⟨evict_safe h, ?_⟩
-      intro _ _
+    | wait => exact ⟨Finset.mem_univ _, rfl, by decide, fun _ => le_rfl⟩
+    | abandon =>
+      have safe : ∀ h : Hier, (physical b).peak (embed empty h) .abandon () ≤ 1 := by
+        cases b <;> decide +kernel
+      refine ⟨active, fun _ _ => ⟨safe h, Finset.mem_univ _, rfl, by decide, fun _ => ?_⟩⟩
+      change (0 : ℚ) + (0 : ℕ) ≤ 0
+      norm_num
+    | recover =>
+      have stillActive : ∀ x : Full, finished x = false → finished (clear x) = false := by decide +kernel
+      refine ⟨active, fun _ _ => ⟨evict_safe h, stillActive _ active, fun _ _ => ?_⟩⟩
       refine ⟨install_safe h, Finset.mem_univ _, ?_, by decide, ?_⟩
       · change next (clear (embed empty h)) .install = embed empty (goal h.1)
         simp [next, clear, embed]
       · intro i
-        cases b <;> change (0 : ℚ) + _ + 1 ≤ _ <;> norm_num [quote]
-  terminal h x hx _ := by subst x; exact ⟨rfl,le_rfl⟩
+        cases b <;> change (0 : ℚ) + _ + 1 ≤ _ <;> norm_num [quote, atomicCharge]
+  terminal h x hx ht := by subst x; exact ⟨ht,le_rfl⟩
   horizon := le_rfl
 
-def projectedAction (x : Full) : Atomic → Bool
-  | .evict => false
-  | .install => decide (x.2 0 = 0)
-  | .shortcut => true
+def projectedAction (x : Full) : Atomic → Decision
+  | .evict => .wait
+  | .install => if x.2 0 = 0 then .recover else .wait
+  | .shortcut => .recover
+  | .abandon => .abandon
 
 theorem simulate_next (b : Bool) : ∀ x a,
     observe (next x a) = (relaxed b).successor (observe x) (projectedAction x a) () := by
@@ -670,82 +746,97 @@ def simulation (b : Bool) : SimulationRelaxMorphism (physical b) (relaxed b) whe
   cost := by cases b <;> decide +kernel
   peak x a _ _ := simulate_peak b x a
   terminal := by cases b <;> decide +kernel
+  earlyStop x hx ht := by
+    have same : ∀ x : Full, finished (embed empty (observe x)) = finished x := by decide +kernel
+    change finished (embed empty (observe x)) = true at ht
+    change finished x = false at hx
+    rw [same, hx] at ht
+    contradiction
   horizon := le_rfl
 
 def decisionRank (b : Bool) : DecisionRank (relaxed b) where
-  rank h := if h = goal h.1 then 0 else 1
+  rank h := if finished (embed empty h) then 0 else 1
   progress := by cases b <;> decide +kernel
 
 def pair (b : Bool) : WeakClusterPair (Fin 2) Local (physical b) (executable b) (creditRate b) 0 0 2 where
   carrier := Equiv.refl _
+  concrete := Equiv.refl _
+  empty := empty
+  memIf _ := 0
+  memLoc := slotMem
+  empty_free _ := rfl
   compression := compression b
+  represents_iff _ _ := Iff.rfl
+  active_peak := by cases b <;> decide +kernel
   relaxation := simulation b
   cost_nonneg := by cases b <;> decide
   loss_nonneg := le_rfl
   clockFit := Or.inr ⟨decisionRank b, by cases b <;> decide⟩
 
-def stop (b : Bool) (B : Resource 1) (M : ℕ) (pos : ∀ i, 0 ≤ B i) : RelaxedController (relaxed b) B M :=
-  ⟨.halt,rfl,pos,Nat.zero_le _⟩
+def abandon (b : Bool) : RelaxedController (executable b) (fun _ => 0) 2 where
+  policy := .act .abandon (fun _ => .halt)
+  legal := ⟨rfl, fun _ _ => rfl⟩
+  budget := by cases b <;> decide +kernel
+  memory := by cases b <;> decide +kernel
+
+def tightController : RelaxedController (relaxed true) (fun _ => 0) 2 where
+  policy := .act .abandon (fun _ => .halt)
+  legal := ⟨rfl, fun _ _ => rfl⟩
+  budget := by decide +kernel
+  memory := by decide +kernel
 
 def recover (b : Bool) : RelaxedController (relaxed b) (fun _ => 1) 2 where
-  policy := .act true (fun _ => .halt)
-  legal := fun _ _ => rfl
+  policy := .act .recover (fun _ => .halt)
+  legal := ⟨rfl, fun _ _ => rfl⟩
   budget := by cases b <;> decide +kernel
   memory := by cases b <;> decide +kernel
 
 theorem relaxed_value (b : Bool) : VRel (relaxed b) (fun _ => 1) 2 = 0 := by
-  have hu : VRel (relaxed b) (fun _ => 1) 2 ≤ ((recover b).policy.worstLoss (relaxed b).initial : ℝ) :=
-    csInf_le (relaxed_bdd _ _ _) ⟨recover b,rfl⟩
+  have hu := VRel_le_loss (recover b)
   have loss : (recover b).policy.worstLoss (relaxed b).initial = 0 := by cases b <;> decide +kernel
-  rw [loss, Rat.cast_zero] at hu
-  exact le_antisymm hu (zero_lower_bound (recover b))
+  rw [loss, Rat.cast_zero, EReal.coe_zero] at hu
+  exact le_antisymm hu zero_lower_bound
 
-/-- In one decision a quote of two cannot be bought with one unit. Halting, or
-waiting and then halting, both have terminal loss one. -/
+/-- A single decision with budget one can abandon but cannot buy the recovery quote of two. -/
 theorem executable_weak_value : VRel (executable true) (fun _ => 1) 2 = 1 := by
   let A := executable true
-  let halt : RelaxedController A (fun _ => 1) 2 :=
-    ⟨.halt,rfl,fun _ => (by decide : (0 : ℚ) ≤ 1), by decide⟩
+  let cheap : RelaxedController A (fun _ => 1) 2 :=
+    { abandon true with budget := fun i => ((abandon true).budget i).trans (by decide) }
   apply le_antisymm
-  · have h : VRel A (fun _ => 1) 2 ≤ (halt.policy.worstLoss A.initial : ℝ) :=
-      csInf_le (relaxed_bdd _ _ _) ⟨halt,rfl⟩
-    change _ ≤ ((1 : ℚ) : ℝ) at h
-    simpa using h
-  · apply le_csInf (s := relaxedLosses A (fun _ => 1) 2) ⟨_,halt,rfl⟩
-    rintro u ⟨⟨t,legal,budget,mem⟩,rfl⟩
-    change (1 : ℝ) ≤ (t.worstLoss A.initial : ℝ)
+  · have h := VRel_le_loss cheap
+    have loss : cheap.policy.worstLoss A.initial = 1 := by decide +kernel
+    simpa [loss] using h
+  · apply le_iInf
+    intro c
+    obtain ⟨t,legal,budget,_⟩ := c
+    suffices h : (1 : ℚ) ≤ t.worstLoss A.initial by exact_mod_cast h
     cases t with
-    | halt => change (1 : ℝ) ≤ ((1 : ℚ) : ℝ); norm_num
+    | halt => contradiction
     | act a n =>
       have hy : () ∈ A.support A.initial a := Finset.mem_univ _
-      have hl : (n ()).Legal (A.successor A.initial a ()) 0 := legal () hy
+      have hl : (n ()).Legal (A.successor A.initial a ()) 0 := legal.2 () hy
+      have hb := CausalPolicy.branch_loss A.initial a n () hy
       cases a with
-      | true =>
-        have hb := (CausalPolicy.branch_resource A.initial true n () hy 0).trans (budget 0)
-        change 2 + _ ≤ (1 : ℚ) at hb
-        linarith [(n ()).resource_nonneg (A.successor A.initial true ()) 0]
-      | false =>
-        have hb := CausalPolicy.branch_loss A.initial false n () hy
+      | recover =>
+        have hr := (CausalPolicy.branch_resource A.initial .recover n () hy 0).trans (budget 0)
+        change 2 + _ ≤ (1 : ℚ) at hr
+        linarith [(n ()).resource_nonneg (A.successor A.initial .recover ()) 0]
+      | wait | abandon =>
         cases he : n () with
-        | halt =>
-          rw [he] at hb
-          change (1 : ℚ) ≤ _ at hb
-          exact_mod_cast hb
-        | act a' n' =>
-          rw [he] at hl
-          exact False.elim hl
+        | halt => rw [he] at hb; exact hb
+        | act a' n' => rw [he] at hl; exact False.elim hl
 
 end ClusterSwitch
 
 open ClusterSwitch in
 theorem op1a_zero_coupling_exact_witness :
     Fintype.card Full = 18 ∧ Fintype.card Hier = 12 ∧
-    (compression false).fragment (start 0) (embed empty (start 0)) true = switchTree false ∧
+    (compression false).fragment (start 0) (embed empty (start 0)) .recover = switchTree false ∧
     VRel (relaxed false) (fun _ => 1) 2 = VRel (physical false) (fun _ => 1) 2 ∧
     VRel (executable false) (fun _ => 1) 2 = VRel (physical false) (fun _ => 1) 2 ∧
     VRel (physical false) (fun _ => 1) 2 = 0 := by
   obtain ⟨hr,ha⟩ := thmOP1A_zero_coupling_exact_closure (pair false) (fun _ => 1) 2
-    le_rfl (recover false)
+    (by decide) (recover false)
   exact ⟨(ternary_cluster_family 2).1,(ternary_cluster_family 2).2,rfl,hr,ha,hr.symm.trans (relaxed_value false)⟩
 
 namespace ClusterSwitch
@@ -761,6 +852,80 @@ def recoveryDistance {X : Type} (atGoal : X → Bool) (price : ℝ) (nonneg : 0 
 
 abbrev fullDistance := recoveryDistance ready 1 (by norm_num)
 abbrev hierDistance := recoveryDistance resident 2 (by norm_num)
+
+/-- Between requests the executor can also reset the cache or select an interface
+and old-cluster layout. These free operations never create recovered data. -/
+abbrev Move := Atomic ⊕ Option (Fin 2 × Fin 3)
+
+def layout (y : Full) : Move := .inr (some (y.1, y.2 0))
+
+def moveNext (x : Full) : Move → Full
+  | .inl a => next x a
+  | .inr none => (x.1, empty)
+  | .inr (some (i,u)) => (i, Function.update x.2 0 u)
+
+def moveCharge : Move → ℕ
+  | .inl a => atomicCharge true a
+  | .inr _ => 0
+
+def enabled (x : Full) (a : Move) : Bool :=
+  if a = .inl .install then decide (x.2 0 = 0) else true
+
+def graph : PhysicalGraph Full Move where
+  precondition x a := enabled x a = true
+  decidablePrecondition _ _ := inferInstance
+  successor := moveNext
+  cost _ a := moveCharge a
+  cost_nonneg _ _ := Nat.cast_nonneg _
+  peak x a := cachePeak x (moveNext x a)
+  capacity := 2
+
+private theorem cache_fits : ∀ x y : Full, cachePeak x y ≤ 2 := by decide +kernel
+
+/-- First match the recovery slot. A shortcut is necessary only on entry to the
+recovered class. The second operation can then restore the requested layout. -/
+def prepare (x y : Full) : Move :=
+  if x.2 1 = y.2 1 then layout x else
+    if y.2 1 = 0 then .inr none else if ready y then .inl .shortcut else .inl .abandon
+
+private def entryCharge (x y : Full) : ℕ := if ready x = false ∧ ready y = true then 1 else 0
+
+private theorem toll (x y : Full) : fullDistance.d x y = (entryCharge x y : ℝ) := by
+  by_cases h : ready x = false ∧ ready y = true <;> simp [fullDistance, recoveryDistance, entryCharge, h]
+
+theorem exact_route (x y : Full) : ∃ path : graph.Path x y, path.cost = fullDistance.d x y := by
+  have facts : ∀ s t : Full, enabled s (prepare s t) = true ∧
+      moveNext (moveNext s (prepare s t)) (layout t) = t ∧
+      moveCharge (prepare s t) = entryCharge s t := by decide +kernel
+  obtain ⟨ok, endpoint, charge⟩ := facts x y
+  let u := moveNext x (prepare x y)
+  let z := moveNext u (layout y)
+  have route : ∃ path : graph.Path x z, path.cost = fullDistance.d x y := by
+    refine ⟨.cons (prepare x y) ⟨ok, cache_fits _ _⟩
+      (.cons (layout y) ⟨rfl, cache_fits _ _⟩ (.nil z)), ?_⟩
+    change (moveCharge (prepare x y) : ℝ) + ((moveCharge (layout y) : ℝ) + 0) = _
+    rw [charge, toll]
+    simp [layout, moveCharge]
+  change z = y at endpoint
+  rwa [endpoint] at route
+
+theorem connected : graph.StronglyConnected := fun x y => ⟨(exact_route x y).choose⟩
+
+theorem physical_distance : graph.distance connected = fullDistance.d := by
+  funext x y
+  obtain ⟨route, bill⟩ := exact_route x y
+  refine le_antisymm ((graph.distance_le_path connected route).trans_eq bill) ?_
+  suffices lower : ∀ {s t : Full} (path : graph.Path s t), fullDistance.d s t ≤ path.cost from lower _
+  intro s t path
+  induction path with
+  | nil s => simp [PhysicalGraph.Path.cost, fullDistance.self]
+  | @cons s t a _ path ih =>
+    have edge : ∀ v : Full, ∀ b : Move, entryCharge v (moveNext v b) ≤ moveCharge b := by decide +kernel
+    have step : fullDistance.d s (graph.successor s a) ≤ graph.cost s a := by
+      rw [toll]
+      change (entryCharge s (moveNext s a) : ℝ) ≤ (moveCharge a : ℝ)
+      exact_mod_cast edge s a
+    exact (fullDistance.triangle _ _ _).trans (add_le_add step ih)
 
 /-- The two directed charges for this request can be read directly from the atomic
 model: one shortcut, or the sum of eviction and the enabled installation. -/
@@ -796,13 +961,24 @@ def request {X : Type} (state : X) : ℕ → ServiceTask X := fun _ => {
 abbrev fullTasks := request (embed empty (goal 0))
 abbrev hierTasks := request (goal 0)
 
+def physicalTasks (n : ℕ) : PhysicalTask graph where
+  toServiceTask := fullTasks n
+  implementationPath _ := .nil _
+  fee _ := 0
+  fee_nonneg _ := le_rfl
+  peak i := globalMem (fun _ => 0) slotMem ((fullTasks n).location i)
+  peak_safe _ := by
+    change globalMem (fun _ => 0) slotMem (embed empty (goal 0)) ≤ 2
+    decide +kernel
+  cost_exact _ := by simp [PhysicalGraph.Path.cost, fullTasks, request]
+
 def execute : CatalogTransport hierTasks fullTasks where
   state := embed empty
   impl _ := id
   location _ _ := rfl
 
 def project : CatalogTransport fullTasks hierTasks where
-  state := observe
+  state := onlineView
   impl _ := id
   location _ _ := rfl
 
@@ -816,13 +992,13 @@ theorem execution_distortion : CatalogDistortion execute hierDistance fullDistan
 theorem projection_distortion : CatalogDistortion project fullDistance hierDistance
     (fun x y => activeSwitch (project.state x) (project.state y)) 0 0 1 where
   move x y := by
-    have mapReady : ∀ u : Full, resident (observe u) = ready u := by decide +kernel
-    change (if resident (observe x) = false ∧ resident (observe y) = true then (2 : ℝ) else 0) ≤
+    have mapReady : ∀ u : Full, resident (onlineView u) = ready u := by decide +kernel
+    change (if resident (onlineView x) = false ∧ resident (onlineView y) = true then (2 : ℝ) else 0) ≤
       (if ready x = false ∧ ready y = true then (1 : ℝ) else 0) + 0 +
-        if activeSwitch (observe x) (observe y) then 1 else 0
+        if activeSwitch (onlineView x) (onlineView y) then 1 else 0
     rw [mapReady,mapReady]
     cases hx : ready x <;> cases hy : ready y <;>
-      norm_num [observe,hx,hy,activeSwitch,start,goal]
+      norm_num [onlineView,hx,hy,activeSwitch,start,goal]
   service _ _ := by change (0 : ℝ) ≤ 0 + 0; norm_num
 
 theorem one_request_offline :
@@ -847,6 +1023,23 @@ theorem weak_online :
     ((1 : ℕ) * ((0 : ℝ) + 0) + ((1 : ℕ) : ℝ)*1)) + _ at bound
   simpa using bound
 
+/-- The quotient bound pays for the actual peak-checked trajectory, with one
+unit of switch distortion. The bill equals the transported WFA plan exactly. -/
+theorem weak_physical_online :
+    let s := start 0
+    let c := embed empty s
+    let k : ℝ := Fintype.card hierDistance.ZeroQuotient
+    ∃ z, ∃ run : PhysicalExecution.Trajectory graph (PhysicalExecution.taskPrefix graph physicalTasks 1) c z,
+      run.cost = (execute.plan (executedWFA hierDistance s 1)).cost fullDistance.d c ∧
+      run.cost ≤ k*(2*k-1)*(catalogOpt fullDistance c fullTasks 1 + 1) +
+        (k-1)*(2*k+3)*hierDistance.diameter := by
+  obtain ⟨z, run, bill⟩ := executedWFA_physical_realization graph connected physicalTasks execute
+    hierDistance (start 0) 1
+  rw [physical_distance] at bill
+  have replay := (thmOP1A_compressed_wfa_competitive_bound empty execute rfl project (start 0)
+    rfl execution_distortion projection_distortion 1).2.1
+  exact ⟨z, run, bill, bill.le.trans (replay.trans weak_online)⟩
+
 end ClusterSwitch
 
 open ClusterSwitch in
@@ -854,24 +1047,32 @@ theorem op1a_weak_coupling_distortion_witness :
     let B : Resource 1 := fun _ => 1
     let tight : Resource 1 := fun _ => 0
     let k : ℝ := Fintype.card hierDistance.ZeroQuotient
+    Fintype.card Full = 18 ∧ Fintype.card Hier = 12 ∧
     VRel (executable true) B 2 - VRel (relaxed true) B 2 = 1 ∧
     VRel (relaxed true) B 2 ≤ VRel (physical true) B 2 ∧
-    VRel (physical true) B 2 ≤ VTot (physical true) B 2 ∧
-    VTot (physical true) B 2 ≤ VRel (executable true) B 2 ∧
+    VRel (physical true) B 2 ≤ VTot (physical true) (zeroFloor 1) B 2 ∧
+    VTot (physical true) (zeroFloor 1) B 2 ≤ VRel (executable true) B 2 ∧
     VRel (executable true) B 2 ≤ VRel (relaxed true) tight 2 ∧
     catalogOpt hierDistance (start 0) hierTasks 1 =
       catalogOpt fullDistance (embed empty (start 0)) fullTasks 1 + 1 ∧
     (executedWFA (H := hierTasks) hierDistance (start 0) 1).cost hierDistance.d (start 0) ≤
-      k*(2*k-1)*(catalogOpt fullDistance
+      k*(2*k-1)*(catalogOpt fullDistance (embed empty (start 0)) fullTasks 1 + 1) +
+        (k-1)*(2*k+3)*hierDistance.diameter ∧
+    ∃ z, ∃ run : PhysicalExecution.Trajectory graph (PhysicalExecution.taskPrefix graph physicalTasks 1)
+        (embed empty (start 0)) z,
+      run.cost = (execute.plan (executedWFA hierDistance (start 0) 1)).cost fullDistance.d
+        (embed empty (start 0)) ∧
+      run.cost ≤ k*(2*k-1)*(catalogOpt fullDistance
         (embed empty (start 0)) fullTasks 1 + 1) + (k-1)*(2*k+3)*hierDistance.diameter := by
   dsimp only
   have frontier := thmOP1A_hierarchical_resource_slack_frontier_sandwich (pair true)
-    (fun _ => 1) 0 2 0 ⟨fun _ => le_rfl, by decide, le_rfl⟩
-    (stop true _ _ (fun _ => (by norm_num : (0 : ℚ) ≤ 1 - 0 - 1 * 1)))
-  refine ⟨by rw [executable_weak_value, relaxed_value]; norm_num, frontier.1, frontier.2.1,
-    ?_, ?_, by rw [one_request_offline.1,one_request_offline.2]; norm_num, weak_online⟩
+    (zeroFloor 1) (fun _ => 1) 0 2 0 0 ⟨by decide, by decide, by decide, by decide⟩
+    (by simpa [creditRate] using tightController)
+  refine ⟨(ternary_cluster_family 2).1, (ternary_cluster_family 2).2,
+    by rw [executable_weak_value, relaxed_value]; norm_num, frontier.1, frontier.2.1,
+    ?_, ?_, by rw [one_request_offline.1,one_request_offline.2]; norm_num, weak_online, weak_physical_online⟩
   · simpa using frontier.2.2.1
-  · simpa [relaxed,creditRate] using frontier.2.2.2
+  · simpa [relaxed,creditRate] using frontier.2.2.2.1
 
 end
 end AlayaFormal.JointExecution
