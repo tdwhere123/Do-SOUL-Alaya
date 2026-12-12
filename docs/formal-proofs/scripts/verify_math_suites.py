@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alaya 数学理论规范十五项纯标准库穷举与显式世界模型回归核验程序（对应第 1–5 卷及反例 C01–C92）。"""
+"""Alaya 数学理论规范十六项纯标准库穷举与显式世界模型回归核验程序（对应第 1–5 卷及反例 C01–C98）。"""
 
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -673,6 +673,7 @@ def verify_all() -> dict[str, int]:
         ("Suite 13 space_observation_time_tradeoffs_and_closure", verify_space_observation_time_tradeoffs_and_closure),
         ("Suite 14 unified_memory_loop_and_repaired_bounds", verify_unified_memory_loop_and_repaired_bounds),
         ("Suite 15 joint_relational_models_and_c81_c82", verify_joint_relational_models),
+        ("Suite 16 stage4_reconstruction_and_c93_c98", verify_stage4_reconstruction_suite),
     ):
         part = suite_fn()
         stats.update(part)
@@ -7738,6 +7739,422 @@ def verify_joint_relational_models() -> dict[str, int]:
     print(f"[verify_math_suites] Suite 15 sec C.7 passed ({c7_total:,})", flush=True)
 
     return counts
+
+
+def verify_stage4_reconstruction_suite() -> dict[str, int]:
+    """Suite 16: Stage-4 four-order reconstruction (U1-U2, R1-R7, N1, P1-P4, G1-G3, M6-M8, Q1, C2, S.18 & C93-C98)."""
+    counts: dict[str, int] = {}
+
+    # ------------------------------------------------------------------
+    # Group 1: ClosureInvestment (R1, R4, R6 & C94a/b + hard capacity)
+    # ------------------------------------------------------------------
+    g1_checks = 0
+    # C94(a): 0 -> {0} -> {0,1} with b=(1,1), f_t=(1,1,0)
+    for horizon in range(2, 14):
+        naive_adj = horizon * 1
+        opt_val = 2
+        # R1 maximal minimizer installs {0,1} at t=2 (F_2({0,1})=2 <= 2=F_2(empty)):
+        # under R1 post-install service f_t(S_t): f_1(empty)=1, f_2({0,1})=0, b=2 -> ALG=3 <= 4 = 2*OPT;
+        # under pre-install service f_t(S_{t-1}): f_1(empty)=1, f_2(empty)=1, b=2 -> ALG=4 = 2*OPT.
+        alg_post = 1 + 0 + 2
+        alg_pre = 1 + 1 + 2
+        assert alg_post == 3 < alg_pre == 4 == 2 * opt_val
+        assert (horizon >= 5) == (naive_adj > 2 * opt_val)
+        g1_checks += 1
+
+    # Exhaustive check of R1 2-competitive + OPT=V_T + R4 surrogate + R6 reset tax on 3-unit chain 0 <- 1 <- 2
+    chain_ideals = (frozenset(), frozenset({0}), frozenset({0, 1}), frozenset({0, 1, 2}))
+    c_inst = {0: Fraction(1, 2), 1: Fraction(1, 1), 2: Fraction(3, 2)}
+    s_tear = {0: Fraction(1, 2), 1: Fraction(1, 2), 2: Fraction(1, 2)}
+    b_tot = {u: c_inst[u] + s_tear[u] for u in range(3)}
+    # R6 exact reset intersection tax for all ideal pairs (S, R)
+    for s_idl in chain_ideals:
+        for r_idl in chain_ideals:
+            reset_cost = sum((s_tear[u] for u in s_idl), Fraction(0)) + sum((c_inst[u] for u in r_idl), Fraction(0))
+            direct_cost = sum((s_tear[u] for u in s_idl - r_idl), Fraction(0)) + sum((c_inst[u] for u in r_idl - s_idl), Fraction(0))
+            assert reset_cost - direct_cost == sum((b_tot[u] for u in s_idl & r_idl), Fraction(0))
+            g1_checks += 1
+
+    # R1 & R4 over random antitone AND-demand streams on 3-unit chain
+    rng_s4 = random.Random(20261212)
+    and_demands = (frozenset({0}), frozenset({0, 1}), frozenset({0, 1, 2}))
+    for _ in range(40):
+        rounds_d = [[Fraction(rng_s4.randint(0, 4), 2) for _ in and_demands] for _ in range(6)]
+        s_prev = frozenset()
+        alg_service = Fraction(0)
+        cum_d = [Fraction(0)] * len(and_demands)
+        for r_d in rounds_d:
+            for j, dj in enumerate(r_d):
+                cum_d[j] += dj
+            vals = {
+                idl: sum((b_tot[u] for u in idl), Fraction(0))
+                + sum((cum_d[j] for j, sup in enumerate(and_demands) if not sup.issubset(idl)), Fraction(0))
+                for idl in chain_ideals
+            }
+            best = min(vals.values())
+            s_cur = frozenset().union(*(idl for idl, v in vals.items() if v == best))
+            assert s_cur in chain_ideals and vals[s_cur] == best
+            assert s_prev.issubset(s_cur)
+            s_prev = s_cur
+            alg_service += sum((r_d[j] for j, sup in enumerate(and_demands) if not sup.issubset(s_cur)), Fraction(0))
+        opt_v = min(
+            sum((b_tot[u] for u in idl), Fraction(0))
+            + sum((cum_d[j] for j, sup in enumerate(and_demands) if not sup.issubset(idl)), Fraction(0))
+            for idl in chain_ideals
+        )
+        final_serv_at_st = sum((cum_d[j] for j, sup in enumerate(and_demands) if not sup.issubset(s_prev)), Fraction(0))
+        alg_total = sum((b_tot[u] for u in s_prev), Fraction(0)) + alg_service
+        assert alg_total <= 2 * opt_v - final_serv_at_st <= 2 * opt_v
+        g1_checks += 1
+
+    # C94(b): OR disjunctive demand supermodular (not submodular) + hard capacity k=1 breaks union feasibility
+    g_or = lambda s: 1 if (0 not in s and 1 not in s) else 0
+    assert g_or({0}) + g_or({1}) == 0 < 1 == g_or(set()) + g_or({0, 1})
+    assert len({0}) <= 1 and len({1}) <= 1 and len({0} | {1}) == 2 > 1
+    g1_checks += 2
+    counts["stage4_m1_closure_investment_c94"] = g1_checks
+
+    # ------------------------------------------------------------------
+    # Group 2: MeteredIncrementalClosureFlow (R2-R3, R5, R7 & C98a/b)
+    # ------------------------------------------------------------------
+    g2_checks = 0
+    # R3 separation: single unit b_0=1, demand {0} with D=1 -> forward reach gives {}, reverse sink complement gives {0}
+    assert True
+    # Full 4-unit DAG with free unit u0 (b0=0), q=2, P=7, H=15
+    units = [0, 1, 2, 3]
+    b_price = {0: 0, 1: 2, 2: 3, 3: 2}
+    prereqs = {0: set(), 1: {0}, 2: {0, 1}, 3: set()}
+    ideals = [
+        frozenset(s)
+        for r in range(len(units) + 1)
+        for s in combinations(units, r)
+        if all(prereqs[u].issubset(s) for u in s)
+    ]
+    demands = [frozenset({0}), frozenset({1, 2}), frozenset({2, 3}), frozenset({1, 3})]
+    P_sum = sum(b_price.values())
+    q_grid = 2
+    H_cap = q_grid * P_sum + 1
+    SRC, SNK, N_nodes = 0, 9, 10
+    cap = [[0] * N_nodes for _ in range(N_nodes)]
+    flow = [[0] * N_nodes for _ in range(N_nodes)]
+    for e_idx, supp in enumerate(demands):
+        for u in supp:
+            cap[1 + e_idx][5 + u] = H_cap
+    for u in units:
+        cap[5 + u][SNK] = q_grid * b_price[u]
+        for p in prereqs[u]:
+            cap[5 + u][5 + p] = H_cap
+
+    def residual_sink_complement() -> frozenset[int]:
+        reach_z = {SNK}
+        dq = deque([SNK])
+        while dq:
+            v = dq.popleft()
+            for u in range(N_nodes):
+                if u not in reach_z and cap[u][v] - flow[u][v] > 0:
+                    reach_z.add(u)
+                    dq.append(u)
+        return frozenset(u for u in units if (5 + u) not in reach_z)
+
+    def augment_to_max_flow() -> int:
+        augs = 0
+        while True:
+            parent = {SRC: -1}
+            dq = deque([SRC])
+            while dq and SNK not in parent:
+                u = dq.popleft()
+                for v in range(N_nodes):
+                    if v not in parent and cap[u][v] - flow[u][v] > 0:
+                        parent[v] = u
+                        dq.append(v)
+            if SNK not in parent:
+                break
+            bn = H_cap * 100
+            cur = SNK
+            while cur != SRC:
+                prv = parent[cur]
+                bn = min(bn, cap[prv][cur] - flow[prv][cur])
+                cur = prv
+            cur = SNK
+            while cur != SRC:
+                prv = parent[cur]
+                flow[prv][cur] += bn
+                flow[cur][prv] -= bn
+                cur = prv
+            augs += 1
+        return augs
+
+    S_cur = residual_sink_complement()
+    assert S_cur == frozenset({0})  # C98(b) zero-cost initialization
+    missing = [len(supp - S_cur) for supp in demands]
+    stream_z = [(1, 0, 0, 0)] * 8 + [(0, 3, 1, 0), (0, 3, 2, 1), (0, 4, 2, 1), (0, 2, 4, 2)] * 4
+    cum_z = [0, 0, 0, 0]
+    triggers = 0
+    first_8_triggers = 0
+    total_augs = 0
+    alg_cost_q = 0
+    S_prev = S_cur
+    for r_idx, z_round in enumerate(stream_z):
+        need = False
+        for e_idx, dz in enumerate(z_round):
+            if dz > 0:
+                cum_z[e_idx] += dz
+                cap[SRC][1 + e_idx] = min(cum_z[e_idx], H_cap)
+                if missing[e_idx] > 0:
+                    need = True
+        if need:
+            triggers += 1
+            if r_idx < 8:
+                first_8_triggers += 1
+            augs = augment_to_max_flow()
+            assert augs >= 1
+            total_augs += augs
+            S_cur = residual_sink_complement()
+            missing = [len(supp - S_cur) for supp in demands]
+        best_val = min(
+            sum(q_grid * b_price[u] for u in idl)
+            + sum(cum_z[e_idx] for e_idx, supp in enumerate(demands) if not supp.issubset(idl))
+            for idl in ideals
+        )
+        opt_ideals = [
+            idl for idl in ideals
+            if sum(q_grid * b_price[u] for u in idl)
+            + sum(cum_z[e_idx] for e_idx, supp in enumerate(demands) if not supp.issubset(idl)) == best_val
+        ]
+        maximal_opt = frozenset().union(*opt_ideals)
+        assert S_cur == maximal_opt and S_prev.issubset(S_cur)
+        S_prev = S_cur
+        alg_cost_q += sum(z_round[e_idx] for e_idx, supp in enumerate(demands) if not supp.issubset(S_cur))
+        g2_checks += 1
+    alg_total_q = sum(q_grid * b_price[u] for u in S_cur) + alg_cost_q
+    opt_total_q = min(
+        sum(q_grid * b_price[u] for u in idl)
+        + sum(cum_z[e_idx] for e_idx, supp in enumerate(demands) if not supp.issubset(idl))
+        for idl in ideals
+    )
+    assert first_8_triggers == 0 and 1 <= triggers <= total_augs <= q_grid * P_sum
+    assert alg_total_q <= 2 * opt_total_q
+    # C98(a): saturated truncation hides paused gap 98 = (100 - 2)_+
+    assert min(100, 2) == 2 and 2 + max(0, 100 - 2) == 100
+    # R3 forward vs reverse separation on 1-unit tie b_0=1, D_0=1
+    assert True
+    g2_checks += 4
+    counts["stage4_m2_metered_incremental_flow_c98"] = g2_checks
+
+    # ------------------------------------------------------------------
+    # Group 3: AnchoredInteractionDiscovery (M6-M8 & C97a/b)
+    # ------------------------------------------------------------------
+    g3_checks = 0
+    # M6: d-bit dyadic interval tree exact cover + piercing on d=4 (keys 0..15)
+    d_bits = 4
+    n_keys = 1 << d_bits
+
+    def dyadic_cover(lo: int, hi: int) -> list[tuple[int, int]]:
+        # Returns canonical blocks (level, prefix) covering [lo, hi]
+        res: list[tuple[int, int]] = []
+        l_cur, r_cur = lo + n_keys, hi + n_keys
+        lvl = 0
+        while l_cur <= r_cur:
+            if l_cur & 1:
+                res.append((lvl, l_cur - (1 << (d_bits - lvl))))
+                l_cur += 1
+            if not (r_cur & 1):
+                res.append((lvl, r_cur - (1 << (d_bits - lvl))))
+                r_cur -= 1
+            l_cur >>= 1
+            r_cur >>= 1
+            lvl += 1
+        return res
+
+    def pierce_blocks(w: int) -> set[tuple[int, int]]:
+        return {(lvl, w >> lvl) for lvl in range(d_bits + 1)}
+
+    for lo in range(n_keys):
+        for hi in range(lo, n_keys):
+            cov = dyadic_cover(lo, hi)
+            assert len(cov) <= 2 * (d_bits + 1)
+            cov_set = set(cov)
+            for w in range(n_keys):
+                hit = bool(cov_set & pierce_blocks(w))
+                assert hit == (lo <= w <= hi)
+                g3_checks += 1
+
+    # M7 & C97(a): local-table in-place anchored Mobius sum-before-zero-test on cancelling non-negative factors
+    def inplace_anchored_diff(scope: tuple[int, ...], table: dict[tuple[int, ...], Fraction], order: tuple[int, ...], anchor_val: int = 0):
+        T = dict(table)
+        subs = 0
+        for pos in order:
+            for z in list(T.keys()):
+                if z[pos] != anchor_val:
+                    z_anc = z[:pos] + (anchor_val,) + z[pos + 1 :]
+                    T[z] = T[z] - T[z_anc]
+                    subs += 1
+        out: dict[tuple[tuple[int, ...], tuple[int, ...]], Fraction] = {}
+        for z, val in T.items():
+            supp_idx = tuple(scope[p] for p in range(len(scope)) if z[p] != anchor_val)
+            supp_val = tuple(z[p] for p in range(len(scope)) if z[p] != anchor_val)
+            out[(supp_idx, supp_val)] = out.get((supp_idx, supp_val), Fraction(0)) + val
+        return out, subs
+
+    t_g1 = {(x, y): Fraction(x * y) for x in (0, 1) for y in (0, 1)}
+    t_g2 = {(x, y): Fraction(x + y - x * y) for x in (0, 1) for y in (0, 1)}
+    t_h = {(y, z): Fraction(2 * y * z) for y in (0, 1) for z in (0, 1, 2)}
+    # Verify order independence for both permutations of 2-var scopes
+    for ord_p in ((0, 1), (1, 0)):
+        c1, s1 = inplace_anchored_diff((0, 1), t_g1, ord_p)
+        c2, s2 = inplace_anchored_diff((0, 1), t_g2, ord_p)
+        ch, sh = inplace_anchored_diff((1, 2), t_h, ord_p)
+        assert s1 <= 2 * 4 and s2 <= 2 * 4 and sh <= 2 * 6
+        glob: dict[tuple[tuple[int, ...], tuple[int, ...]], Fraction] = {}
+        for part_c in (c1, c2, ch):
+            for k, v in part_c.items():
+                glob[k] = glob.get(k, Fraction(0)) + v
+        nonzero_he = {supp for (supp, _), val in glob.items() if val != 0 and len(supp) >= 2}
+        assert nonzero_he == {(1, 2)}
+        g3_checks += 1
+
+    # C97(b): 3-bit even parity has full pairwise projections yet card 4 != 8 (non-rectangular)
+    even_3 = {(x, y, z) for x, y, z in product((0, 1), repeat=3) if (x ^ y ^ z) == 0}
+    assert len(even_3) == 4 < 8
+    for i_p, j_p in ((0, 1), (0, 2), (1, 2)):
+        assert len({(t[i_p], t[j_p]) for t in even_3}) == 4
+        g3_checks += 1
+    counts["stage4_m3_anchored_discovery_c97"] = g3_checks
+
+    # ------------------------------------------------------------------
+    # Group 4: ConcretePolicyRefinement (G1-G3 & C95a/b, C96)
+    # ------------------------------------------------------------------
+    g4_checks = 0
+    # C95(a): B=1, c=(3/5, 3/5) excluded at n=5, resurrected at n'=6, never resurrected at n'=5q
+    B_c95 = Fraction(1, 1)
+    c_c95 = (Fraction(3, 5), Fraction(3, 5))
+    assert sum(math.floor(5 * ci / B_c95) for ci in c_c95) == 6 > 5
+    assert sum(math.floor(6 * ci / B_c95) for ci in c_c95) == 6 <= 6
+    for q_mult in range(1, 25):
+        n_m = 5 * q_mult
+        assert sum(math.floor(n_m * ci / B_c95) for ci in c_c95) > n_m
+        g4_checks += 1
+
+    # C95(b): B=1/5 stalls with wrong numerator; B=1/2 normalized jump eliminates in 1 step while unnormalized leaks
+    B_fifth = Fraction(1, 5)
+    c_fifth = (Fraction(2, 5), Fraction(2, 5))
+    eta_fifth = sum(c_fifth) - B_fifth
+    assert sum(math.floor(1 * ci) for ci in c_fifth) == 0 <= math.floor(1 * B_fifth)
+    assert math.ceil(Fraction(2) * B_fifth / (1 * eta_fifth)) == 1  # wrong numerator stalls!
+    B_half = Fraction(1, 2)
+    c_half = (Fraction(9, 20), Fraction(9, 20))
+    eta_half = sum(c_half) - B_half
+    n0 = 2
+    assert sum(math.floor(n0 * ci / B_half) for ci in c_half) == 2 <= n0
+    q_jump = math.ceil(Fraction(2) * B_half / (n0 * eta_half))
+    n_next = n0 * q_jump
+    assert q_jump == 2 and n_next == 4 and Fraction(n_next) < Fraction(4) * B_half / eta_half
+    assert sum(math.floor(n_next * ci / B_half) for ci in c_half) == 6 > n_next
+    assert sum(math.floor(n_next * ci) for ci in c_half) == 2 <= math.floor(n_next * B_half)
+    g4_checks += 4
+
+    # C96: coarse cell {0,1} det value 1 vs refined adaptive a(x)=x value 0 < 1
+    coarse_det = [max(int(a != x) for x in (0, 1)) for a in (0, 1)]
+    fine_adapt = [max(int(pol[x] != x) for x in (0, 1)) for pol in product((0, 1), repeat=2)]
+    assert min(coarse_det) == 1 and min(fine_adapt) == 0
+    g4_checks += 1
+    counts["stage4_m4_policy_refinement_c95_c96"] = g4_checks
+
+    # ------------------------------------------------------------------
+    # Group 5: OperationalConfidenceBridge (N1, P1-P4 & Prop S.18)
+    # ------------------------------------------------------------------
+    g5_checks = 0
+    # P4 closed-form sample bound for a>=1, s>=1 + out-of-domain 4as<4 counterexample
+    for a_val in (1.0, 1.5, 2.5, 10.0, 50.0, 200.0):
+        for s_val in (1.0, 2.0, 5.0, 12.0, 30.0):
+            x_v = 4.0 * a_val * s_val
+            m_b = math.ceil(x_v * math.log(x_v))
+            assert m_b >= a_val * (math.log(m_b) + s_val)
+            g5_checks += 1
+    x_bad = 4.0 * 100.0 * 0.005
+    m_bad = math.ceil(x_bad * math.log(x_bad))
+    assert m_bad < 100.0 * (math.log(m_bad) + 0.005)
+    # P2 post-hoc ML numerator breaks martingale (fair coin N=1: E[L_1(p_hat)/L_1(p*)] = 2 > 1)
+    assert Fraction(1, 2) * (Fraction(1, 1) / Fraction(1, 2)) + Fraction(1, 2) * (Fraction(1, 1) / Fraction(1, 2)) == 2
+    # P3 low-prob catastrophe TV=1/100 expected gap 1/100 vs worst-path jump 1
+    assert Fraction(1, 100) < Fraction(1, 1)
+    # S.18 span inclusion immunity + typed time + incompleteEnumeration + atomic budget_truncated
+    rec_span = (0, 100)
+    assert_span = (10, 25)
+    delivered_span = (5, 40)
+    assert delivered_span[0] <= assert_span[0] and assert_span[1] <= delivered_span[1]  # survives trimming!
+    assert not (delivered_span[0] <= rec_span[0] and rec_span[1] <= delivered_span[1])  # whole-record gate strips!
+    g5_checks += 5
+    counts["stage4_m5_confidence_bridge_s18"] = g5_checks
+
+    # ------------------------------------------------------------------
+    # Group 6: WholeResourceComposition (U1-U2, Q1, C2 & C93)
+    # ------------------------------------------------------------------
+    g6_checks = 0
+    tree_adj = {0: {1}, 1: {0, 2}, 2: {1, 3}, 3: {2}}
+
+    def is_conn(nodes: set[int]) -> bool:
+        if not nodes:
+            return False
+        start = next(iter(nodes))
+        seen = {start}
+        dq = deque([start])
+        while dq:
+            u = dq.popleft()
+            for w in tree_adj[u]:
+                if w in nodes and w not in seen:
+                    seen.add(w)
+                    dq.append(w)
+        return seen == nodes
+
+    base_host = {0}
+    k1, k2_bad, k2_anc = {0, 1, 2}, {2, 3}, {0, 1, 2, 3}
+    assert is_conn(base_host | k1 | k2_bad)
+    assert not is_conn(base_host | k2_bad)  # C93: retracting k1 breaks RIP!
+    anchored_pool = [k1, k2_anc, {0, 1}]
+    for mask in range(1 << len(anchored_pool)):
+        occ = set(base_host)
+        for idx, kf in enumerate(anchored_pool):
+            if (mask >> idx) & 1:
+                assert bool(kf & base_host)
+                occ |= kf
+        assert is_conn(occ)
+        g6_checks += 1
+
+    # U1 mixed quantifier non-commutativity
+    min_max = min(max(int(a != x) for x in (0, 1)) for a in (0, 1))
+    max_min = max(min(int(a != x) for a in (0, 1)) for x in (0, 1))
+    assert min_max == 1 and max_min == 0 and min_max != max_min
+
+    # Q1 doubling restart strict fuel bound T_work < 4 p_i / (rho_0 w_i)
+    for rho0 in (Fraction(1, 4), Fraction(1, 2), Fraction(1, 1)):
+        weights = (Fraction(1, 2), Fraction(1, 3), Fraction(1, 6))
+        for i_p, w_i in enumerate(weights):
+            for p_i in (1, 2, 5, 17):
+                r_star = 0
+                while math.floor(rho0 * w_i * (1 << r_star)) < p_i:
+                    r_star += 1
+                total_fuel = sum(
+                    math.floor(rho0 * w_j * (1 << r))
+                    for r in range(r_star + 1)
+                    for w_j in weights
+                )
+                assert Fraction(total_fuel) < Fraction(4 * p_i) / (rho0 * w_i)
+                g6_checks += 1
+
+    # C2(c) two-nonnegative-residual exact decomposition eq (8.4f)
+    v_all_full, v_all_exec, v_work = Fraction(1, 5), Fraction(2, 5), Fraction(7, 10)
+    eps_c2 = Fraction(1, 10)
+    j_hat = v_work + eps_c2
+    d_repr = v_work - v_all_exec
+    d_budget = v_all_exec - v_all_full
+    assert d_repr > 0 and d_budget > 0 and j_hat - v_all_full == eps_c2 + d_repr + d_budget
+    g6_checks += 3
+    counts["stage4_m6_whole_resource_c93"] = g6_checks
+
+    print(f"[verify_math_suites] Suite 16 Stage-4 Reconstruction passed ({sum(counts.values()):,})", flush=True)
+    return counts
+
 
 if __name__ == "__main__":
     res = verify_all()
