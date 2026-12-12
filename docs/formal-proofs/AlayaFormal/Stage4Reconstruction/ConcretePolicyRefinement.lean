@@ -135,6 +135,7 @@ theorem g2_elimination_round_bound (Z : ℕ → Finset P) (F : Finset P)
 inductive Proposal (P : Type*) where
   | certify : P → Proposal P
   | cut : Finset P → Proposal P
+  | tighten : P → Proposal P
 
 inductive RefinementResult (P : Type*) where
   | certified : P → RefinementResult P
@@ -143,9 +144,16 @@ inductive RefinementResult (P : Type*) where
   | exhausted : RefinementResult P
   deriving DecidableEq
 
-def validProposal (F S : Finset P) (low v : P → ℚ) : Proposal P → Bool
+/-- A tightening without elimination must improve a loose minimizer in a
+wholly feasible optimal layer. A cut can also improve any surviving values. -/
+def validRoundProposal (F S : Finset P) (low next v : P → ℚ) : Proposal P → Bool
   | .certify z => decide (z ∈ optimalLayer S low ∧ z ∈ F ∧ v z = low z)
   | .cut cut => decide (soundCut F S low cut)
+  | .tighten z => decide (optimalLayer S low ⊆ F ∧ z ∈ optimalLayer S low ∧
+      low z < next z ∧ next z ≤ v z)
+
+def validProposal (F S : Finset P) (low v : P → ℚ) : Proposal P → Bool :=
+  validRoundProposal F S low low v
 
 /-- A feasible-only singleton may have a loose lower value and no valid next step. -/
 theorem feasible_membership_does_not_imply_replay :
@@ -156,23 +164,38 @@ theorem feasible_membership_does_not_imply_replay :
   · norm_num [optimalLayer, minVal]
   · simp
   · intro p
-    cases p with
-    | certify z => simp [validProposal]
-    | cut cut => simp [validProposal, soundCut, optimalLayer, minVal]
+    cases p <;> simp [validProposal, validRoundProposal, soundCut, optimalLayer, minVal]
 
-/-- Fuel counts eliminations only. The final feasibility check needs no fuel. -/
+inductive RefinementStep (P : Type*) where
+  | done : RefinementResult P → RefinementStep P
+  | advance : Finset P → RefinementStep P
+  deriving DecidableEq
+
+def refinementStep (F S : Finset P) (low next v : P → ℚ) (p : Proposal P) :
+    RefinementStep P :=
+  if S = ∅ then .done .infeasible
+  else if validRoundProposal F S low next v p then
+    match p with
+    | .certify z => .done (.certified z)
+    | .cut cut => .advance (S \ cut)
+    | .tighten _ => .advance S
+  else .done .rejected
+
+/-- Each accepted transition consumes one unit. The terminal check is free. -/
+def runRefinementSeq (F : Finset P) (low : ℕ → P → ℚ) (v : P → ℚ)
+    (propose : ℕ → Finset P → Proposal P) : ℕ → ℕ → Finset P → RefinementResult P
+  | fuel, r, S =>
+    match refinementStep F S (low r) (low (r + 1)) v (propose r S) with
+    | .done result => result
+    | .advance T =>
+      match fuel with
+      | 0 => .exhausted
+      | fuel + 1 => runRefinementSeq F low v propose fuel (r + 1) T
+
+/-- With fixed values only eliminations can consume fuel. -/
 def runRefinement (F : Finset P) (low v : P → ℚ)
-    (propose : Finset P → Proposal P) : ℕ → Finset P → RefinementResult P
-  | fuel, S =>
-    if S = ∅ then .infeasible else
-    match propose S with
-    | .certify z => if validProposal F S low v (.certify z) then .certified z else .rejected
-    | .cut cut =>
-      if validProposal F S low v (.cut cut) then
-        match fuel with
-        | 0 => .exhausted
-        | fuel + 1 => runRefinement F low v propose fuel (S \ cut)
-      else .rejected
+    (propose : Finset P → Proposal P) (fuel : ℕ) (S : Finset P) : RefinementResult P :=
+  runRefinementSeq F (fun _ => low) v (fun _ => propose) fuel 0 S
 
 def ClosedResult (F : Finset P) (v : P → ℚ) : RefinementResult P → Prop
   | .certified z => z ∈ F ∧ (v z : WithTop ℚ) = minVal F v
@@ -180,8 +203,126 @@ def ClosedResult (F : Finset P) (v : P → ℚ) : RefinementResult P → Prop
   | .rejected => False
   | .exhausted => False
 
-/-- Completeness is an explicit obligation of the replay/separation oracle.
-It rules out feasible but non-tight candidates with no available sound cut. -/
+/-- Reachability follows exactly the validated, nonterminal executable steps. -/
+inductive RefinementReachable (Z F : Finset P) (low : ℕ → P → ℚ) (v : P → ℚ)
+    (propose : ℕ → Finset P → Proposal P) : ℕ → Finset P → Prop where
+  | start : RefinementReachable Z F low v propose 0 Z
+  | advance {r S T} (prior : RefinementReachable Z F low v propose r S)
+      (step : refinementStep F S (low r) (low (r + 1)) v (propose r S) = .advance T) :
+      RefinementReachable Z F low v propose (r + 1) T
+
+/-- Strictly increasing rationals need not reach their upper bound. Count
+the remaining valuation levels for each feasible candidate instead. -/
+def remainingLevels (F : Finset P) (levels : P → Finset ℚ) (low : P → ℚ) : ℕ :=
+  ∑ z ∈ F, ((levels z).filter fun q => low z < q).card
+
+omit [DecidableEq P] in
+theorem remainingLevels_progress (F : Finset P) (levels : P → Finset ℚ)
+    (low next : P → ℚ) (mono : ∀ z ∈ F, low z ≤ next z) :
+    remainingLevels F levels next ≤ remainingLevels F levels low ∧
+    ∀ z ∈ F, low z < next z → next z ∈ levels z →
+      remainingLevels F levels next < remainingLevels F levels low := by
+  have sub (z : P) (hz : z ∈ F) :
+      (levels z).filter (fun q => next z < q) ⊆ (levels z).filter (fun q => low z < q) := by
+    intro q hq
+    obtain ⟨mem, gt⟩ := Finset.mem_filter.mp hq
+    exact Finset.mem_filter.mpr ⟨mem, (mono z hz).trans_lt gt⟩
+  refine ⟨Finset.sum_le_sum fun z hz => Finset.card_le_card (sub z hz), ?_⟩
+  intro z hz inc mem
+  refine Finset.sum_lt_sum (fun a ha => Finset.card_le_card (sub a ha)) ⟨z, hz, ?_⟩
+  apply Finset.card_lt_card
+  refine ⟨sub z hz, fun rev => ?_⟩
+  exact (lt_irrefl (next z)) (Finset.mem_filter.mp (rev (Finset.mem_filter.mpr ⟨mem, inc⟩))).2
+
+/-- Each reachable nonempty state requires tight replay, a witnessed sound
+cut, or a strict tightening. Only steps without a cut need finite tightening
+targets. Cuts may change values subject to soundness on feasible candidates
+and monotonicity on all survivors, including spurious ones. -/
+theorem g2_runRefinementSeq_terminates (Z F : Finset P) (low : ℕ → P → ℚ) (v : P → ℚ)
+    (propose : ℕ → Finset P → Proposal P) (levels : P → Finset ℚ)
+    (cover : F ⊆ Z) (sound : ∀ r z, z ∈ F → low r z ≤ v z)
+    (mono : ∀ r T, RefinementReachable Z F low v propose (r + 1) T →
+      ∀ z ∈ T, low r z ≤ low (r + 1) z)
+    (complete : ∀ r S, RefinementReachable Z F low v propose r S →
+      F ⊆ S → S ⊆ Z → S.Nonempty →
+      validRoundProposal F S (low r) (low (r + 1)) v (propose r S) = true)
+    (finiteTargets : ∀ r S z, RefinementReachable Z F low v propose r S →
+      S.Nonempty → propose r S = .tighten z → low (r + 1) z ∈ levels z)
+    (fuel : ℕ) (budget : (Z \ F).card + remainingLevels F levels (low 0) ≤ fuel) :
+    ClosedResult F v (runRefinementSeq F low v propose fuel 0 Z) := by
+  suffices run : ∀ n r S, RefinementReachable Z F low v propose r S →
+      F ⊆ S → S ⊆ Z → (S \ F).card + remainingLevels F levels (low r) ≤ n →
+      ClosedResult F v (runRefinementSeq F low v propose n r S) from
+    run fuel 0 Z .start cover (Finset.Subset.refl _) budget
+  intro n
+  induction n using Nat.strong_induction_on with
+  | ind n ih =>
+    intro r S reach kept within bound
+    by_cases empty : S = ∅
+    · simpa [runRefinementSeq, refinementStep, empty, ClosedResult] using
+        g1_infeasibility_closure S F kept empty
+    have nonempty := Finset.nonempty_iff_ne_empty.mpr empty
+    have ok := complete r S reach kept within nonempty
+    have advance (T : Finset P)
+        (step : refinementStep F S (low r) (low (r + 1)) v (propose r S) = .advance T)
+        (retained : F ⊆ T) (nested : T ⊆ S)
+        (progress : (T \ F).card < (S \ F).card ∨
+          T = S ∧ ∃ z ∈ F, low r z < low (r + 1) z ∧ low (r + 1) z ∈ levels z) :
+        ClosedResult F v (runRefinementSeq F low v propose n r S) := by
+      have reached := reach.advance step
+      obtain ⟨weak, strict⟩ := remainingLevels_progress F levels (low r) (low (r + 1))
+        (fun z hz => mono r T reached z (retained hz))
+      have drop : (T \ F).card + remainingLevels F levels (low (r + 1)) < n := by
+        rcases progress with cut | ⟨rfl, z, hz, inc, mem⟩
+        · omega
+        · have lt := strict z hz inc mem
+          omega
+      cases n with
+      | zero => omega
+      | succ n =>
+        rw [runRefinementSeq, step]
+        exact ih n (Nat.lt_succ_self _) (r + 1) T reached retained (nested.trans within)
+          (Nat.le_of_lt_succ drop)
+    cases hp : propose r S with
+    | certify z =>
+      rw [hp] at ok
+      have hz : z ∈ optimalLayer S (low r) ∧ z ∈ F ∧ v z = low r z := by
+        simpa [validRoundProposal] using ok
+      rw [runRefinementSeq]
+      simp only [refinementStep, empty, hp, ok, ↓reduceIte]
+      exact ⟨hz.2.1, (g1_certification_closure S F (low r) v kept (sound r) z
+        hz.1 hz.2.1 hz.2.2).2⟩
+    | cut cut =>
+      rw [hp] at ok
+      have hc : soundCut F S (low r) cut := by simpa [validRoundProposal] using ok
+      obtain ⟨retained, nested⟩ := g2_sound_cut_preserves_coverage F S cut kept hc.1
+      refine advance (S \ cut) ?_ retained nested
+        (.inl (g2_spurious_candidate_strict_decrease F S cut (low r) hc))
+      simp [refinementStep, empty, hp, ok]
+    | tighten z =>
+      rw [hp] at ok
+      have hz : optimalLayer S (low r) ⊆ F ∧ z ∈ optimalLayer S (low r) ∧
+          low r z < low (r + 1) z ∧ low (r + 1) z ≤ v z := by
+        simpa [validRoundProposal] using ok
+      refine advance S ?_ kept (Finset.Subset.refl _)
+        (.inr ⟨rfl, z, hz.1 hz.2.1, hz.2.2.1, finiteTargets r S z reach nonempty hp⟩)
+      simp [refinementStep, empty, hp, ok]
+
+theorem g2_round_dependent_finite_termination (Z F : Finset P) (low : ℕ → P → ℚ)
+    (v : P → ℚ) (propose : ℕ → Finset P → Proposal P) (levels : P → Finset ℚ)
+    (cover : F ⊆ Z) (sound : ∀ r z, z ∈ F → low r z ≤ v z)
+    (mono : ∀ r T, RefinementReachable Z F low v propose (r + 1) T →
+      ∀ z ∈ T, low r z ≤ low (r + 1) z)
+    (complete : ∀ r S, RefinementReachable Z F low v propose r S → S.Nonempty →
+      validRoundProposal F S (low r) (low (r + 1)) v (propose r S) = true)
+    (finiteTargets : ∀ r S z, RefinementReachable Z F low v propose r S →
+      S.Nonempty → propose r S = .tighten z → low (r + 1) z ∈ levels z) :
+    ClosedResult F v (runRefinementSeq F low v propose
+      ((Z \ F).card + remainingLevels F levels (low 0)) 0 Z) :=
+  g2_runRefinementSeq_terminates Z F low v propose levels cover sound mono
+    (fun r S reach _ _ => complete r S reach) finiteTargets _ le_rfl
+
+/-- The constant sequence has no higher levels, so the original bound suffices. -/
 theorem g2_runRefinement_terminates (Z F : Finset P) (low v : P → ℚ)
     (sound : ∀ z ∈ F, low z ≤ v z) (propose : Finset P → Proposal P)
     (complete : ∀ S, F ⊆ S → S ⊆ Z → S.Nonempty →
@@ -189,46 +330,12 @@ theorem g2_runRefinement_terminates (Z F : Finset P) (low v : P → ℚ)
     (fuel : ℕ) (S : Finset P) (cover : F ⊆ S) (within : S ⊆ Z)
     (budget : (S \ F).card ≤ fuel) :
     ClosedResult F v (runRefinement F low v propose fuel S) := by
-  induction fuel generalizing S with
-  | zero =>
-    by_cases empty : S = ∅
-    · simpa [runRefinement, empty, ClosedResult] using
-        g1_infeasibility_closure S F cover empty
-    · have hv := complete S cover within (Finset.nonempty_iff_ne_empty.mpr empty)
-      cases hp : propose S with
-      | certify z =>
-        rw [hp] at hv
-        have hz : z ∈ optimalLayer S low ∧ z ∈ F ∧ v z = low z := by
-          simpa [validProposal] using hv
-        simpa [runRefinement, empty, hp, hv, ClosedResult] using
-          And.intro hz.2.1 (g1_certification_closure S F low v cover sound z
-            hz.1 hz.2.1 hz.2.2).2
-      | cut cut =>
-        rw [hp] at hv
-        have hc : soundCut F S low cut := by simpa [validProposal] using hv
-        have drop := g2_spurious_candidate_strict_decrease F S cut low hc
-        omega
-  | succ fuel ih =>
-    by_cases empty : S = ∅
-    · simpa [runRefinement, empty, ClosedResult] using
-        g1_infeasibility_closure S F cover empty
-    · have hv := complete S cover within (Finset.nonempty_iff_ne_empty.mpr empty)
-      cases hp : propose S with
-      | certify z =>
-        rw [hp] at hv
-        have hz : z ∈ optimalLayer S low ∧ z ∈ F ∧ v z = low z := by
-          simpa [validProposal] using hv
-        simpa [runRefinement, empty, hp, hv, ClosedResult] using
-          And.intro hz.2.1 (g1_certification_closure S F low v cover sound z
-            hz.1 hz.2.1 hz.2.2).2
-      | cut cut =>
-        rw [hp] at hv
-        have hc : soundCut F S low cut := by simpa [validProposal] using hv
-        have retained := g2_sound_cut_preserves_coverage F S cut cover hc.1
-        have drop := g2_spurious_candidate_strict_decrease F S cut low hc
-        rw [runRefinement]
-        simp only [empty, hp, hv, ↓reduceIte]
-        exact ih (S \ cut) retained.1 (retained.2.trans within) (by omega)
+  refine g2_runRefinementSeq_terminates S F (fun _ => low) v (fun _ => propose)
+    (fun z => {low z}) cover (fun _ => sound) (fun _ _ _ _ _ => le_rfl)
+    (fun _ T _ kept nested => complete T kept (nested.trans within)) ?_ fuel ?_
+  · intro r T z _ _ _
+    exact Finset.mem_singleton_self _
+  · simpa [remainingLevels, Finset.filter_singleton] using budget
 
 theorem g2_finite_termination (Z F : Finset P) (low v : P → ℚ)
     (cover : F ⊆ Z) (sound : ∀ z ∈ F, low z ≤ v z)
@@ -243,6 +350,37 @@ def exampleValue (z : Bool) : ℚ := if z then 1 else 0
 
 def exampleProposal (S : Finset Bool) : Proposal Bool :=
   if false ∈ S then .cut {false} else .certify true
+
+def exampleRoundLow (r : ℕ) (z : Bool) : ℚ :=
+  if z then (if r = 0 then 0 else 1) else -1
+
+/-- Here a = true and b = false. Cutting b and tightening a take one
+transition together. Freezing the initial valuation rejects the replay. -/
+theorem runRefinementSeq_cut_and_tighten_witness :
+    let F : Finset Bool := {true}
+    let Z : Finset Bool := {false, true}
+    let low := exampleRoundLow
+    let v := exampleValue
+    let propose := fun (_ : ℕ) => exampleProposal
+    low 0 true = 0 ∧ low 0 false = -1 ∧
+    refinementStep F Z (low 0) (low 1) v (propose 0 Z) = .advance F ∧
+    low 1 true = 1 ∧ v true = low 1 true ∧
+    runRefinementSeq F low v propose 0 1 F = .certified true ∧
+    runRefinementSeq F low v propose 1 0 Z = .certified true ∧
+    (v true : WithTop ℚ) = minVal F (low 1) ∧
+    minVal F (low 1) = minVal F v ∧ minVal F v = 1 ∧
+    runRefinement F (low 0) v exampleProposal 1 Z = .rejected := by
+  decide
+
+/-- Without a cut, a strict tightening consumes fuel and a stutter is rejected. -/
+theorem runRefinementSeq_tightening_witness :
+    let F : Finset Bool := {true}
+    let propose := fun (r : ℕ) (_ : Finset Bool) =>
+      if r = 0 then Proposal.tighten true else .certify true
+    runRefinementSeq F exampleRoundLow exampleValue propose 1 0 F = .certified true ∧
+    runRefinementSeq F exampleRoundLow exampleValue propose 0 0 F = .exhausted ∧
+    runRefinementSeq F (fun _ => exampleRoundLow 0) exampleValue propose 1 0 F = .rejected := by
+  decide
 
 theorem runRefinement_positive_certification_witness :
     runRefinement {true} exampleValue exampleValue exampleProposal 1 {false, true} =

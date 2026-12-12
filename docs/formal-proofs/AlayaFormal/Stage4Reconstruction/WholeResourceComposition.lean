@@ -1,6 +1,7 @@
 module
 
-public import Mathlib
+public import AlayaFormal.Stage4Reconstruction.MeteredIncrementalClosureFlow
+public import AlayaFormal.Stage4Reconstruction.OperationalConfidenceBridge
 
 @[expose] public section
 
@@ -200,10 +201,8 @@ end Windows
 
 /-! ## U1. Causal order and complete backward messages
 
-A visible state is a binary separator assignment and a natural residual budget.
-The action consumes any affordable integral amount. Only after that choice does
-the environment reveal a bit. Policies may remember every preceding bit.
-The horizon index counts down and permits different data at every epoch. -/
+The bit example isolates the order of the two quantifiers. The general
+recursion below uses the actual scopes and separators of an epoch tree. -/
 
 abbrev Bit := Fin 2
 
@@ -216,77 +215,233 @@ theorem u1_mixed_quantifier_noncommutativity :
       Finset.univ.inf' Finset.univ_nonempty (fun a => mismatch a x)) = 0 ∧
     (1 : ℚ) ≠ 0 := by decide
 
+section Causal
+
+variable {E : ℕ} {W : Fin E → Type} {Var : Type} (D : Epochs W Var)
+
+/-- Boundary k is just before epoch k. The same assignment is passed across
+the bridge, including when the separator has several different domains. -/
+def boundary (k : Fin (E+1)) : Finset Var :=
+  if h : k.val < E then D.prev ⟨k.val, h⟩ else ∅
+
+theorem boundary_in (e : Fin E) : boundary D e.castSucc = D.prev e := by
+  simp [boundary]
+
+theorem boundary_out (e : Fin E) : boundary D e.succ = D.next e := by
+  unfold boundary
+  split
+  · exact (D.agree e _ rfl).symm
+  · rename_i he
+    rw [Fin.val_succ] at he
+    exact (D.last e (by omega)).symm
+
+theorem boundary_start : boundary D 0 = ∅ := by
+  unfold boundary
+  split
+  · exact D.first _ rfl
+  · rfl
+
+theorem boundary_end : boundary D (Fin.last E) = ∅ := by simp [boundary]
+
+abbrev Assignment (Dom : Var → Type*) (S : Finset Var) := (v : ↥S) → Dom v.val
+
+/-- A factor can inspect only its own variables on each boundary. Local
+choices and observations may encode tuples of internal epoch variables. -/
+abbrev View (Dom : Var → Type*) (S C : Finset Var) :=
+  (v : {v // v ∈ C ∧ v ∈ S}) → Dom v.val
+
 structure Chain where
-  update : ℕ → Bit → ℕ → Bit → Bit
-  loss : ℕ → Bit → ℕ → Bit → ℚ
-  terminal : Bit → ℕ → ℚ
+  Dom : Var → Type*
+  Sep : Fin (E+1) → Type*
+  finite : ∀ k, Fintype (Sep k)
+  decEq : ∀ k, DecidableEq (Sep k)
+  decode : ∀ k, Sep k ≃ Assignment Dom (boundary D k)
+  Res : Type*
+  Act : Fin E → Type*
+  Obs : Fin E → Type*
+  legal : ∀ e, Sep e.castSucc → Res → Finset (Act e)
+  moves : ∀ e s b, (legal e s b).Nonempty
+  replies : ∀ e, Sep e.castSucc → Res → Act e → Finset (Obs e)
+  branches : ∀ e s b a, (replies e s b a).Nonempty
+  update : ∀ e, Sep e.castSucc → Res → Act e → Obs e → Sep e.succ × Res
+  persist : ∀ e s b a o, a ∈ legal e s b → o ∈ replies e s b a →
+    ∀ v (hi : v ∈ boundary D e.castSucc) (ho : v ∈ boundary D e.succ),
+      decode e.castSucc s ⟨v, hi⟩ = decode e.succ (update e s b a o).1 ⟨v, ho⟩
+  factor : ∀ e (C : ↥(D.factors e)), View Dom (boundary D e.castSucc) C.val →
+    Act e → Obs e → View Dom (boundary D e.succ) C.val → ℚ
 
-abbrev CausalPolicy := ℕ → Bit → (b : ℕ) → List Bit → Fin (b + 1)
-abbrev Message := Bit → ℕ → ℚ
+variable {D} (L : Chain D)
 
-def moveValue (D : Chain) (n : ℕ) (tail : Message) (s : Bit) (b : ℕ)
-    (a : Fin (b + 1)) : ℚ :=
-  Finset.univ.sup' Finset.univ_nonempty fun x =>
-    D.loss n s a.val x + tail (D.update n s a.val x) (b - a.val)
+/-- Empty separators have exactly one assignment, up to the chosen encoding. -/
+def emptyBoundary (k : Fin (E+1)) (h : boundary D k = ∅) : L.Sep k ≃ PUnit.{1} where
+  toFun := fun _ => .unit
+  invFun := fun _ => (L.decode k).symm fun v =>
+    False.elim (by have hv := v.property; simp [h] at hv)
+  left_inv := by
+    intro s
+    apply (L.decode k).injective
+    rw [Equiv.apply_symm_apply]
+    funext v
+    have hv := v.property
+    simp [h] at hv
+  right_inv := fun _ => rfl
 
-def backward (D : Chain) : ℕ → Message
-  | 0 => D.terminal
-  | n + 1 => fun s b =>
-      Finset.univ.inf' Finset.univ_nonempty (moveValue D n (backward D n) s b)
+def initialSep : L.Sep 0 := (emptyBoundary L 0 (boundary_start D)).symm .unit
 
-/-- Forward evaluation of one fixed policy against all observation branches.
-The history is extended separately in the two subtrees. -/
-def policyLoss (D : Chain) (π : CausalPolicy) : ℕ → Bit → ℕ → List Bit → ℚ
-  | 0, s, b, _ => D.terminal s b
-  | n + 1, s, b, h =>
-      let a := π n s b h
-      Finset.univ.sup' Finset.univ_nonempty fun x =>
-        D.loss n s a.val x +
-          policyLoss D π n (D.update n s a.val x) (b - a.val) (x :: h)
+abbrev Past := List ((e : Fin E) × L.Act e × L.Obs e)
+abbrev CausalPolicy := ∀ e (s : L.Sep e.castSucc) (b : L.Res),
+  Past L → ↥(L.legal e s b)
+abbrev Message (k : Fin (E+1)) := L.Sep k → L.Res → ℚ
 
-theorem attainingMove (D : Chain) (n : ℕ) (s : Bit) (b : ℕ) :
-    ∃ a, backward D (n + 1) s b = moveValue D n (backward D n) s b a := by
-  obtain ⟨a, _, ha⟩ := Finset.exists_mem_eq_inf' Finset.univ_nonempty
-    (moveValue D n (backward D n) s b)
-  exact ⟨a, ha⟩
+def stageLoss (e : Fin E) (s : L.Sep e.castSucc) (a : L.Act e) (o : L.Obs e)
+    (t : L.Sep e.succ) : ℚ :=
+  ∑ C : ↥(D.factors e), L.factor e C
+    (fun v => L.decode e.castSucc s ⟨v.val, v.property.2⟩) a o
+    (fun v => L.decode e.succ t ⟨v.val, v.property.2⟩)
 
-noncomputable def extractPolicy (D : Chain) : CausalPolicy :=
-  fun n s b _ => (attainingMove D n s b).choose
+def moveValue (e : Fin E) (tail : Message L e.succ) (s : L.Sep e.castSucc)
+    (b : L.Res) (a : L.Act e) : ℚ :=
+  (L.replies e s b a).sup' (L.branches e s b a) fun o =>
+    let t := L.update e s b a o
+    stageLoss L e s a o t.1 + tail t.1 t.2
 
-theorem u1_spliced_causal_dp_exact (D : Chain) (N : ℕ) (s : Bit) (b : ℕ) (h : List Bit) :
-    policyLoss D (extractPolicy D) N s b h = backward D N s b ∧
-    IsLeast (Set.range (fun π => policyLoss D π N s b h)) (backward D N s b) := by
-  induction N generalizing s b h with
-  | zero => exact ⟨rfl, ⟨extractPolicy D, rfl⟩, by rintro _ ⟨π, rfl⟩; exact le_rfl⟩
-  | succ n ih =>
-    have exactLoss : policyLoss D (extractPolicy D) (n + 1) s b h =
-        backward D (n + 1) s b := by
-      rw [policyLoss, (attainingMove D n s b).choose_spec]
-      simp only [moveValue, extractPolicy, fun s b h => (ih s b h).1]
-    refine ⟨exactLoss, ⟨extractPolicy D, exactLoss⟩, ?_⟩
+def backward : ∀ k, Message L k :=
+  Fin.reverseInduction (motive := Message L) (fun _ _ => 0) fun e tail s b =>
+    (L.legal e s b).inf' (L.moves e s b) (moveValue L e tail s b)
+
+/-- Evaluate the complete observation tree for one policy. Each policy sees
+its own past actions and observations, and chooses before the next reveal. -/
+def policyLoss (π : CausalPolicy L) : ∀ k, L.Sep k → L.Res → Past L → ℚ :=
+  Fin.reverseInduction (motive := fun k => L.Sep k → L.Res → Past L → ℚ)
+    (fun _ _ _ => 0) fun e tail s b h =>
+    let a := (π e s b h).val
+    (L.replies e s b a).sup' (L.branches e s b a) fun o =>
+      let t := L.update e s b a o
+      stageLoss L e s a o t.1 + tail t.1 t.2 (⟨e, a, o⟩ :: h)
+
+theorem attainingMove (e : Fin E) (s : L.Sep e.castSucc) (b : L.Res) :
+    ∃ a ∈ L.legal e s b,
+      backward L e.castSucc s b = moveValue L e (backward L e.succ) s b a := by
+  rw [backward, Fin.reverseInduction_castSucc]
+  exact Finset.exists_mem_eq_inf' (L.moves e s b) _
+
+noncomputable def extractPolicy : CausalPolicy L :=
+  fun e s b _ => ⟨(attainingMove L e s b).choose, (attainingMove L e s b).choose_spec.1⟩
+
+theorem u1_spliced_causal_dp_exact (k : Fin (E+1)) (s : L.Sep k) (b : L.Res) (h : Past L) :
+    policyLoss L (extractPolicy L) k s b h = backward L k s b ∧
+    IsLeast (Set.range (fun π => policyLoss L π k s b h)) (backward L k s b) := by
+  induction k using Fin.reverseInduction generalizing b h with
+  | last =>
+    simp only [policyLoss, backward, Fin.reverseInduction_last]
+    exact ⟨trivial, ⟨extractPolicy L, rfl⟩, by rintro _ ⟨π, rfl⟩; exact le_rfl⟩
+  | cast e ih =>
+    have attains : policyLoss L (extractPolicy L) e.castSucc s b h =
+        backward L e.castSucc s b := by
+      rw [policyLoss, Fin.reverseInduction_castSucc, (attainingMove L e s b).choose_spec.2]
+      have next := fun t r g => (ih t r g).1
+      unfold policyLoss at next
+      simp only [moveValue, next]
+      rfl
+    refine ⟨attains, ⟨extractPolicy L, attains⟩, ?_⟩
     rintro _ ⟨π, rfl⟩
-    let a := π n s b h
-    change backward D (n + 1) s b ≤ policyLoss D π (n + 1) s b h
-    rw [backward, policyLoss]
-    apply le_trans (Finset.inf'_le _ (Finset.mem_univ a))
+    change backward L e.castSucc s b ≤ policyLoss L π e.castSucc s b h
+    rw [backward, Fin.reverseInduction_castSucc, policyLoss, Fin.reverseInduction_castSucc]
+    apply le_trans (Finset.inf'_le _ (π e s b h).property)
     unfold moveValue
     apply Finset.sup'_le
-    intro x hx
-    apply le_trans _ (Finset.le_sup' _ hx)
-    exact add_le_add le_rfl ((ih _ _ (x :: h)).2.2 ⟨π, rfl⟩)
+    intro o ho
+    apply le_trans _ (Finset.le_sup' _ ho)
+    exact add_le_add le_rfl ((ih _ _ (⟨e, (π e s b h).val, o⟩ :: h)).2.2 ⟨π, rfl⟩)
 
-/-- A unit can be saved in epoch one to match the newly revealed bit in
-epoch two. The same boundary bit has different values at budgets zero and one. -/
-def savingsChain : Chain where
-  update := fun _ _ _ x => x
-  loss := fun n s a _ => if n = 0 then (if a = s.val then 0 else 1) else a
-  terminal := fun _ _ => 0
+/-- The message on the empty entry separator is the optimum over all legal
+history-dependent policies for the factors of the spliced decomposition. -/
+theorem u1_epochs_spliced_causal_dp_exact (D : Epochs W Var) (L : Chain D) (b : L.Res) :
+    IsTree (splicedTree D) ∧
+    (∀ v, ConnectedOn (splicedTree D) (fun z => v ∈ splicedBag D z)) ∧
+    (∀ e, boundary D e.castSucc ⊆ splicedBag D ⟨e, D.entry e⟩ ∧
+      boundary D e.succ ⊆ splicedBag D ⟨e, D.exit e⟩ ∧
+      ∀ C ∈ D.factors e, ∃ u : W e, C ⊆ splicedBag D ⟨e, u⟩) ∧
+    Nonempty (L.Sep (Fin.last E) ≃ PUnit.{1}) ∧
+    policyLoss L (extractPolicy L) 0 (initialSep L) b [] = backward L 0 (initialSep L) b ∧
+    IsLeast (Set.range (fun π => policyLoss L π 0 (initialSep L) b []))
+      (backward L 0 (initialSep L) b) := by
+  refine ⟨u1_spliced_isTree D, u1_spliced_global_rip D, ?_,
+    ⟨emptyBoundary L _ (boundary_end D)⟩, u1_spliced_causal_dp_exact L _ _ _ _⟩
+  intro e
+  rw [boundary_in, boundary_out]
+  exact ⟨D.entryCovers e, D.exitCovers e, u1_spliced_factor_coverage D e⟩
+
+end Causal
+
+/-- Two singleton bags share one variable. Its value is revealed in epoch
+zero and must be matched by an affordable action in epoch one. -/
+def savingsEpochs : Epochs (E := 2) (fun _ => Unit) Unit where
+  positive := by decide
+  finite := fun _ => inferInstance
+  graph := fun _ _ _ => False
+  tree := fun _ => ⟨⟨()⟩, by rintro ⟨⟩ ⟨⟩ h _; exact .here h, fun _ _ h => h.elim⟩
+  bag := fun _ _ => {()}
+  entry := fun _ => ()
+  exit := fun _ => ()
+  prev := fun e => if e.val = 0 then ∅ else {()}
+  next := fun e => if e.val = 0 then {()} else ∅
+  first := by simp
+  last := by intro e h; simp [show e.val ≠ 0 by omega]
+  agree := by intro i j h; simp [show i.val = 0 by omega, show j.val ≠ 0 by omega]
+  entryCovers := by intro e; split <;> simp
+  exitCovers := by intro e; split <;> simp
+  factors := fun _ => {{()}}
+  covers := by simp
+  rip := by rintro _ _ ⟨⟩ ⟨⟩ h _; exact .here h
+  contiguous := by
+    intro i j _ _ v _ _ e _ _
+    simp [show e.val = 0 by omega]
+
+def savingsChain (d : ℕ) : Chain savingsEpochs where
+  Dom := fun _ => Fin (d+1)
+  Sep := fun k => Assignment (fun _ => Fin (d+1)) (boundary savingsEpochs k)
+  finite := fun _ => inferInstance
+  decEq := fun _ => inferInstance
+  decode := fun _ => Equiv.refl _
+  Res := ℕ
+  Act := fun _ => ℕ
+  Obs := fun _ => Fin (d+1)
+  legal := fun _ _ b => Finset.range (b+1)
+  moves := fun _ _ _ => ⟨0, Finset.mem_range.mpr (Nat.succ_pos _)⟩
+  replies := fun _ _ _ _ => Finset.univ
+  branches := fun _ _ _ _ => Finset.univ_nonempty
+  update := fun _ _ b a o => (fun _ => o, b - a)
+  persist := by
+    intro e s b a o _ _ v hi ho
+    have pre := (boundary_in savingsEpochs e) ▸ hi
+    have post := (boundary_out savingsEpochs e) ▸ ho
+    fin_cases e <;> simp [savingsEpochs] at pre post
+  factor := fun e C s a _ _ =>
+    if h : () ∈ C.val ∧ () ∈ boundary savingsEpochs e.castSucc then
+      if a = (s ⟨(), h⟩).val then 0 else 1
+    else a
 
 theorem u1_two_epoch_savings :
-    backward savingsChain 1 1 0 = 1 ∧ backward savingsChain 1 1 1 = 0 ∧
-    backward savingsChain 2 0 1 = 0 ∧
-    policyLoss savingsChain (extractPolicy savingsChain) 2 0 1 [] = 0 := by
-  rw [(u1_spliced_causal_dp_exact savingsChain 2 0 1 []).1]
+    let L := savingsChain 1
+    backward L 1 (fun _ => 1) (0 : ℕ) = 1 ∧ backward L 1 (fun _ => 1) (1 : ℕ) = 0 ∧
+    backward L 0 (initialSep L) (1 : ℕ) = 0 ∧
+    policyLoss L (extractPolicy L) 0 (initialSep L) (1 : ℕ) [] = 0 := by
+  intro L
+  rw [(u1_epochs_spliced_causal_dp_exact savingsEpochs L (1 : ℕ)).2.2.2.2.1]
+  unfold L
+  decide +kernel
+
+theorem u1_ternary_separator :
+    let L := savingsChain 2
+    letI := L.finite 1
+    Fintype.card (L.Sep 1) = 3 ∧
+    backward L 1 (fun _ => 2) (1 : ℕ) = 1 ∧ backward L 1 (fun _ => 2) (2 : ℕ) = 0 ∧
+    backward L 0 (initialSep L) (2 : ℕ) = 0 ∧
+    policyLoss L (extractPolicy L) 0 (initialSep L) (2 : ℕ) [] = 0 := by
+  intro L
+  rw [(u1_epochs_spliced_causal_dp_exact savingsEpochs L (2 : ℕ)).2.2.2.2.1]
+  unfold L
   decide +kernel
 
 /-! ## U2. Host-anchored expansion over arbitrary active sets -/
@@ -735,7 +890,318 @@ theorem c2a_zero_cost_steps (i : Incumbent) (B M : ℚ)
   exact ⟨stay.symm ▸ ok, stay, by rw [stay], count⟩
 
 
-/-! ## C2(b,c). Task acceptance and common-risk comparison -/
+/-! ## C2(b). Payable empirical issuance and absolute task acceptance -/
+
+noncomputable section Issuance
+
+open OperationalConfidenceBridge Finset
+open scoped Classical
+
+variable {A K : ℕ}
+
+structure Planner (A K : ℕ) where
+  I : Interpreter A K
+  H : ℕ
+  u : ℝ
+  B : ℝ
+  bound : Bounded I u B
+  safe : Finset (Selector A K)
+  hs : safe.Nonempty
+  ε : ℝ
+  accuracy : 0 < ε
+  δ : ℝ
+  confidence : δ ∈ Set.Ioc 0 1
+  τ : ℝ
+  drawPrice : ℝ
+  planningCost : ℝ
+  execBudget : ℝ
+  prices : 0 ≤ drawPrice ∧ 0 ≤ planningCost ∧ 0 ≤ execBudget
+  B₀ : ℝ
+
+def observedKernel (h : History A K) : Kernel A K := fun a => empirical (samplesOf a h)
+
+def taskGate (upper τ : ℝ) : Bool := decide (upper ≤ τ)
+
+namespace Planner
+
+variable (L : Planner A K)
+
+def required := perArm A K L.δ (sensitivity L.H L.u L.B) (L.ε - 0)
+
+def samplingCost (m : ℕ) := (A * m : ℕ) * L.drawPrice
+
+def Payable (m : ℕ) : Prop :=
+  L.samplingCost m + L.planningCost + L.execBudget ≤ L.B₀
+
+def candidate (h : History A K) : Selector A K :=
+  empiricalPolicy L.I L.H L.safe L.hs (observedKernel h)
+
+def loss (p : Kernel A K) (π : Selector A K) := value L.I p π L.H []
+
+def upper (m : ℕ) (h : History A K) :=
+  L.loss (observedKernel h) (L.candidate h) + sensitivity L.H L.u L.B * radius A K L.δ m
+
+/-- The gate sees only the quote, observed counts and empirical certificate. -/
+def issue (m : ℕ) (h : History A K) : Option (Selector A K × ℝ) :=
+  if L.Payable m ∧ L.required ≤ m ∧ (∀ a, (samplesOf a h).length = m) ∧
+      taskGate (L.upper m h) L.τ = true then some (L.candidate h, L.upper m h)
+  else none
+
+def IssuedOptimum (p : Kernel A K) (h : History A K) : Prop :=
+  let q := observedKernel h
+  let π := L.candidate h
+  π ∈ L.safe ∧ L.loss q π = L.safe.inf' L.hs (L.loss q) ∧
+    L.loss p π - L.safe.inf' L.hs (L.loss p) ≤ L.ε
+
+def Certified (p : Kernel A K) (m : ℕ) (h : History A K) : Prop :=
+  let π := L.candidate h
+  let U := L.upper m h
+  (∀ a, (samplesOf a h).length = m) ∧ InRegion L.δ h p ∧
+    π ∈ L.safe ∧ L.loss (observedKernel h) π = L.safe.inf' L.hs (L.loss (observedKernel h)) ∧
+    L.loss p π ≤ L.safe.inf' L.hs (L.loss p) + L.ε ∧ L.loss p π ≤ U ∧
+    (L.issue m h = some (π, U) ↔ U ≤ L.τ) ∧
+    (U ≤ L.τ → L.loss p π ≤ L.τ) ∧ (L.τ < U → L.issue m h = none)
+
+theorem required_pos (hA : 1 ≤ A) (hK : 1 ≤ K) : 0 < L.required := by
+  have ha : 1 ≤ sampleFactor (sensitivity L.H L.u L.B) (L.ε - 0) := le_max_left _ _
+  have hs : 1 ≤ sampleScale A K L.δ :=
+    le_add_of_nonneg_of_le (Real.log_nonneg ((one_le_div L.confidence.1).mpr
+      (L.confidence.2.trans (by exact_mod_cast hA)))) (by exact_mod_cast hK)
+  have hx : 1 < 4 * sampleFactor (sensitivity L.H L.u L.B) (L.ε - 0) *
+      sampleScale A K L.δ := by nlinarith
+  exact Nat.ceil_pos.mpr (mul_pos (zero_lt_one.trans hx) (Real.log_pos hx))
+
+end Planner
+
+/-- Additional balanced samples do not increase the P4 radius. The secant
+bound for log gives log(1+m)/m ≤ log(1+n)/n for m ≥ n > 0. -/
+private theorem radius_antitone {δ : ℝ} (hA : 1 ≤ A) (hd : δ ∈ Set.Ioc 0 1)
+    {n m : ℕ} (hn : 0 < n) (hm : n ≤ m) : radius A K δ m ≤ radius A K δ n := by
+  have hn' : 1 ≤ (n : ℝ) := by exact_mod_cast hn
+  have hmn : (n : ℝ) ≤ m := by exact_mod_cast hm
+  have hlog := Real.log_nonneg ((one_le_div hd.1).mpr (hd.2.trans
+    (show (1 : ℝ) ≤ A by exact_mod_cast hA)))
+  have lo : (n : ℝ) / (n+1) ≤ Real.log (n+1 : ℝ) := by
+    have h := Real.log_le_sub_one_of_pos (by positivity : 0 < ((n : ℝ) + 1)⁻¹)
+    rw [Real.log_inv] at h
+    rw [show (n : ℝ) / (n+1) = 1 - ((n : ℝ)+1)⁻¹ by field_simp; ring]
+    linarith
+  have hi : Real.log (m+1 : ℝ) - Real.log (n+1 : ℝ) ≤ ((m : ℝ)-n)/(n+1) := by
+    rw [← Real.log_div (by positivity) (by positivity)]
+    apply (Real.log_le_sub_one_of_pos (by positivity)).trans_eq
+    field_simp
+    ring
+  have cross : (n : ℝ) * Real.log (m+1 : ℝ) ≤ m * Real.log (n+1 : ℝ) := by
+    have l := mul_le_mul_of_nonneg_left lo (sub_nonneg.mpr hmn)
+    have u := mul_le_mul_of_nonneg_left hi (Nat.cast_nonneg n)
+    rw [← mul_div_assoc, mul_comm ((m : ℝ) - n)] at l
+    rw [← mul_div_assoc] at u
+    linarith
+  unfold radius
+  apply Real.sqrt_le_sqrt
+  rw [max_eq_right (hn'.trans hmn), max_eq_right hn', div_le_div_iff₀
+    (by have := hn'.trans hmn; positivity) (by positivity)]
+  linarith only [mul_le_mul_of_nonneg_left hmn hlog,
+    mul_le_mul_of_nonneg_left cross (Nat.cast_nonneg (K-1) (α := ℝ))]
+
+/-- Transport the common confidence event along the actual fillArm tree.
+The invariant counts outstanding draws. At each leaf every arm is full. -/
+private theorem balanced_confidence {p : Kernel A K} (hp : ∀ a, Simplex (p a))
+    (b : Fin A) (hK : 1 ≤ K) {δ : ℝ} (hd : 0 < δ) (m : ℕ) (F : History A K → Prop)
+    (sound : ∀ h, (∀ a, (samplesOf a h).length = m) → InRegion δ h p → F h) :
+    1 - δ ≤ prob p (fillArm b m) (A*m) F := by
+  apply (p1_common_confidence hK hp (fillArm b m) (A*m) hd).trans
+  let G := EveryPrefix (fun h => InRegion δ h p)
+  suffices step : ∀ (t : ℕ) (h : History A K), (∀ a, (samplesOf a h).length ≤ m) →
+      (∑ a, (m - (samplesOf a h).length)) = t →
+      treeMean p (fillArm b m) (fun g => eventValue (G g)) t h ≤
+      treeMean p (fillArm b m) (fun g => eventValue (F g)) t h from
+    step _ [] (by simp [samplesOf]) (by simp [samplesOf])
+  intro t
+  induction t with
+  | zero =>
+    intro h le debt
+    have count (a) : (samplesOf a h).length = m := by
+      have hzero := (sum_eq_zero_iff_of_nonneg (fun i _ => Nat.zero_le
+        (m - (samplesOf i h).length))).mp debt a (mem_univ a)
+      exact (le a).antisymm (Nat.sub_eq_zero_iff_le.mp hzero)
+    by_cases hg : G h
+    · have hf := sound h count ((everyPrefix_iff _ _).mp hg 0 (Nat.zero_le _))
+      simp [treeMean, eventValue, hg, hf]
+    · simp only [treeMean, eventValue, ite_eq_right hg]
+      split <;> norm_num
+  | succ t ih =>
+    intro h le debt
+    have short : ∃ a, (samplesOf a h).length < m := by
+      by_contra! full
+      have eq a := (le a).antisymm (full a)
+      simp [eq] at debt
+    let a := fillArm b m h
+    have ha : (samplesOf a h).length < m := by
+      unfold a fillArm
+      rw [dite_eq_left short]
+      exact Classical.choose_spec short
+    rw [treeMean, treeMean]
+    refine sum_le_sum fun y _ => mul_le_mul_of_nonneg_left (ih ((a,y)::h) ?_ ?_) ((hp _).1 y)
+    · intro i
+      rw [samplesOf]
+      split
+      · subst i; exact ha
+      · exact le i
+    · have dec (i : Fin A) :
+          m - (samplesOf i h).length =
+          (m - (samplesOf i ((a,y)::h)).length) + if i = a then 1 else 0 := by
+        rw [samplesOf]
+        split
+        · subst i; simp only [List.length_cons]; omega
+        · simp
+      simp_rw [dec] at debt
+      rw [sum_add_distrib, sum_ite_eq', ite_eq_left (mem_univ a)] at debt
+      exact Nat.succ.inj debt
+
+/-- Pointwise form on the common confidence event. The same empirical
+minimizer receives both the P4 regret guarantee and the one-sided P3 bound. -/
+theorem c2b_near_optimal_vs_absolute_threshold (L : Planner A K) {p : Kernel A K}
+    (hp : ∀ a, Simplex (p a)) (hA : 1 ≤ A) (hK : 1 ≤ K) (m : ℕ)
+    (enough : L.required ≤ m) (pay : L.Payable m) (h : History A K)
+    (count : ∀ a, (samplesOf a h).length = m) (good : InRegion L.δ h p) :
+    L.Certified p m h := by
+  let q := observedKernel h
+  let π := L.candidate h
+  have hn a : 0 < (samplesOf a h).length := (L.required_pos hA hK).trans_le
+    (enough.trans_eq (count a).symm)
+  have hq : ∀ a, Simplex (q a) := fun a => empirical_simplex (hn a)
+  have conf (a) : l1 (p a) (q a) ≤ 2 * radius A K L.δ m := by
+    have ha := (good a).2 (hn a)
+    rw [count a] at ha
+    exact ha
+  have tv a : l1 (p a) (q a) / 2 ≤ radius A K L.δ m :=
+    (div_le_iff₀ (by norm_num : (0 : ℝ) < 2)).mpr ((conf a).trans_eq (mul_comm _ _))
+  have best : π ∈ L.safe ∧ L.safe.inf' L.hs (L.loss q) = L.loss q π :=
+    Classical.choose_spec (exists_mem_eq_inf' L.hs (L.loss q))
+  have near := p4_sample_complexity_regret_le_eps hA hK L.confidence.1 L.confidence.2
+    (le_refl 0) L.accuracy L.bound L.H hp hq
+    (fun a => (conf a).trans (mul_le_mul_of_nonneg_left
+      (radius_antitone hA L.confidence (L.required_pos hA hK) enough) (by norm_num)))
+    L.safe best.1 (fun σ hσ => by
+      rw [add_zero]
+      exact best.2.ge.trans (inf'_le (L.loss q) hσ))
+  have sound : L.loss p π ≤ L.upper m h := by
+    have hu := (abs_le.mp (SamplingExecutionBridge L.bound hp hq tv π L.H [])).2
+    exact (sub_le_iff_le_add'.mp hu)
+  refine ⟨count, good, best.1, best.2.symm, sub_le_iff_le_add'.mp near, sound, ?_,
+    sound.trans, ?_⟩
+  · simp [Planner.issue, pay, enough, count, taskGate]
+  · intro reject
+    simp [Planner.issue, taskGate, not_le.mpr reject]
+
+/-- P4 gives the nominal issuance guarantee at the first payable sample
+count. For any larger paid experiment, prove the joint guarantee on its
+single common confidence event. No intersection of marginal bounds is used. -/
+theorem c2b_p4_composed_issuance_and_threshold (L : Planner A K) {p : Kernel A K}
+    (hp : ∀ a, Simplex (p a)) (b : Fin A) (hK : 1 ≤ K)
+    (m : ℕ) (enough : L.required ≤ m) (pay : L.Payable m) :
+    L.Payable L.required ∧
+    1 - L.δ ≤ prob p (fillArm b L.required) (A * L.required) (L.IssuedOptimum p) ∧
+    1 - L.δ ≤ prob p (fillArm b m) (A * m) (L.Certified p m) := by
+  refine ⟨?_, p4_nonempty_safe_empirical_issuance b hK L.confidence.1 L.confidence.2
+    (le_refl 0) L.accuracy L.bound L.H hp L.safe L.hs, ?_⟩
+  · apply le_trans _ pay
+    exact add_le_add_left (add_le_add_left (mul_le_mul_of_nonneg_right
+      (by exact_mod_cast Nat.mul_le_mul_left A enough) L.prices.1) _) _
+  · exact balanced_confidence hp b hK L.confidence.1 m _
+      (c2b_near_optimal_vs_absolute_threshold L hp ((Nat.zero_le b.val).trans_lt b.isLt)
+        hK m enough pay)
+
+def poorRisk (a : Bit) : ℝ := if a = 0 then 4 / 5 else 1
+
+/-- Two safe constant policies, one deterministic outcome per arm. The quote
+covers both arms at the required count, planning and execution. -/
+def poorPlanner : Planner 2 1 where
+  I := ⟨fun _ a _ => poorRisk a, fun _ => 0⟩
+  H := 1
+  u := 1
+  B := 0
+  bound := by
+    refine ⟨zero_le_one, le_rfl, ?_, fun _ => ⟨le_rfl, le_rfl⟩⟩
+    intro h a y
+    change poorRisk a ∈ Set.Icc (0 : ℝ) 1
+    unfold poorRisk
+    split <;> norm_num
+  safe := {fun _ => 0, fun _ => 1}
+  hs := ⟨fun _ => 0, mem_insert_self _ _⟩
+  ε := 1 / 4
+  accuracy := by norm_num
+  δ := 1 / 2
+  confidence := by norm_num
+  τ := 1 / 5
+  drawPrice := 1
+  planningCost := 1
+  execBudget := 1
+  prices := by norm_num
+  B₀ := ↑(2 * perArm 2 1 (1/2) (sensitivity 1 1 0) (1/4 - 0) : ℕ) + 1 + 1
+
+def pairedSamples : ℕ → History 2 1
+  | 0 => []
+  | n+1 => (0,0) :: (1,0) :: pairedSamples n
+
+theorem c2b_zero_optimal_still_rejected :
+    let L := poorPlanner
+    let p : Kernel 2 1 := fun _ _ => 1
+    let m := L.required
+    let h := pairedSamples m
+    let π := L.candidate h
+    L.Payable m ∧ (∀ a, (samplesOf a h).length = m) ∧ InRegion L.δ h p ∧
+    π ∈ L.safe ∧ (∀ σ ∈ L.safe, 4 / 5 ≤ L.loss p σ) ∧
+    L.loss p π = L.safe.inf' L.hs (L.loss p) + 0 ∧ L.loss p π = 4 / 5 ∧
+    L.τ = 1 / 5 ∧ L.τ < L.upper m h ∧ taskGate (L.upper m h) L.τ = false ∧
+    L.issue m h = none := by
+  intro L p m h π
+  have paired (n : ℕ) (a : Bit) : (samplesOf a (pairedSamples n)).length = n := by
+    induction n with
+    | zero => rfl
+    | succ n ih => fin_cases a <;> simpa [pairedSamples, samplesOf] using ih
+  have count (a : Bit) : (samplesOf a h).length = m := paired m a
+  have hp (a) : Simplex (p a) := by simp [Simplex, p]
+  have exactKernel : observedKernel h = p := by
+    funext a y
+    have hs := (empirical_simplex (show 0 < (samplesOf a h).length by
+      rw [count]; exact L.required_pos (by decide) le_rfl)).2
+    simpa [observedKernel, p, Subsingleton.elim y (0 : Fin 1)] using hs
+  have good : InRegion L.δ h p := by
+    intro a
+    refine ⟨hp a, fun _ => ?_⟩
+    change l1 (p a) (observedKernel h a) ≤ _
+    rw [exactKernel]
+    simp [l1, radius]
+    positivity
+  have pay : L.Payable m := by
+    unfold Planner.Payable Planner.samplingCost
+    change (↑(2 * m : ℕ) : ℝ) * 1 + 1 + 1 ≤ ↑(2 * m : ℕ) + 1 + 1
+    rw [mul_one]
+  obtain ⟨_, _, mem, best, _, upper, _, _, reject⟩ :=
+    c2b_near_optimal_vs_absolute_threshold L hp (by decide) le_rfl m le_rfl pay h count good
+  rw [exactKernel] at best
+  have risk (σ : Selector 2 1) : L.loss p σ = poorRisk (σ []) := by
+    simp [L, Planner.loss, poorPlanner, value, p]
+  have floorRisk (σ : Selector 2 1) : 4 / 5 ≤ L.loss p σ := by
+    rw [risk, poorRisk]
+    split <;> norm_num
+  have optimal : L.loss p π = 4 / 5 := by
+    refine le_antisymm (best.le.trans ?_) (floorRisk π)
+    apply (inf'_le (L.loss p) (show (fun _ => 0) ∈ L.safe from mem_insert_self _ _)).trans
+    rw [risk]
+    simp [poorRisk]
+  have fails : L.τ < L.upper m h := lt_of_lt_of_le (by
+    change (1 : ℝ) / 5 < L.loss p π
+    rw [optimal]
+    norm_num) upper
+  exact ⟨pay, count, good, mem, fun σ _ => floorRisk σ, by rw [add_zero]; exact best,
+    optimal, rfl, fails, by simp [taskGate, not_le.mpr fails], reject fails⟩
+
+end Issuance
+
+/-! ## C2(c). Common-risk comparison -/
 
 section Risk
 
@@ -749,22 +1215,6 @@ private theorem valueAntitone {S T : Finset Policy} (hS : S.Nonempty) (hT : T.No
   unfold value
   rw [he]
   exact Finset.inf'_le J (sub ha)
-
-def taskGate (loss τ : ℚ) : Bool := decide (loss ≤ τ)
-
-theorem c2b_near_optimal_vs_absolute_threshold (safe : Finset Policy) (hs : safe.Nonempty)
-    (π : Policy) (ε τ : ℚ) (near : J π ≤ value J safe hs + ε) :
-    (taskGate (J π) τ = true ↔ J π ≤ min (value J safe hs + ε) τ) ∧
-    (value J safe hs + ε ≤ τ → taskGate (J π) τ = true) := by
-  simp only [taskGate, decide_eq_true_eq, le_min_iff]
-  exact ⟨⟨fun h => ⟨near, h⟩, And.right⟩, fun h => near.trans h⟩
-
-def poorRisk (a : Bit) : ℚ := if a = 0 then 4 / 5 else 1
-
-theorem c2b_zero_optimal_still_rejected :
-    (∀ a, (4 : ℚ) / 5 ≤ poorRisk a) ∧
-    poorRisk 0 = value poorRisk Finset.univ Finset.univ_nonempty + 0 ∧
-    poorRisk 0 > 1 / 5 ∧ taskGate (poorRisk 0) (1 / 5) = false := by decide +kernel
 
 def reprGap (work exec : Finset Policy) (hw : work.Nonempty) (he : exec.Nonempty) : ℚ :=
   value J work hw - value J exec he
@@ -809,35 +1259,186 @@ end Risk
 
 open MeasureTheory
 
-noncomputable def samplingRate (t : ℕ) : ℝ := (t : ℝ) ^ ((2 : ℝ) / 3)
+noncomputable section EpochLedger
 
-/-- The multiplier may include the per-epoch logarithmic confidence term.
-No independence across restarts is needed. -/
-theorem c2c_epoch_ledger {E : ℕ} {Ω : Type} [MeasurableSpace Ω]
-    (μ : Measure Ω) [IsProbabilityMeasure μ] (bad : Fin E → Set Ω)
-    (δe : Fin E → ℝ) (δ : ℝ) (risk : ∀ e, μ.real (bad e) ≤ δe e) (total : ∑ e, δe e ≤ δ)
-    (T : Fin E → ℕ) (factor : Fin E → ℝ) (charge : Fin E → Ω → ℝ)
-    (localBound : ∀ e ω, ω ∉ bad e → charge e ω ≤ samplingRate (T e) * factor e) :
-    μ.real (⋃ e, bad e) ≤ δ ∧
-    μ.real {ω | ∑ e, charge e ω > ∑ e, samplingRate (T e) * factor e} ≤ δ := by
-  have union : μ.real (⋃ e, bad e) ≤ δ :=
-    (measureReal_iUnion_fintype_le (μ := μ) bad).trans
-      ((Finset.sum_le_sum (fun e _ => risk e)).trans total)
-  refine ⟨union, le_trans (measureReal_mono ?_) union⟩
+open MeteredIncrementalClosureFlow
+
+/-- Each restart has its own indexed network, comparator and probe plan. The
+rounds may be correlated across epochs through the common sample point. -/
+structure ResourceEpoch (Ω : Type) (A : ℕ) where
+  m : ℕ
+  n : ℕ
+  net : Network m n
+  idx : Index net
+  T : ℕ
+  rounds : Ω → ℕ → Round m n
+  R : Finset (Fin n)
+  ideal : IsIdeal net R
+  plan : ProbePlan A
+  β : ℝ
+  α : ℝ
+  preparation : ℝ
+  other : ℝ
+  nonneg : 0 ≤ β
+  pricing : 13 * β ≤ α
+  base : ∀ ω i, i < T → 0 ≤ (rounds ω i).fee
+
+variable {Ω : Type} {A E : ℕ}
+
+namespace ResourceEpoch
+
+variable (x : ResourceEpoch Ω A)
+
+def Good (ω : Ω) : Prop :=
+  (∀ i < x.T, Upper x.net (x.rounds ω i)) ∧
+  ProbeCertificate x.plan (fun t => (x.rounds ω (t-1)).error) x.T
+
+def spent (ω : Ω) : ℝ :=
+  allCost x.net x.idx (x.rounds ω) x.T x.β x.preparation (totalProbeCost x.plan x.T) x.other
+
+def deployment (ω : Ω) : ℝ :=
+  2 * comparator x.net (x.rounds ω) x.T x.R + 2 * (x.T : ℝ) * x.m / x.net.q +
+    x.α * ((x.net.q : ℝ) * MeteredIncrementalClosureFlow.P x.net + 1) *
+      MeteredIncrementalClosureFlow.G x.net x.idx +
+    (x.preparation + x.β * (x.T * (1 + 5 * (x.m : ℝ)))) + x.other
+
+def probeAndError (ω : Ω) : ℝ :=
+  totalProbeCost x.plan x.T + 2 * ∑ t ∈ Finset.Icc 1 x.T, (x.rounds ω (t-1)).error
+
+/-- Both coefficients come from arm prices, sampling intensities, error
+weights and the summable verification tail in the R7 plan. -/
+def remainder : ℝ :=
+  probeCap x.plan * (x.T : ℝ) ^ ((2 : ℝ) / 3) *
+    Real.sqrt (Real.log (A * (x.T : ℝ) / x.plan.δ)) + probeConstant x.plan
+
+theorem bounds {ω : Ω} (h : x.Good ω) :
+    x.spent ω ≤ x.deployment ω + x.remainder ∧ x.probeAndError ω ≤ x.remainder := by
+  refine ⟨?_, r7_sublinear_probe_and_stat_remainder x.plan x.T _ h.2⟩
+  apply (r7_full_resource_ledger_with_sublinear_probes x.net x.idx (x.rounds ω)
+    x.plan x.T x.R x.ideal h.1 (x.base ω) h.2 x.β x.α x.preparation x.other
+    x.nonneg x.pricing).trans_eq
+  unfold deployment remainder logBudget
+  ac_rfl
+
+end ResourceEpoch
+
+/-- No independence is required. The union is exactly the failure of the
+simultaneous surrogate and probe certificates. The same δₑ prices the log
+and bounds that epoch's failure probability. -/
+theorem c2c_epoch_ledger_from_r7 [MeasurableSpace Ω] (μ : Measure Ω) [IsProbabilityMeasure μ]
+    (x : Fin E → ResourceEpoch Ω A) (δ : ℝ)
+    (risk : ∀ e, μ.real {ω | ¬ (x e).Good ω} ≤ (x e).plan.δ)
+    (total : ∑ e, (x e).plan.δ ≤ δ) :
+    μ.real (⋃ e, {ω | ¬ (x e).Good ω}) ≤ ∑ e, (x e).plan.δ ∧
+    (∑ e, (x e).plan.δ) ≤ δ ∧
+    ∀ ω, (∀ e, (x e).Good ω) →
+      (∑ e, (x e).spent ω) ≤ (∑ e, (x e).deployment ω) +
+        ∑ e, (probeCap (x e).plan * ((x e).T : ℝ) ^ ((2 : ℝ) / 3) *
+          Real.sqrt (Real.log (A * ((x e).T : ℝ) / (x e).plan.δ)) + probeConstant (x e).plan) ∧
+      (∑ e, (x e).probeAndError ω) ≤ ∑ e, (x e).remainder := by
+  refine ⟨(measureReal_iUnion_fintype_le (μ := μ) _).trans
+    (Finset.sum_le_sum fun e _ => risk e), total, ?_⟩
+  intro ω good
+  rw [← Finset.sum_add_distrib]
+  exact ⟨Finset.sum_le_sum fun e _ => ((x e).bounds (good e)).1,
+    Finset.sum_le_sum fun e _ => ((x e).bounds (good e)).2⟩
+
+theorem c2c_epoch_ledger [MeasurableSpace Ω] (μ : Measure Ω) [IsProbabilityMeasure μ]
+    (x : Fin E → ResourceEpoch Ω A) (δ : ℝ)
+    (risk : ∀ e, μ.real {ω | ¬ (x e).Good ω} ≤ (x e).plan.δ)
+    (total : ∑ e, (x e).plan.δ ≤ δ) :
+    μ.real (⋃ e, {ω | ¬ (x e).Good ω}) ≤ δ ∧
+    μ.real {ω | (∑ e, (x e).spent ω) >
+      (∑ e, (x e).deployment ω) + ∑ e, (x e).remainder} ≤ δ := by
+  obtain ⟨hu, ht, simultaneous⟩ := c2c_epoch_ledger_from_r7 μ x δ risk total
+  refine ⟨hu.trans ht, (measureReal_mono ?_).trans (hu.trans ht)⟩
   intro ω hω
   by_contra hout
-  exact not_lt_of_ge (Finset.sum_le_sum (fun e _ =>
-    localBound e ω (fun he => hout (Set.mem_iUnion.mpr ⟨e, he⟩)))) hω
+  exact not_lt_of_ge (simultaneous ω (fun e => Classical.byContradiction fun he =>
+    hout (Set.mem_iUnion.mpr ⟨e, he⟩))).1 hω
 
-theorem c2c_frequent_resets_linear :
-    (∀ T : ℕ, (∑ _ : Fin T, samplingRate 1) = (T : ℝ)) ∧
-    ¬ ∃ N : ℕ, ∀ T ≥ N, (∑ _ : Fin T, samplingRate 1) ≤ (T : ℝ) / 2 := by
-  have h (T : ℕ) : (∑ _ : Fin T, samplingRate 1) = (T : ℝ) := by simp [samplingRate]
-  refine ⟨h, ?_⟩
-  rintro ⟨N, hn⟩
-  have hh := hn (N + 1) (by omega)
-  rw [h] at hh
-  have hp : 0 < ((N + 1 : ℕ) : ℝ) := by positivity
-  linarith
+/-- A fresh stream and a fresh arm counter for every single-round epoch.
+Zero demand isolates the restart effect even with no deployment loss. -/
+def resetEpoch (T : ℕ) (c : ℝ) (hc : 0 < c) : ResourceEpoch Unit 1 where
+  m := 1
+  n := 1
+  net := singletonNet 1
+  idx := completeIndex _
+  T := 1
+  rounds := fun _ _ => ⟨0, fun _ => 0, fun _ => 0, 0, fun _ => le_rfl⟩
+  R := ∅
+  ideal := by simp [IsIdeal]
+  plan := {
+    arms := le_rfl
+    δ := 1 / (2 * ((T : ℝ) + 1))
+    confidence := ⟨by positivity, by rw [div_lt_one (by positivity)]; linarith [Nat.cast_nonneg (α := ℝ) T]⟩
+    price := fun _ => c
+    κ := fun _ => 1
+    B := fun _ => 0
+    χ₀ := 0
+    χ := fun _ => 0
+    prices := fun _ => hc.le
+    sampling := fun _ => zero_lt_one
+    weights := fun _ => le_rfl
+    tail := le_rfl }
+  β := 1
+  α := 13
+  preparation := 0
+  other := 0
+  nonneg := zero_le_one
+  pricing := by norm_num
+  base := fun _ _ _ => le_rfl
+
+def resetExpenditure (c : ℝ) (hc : 0 < c) (T : ℕ) : ℝ :=
+  ∑ _ : Fin T, (resetEpoch T c hc).spent ()
+
+theorem c2c_frequent_resets_execution_witness (c : ℝ) (hc : 0 < c) (T : ℕ) :
+    let x := resetEpoch T c hc
+    x.T = 1 ∧ x.Good () ∧ (∑ _ : Fin T, x.plan.δ) ≤ 1 / 2 ∧
+    probes x.plan 0 0 = 0 ∧ probes x.plan 0 1 = 1 ∧ totalProbeCost x.plan x.T = c ∧
+    c * T ≤ resetExpenditure c hc T := by
+  intro x
+  have probe : totalProbeCost x.plan x.T = c := by
+    simp [x, resetEpoch, totalProbeCost, probes]
+  refine ⟨rfl, ?_, ?_, ?_, ?_, probe, ?_⟩
+  · simp [x, resetEpoch, ResourceEpoch.Good, Upper, proxy, ProbeCertificate]
+    intro S _
+    rw [Finset.sum_eq_zero (fun i _ => by
+      by_cases covered : (singletonNet 1).C i ⊆ S
+      · exact ite_eq_left covered
+      · exact ite_eq_right covered)]
+    exact ⟨le_rfl, le_rfl⟩
+  · simp only [x, resetEpoch, Finset.sum_const, Finset.card_univ, Fintype.card_fin, nsmul_eq_mul]
+    rw [← mul_div_assoc, div_le_div_iff₀ (by positivity) (by norm_num)]
+    linarith
+  · simp [x, resetEpoch, probes, Real.zero_rpow (by norm_num : (2 : ℝ) / 3 ≠ 0)]
+  · simp [x, resetEpoch, probes]
+  · have paid : c ≤ x.spent () := by
+      unfold ResourceEpoch.spent allCost
+      rw [probe]
+      have actual : 0 ≤ actualCost x.net x.idx (x.rounds ()) x.T := by
+        unfold actualCost
+        exact add_nonneg (by unfold installedPrice; positivity)
+          (Finset.sum_nonneg fun _ _ => le_rfl)
+      exact (le_add_of_nonneg_left (add_nonneg (add_nonneg actual
+        (mul_nonneg x.nonneg (Nat.cast_nonneg _))) (le_refl 0))).trans
+          (le_add_of_nonneg_right (le_refl 0))
+    calc
+      c * T = ∑ _ : Fin T, c := by simp [mul_comm]
+      _ ≤ _ := Finset.sum_le_sum fun _ _ => paid
+
+theorem c2c_frequent_resets_linear (c : ℝ) (hc : 0 < c) :
+    (∀ T : ℕ, c * T ≤ resetExpenditure c hc T) ∧
+    ¬ Asymptotics.IsLittleO Filter.atTop (resetExpenditure c hc) (fun T : ℕ => (T : ℝ)) := by
+  have lower := fun T => (c2c_frequent_resets_execution_witness c hc T).2.2.2.2.2.2
+  refine ⟨lower, ?_⟩
+  intro small
+  obtain ⟨T, hT, bound⟩ := ((Filter.eventually_gt_atTop (0 : ℕ)).and
+    (small.bound (show 0 < c / 2 by positivity))).exists
+  simp only [Real.norm_eq_abs, abs_of_nonneg (Nat.cast_nonneg T : (0 : ℝ) ≤ T)] at bound
+  have pos : 0 < c * (T : ℝ) := by positivity
+  linarith [(lower T).trans ((le_abs_self _).trans bound)]
+
+end EpochLedger
 
 end AlayaFormal.Stage4Reconstruction.WholeResourceComposition

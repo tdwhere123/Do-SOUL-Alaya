@@ -418,17 +418,210 @@ def samplesOf (a : Fin A) : History A K → List (Fin K)
   | [] => []
   | (b,y) :: h => if a = b then y :: samplesOf a h else samplesOf a h
 
-/-- The selector sees the strict past. The tree has all K children at every node,
+/-- The selector sees the strict past. The tree has all outcomes at every node,
 including zero-mass branches, so that support is explicit in expectation proofs. -/
-def treeMean (p : Kernel A K) (sel : Selector A K) (F : History A K → ℝ) :
-    ℕ → History A K → ℝ
+def treeMean {Arm Z : Type} [Fintype Z] (p : Arm → Z → ℝ)
+    (sel : List (Arm × Z) → Arm) (F : List (Arm × Z) → ℝ) :
+    ℕ → List (Arm × Z) → ℝ
   | 0, h => F h
   | t+1, h => ∑ y, p (sel h) y * treeMean p sel F t ((sel h,y)::h)
 
 def eventValue (P : Prop) : ℝ := if P then 1 else 0
 
-def prob (p : Kernel A K) (sel : Selector A K) (T : ℕ) (B : History A K → Prop) : ℝ :=
+def prob {Arm Z : Type} [Fintype Z] (p : Arm → Z → ℝ)
+    (sel : List (Arm × Z) → Arm) (T : ℕ) (B : List (Arm × Z) → Prop) : ℝ :=
   treeMean p sel (fun h => eventValue (B h)) T []
+
+section PrefixProbability
+
+variable {Arm Z : Type} [Fintype Z] {p : Arm → Z → ℝ}
+
+private theorem mean_const {q : Z → ℝ} (hq : Simplex q) (c : ℝ) :
+    ∑ y, q y * c = c := by rw [← sum_mul, hq.2, one_mul]
+
+private theorem event_mono {P Q : Prop} (imp : P → Q) : eventValue P ≤ eventValue Q := by
+  by_cases h : P
+  · simp [eventValue, h, imp h]
+  · simp only [eventValue, ite_eq_right h]
+    split <;> norm_num
+
+private theorem horizon_compare (hp : ∀ a, Simplex (p a))
+    (sel : List (Arm × Z) → Arm) (F : List (Arm × Z) → ℝ) (s t : ℕ)
+    (step : ∀ h, treeMean p sel F s h ≤ treeMean p sel F t h) (n : ℕ) :
+    ∀ h, treeMean p sel F (s+n) h ≤ treeMean p sel F (t+n) h := by
+  induction n with
+  | zero => exact step
+  | succ n ih =>
+    intro h
+    rw [Nat.add_succ, Nat.add_succ, treeMean, treeMean]
+    exact sum_le_sum fun y _ => mul_le_mul_of_nonneg_left (ih _) ((hp _).1 y)
+
+theorem prefixProb_monotone (hp : ∀ a, Simplex (p a))
+    (sel : List (Arm × Z) → Arm) (accept : List (Arm × Z) → Prop)
+    (inc : ∀ h a z, accept h → accept ((a,z)::h)) :
+    Monotone (fun n => prob p sel n accept) := by
+  apply monotone_nat_of_le_succ
+  intro n
+  have step (h) : treeMean p sel (fun g => eventValue (accept g)) 0 h ≤
+      treeMean p sel (fun g => eventValue (accept g)) 1 h := by
+    rw [treeMean, treeMean]
+    refine (mean_const (hp (sel h)) _).symm.le.trans (sum_le_sum fun z _ => ?_)
+    exact mul_le_mul_of_nonneg_left (event_mono (inc h _ z)) ((hp _).1 z)
+  simpa only [prob, zero_add, Nat.one_add] using horizon_compare hp sel _ 0 1 step n []
+
+private theorem prefixProb_bddAbove (hp : ∀ a, Simplex (p a))
+    (sel : List (Arm × Z) → Arm) (accept : List (Arm × Z) → Prop) :
+    BddAbove (Set.range fun n => prob p sel n accept) := by
+  refine ⟨1, ?_⟩
+  rintro _ ⟨n,rfl⟩
+  suffices ∀ h, treeMean p sel (fun g => eventValue (accept g)) n h ≤ 1 from this []
+  induction n with
+  | zero => intro h; rw [treeMean]; unfold eventValue; split <;> norm_num
+  | succ n ih =>
+    intro h
+    rw [treeMean]
+    exact (sum_le_sum fun z _ => mul_le_mul_of_nonneg_left (ih _) ((hp _).1 z)).trans
+      (mean_const (hp (sel h)) 1).le
+
+theorem n1_adaptive_transcript_continuous (sel : List (Arm × Z) → Arm)
+    (accept : List (Arm × Z) → Prop) (n : ℕ) :
+    Continuous (fun q : Arm → Z → ℝ => prob q sel n accept) := by
+  suffices ∀ h, Continuous (fun q : Arm → Z → ℝ =>
+      treeMean q sel (fun g => eventValue (accept g)) n h) from this []
+  induction n with
+  | zero => intro h; simp only [treeMean]; exact continuous_const
+  | succ n ih =>
+    intro h
+    simp only [treeMean]
+    refine continuous_finsetSum _ fun z _ => Continuous.mul ?_ (ih _)
+    fun_prop
+
+end PrefixProbability
+
+section ProductExperiment
+
+variable {X Y Arm Z : Type} [Fintype X] [Fintype Y] [Fintype Z]
+
+def productKernel (μ : X → ℝ) (ν : Y → ℝ) (z : X × Y) : ℝ := μ z.1 * ν z.2
+
+def contrast {D : Type} (a b x : D) : ℝ :=
+  (if x = a then 1 else 0) - (if x = b then 1 else 0)
+
+private theorem contrast_sum {D : Type} [Fintype D] (a b : D) :
+    ∑ x, contrast a b x = 0 := by simp [contrast, sum_sub_distrib]
+
+private theorem contrast_mass {D : Type} [Fintype D] {a b : D} (hab : a ≠ b) :
+    ∑ x, |contrast a b x| = 2 := by
+  have point (x : D) : |contrast a b x| =
+      (if x = a then 1 else 0) + (if x = b then 1 else 0) := by
+    by_cases hx : x = a
+    · simp [contrast, hx, hab]
+    · by_cases hy : x = b
+      · simp [contrast, hy, hab.symm]
+      · simp [contrast, hx, hy]
+  simp only [point, sum_add_distrib]
+  norm_num
+
+/-- The outer product of two zero-sum contrasts moves mass on four cells only. -/
+def coupledKernel (μ : X → ℝ) (ν : Y → ℝ) (x₁ x₂ : X) (y₁ y₂ : Y)
+    (η : ℝ) (z : X × Y) : ℝ :=
+  productKernel μ ν z + η * contrast x₁ x₂ z.1 * contrast y₁ y₂ z.2
+
+theorem n1_product_perturbation {μ : X → ℝ} {ν : Y → ℝ}
+    (hμ : Simplex μ) (hν : Simplex ν) {x₁ x₂ : X} {y₁ y₂ : Y}
+    (hx : x₁ ≠ x₂) (hy : y₁ ≠ y₂) {η : ℝ} (hη : 0 < η)
+    (small : η < min (μ x₁ * ν y₂) (μ x₂ * ν y₁)) :
+    let q := coupledKernel μ ν x₁ x₂ y₁ y₂ η
+    Simplex q ∧ (∀ x, ∑ y, q (x,y) = μ x) ∧ (∀ y, ∑ x, q (x,y) = ν y) ∧
+    (∑ z, |q z - productKernel μ ν z|) = 4 * η ∧
+    q (x₁,y₁) ≠ (∑ y, q (x₁,y)) * ∑ x, q (x,y₁) := by
+  intro q
+  have row (x : X) : ∑ y, q (x,y) = μ x := by
+    simp only [q, coupledKernel, productKernel, sum_add_distrib, ← mul_sum,
+      hν.2, contrast_sum, mul_one, mul_zero, add_zero]
+  have col (y : Y) : ∑ x, q (x,y) = ν y := by
+    simp only [q, coupledKernel, productKernel, sum_add_distrib, ← sum_mul, ← mul_sum,
+      hμ.2, contrast_sum, one_mul, mul_zero, zero_mul, add_zero]
+  refine ⟨⟨?_, by rw [Fintype.sum_prod_type]; simp only [row, hμ.2]⟩, row, col, ?_, ?_⟩
+  · rintro ⟨x,y⟩
+    have hbase := mul_nonneg (hμ.1 x) (hν.1 y)
+    obtain ⟨h₁,h₂⟩ := lt_min_iff.mp small
+    by_cases hxa : x = x₁
+    · subst x
+      by_cases hya : y = y₁
+      · subst y; simp [q, coupledKernel, productKernel, contrast, hx, hy]; linarith
+      · by_cases hyb : y = y₂
+        · subst y; simp [q, coupledKernel, productKernel, contrast, hx, hy.symm]; linarith
+        · simpa [q, coupledKernel, productKernel, contrast, hya, hyb] using hbase
+    · by_cases hxb : x = x₂
+      · subst x
+        by_cases hya : y = y₁
+        · subst y; simp [q, coupledKernel, productKernel, contrast, hx.symm, hy]; linarith
+        · by_cases hyb : y = y₂
+          · subst y; simp [q, coupledKernel, productKernel, contrast, hx.symm, hy.symm]; linarith
+          · simpa [q, coupledKernel, productKernel, contrast, hya, hyb] using hbase
+      · simpa [q, coupledKernel, productKernel, contrast, hxa, hxb] using hbase
+  · rw [Fintype.sum_prod_type]
+    simp only [q, coupledKernel, add_sub_cancel_left, abs_mul, abs_of_pos hη,
+      ← mul_sum, contrast_mass hy, ← sum_mul, contrast_mass hx]
+    ring
+  · rw [row, col]
+    simp [q, coupledKernel, productKernel, contrast, hx, hy, hη.ne']
+
+/-- Each arm can have its own continuous observation law, including the identity
+law on X × Y. Acceptance is absorbing, so a length-n history records acceptance
+by time n. The supremum is taken over this one increasing stream of events. -/
+theorem n1_general_anytime_exact_independence_impossible
+    {μ : X → ℝ} {ν : Y → ℝ} (hμ : Simplex μ) (hν : Simplex ν)
+    (mx : ∃ a b, a ≠ b ∧ 0 < μ a ∧ 0 < μ b)
+    (my : ∃ a b, a ≠ b ∧ 0 < ν a ∧ 0 < ν b)
+    (law : (X × Y → ℝ) → Arm → Z → ℝ) (hc : Continuous law)
+    (valid : ∀ q, Simplex q → ∀ a, Simplex (law q a))
+    (sel : List (Arm × Z) → Arm) (accept : List (Arm × Z) → Prop)
+    (inc : ∀ h a z, accept h → accept ((a,z)::h)) {δ : ℝ}
+    (mass : 1 - δ ≤ ⨆ n, prob (law (productKernel μ ν)) sel n accept)
+    {ρ ε : ℝ} (hr : 0 < ρ) (he : 0 < ε) :
+    ∃ (x₁ x₂ : X) (y₁ y₂ : Y) (η : ℝ),
+      let q := coupledKernel μ ν x₁ x₂ y₁ y₂ η
+      0 < η ∧ Simplex q ∧ (∑ z, |q z - productKernel μ ν z|) = 4 * η ∧ 4 * η < ρ ∧
+      q (x₁,y₁) ≠ (∑ y, q (x₁,y)) * ∑ x, q (x,y₁) ∧
+      1 - δ - ε ≤ ⨆ n, prob (law q) sel n accept := by
+  obtain ⟨a,b,hx,ha,hb⟩ := mx
+  obtain ⟨c,d,hy,hc',hd⟩ := my
+  let q := coupledKernel μ ν a b c d
+  have h₀ : Simplex (productKernel μ ν) := by
+    refine ⟨fun z => mul_nonneg (hμ.1 _) (hν.1 _), ?_⟩
+    rw [Fintype.sum_prod_type]
+    simp only [productKernel, ← mul_sum, hν.2, mul_one, hμ.2]
+  have hprob := valid _ h₀
+  have toSup := tendsto_atTop_ciSup (prefixProb_monotone hprob sel accept inc)
+    (prefixProb_bddAbove hprob sel accept)
+  have approx : ∀ᶠ n in atTop, 1 - δ - ε/2 < prob (law (productKernel μ ν)) sel n accept :=
+    toSup.eventually (lt_mem_nhds (by linarith))
+  obtain ⟨n,hn⟩ := approx.exists
+  have hq : Continuous q := by
+    apply continuous_pi
+    intro z
+    unfold q coupledKernel
+    fun_prop
+  have limit := ((n1_adaptive_transcript_continuous sel accept n).comp
+    (hc.comp hq)).continuousAt (x := 0)
+  have hzero : q 0 = productKernel μ ν := by funext z; simp [q, coupledKernel]
+  have close : ∀ᶠ η in 𝓝 (0 : ℝ), 1 - δ - ε < prob (law (q η)) sel n accept := by
+    apply limit.tendsto.eventually
+    apply lt_mem_nhds
+    simp only [Function.comp_apply, hzero]
+    linarith
+  have small : ∀ᶠ η in 𝓝 (0 : ℝ), η < min (min (μ a * ν d) (μ b * ν c)) (ρ/4) :=
+    gt_mem_nhds (lt_min (lt_min (mul_pos ha hd) (mul_pos hb hc')) (by positivity))
+  have pos : ∀ᶠ η in 𝓝[>] (0 : ℝ), 0 < η := self_mem_nhdsWithin
+  obtain ⟨η,hη,hit,hs⟩ := (pos.and ((close.and small).filter_mono nhdsWithin_le_nhds)).exists
+  obtain ⟨hs₁,hs₂⟩ := lt_min_iff.mp hs
+  obtain ⟨simplex,_,_,dist,dep⟩ := n1_product_perturbation hμ hν hx hy hη hs₁
+  refine ⟨a,b,c,d,η,hη,simplex,dist,by linarith,dep,?_⟩
+  exact hit.le.trans (le_ciSup (prefixProb_bddAbove (valid _ simplex) sel accept) n)
+
+end ProductExperiment
 
 def EveryPrefix (G : History A K → Prop) : History A K → Prop
   | [] => G []
@@ -479,9 +672,6 @@ private theorem not_stopped {F : History A K → ℝ} {stop : History A K → Pr
   | cons x h =>
     rw [EveryPrefix] at hh
     rw [stopped, ite_eq_left hh.1]
-
-private theorem mean_const {q : Fin K → ℝ} (hq : Simplex q) (c : ℝ) :
-    ∑ y, q y * c = c := by rw [← sum_mul, hq.2, one_mul]
 
 theorem p1_laplace_step (hK : 1 ≤ K) {p : Kernel A K} (hp : ∀ a, Simplex (p a))
     (a b : Fin A) {h : History A K} (hr : Reach p h) :
@@ -716,6 +906,82 @@ theorem p2_simultaneous_posthoc_proposals_no_delta_split {ι : Type*}
       exact fun t ht i => sound _ i p (hgood t ht)
     simp [hall]
   · split <;> norm_num
+
+/-- The probability of surviving all prefixes is the decreasing cylinder limit. -/
+def finiteHorizonGoodProb (p : Kernel A K) (sel : Selector A K) (δ : ℝ) (T : ℕ) :=
+  prob p sel T (EveryPrefix fun h => InRegion δ h p)
+
+def anytimeGoodProb (p : Kernel A K) (sel : Selector A K) (δ : ℝ) :=
+  ⨅ T, finiteHorizonGoodProb p sel δ T
+
+theorem everyPrefix_prob_antitone {p : Kernel A K} (hp : ∀ a, Simplex (p a))
+    (sel : Selector A K) (G : History A K → Prop) :
+    Antitone (fun T => prob p sel T (EveryPrefix G)) := by
+  apply antitone_nat_of_succ_le
+  intro n
+  let F := fun h => eventValue (EveryPrefix G h)
+  have step (h) : treeMean p sel F 1 h ≤ treeMean p sel F 0 h := by
+    rw [treeMean, treeMean]
+    refine le_trans (sum_le_sum fun z _ => ?_) (mean_const (hp (sel h)) (F h)).le
+    apply mul_le_mul_of_nonneg_left _ ((hp _).1 z)
+    rw [treeMean]
+    exact event_mono (by rw [EveryPrefix]; exact And.left)
+  simpa only [prob, F, zero_add, Nat.one_add] using horizon_compare hp sel F 1 0 step n []
+
+theorem finiteHorizonGoodProb_antitone {p : Kernel A K} (hp : ∀ a, Simplex (p a))
+    (sel : Selector A K) (δ : ℝ) : Antitone (finiteHorizonGoodProb p sel δ) :=
+  everyPrefix_prob_antitone hp sel _
+
+theorem p1_infinite_time_anytime_confidence (hK : 1 ≤ K) {p : Kernel A K}
+    (hp : ∀ a, Simplex (p a)) (sel : Selector A K) {δ : ℝ} (hd : 0 < δ) :
+    1 - δ ≤ anytimeGoodProb p sel δ :=
+  le_ciInf fun T => p1_common_confidence hK hp sel T hd
+
+theorem p1_anytime_survival_limit (hK : 1 ≤ K) {p : Kernel A K}
+    (hp : ∀ a, Simplex (p a)) (sel : Selector A K) {δ : ℝ} (hd : 0 < δ) :
+    Tendsto (finiteHorizonGoodProb p sel δ) atTop (𝓝 (anytimeGoodProb p sel δ)) := by
+  apply tendsto_atTop_ciInf (finiteHorizonGoodProb_antitone hp sel δ)
+  exact ⟨1 - δ, by rintro _ ⟨T,rfl⟩; exact p1_common_confidence hK hp sel T hd⟩
+
+theorem p2_infinite_time_posthoc_proposals {ι : Type*} (hK : 1 ≤ K) {p : Kernel A K}
+    (hp : ∀ a, Simplex (p a)) (sel : Selector A K) {δ : ℝ} (hd : 0 < δ)
+    (prop : History A K → ι → Kernel A K → Prop)
+    (sound : ∀ h i q, InRegion δ h q → prop h i q) :
+    1 - δ ≤ ⨅ T, prob p sel T (EveryPrefix fun h => ∀ i, prop h i p) :=
+  le_ciInf fun T => p2_simultaneous_posthoc_proposals_no_delta_split hp sel T
+    (p1_common_confidence hK hp sel T hd) prop sound
+
+/-- Whenever a path law realizes the finite marginals, the projective bound is
+the probability of one measurable event on infinite paths. This applies both
+to region membership and to the simultaneous post-hoc predicate. -/
+theorem everyPrefix_projective_probability {Ω : Type*} [MeasurableSpace Ω]
+    (P : MeasureTheory.Measure Ω) [MeasureTheory.IsProbabilityMeasure P]
+    {p : Kernel A K} (hp : ∀ a, Simplex (p a)) (sel : Selector A K)
+    (G : History A K → Prop) (history : Ω → ℕ → History A K)
+    (meas : ∀ T, MeasurableSet {ω | ∀ t ≤ T, G (history ω t)})
+    (marginals : ∀ T, (P {ω | ∀ t ≤ T, G (history ω t)}).toReal =
+      prob p sel T (EveryPrefix G)) :
+    (P {ω | ∀ t, G (history ω t)}).toReal = ⨅ T, prob p sel T (EveryPrefix G) := by
+  let good := fun T : ℕ => {ω | ∀ t ≤ T, G (history ω t)}
+  have anti : Antitone good := fun _ _ h _ hg t ht => hg t (ht.trans h)
+  have allTimes : {ω | ∀ t, G (history ω t)} = ⋂ T, good T := by
+    ext ω
+    simp only [Set.mem_iInter, good, Set.mem_ofPred_eq]
+    exact ⟨fun h _ t _ => h t, fun h t => h t t le_rfl⟩
+  rw [allTimes]
+  have lim := MeasureTheory.tendsto_measure_iInter_atTop (μ := P) (s := good)
+    (fun T => (meas T).nullMeasurableSet) anti ⟨0,MeasureTheory.measure_ne_top _ _⟩
+  have realLim : Tendsto (fun T => (P (good T)).toReal) atTop
+      (𝓝 (P (⋂ T, good T)).toReal) :=
+    (ENNReal.tendsto_toReal (MeasureTheory.measure_ne_top _ _)).comp lim
+  have eq : (fun T => (P (good T)).toReal) = (fun T => prob p sel T (EveryPrefix G)) :=
+    funext marginals
+  rw [eq] at realLim
+  apply tendsto_nhds_unique realLim
+  apply tendsto_atTop_ciInf (everyPrefix_prob_antitone hp sel G)
+  refine ⟨0, ?_⟩
+  rintro _ ⟨T,rfl⟩
+  exact ENNReal.toReal_nonneg.trans_eq (marginals T)
 
 /-- If the radius already covers the simplex at time zero, an arbitrary
 fixed initial estimate works even before the first observation of each arm. -/
@@ -1121,6 +1387,34 @@ theorem p4_balanced_sampling_guarantee {p : Kernel A K} {I : Interpreter A K}
         exact hh) safe hπ near
   · split <;> norm_num
 
+/-- Ties are resolved from the observed kernel and the safe set alone. -/
+def empiricalPolicy (I : Interpreter A K) (H : ℕ) (safe : Finset (Selector A K))
+    (hs : safe.Nonempty) (q : Kernel A K) : Selector A K :=
+  Classical.choose (exists_mem_eq_inf' hs (fun σ => value I q σ H []))
+
+theorem p4_nonempty_safe_empirical_issuance {p : Kernel A K} {I : Interpreter A K}
+    {u B ε ζ δ : ℝ} (b : Fin A) (hK : 1 ≤ K) (hd : 0 < δ) (hd' : δ ≤ 1)
+    (hζ : 0 ≤ ζ) (he : ζ < ε) (hi : Bounded I u B) (H : ℕ)
+    (hp : ∀ a, Simplex (p a)) (safe : Finset (Selector A K)) (hs : safe.Nonempty) :
+    let m := perArm A K δ (sensitivity H u B) (ε-ζ)
+    1 - δ ≤ prob p (fillArm b m) (A*m) (fun h =>
+      let q := fun a => empirical (samplesOf a h)
+      let π := empiricalPolicy I H safe hs q
+      π ∈ safe ∧ value I q π H [] = safe.inf' hs (fun σ => value I q σ H []) ∧
+      value I p π H [] - safe.inf' hs (fun σ => value I p σ H []) ≤ ε) := by
+  intro m
+  apply (p4_balanced_sampling_guarantee b hK hd hd' hζ he hi H hp safe).trans
+  refine mean_mono hp _ ?_ _ [] (reach_nil _)
+  intro h _
+  apply event_mono
+  intro good
+  let q := fun a => empirical (samplesOf a h)
+  obtain ⟨mem,eq⟩ := Classical.choose_spec (exists_mem_eq_inf' hs (fun σ => value I q σ H []))
+  refine ⟨mem,eq.symm,good _ mem ?_⟩
+  intro σ hσ
+  exact eq.ge.trans ((inf'_le (fun τ => value I q τ H []) hσ).trans
+    (le_add_of_nonneg_right hζ))
+
 theorem p4_small_parameter_counterexample :
     4*(100 : ℝ)*(1/200) = 2 ∧ sampleSize 100 (1/200) = 2 ∧
     100 * (Real.log 2 + 1/200) > (sampleSize 100 (1/200) : ℝ) := by
@@ -1158,34 +1452,39 @@ structure DeliveredSpan where
 
 abbrev Replay := ℕ → ℕ → List UInt8
 
-def covers (a : SpanAssertion) (w : DeliveredSpan) : Bool :=
-  decide (a.sourceId = w.sourceId ∧ a.rev = w.rev ∧ w.start ≤ a.spanLo ∧
-    a.spanLo < a.spanHi ∧ a.spanHi ≤ w.start + w.bytes.length)
+def coversByte (r : SpanAssertion) (i : ℕ) (w : DeliveredSpan) : Bool :=
+  decide (w.sourceId = r.sourceId ∧ w.rev = r.rev ∧ w.start ≤ i ∧ i < w.start + w.bytes.length)
 
-def visibleBytes (a : SpanAssertion) (w : DeliveredSpan) :=
-  (w.bytes.drop (a.spanLo - w.start)).take (a.spanHi - a.spanLo)
-
-def attaches (src : Replay) (a : SpanAssertion) (w : DeliveredSpan) : Bool :=
-  covers a w && decide (visibleBytes a w =
-    ((src a.sourceId a.rev).drop a.spanLo).take (a.spanHi - a.spanLo))
+/-- At least one fragment supplies each requested byte. Every overlapping
+fragment from that revision must replay it, even if another copy is correct. -/
+def eligibleUnion (src : Replay) (W : List DeliveredSpan) (r : SpanAssertion) : Bool :=
+  let bytes := src r.sourceId r.rev
+  decide (r.spanLo < r.spanHi ∧ r.spanHi ≤ bytes.length) &&
+    ((List.range (r.spanHi - r.spanLo)).map (r.spanLo + ·)).all fun i =>
+      W.any (coversByte r i) && W.all fun w =>
+        !(coversByte r i w) || decide (w.bytes[i - w.start]? = bytes[i]?)
 
 def eligible (src : Replay) (a : SpanAssertion) (W : List DeliveredSpan) : Bool :=
-  W.any (attaches src a)
+  eligibleUnion src W a
 
-theorem s18_minimal_span_attachment (src : Replay) (a : SpanAssertion) (W : List DeliveredSpan) :
-    (eligible src a W = true ↔ ∃ w ∈ W, covers a w = true ∧
-      visibleBytes a w = ((src a.sourceId a.rev).drop a.spanLo).take (a.spanHi - a.spanLo)) ∧
-    ((∀ w ∈ W, covers a w = false) → eligible src a W = false) ∧
-    (∀ w trimmed, attaches src a w = true → covers a trimmed = true →
-      visibleBytes a trimmed = visibleBytes a w → eligible src a [trimmed] = true) := by
-  simp only [eligible, List.any_eq_true, attaches, Bool.and_eq_true, decide_eq_true_eq]
-  refine ⟨trivial, ?_, ?_⟩
-  · intro h
-    rw [List.any_eq_false]
-    intro w hw
-    simp [attaches, h w hw]
-  · rintro w trimmed ⟨_,hr⟩ hc he
-    exact ⟨trimmed, by simp, hc, he.trans hr⟩
+theorem s18_minimal_span_attachment (src : Replay) (r : SpanAssertion) (W : List DeliveredSpan) :
+    eligible src r W = true ↔
+      (r.spanLo < r.spanHi ∧ r.spanHi ≤ (src r.sourceId r.rev).length) ∧
+      ∀ i, r.spanLo ≤ i ∧ i < r.spanHi →
+        (∃ w ∈ W, coversByte r i w = true) ∧
+        ∀ w ∈ W, coversByte r i w = true →
+          w.bytes[i - w.start]? = (src r.sourceId r.rev)[i]? := by
+  have mem (i) : i ∈ (List.range (r.spanHi - r.spanLo)).map (r.spanLo + ·) ↔
+      r.spanLo ≤ i ∧ i < r.spanHi := by
+    simp only [List.mem_map, List.mem_range]
+    constructor
+    · rintro ⟨j,hj,eq⟩; omega
+    · intro h; exact ⟨i - r.spanLo, by omega, by omega⟩
+  simp only [eligible, eligibleUnion, Bool.and_eq_true, decide_eq_true_eq,
+    List.all_eq_true, List.any_eq_true, mem]
+  refine and_congr_right fun _ => forall_congr' fun i => imp_congr_right fun _ =>
+    and_congr_right fun _ => forall_congr' fun w => imp_congr_right fun _ => ?_
+  cases coversByte r i w <;> simp
 
 theorem s18_whole_record_rejection :
     let src : Replay := fun _ _ => [10,20,30,40]
@@ -1194,148 +1493,338 @@ theorem s18_whole_record_rejection :
     eligible src ⟨7,3,1,3⟩ [⟨7,3,1,[20,31]⟩] = false ∧
     eligible src ⟨7,2,1,3⟩ [w] = false := by decide
 
-structure LowerBoundInterval where
-  lower : ℚ
-  strict : Bool
-  deriving DecidableEq
+theorem s18_union_replay_examples :
+    let src : Replay := fun _ _ => [10,20,30,40]
+    eligibleUnion src [⟨7,3,1,[20]⟩,⟨7,3,2,[30]⟩] ⟨7,3,1,3⟩ = true ∧
+    eligibleUnion src [⟨7,3,1,[20]⟩,⟨7,3,3,[40]⟩] ⟨7,3,1,4⟩ = false ∧
+    eligibleUnion src [⟨7,3,1,[20,30]⟩,⟨7,3,2,[31]⟩] ⟨7,3,1,3⟩ = false ∧
+    eligibleUnion src [⟨7,3,1,[20]⟩,⟨7,4,2,[30]⟩] ⟨7,3,1,3⟩ = false := by decide
 
 inductive Amount
   | exactValue (q : ℚ)
-  | lowerBound (b : LowerBoundInterval)
+  | lowerBound (q : ℚ) (strict : Bool)
   deriving DecidableEq
 
 def exactAmount : Amount → Option ℚ
   | .exactValue q => some q
-  | .lowerBound _ => none
+  | .lowerBound _ _ => none
 
-/-- Each instance ID has one source binding, even if many probes returned it. -/
+def Amount.boundPart : Amount → ℚ
+  | .exactValue _ => 0
+  | .lowerBound q _ => q
+
+def Amount.isStrict : Amount → Bool
+  | .exactValue _ => false
+  | .lowerBound _ strict => strict
+
+def Amount.admits (a : Amount) (actual : ℚ) : Prop :=
+  match a with
+  | .exactValue q => actual = q
+  | .lowerBound q true => q < actual
+  | .lowerBound q false => q ≤ actual
+
+/-- Probe aliases disappear before either eligibility or arithmetic is evaluated. -/
 def verifiedSet (src : Replay) (W : List DeliveredSpan) (bind : ℕ → SpanAssertion)
-    (hits : List ℕ) := (hits.filter fun i => eligible src (bind i) W).toFinset
+    (hits : List ℕ) : Finset SpanAssertion :=
+  (hits.map bind).toFinset.filter fun r => eligibleUnion src W r
 
-def verifiedSummary (s : Finset ℕ) (amount : ℕ → Amount) : ℕ × ℚ × Finset ℕ :=
-  (s.card, ∑ i ∈ s, (exactAmount (amount i)).getD 0,
-    s.filter fun i => (exactAmount (amount i)).isNone)
+structure VerifiedSummary where
+  count : ℕ
+  payloads : Finset (SpanAssertion × Amount)
+  exactSum : ℚ
+  lowerBoundSum : ℚ
+  hasStrictLower : Bool
+
+def VerifiedSummary.combinedLower (s : VerifiedSummary) := s.exactSum + s.lowerBoundSum
+
+def verifiedSummary (s : Finset SpanAssertion) (amount : SpanAssertion → Amount) :
+    VerifiedSummary :=
+  ⟨s.card, s.image fun r => (r, amount r),
+    ∑ r ∈ s, (exactAmount (amount r)).getD 0,
+    ∑ r ∈ s, (amount r).boundPart,
+    decide (∃ r ∈ s, (amount r).isStrict = true)⟩
+
+theorem s18_alias_deduplication (src : Replay) (W : List DeliveredSpan)
+    (bind : ℕ → SpanAssertion) {i j : ℕ} (same : bind i = bind j)
+    (ok : eligibleUnion src W (bind i) = true) :
+    verifiedSet src W bind [i,j] = {bind i} ∧ (verifiedSet src W bind [i,j]).card = 1 := by
+  have hs : verifiedSet src W bind [i,j] = {bind i} := by
+    ext r
+    simp [verifiedSet, ← same]
+    exact fun h => h ▸ ok
+  exact ⟨hs, by rw [hs, card_singleton]⟩
 
 theorem s18_verified_set_arithmetic (src : Replay) (W : List DeliveredSpan)
-    (bind : ℕ → SpanAssertion) (hits : List ℕ) (amount : ℕ → Amount) :
+    (bind : ℕ → SpanAssertion) (hits : List ℕ) (amount : SpanAssertion → Amount) :
     let s := verifiedSet src W bind hits
-    (∀ i, i ∈ s ↔ i ∈ hits ∧ eligible src (bind i) W = true) ∧
-    (verifiedSummary s amount).1 = s.card ∧
-    (verifiedSummary s amount).2.1 =
-      ∑ i ∈ s, (match amount i with | .exactValue q => q | .lowerBound _ => 0) ∧
-    (∀ i ∈ s, ∀ b, amount i = .lowerBound b →
-      i ∈ (verifiedSummary s amount).2.2 ∧ exactAmount (amount i) = none) := by
-  dsimp only
-  refine ⟨by simp [verifiedSet], rfl, ?_, ?_⟩
+    (∀ r, r ∈ s ↔ (∃ i ∈ hits, bind i = r) ∧ eligibleUnion src W r = true) ∧
+    (verifiedSummary s amount).count = s.card ∧
+    (verifiedSummary s amount).exactSum =
+      ∑ r ∈ s, (match amount r with | .exactValue q => q | .lowerBound _ _ => 0) ∧
+    (∀ r ∈ s, (r,amount r) ∈ (verifiedSummary s amount).payloads) := by
+  intro s
+  refine ⟨by simp [s, verifiedSet], rfl, ?_, ?_⟩
   · dsimp only [verifiedSummary]
-    apply Finset.sum_congr rfl
-    intro i _
-    cases amount i <;> rfl
-  · intro i hi b h
-    simp [verifiedSummary, hi, h, exactAmount]
+    apply sum_congr rfl
+    intro r _
+    cases amount r <;> rfl
+  · intro r hr
+    exact mem_image.mpr ⟨r,hr,rfl⟩
+
+theorem s18_verified_summary_exact_and_interval (s : Finset SpanAssertion)
+    (amount : SpanAssertion → Amount) (actual : SpanAssertion → ℚ)
+    (valid : ∀ r ∈ s, (amount r).admits (actual r)) :
+    let summary := verifiedSummary s amount
+    summary.combinedLower ≤ ∑ r ∈ s, actual r ∧
+    (summary.hasStrictLower = true → summary.combinedLower < ∑ r ∈ s, actual r) ∧
+    (∀ r ∈ s, ∀ q strict, amount r = .lowerBound q strict →
+      (r, Amount.lowerBound q strict) ∈ summary.payloads ∧ exactAmount (amount r) = none) := by
+  let lower := fun r => (exactAmount (amount r)).getD 0 + (amount r).boundPart
+  have point (r) (hr : r ∈ s) :
+      lower r ≤ actual r ∧ ((amount r).isStrict = true → lower r < actual r) := by
+    have h := valid r hr
+    unfold lower
+    cases e : amount r with
+    | exactValue q =>
+      simp [e, Amount.admits] at h
+      simp [exactAmount, Amount.boundPart, Amount.isStrict, h]
+    | lowerBound q strict =>
+      rw [e] at h
+      cases strict
+      · simpa [exactAmount, Amount.boundPart, Amount.isStrict] using
+          (show q ≤ actual r from h)
+      · have hlt : q < actual r := h
+        simp [exactAmount, Amount.boundPart, Amount.isStrict, hlt, hlt.le]
+  intro summary
+  have total : summary.combinedLower = ∑ r ∈ s, lower r := (sum_add_distrib).symm
+  rw [total]
+  refine ⟨sum_le_sum fun r hr => (point r hr).1, ?_, ?_⟩
+  · intro strict
+    obtain ⟨r,hr,h⟩ := of_decide_eq_true strict
+    exact sum_lt_sum (fun i hi => (point i hi).1) ⟨r,hr,(point r hr).2 h⟩
+  · intro r hr q strict eq
+    exact ⟨mem_image.mpr ⟨r,hr,by rw [eq]⟩, by rw [eq]; rfl⟩
 
 theorem s18_over_one_thousand :
-    let s := verifiedSet (fun _ _ => [1]) [⟨1,2,0,[1]⟩] (fun _ => ⟨1,2,0,1⟩) [1,1,2,3]
-    verifiedSummary s (fun i => if i = 3 then .lowerBound ⟨1000,true⟩
-      else .exactValue (i/3 : ℚ)) = (3,1,{3}) ∧
-    exactAmount (.lowerBound ⟨1000,true⟩) = none := by
-  have hs : verifiedSet (fun _ _ => [1]) [⟨1,2,0,[1]⟩] (fun _ => ⟨1,2,0,1⟩) [1,1,2,3] =
-      {1,2,3} := by decide
+    let r : SpanAssertion := ⟨1,2,0,1⟩
+    let summary := verifiedSummary {r} (fun _ => .lowerBound 1000 true)
+    summary.exactSum = 0 ∧ summary.combinedLower = 1000 ∧ summary.hasStrictLower = true ∧
+    (r, Amount.lowerBound 1000 true) ∈ summary.payloads ∧
+    (r, Amount.exactValue 1000) ∉ summary.payloads ∧
+    exactAmount (.lowerBound 1000 true) = none ∧
+    ∀ total, (Amount.lowerBound 1000 true).admits total → 1000 < total := by
+  simp [verifiedSummary, VerifiedSummary.combinedLower, exactAmount, Amount.boundPart,
+    Amount.isStrict, Amount.admits]
+
+theorem s18_mixed_verified_amounts :
+    let bind := fun i => (⟨7,3,i%3,i%3+1⟩ : SpanAssertion)
+    let s := verifiedSet (fun _ _ => [10,20,30]) [⟨7,3,0,[10,20,30]⟩] bind [0,1,2,3]
+    let summary := verifiedSummary s fun r =>
+      if r.spanLo = 2 then .lowerBound 1000 true else .exactValue ((r.spanLo + 1 : ℚ)/3)
+    summary.count = 3 ∧ summary.exactSum = 1 ∧ summary.lowerBoundSum = 1000 ∧
+    summary.combinedLower = 1001 ∧ summary.hasStrictLower = true := by
+  have hs : verifiedSet (fun _ _ => [10,20,30]) [⟨7,3,0,[10,20,30]⟩]
+      (fun i => ⟨7,3,i%3,i%3+1⟩) [0,1,2,3] = {⟨7,3,0,1⟩,⟨7,3,1,2⟩,⟨7,3,2,3⟩} := by decide
   dsimp only
   rw [hs]
-  norm_num [verifiedSummary, exactAmount, Finset.sum_insert, Finset.filter_insert]
+  norm_num [verifiedSummary, VerifiedSummary.combinedLower, exactAmount, Amount.boundPart,
+    Amount.isStrict, Finset.sum_insert]
 
-inductive TypedTemporalRole
-  | resolvedEventInterval
-  | unresolvedRelativeCandidates
-  | utteranceSourceTime
+inductive TemporalClaimPayload
+  | resolvedEventInterval (lo hi : Int)
+  | unresolvedRelativeCandidates (cands : List Int)
+  | utteranceSourceTime (day : Int)
+  | untypedAppendedDay (day : Int)
   deriving DecidableEq
 
-def acceptEventTimeWitness : TypedTemporalRole → Bool
-  | .resolvedEventInterval => true
-  | .unresolvedRelativeCandidates | .utteranceSourceTime => false
+/-- Repeated attestations of the same interval are consistent. An utterance
+timestamp cannot act as a witness for an event date. -/
+def validateTemporalPublication : List TemporalClaimPayload → Bool
+  | .resolvedEventInterval lo hi :: rest =>
+    decide (lo ≤ hi) && rest.all fun p => decide (p = .resolvedEventInterval lo hi)
+  | _ => false
 
-theorem s18_typed_temporal_roles :
-    (∀ r, acceptEventTimeWitness r = true ↔ r = .resolvedEventInterval) ∧
-    acceptEventTimeWitness .resolvedEventInterval = true ∧
-    acceptEventTimeWitness .unresolvedRelativeCandidates = false ∧
-    acceptEventTimeWitness .utteranceSourceTime = false := by
-  exact ⟨fun r => by cases r <;> decide, rfl, rfl, rfl⟩
+theorem s18_typed_temporal_roles (payloads : List TemporalClaimPayload) :
+    validateTemporalPublication payloads = true ↔
+      ∃ lo hi rest, payloads = .resolvedEventInterval lo hi :: rest ∧
+        lo ≤ hi ∧ ∀ p ∈ rest, p = .resolvedEventInterval lo hi := by
+  cases payloads with
+  | nil => simp [validateTemporalPublication]
+  | cons p rest => cases p <;> simp [validateTemporalPublication]
+
+theorem s18_temporal_publication_examples :
+    validateTemporalPublication [.resolvedEventInterval 12 13] = true ∧
+    validateTemporalPublication [] = false ∧
+    validateTemporalPublication [.resolvedEventInterval 13 12] = false ∧
+    validateTemporalPublication [.resolvedEventInterval 12 13, .untypedAppendedDay 14] = false ∧
+    validateTemporalPublication [.utteranceSourceTime 14] = false ∧
+    validateTemporalPublication [.unresolvedRelativeCandidates [12,14]] = false ∧
+    validateTemporalPublication [.resolvedEventInterval 12 12,
+      .resolvedEventInterval 14 14] = false := by decide
 
 structure Enumeration where
   incompleteEnumeration : Bool
   directAttested : Bool
   deriving DecidableEq
 
-def enumerate (verified unexpandedCandidates : Finset ℕ) : Enumeration :=
-  let more := decide unexpandedCandidates.Nonempty
-  ⟨more, decide verified.Nonempty && !more⟩
+/-- A column contains the complete ordered candidate list for one holder and slot.
+Delivery is a set of canonical, replay-verified bindings in the same snapshot. -/
+structure SlotDirectory where
+  holder : ℕ
+  slotKey : ℕ
+  candidates : List SpanAssertion
+
+def SlotDirectory.unresolved (d : SlotDirectory) (delivered : Finset SpanAssertion) :=
+  d.candidates.filter fun r => decide (r ∉ delivered)
+
+theorem s18_unresolved_directory_difference (d : SlotDirectory)
+    (delivered : Finset SpanAssertion) :
+    (d.unresolved delivered).toFinset = d.candidates.toFinset \ delivered := by
+  ext r
+  simp [SlotDirectory.unresolved]
+
+def enumerateFromDirectory (d : SlotDirectory) (delivered : Finset SpanAssertion) :
+    Enumeration :=
+  let more := !(d.unresolved delivered).isEmpty
+  ⟨more, !d.candidates.isEmpty && !more⟩
 
 inductive Hint
-  | openPointer (id : ℕ)
-  | adjacency (id : ℕ)
+  | openPointer (binding : SpanAssertion)
+  | adjacency (binding : SpanAssertion)
   | freeQuery
   deriving DecidableEq
 
-def nextHint (directory : List ℕ) (delivered : Finset ℕ) (adjacent : List ℕ) : Hint :=
-  match directory.filter (fun i => decide (i ∉ delivered)) with
-  | i::_ => .openPointer i
+def nextHintFromDirectory (d : SlotDirectory) (delivered : Finset SpanAssertion)
+    (adjacent : List SpanAssertion) : Hint :=
+  match d.unresolved delivered with
+  | r::_ => .openPointer r
   | [] => match adjacent with
-    | i::_ => .adjacency i
+    | r::_ => .adjacency r
     | [] => .freeQuery
 
-theorem s18_incomplete_enumeration_gating {verified answerSet : Finset ℕ}
-    (bound : verified ⊆ answerSet) {unexpandedCandidates : Finset ℕ}
-    (more : unexpandedCandidates.Nonempty) :
-    verified.card ≤ answerSet.card ∧
-    (enumerate verified unexpandedCandidates).incompleteEnumeration = true ∧
-    (enumerate verified unexpandedCandidates).directAttested = false := by
-  exact ⟨card_le_card bound, by simp [enumerate, more], by simp [enumerate, more]⟩
+theorem s18_incomplete_enumeration_gating (d : SlotDirectory) (delivered : Finset SpanAssertion)
+    (missing : ∃ r ∈ d.candidates, r ∉ delivered) :
+    (d.candidates.toFinset ∩ delivered).card < d.candidates.toFinset.card ∧
+    (enumerateFromDirectory d delivered).incompleteEnumeration = true ∧
+    (enumerateFromDirectory d delivered).directAttested = false := by
+  obtain ⟨r,hr,hn⟩ := missing
+  have unresolved : r ∈ d.unresolved delivered := by simp [SlotDirectory.unresolved, hr, hn]
+  have more : (d.unresolved delivered).isEmpty = false := by
+    cases h : d.unresolved delivered with
+    | nil => rw [h] at unresolved; contradiction
+    | cons => rfl
+  refine ⟨card_lt_card ⟨inter_subset_left, ?_⟩, by simp [enumerateFromDirectory, more],
+    by simp [enumerateFromDirectory, more]⟩
+  intro hall
+  exact hn (mem_inter.mp (hall (List.mem_toFinset.mpr hr))).2
 
-theorem s18_pointer_priority (directory : List ℕ) (delivered : Finset ℕ) (adjacent : List ℕ)
-    (missing : ∃ i ∈ directory, i ∉ delivered) :
-    ∃ i ∈ directory, i ∉ delivered ∧ nextHint directory delivered adjacent = .openPointer i := by
-  obtain ⟨j,hj,hj'⟩ := missing
-  have mem (i : ℕ) : i ∈ directory.filter (fun k => decide (k ∉ delivered)) ↔
-      i ∈ directory ∧ i ∉ delivered := by simp
-  unfold nextHint
-  cases he : directory.filter (fun k => decide (k ∉ delivered)) with
+theorem s18_pointer_priority (d : SlotDirectory) (delivered : Finset SpanAssertion)
+    (adjacent : List SpanAssertion) (missing : ∃ r ∈ d.candidates, r ∉ delivered) :
+    ∃ r ∈ d.candidates, r ∉ delivered ∧
+      nextHintFromDirectory d delivered adjacent = .openPointer r := by
+  have mem (r) : r ∈ d.unresolved delivered ↔ r ∈ d.candidates ∧ r ∉ delivered := by
+    simp [SlotDirectory.unresolved]
+  unfold nextHintFromDirectory
+  cases he : d.unresolved delivered with
   | nil =>
+    obtain ⟨j,hj,hj'⟩ := missing
     have h := (mem j).mpr ⟨hj,hj'⟩
     rw [he] at h
     contradiction
-  | cons i xs =>
-    have h := (mem i).mp (by rw [he]; simp)
-    exact ⟨i,h.1,h.2,rfl⟩
+  | cons r xs =>
+    have h := (mem r).mp (by rw [he]; simp)
+    exact ⟨r,h.1,h.2,rfl⟩
 
 theorem s18_silent_cutoff_undercount :
-    let hits := List.range 7
-    (hits.take 6).toFinset.card = 6 ∧ hits.toFinset.card = 7 ∧
-    (hits.take 6).toFinset.card < hits.toFinset.card ∧
-    6 ∈ hits.toFinset \ (hits.take 6).toFinset ∧
-    nextHint [0,6] (hits.take 6).toFinset [0] = .openPointer 6 ∧
-    enumerate (hits.take 6).toFinset {6} = ⟨true,false⟩ := by decide
+    let row := fun i => (⟨i,1,0,1⟩ : SpanAssertion)
+    let d : SlotDirectory := ⟨1,2,(List.range 7).map row⟩
+    let delivered := (d.candidates.take 6).toFinset
+    delivered.card = 6 ∧ d.candidates.toFinset.card = 7 ∧
+    d.unresolved delivered = [row 6] ∧
+    nextHintFromDirectory d delivered [row 0] = .openPointer (row 6) ∧
+    nextHintFromDirectory d delivered [] = .openPointer (row 6) ∧
+    enumerateFromDirectory d delivered = ⟨true,false⟩ ∧
+    enumerateFromDirectory d d.candidates.toFinset = ⟨false,true⟩ := by decide
 
 def pairUtility (a b : ℕ) (v : ℚ) (s : Finset ℕ) :=
   if a ∈ s ∧ b ∈ s then v else 0
 
-structure BundlePage where
-  visible : Finset ℕ
-  deferred : Finset ℕ
+/-- One atomic proof closure at its encoded byte cost. Bundles with the same
+obligation are alternative proofs, each sufficient on its own. -/
+structure CompleteBundle where
+  obligation : ℕ
+  closure : Finset ℕ
+  bytes : ℕ
   deriving DecidableEq
 
-def packPair (a b : ℕ) (cost : ℕ → ℕ) (budget : ℕ) : BundlePage :=
-  if cost a + cost b ≤ budget then ⟨{a,b},∅⟩ else ⟨∅,{a,b}⟩
+structure BundlePage where
+  selected : List CompleteBundle
+  deferredObligations : List CompleteBundle
+  deriving DecidableEq
+
+def BundlePage.totalBytes (page : BundlePage) := (page.selected.map CompleteBundle.bytes).sum
+
+/-- First fit in the supplied order. A failed fit leaves the full remaining
+budget available to subsequent bundles, including cheaper OR alternatives. -/
+def packBundles (B : ℕ) : List CompleteBundle → BundlePage
+  | [] => ⟨[],[]⟩
+  | b::bs =>
+    if b.bytes ≤ B then
+      let rest := packBundles (B - b.bytes) bs
+      { rest with selected := b :: rest.selected }
+    else
+      let rest := packBundles B bs
+      { rest with deferredObligations := b :: rest.deferredObligations }
+
+theorem s18_bundle_budget_and_accounting (B : ℕ) (bundles : List CompleteBundle) :
+    let page := packBundles B bundles
+    page.totalBytes ≤ B ∧ (page.selected ++ page.deferredObligations).Perm bundles := by
+  induction bundles generalizing B with
+  | nil => simp [packBundles, BundlePage.totalBytes]
+  | cons b bs ih =>
+    rw [packBundles]
+    split
+    · obtain ⟨cost,perm⟩ := ih (B - b.bytes)
+      refine ⟨?_,perm.cons b⟩
+      simp only [BundlePage.totalBytes, List.map_cons, List.sum_cons] at cost ⊢
+      omega
+    · obtain ⟨cost,perm⟩ := ih B
+      exact ⟨cost, List.perm_middle.trans (perm.cons b)⟩
+
+theorem s18_no_silent_bundle_drop (B : ℕ) (bundles : List CompleteBundle)
+    {b : CompleteBundle} (h : b ∈ bundles) (miss : b ∉ (packBundles B bundles).selected) :
+    b ∈ (packBundles B bundles).deferredObligations := by
+  have mem := (s18_bundle_budget_and_accounting B bundles).2.mem_iff.mpr h
+  exact (List.mem_append.mp mem).resolve_left miss
+
+def closureUtility (goal : ℕ) (alternatives : List CompleteBundle) (visible : Finset ℕ) : ℕ :=
+  if alternatives.any (fun b => decide (b.obligation = goal ∧ b.closure ⊆ visible)) then 1 else 0
+
+theorem s18_competing_bundles :
+    let a : CompleteBundle := ⟨1,{1,2},6⟩
+    let b : CompleteBundle := ⟨2,{3,4},6⟩
+    let page := packBundles 10 [a,b]
+    10 < a.bytes + b.bytes ∧ page.totalBytes = 6 ∧
+    page.selected = [a] ∧ page.deferredObligations = [b] := by decide
+
+theorem s18_or_alternative_non_submodularity :
+    let a : CompleteBundle := ⟨1,{1,2},6⟩
+    let b : CompleteBundle := ⟨1,{3,4},4⟩
+    let U := closureUtility 1 [a,b]
+    U {1,2} = 1 ∧ U {3,4} = 1 ∧
+    U {1} + U {2} < U ({1} ∪ {2}) + U ({1} ∩ {2}) ∧
+    packBundles 4 [a,b] = ⟨[b],[a]⟩ := by decide
 
 theorem s18_complementary_closure_protection {a b : ℕ} (hab : a ≠ b)
     {v threshold : ℚ} (hv : 0 < v) (ht : 0 < threshold) (cost : ℕ → ℕ) (budget : ℕ) :
     let U := pairUtility a b v
-    let page := packPair a b cost budget
+    let bundle : CompleteBundle := ⟨0,{a,b},cost a + cost b⟩
+    let page := packBundles budget [bundle]
     U {a} - U ∅ = 0 ∧ U {b} - U ∅ = 0 ∧
     U (({a,b} : Finset ℕ).filter fun i => threshold ≤ U {i} - U ∅) = 0 ∧
     U {a,b} = v ∧ U ∅ < U {a,b} ∧
-    (cost a + cost b ≤ budget → U page.visible = v ∧ page.deferred = ∅) ∧
-    (budget < cost a + cost b → page.visible = ∅ ∧ page.deferred = {a,b}) := by
+    (cost a + cost b ≤ budget → page = ⟨[bundle],[]⟩ ∧ U bundle.closure = v) ∧
+    (budget < cost a + cost b → page = ⟨[],[bundle]⟩) := by
   have prune : ({a,b} : Finset ℕ).filter
       (fun i => threshold ≤ pairUtility a b v {i} - pairUtility a b v ∅) = ∅ := by
     ext i
@@ -1349,8 +1838,8 @@ theorem s18_complementary_closure_protection {a b : ℕ} (hab : a ≠ b)
   dsimp only
   rw [prune]
   by_cases fit : cost a + cost b ≤ budget
-  · simp [pairUtility, hab, Ne.symm hab, hv, packPair, fit, not_lt.mpr fit]
-  · simp [pairUtility, hab, Ne.symm hab, hv, packPair, fit]
+  · simp [pairUtility, hab, Ne.symm hab, hv, packBundles, fit, not_lt.mpr fit]
+  · simp [pairUtility, hab, Ne.symm hab, hv, packBundles, fit]
 
 theorem s18_capacity_not_union_closed :
     let cost := fun _ : ℕ => 1
@@ -1360,6 +1849,7 @@ theorem s18_capacity_not_union_closed :
 inductive StopReason
   | completed
   | budgetTruncated
+  | verificationFailed
   deriving DecidableEq
 
 structure Receipt (α : Type) where
@@ -1367,20 +1857,54 @@ structure Receipt (α : Type) where
   stopReason : StopReason
   deriving DecidableEq
 
-/-- Only certified values enter either side of the publication boundary. -/
-def commitRound {α : Type} {certified : α → Prop} (old new : Subtype certified)
-    (elapsed budget : ℕ) : Receipt (Subtype certified) :=
-  if elapsed ≤ budget then ⟨new,.completed⟩ else ⟨old,.budgetTruncated⟩
+abbrev CertifiedAnswer {α : Type} (certified : α → Prop) := Subtype certified
+
+inductive RoundCandidate {α : Type} (certified : α → Prop)
+  | certified (inc : CertifiedAnswer certified)
+  | uncertifiedTimedOut
+  | verificationFailed
+
+/-- The clock includes the cold snapshot. Crossing the deadline takes
+precedence over any later verification result. -/
+def commitRoundAtomic {α : Type} {certified : α → Prop} (old : CertifiedAnswer certified)
+    (candidate : RoundCandidate certified) (coldLoadCost elapsed budget : ℕ) :
+    Receipt (CertifiedAnswer certified) :=
+  if coldLoadCost + elapsed ≤ budget then
+    match candidate with
+    | .certified next => ⟨next,.completed⟩
+    | .uncertifiedTimedOut => ⟨old,.budgetTruncated⟩
+    | .verificationFailed => ⟨old,.verificationFailed⟩
+  else ⟨old,.budgetTruncated⟩
 
 theorem s18_budget_clock_atomic_commit {α : Type} {certified : α → Prop}
-    (old new : Subtype certified) (elapsed budget : ℕ) :
-    let r := commitRound old new elapsed budget
+    (old : CertifiedAnswer certified) (candidate : RoundCandidate certified)
+    (coldLoadCost elapsed budget : ℕ) :
+    let r := commitRoundAtomic old candidate coldLoadCost elapsed budget
     certified r.incumbent.val ∧
-    (elapsed ≤ budget → r = ⟨new,.completed⟩) ∧
-    (budget < elapsed → r = ⟨old,.budgetTruncated⟩ ∧ r.stopReason ≠ .completed) := by
-  refine ⟨Subtype.property _, ?_, ?_⟩
-  · intro h; simp [commitRound, h]
-  · intro h; simp [commitRound, h.not_ge]
+    (∀ next, r = ⟨next,.completed⟩ ↔
+      candidate = .certified next ∧ coldLoadCost + elapsed ≤ budget) ∧
+    (r.stopReason ≠ .completed → r.incumbent = old) ∧
+    (budget < coldLoadCost + elapsed → r = ⟨old,.budgetTruncated⟩) := by
+  refine ⟨Subtype.property _, ?_⟩
+  by_cases fit : coldLoadCost + elapsed ≤ budget
+  · cases candidate <;> simp [commitRoundAtomic, fit, not_lt.mpr fit]
+  · simp [commitRoundAtomic, fit]
+
+theorem s18_cold_load_reservation {α : Type} {certified : α → Prop}
+    (old next : CertifiedAnswer certified) :
+    9 ≤ (10 : ℕ) ∧ commitRoundAtomic old (.certified next) 3 9 10 =
+      ⟨old,.budgetTruncated⟩ := by exact ⟨by decide,rfl⟩
+
+theorem s18_uncertified_round_preserves_incumbent {α : Type} {certified : α → Prop}
+    (old : CertifiedAnswer certified) (coldLoadCost elapsed budget : ℕ) :
+    commitRoundAtomic old .uncertifiedTimedOut coldLoadCost elapsed budget =
+      ⟨old,.budgetTruncated⟩ ∧
+    (coldLoadCost + elapsed ≤ budget →
+      commitRoundAtomic old .verificationFailed coldLoadCost elapsed budget =
+        ⟨old,.verificationFailed⟩) := by
+  constructor
+  · simp [commitRoundAtomic]
+  · intro fit; simp [commitRoundAtomic, fit]
 
 structure UnverifiedPresuppositionClaim where
   missingTarget : ℕ
@@ -1407,8 +1931,8 @@ theorem s18_presupposition_binding {α : Type} (targets verified : Finset ℕ)
 theorem s18_rejection_examples :
     acceptMissing {1,2} {1} ⟨2⟩ = true ∧
     acceptMissing {1,2} {1} ⟨3⟩ = false ∧ adjudicate {1,2} {1,2} ⟨2⟩ 42 = some 42 ∧
-    (commitRound (certified := fun n : ℕ => 0 < n) ⟨1,by decide⟩ ⟨2,by decide⟩ 11 10).stopReason =
-      .budgetTruncated := by decide
+    (commitRoundAtomic (certified := fun n : ℕ => 0 < n) ⟨1,by decide⟩
+      (.certified ⟨2,by decide⟩) 3 9 10).stopReason = .budgetTruncated := by decide
 
 end RuntimeContracts
 

@@ -2,6 +2,7 @@ module
 
 public import Mathlib
 public import AlayaFormal.JointExecution.ConstructiveDiscoveryAndFootprint
+public import AlayaFormal.Stage4Reconstruction.OperationalConfidenceBridge
 
 @[expose] public section
 
@@ -17,83 +18,140 @@ The public closed-endpoint form also covers the last key of the universe. -/
 
 abbrev Block := ℕ × ℕ
 
-def liftBlock (b : Block) : Block := (b.1 + 1, b.2)
+/-- One word-model step emits the current cell and advances to its parent.
+The level is absolute, so no previously emitted cell needs relabelling. -/
+def pierceFrom : ℕ → ℕ → ℕ → List Block × ℕ
+  | 0, level, w => ([(level, w)], 1)
+  | d + 1, level, w =>
+    let rest := pierceFrom d (level + 1) (w / 2)
+    ((level, w) :: rest.1, rest.2 + 1)
 
-def pierceBlocks : ℕ → ℕ → List Block
-  | 0, w => [(0, w)]
-  | d + 1, w => (0, w) :: (pierceBlocks d (w / 2)).map liftBlock
+def pierceBlocksMetered (d w : ℕ) := pierceFrom d 0 w
 
-def boundary (l r : ℕ) : List Block :=
-  if l < r then
-    (if l % 2 = 1 then [(0, l)] else []) ++
-    (if r % 2 = 1 then [(0, r - 1)] else [])
-  else []
+def pierceBlocks (d w : ℕ) := (pierceBlocksMetered d w).1
 
-def dyadicCoverOpen : ℕ → ℕ → ℕ → List Block
-  | 0, l, r => if l < r then [(0, l)] else []
-  | d + 1, l, r =>
-    boundary l r ++ (dyadicCoverOpen d ((l + 1) / 2) (r / 2)).map liftBlock
+private theorem pierceFrom_work (d level w : ℕ) :
+    (pierceFrom d level w).1.length = d + 1 ∧ (pierceFrom d level w).2 = d + 1 := by
+  induction d generalizing level w with
+  | zero => simp [pierceFrom]
+  | succ d ih =>
+    obtain ⟨len, work⟩ := ih (level + 1) (w / 2)
+    simp [pierceFrom, len, work]
 
-def dyadicCover (d l r : ℕ) := dyadicCoverOpen d l (r + 1)
+theorem pierceBlocksMetered_spec (d w : ℕ) :
+    pierceBlocksMetered d w = (pierceBlocks d w, d + 1) :=
+  Prod.ext rfl (pierceFrom_work d 0 w).2
 
 @[simp] theorem pierceBlocks_length (d w : ℕ) : (pierceBlocks d w).length = d + 1 := by
-  induction d generalizing w <;> simp_all [pierceBlocks]
+  exact (pierceFrom_work d 0 w).1
+
+private theorem pierceFrom_mem (d level w h p : ℕ) :
+    (h, p) ∈ (pierceFrom d level w).1 ↔
+      level ≤ h ∧ h - level ≤ d ∧ p = w / 2 ^ (h - level) := by
+  induction d generalizing level w with
+  | zero =>
+    by_cases he : h = level
+    · simp [pierceFrom, he]
+    · simp only [pierceFrom, List.mem_singleton, Prod.mk.injEq]; omega
+  | succ d ih =>
+    simp only [pierceFrom, List.mem_cons, Prod.mk.injEq, ih]
+    by_cases ht : level < h
+    · rw [show h - level = h - (level + 1) + 1 by omega, pow_succ', Nat.div_div_eq_div_mul]
+      omega
+    · by_cases he : h = level
+      · simp [he]
+      · omega
 
 theorem pierceBlocks_geometry (d w h p : ℕ) :
     (h, p) ∈ pierceBlocks d w ↔ h ≤ d ∧ p * 2 ^ h ≤ w ∧ w < (p + 1) * 2 ^ h := by
-  suffices (h, p) ∈ pierceBlocks d w ↔ h ≤ d ∧ p = w / 2 ^ h by
-    rw [this, ← Nat.le_div_iff_mul_le (by positivity : 0 < 2 ^ h),
-      ← Nat.div_lt_iff_lt_mul (by positivity : 0 < 2 ^ h)]
-    omega
-  induction d generalizing w h with
-  | zero =>
-    cases h <;> simp [pierceBlocks]
+  rw [pierceBlocks, pierceBlocksMetered, pierceFrom_mem, Nat.sub_zero,
+    ← Nat.le_div_iff_mul_le (by positivity : 0 < 2 ^ h),
+    ← Nat.div_lt_iff_lt_mul (by positivity : 0 < 2 ^ h)]
+  omega
+
+/-- A boundary test costs one step whether it emits a cell or skips a paired
+endpoint. An empty interval or the final root needs just one test. -/
+def testBoundary (level endpoint cell : ℕ) (rest : List Block × ℕ) : List Block × ℕ :=
+  (if endpoint % 2 = 1 then (level, cell) :: rest.1 else rest.1, rest.2 + 1)
+
+def coverFrom : ℕ → ℕ → ℕ → ℕ → List Block × ℕ
+  | 0, level, l, r => (if l < r then [(level, l)] else [], 1)
+  | d + 1, level, l, r =>
+    if l < r then
+      let rest := coverFrom d (level + 1) ((l + 1) / 2) (r / 2)
+      testBoundary level l l (testBoundary level r (r - 1) rest)
+    else ([], 1)
+
+def dyadicCoverOpen (d l r : ℕ) := (coverFrom d 0 l r).1
+
+def dyadicCoverMetered (d l r : ℕ) := coverFrom d 0 l (r + 1)
+
+def dyadicCover (d l r : ℕ) := dyadicCoverOpen d l (r + 1)
+
+private theorem coverFrom_work (d level l r : ℕ) :
+    (coverFrom d level l r).1.length ≤ (coverFrom d level l r).2 ∧
+    (coverFrom d level l r).2 ≤ 2 * (d + 1) := by
+  induction d generalizing level l r with
+  | zero => simp only [coverFrom]; split <;> simp
   | succ d ih =>
-    cases h with
-    | zero => simp [pierceBlocks, liftBlock]
-    | succ h =>
-      simp [pierceBlocks, liftBlock, ih, pow_succ', Nat.div_div_eq_div_mul]
+    specialize ih (level + 1) ((l + 1) / 2) (r / 2)
+    simp only [coverFrom, testBoundary]
+    split_ifs <;> simp only [List.length_cons, List.length_nil] <;> omega
+
+theorem dyadicCoverMetered_spec (d l r : ℕ) :
+    (dyadicCoverMetered d l r).1 = dyadicCover d l r ∧
+    (dyadicCoverMetered d l r).2 ≤ 2 * (d + 1) :=
+  ⟨rfl, (coverFrom_work d 0 l (r + 1)).2⟩
 
 theorem dyadicCoverOpen_length (d l r : ℕ) :
     (dyadicCoverOpen d l r).length ≤ 2 * (d + 1) := by
-  induction d generalizing l r with
-  | zero => simp only [dyadicCoverOpen]; split <;> simp
-  | succ d ih =>
-    have hb : (boundary l r).length ≤ 2 := by
-      unfold boundary
-      split_ifs <;> simp
-    simp only [dyadicCoverOpen, List.length_append, List.length_map]
-    specialize ih ((l + 1) / 2) (r / 2)
-    omega
+  obtain ⟨len, work⟩ := coverFrom_work d 0 l r
+  exact len.trans work
 
 theorem dyadicCover_length (d l r : ℕ) : (dyadicCover d l r).length ≤ 2 * (d + 1) :=
   dyadicCoverOpen_length ..
 
-private theorem boundary_mem (l r w : ℕ) (xs : List Block) :
-    (∃ b ∈ boundary l r, b ∈ (0, w) :: xs.map liftBlock) ↔
-      l < r ∧ (l % 2 = 1 ∧ l = w ∨ r % 2 = 1 ∧ r - 1 = w) := by
-  unfold boundary
-  split_ifs <;> simp [liftBlock, or_and_right, exists_or] <;> omega
+private theorem coverFrom_level (d level l r : ℕ) (b : Block)
+    (hb : b ∈ (coverFrom d level l r).1) : level ≤ b.1 := by
+  induction d generalizing level l r with
+  | zero =>
+    simp only [coverFrom] at hb
+    split at hb <;> simp_all
+  | succ d ih =>
+    specialize ih (level + 1) ((l + 1) / 2) (r / 2)
+    simp only [coverFrom, testBoundary] at hb
+    split_ifs at hb <;> simp only [List.mem_cons, List.not_mem_nil] at hb <;> grind
 
-theorem dyadicCoverOpen_exact (d l r w : ℕ) (hr : r ≤ 2 ^ d) :
-    l ≤ w ∧ w < r ↔ ∃ b ∈ dyadicCoverOpen d l r, b ∈ pierceBlocks d w := by
-  induction d generalizing l r w with
+private theorem boundary_hit (level endpoint cell : ℕ) (rest : List Block × ℕ) (xs : List Block) :
+    (∃ b ∈ (testBoundary level endpoint cell rest).1, b ∈ xs) ↔
+      endpoint % 2 = 1 ∧ (level, cell) ∈ xs ∨ ∃ b ∈ rest.1, b ∈ xs := by
+  by_cases h : endpoint % 2 = 1 <;> simp [testBoundary, h, or_and_right, exists_or]
+
+private theorem coverFrom_exact (d level l r w : ℕ) (hr : r ≤ 2 ^ d) :
+    l ≤ w ∧ w < r ↔ ∃ b ∈ (coverFrom d level l r).1, b ∈ (pierceFrom d level w).1 := by
+  induction d generalizing level l r w with
   | zero =>
     simp only [pow_zero] at hr
-    simp only [dyadicCoverOpen, pierceBlocks]
+    simp only [coverFrom, pierceFrom]
     split <;> simp <;> omega
   | succ d ih =>
     rw [pow_succ] at hr
-    have step := ih ((l + 1) / 2) (r / 2) (w / 2) (by omega)
-    rw [dyadicCoverOpen, pierceBlocks]
-    simp only [List.mem_append, or_and_right, exists_or, boundary_mem]
-    have up (xs ys : List Block) :
-        (∃ b ∈ xs.map liftBlock, b ∈ (0, w) :: ys.map liftBlock) ↔
-        ∃ b ∈ xs, b ∈ ys := by
-      simp [liftBlock]
-      exact exists_comm
-    rw [up, ← step]
-    omega
+    by_cases h : l < r
+    · have step := ih (level + 1) ((l + 1) / 2) (r / 2) (w / 2) (by omega)
+      have skip : (level, w) ∉ (coverFrom d (level + 1) ((l + 1) / 2) (r / 2)).1 :=
+        fun hm => Nat.not_succ_le_self level (coverFrom_level _ _ _ _ _ hm)
+      have here (p : ℕ) : (level, p) ∈ (pierceFrom (d + 1) level w).1 ↔ p = w := by
+        simp [pierceFrom_mem]
+      simp only [coverFrom, ite_eq_left h, boundary_hit, here]
+      simp only [pierceFrom, List.mem_cons, and_or_left, exists_or, exists_eq_right, skip,
+        false_or, ← step]
+      omega
+    · rw [coverFrom, ite_eq_right h]
+      exact iff_of_false (fun hm => h (lt_of_le_of_lt hm.1 hm.2)) (by simp)
+
+theorem dyadicCoverOpen_exact (d l r w : ℕ) (hr : r ≤ 2 ^ d) :
+    l ≤ w ∧ w < r ↔ ∃ b ∈ dyadicCoverOpen d l r, b ∈ pierceBlocks d w :=
+  coverFrom_exact d 0 l r w hr
 
 theorem dyadicCover_exact (d l r w : ℕ) (hr : r < 2 ^ d) :
     l ≤ w ∧ w ≤ r ↔ ∃ b ∈ dyadicCover d l r, b ∈ pierceBlocks d w := by
@@ -408,6 +466,53 @@ abbrev Cache (d n : ℕ) (V O : Type) := Fin n → Entry d V O
 
 def registered (t : Entry d V O) := t.1.flatMap fun p => handles p.1
 
+/-- Attach the generated cells directly to the rest of the batch. Each handle
+cons is charged in addition to the generator's own boundary or parent steps. -/
+def prependBlocks (run : List Block × ℕ) (rest : List (Handle d) × ℕ) :=
+  run.1.foldr (fun b acc => (Sum.inr b :: acc.1, acc.2 + 1)) (rest.1, rest.2 + run.2)
+
+private theorem prependBlocks_spec (run : List Block × ℕ) (rest : List (Handle d) × ℕ) :
+    prependBlocks run rest =
+      (run.1.map Sum.inr ++ rest.1, rest.2 + run.2 + run.1.length) := by
+  obtain ⟨bs, cost⟩ := run
+  induction bs with
+  | nil => simp [prependBlocks]
+  | cons b bs ih =>
+    simp only [prependBlocks, List.foldr_cons, List.map_cons, List.cons_append,
+      List.length_cons, ← Nat.add_assoc] at ih ⊢
+    rw [ih]
+
+def probeBatch : List (Key d) → List (Handle d) × ℕ
+  | [] => ([], 0)
+  | k :: ks =>
+    let tail := probeBatch ks
+    let rest := match k with
+      | .lookup w => prependBlocks (pierceBlocksMetered d w) tail
+      | _ => tail
+    (.inl k :: rest.1, rest.2 + 1)
+
+theorem probeBatch_spec (ks : List (Key d)) :
+    (probeBatch ks).1 = ks.flatMap probes ∧
+    (probeBatch ks).2 + (probeBatch ks).1.length ≤ 5 * (d + 1) * ks.length := by
+  induction ks with
+  | nil => simp [probeBatch]
+  | cons k ks ih =>
+    rw [List.length_cons, Nat.mul_succ (5 * (d + 1))]
+    obtain ⟨eq, work⟩ := ih
+    rw [eq] at work
+    cases k <;> simp only [probeBatch, prependBlocks_spec, pierceBlocksMetered_spec, eq,
+      List.flatMap_cons, probes, List.cons_append, List.nil_append, List.length_cons,
+      List.length_append, List.length_map, pierceBlocks_length, true_and] <;> omega
+
+def registerReads : List (Read d × Option V) → List (Handle d) × ℕ
+  | [] => ([], 0)
+  | (.point k, _) :: xs =>
+    let rest := registerReads xs
+    (.inl k :: rest.1, rest.2 + 1)
+  | (.guard l r, _) :: xs => prependBlocks (dyadicCoverMetered d l r) (registerReads xs)
+
+def registeredMetered (t : Entry d V O) := registerReads t.1
+
 /-- An index with bucket iterators. Both enumeration and membership updates are
 charged in the abstract dictionary model of footprint_operation_bound. -/
 structure Buckets (d n : ℕ) where
@@ -459,14 +564,15 @@ theorem distinctWrites_spec (log : List (Key d)) :
 
 def seedScan (idx : Buckets d n) (log : List (Key d)) :=
   let w := distinctWrites log
-  let r := scan idx (w.1.2.flatMap probes)
-  (r.1, w.2 + r.2)
+  let batch := probeBatch w.1.2
+  let r := scan idx batch.1
+  (r.1, w.2 + batch.2 + r.2)
 
 theorem seed_iff (idx : Buckets d n) (log : List (Key d)) (v : Fin n) :
     v ∈ (seedScan idx log).1 ↔ ∃ k ∈ log, ∃ h ∈ probes k, v ∈ idx.enumerate h := by
   have mem (k : Key d) : k ∈ (distinctWrites log).1.2 ↔ k ∈ log := by
     rw [← List.mem_toFinset, (distinctWrites_spec log).1, List.mem_toFinset]
-  simp only [seedScan, (scan_spec ..).1, List.mem_flatMap, mem]
+  simp only [seedScan, (probeBatch_spec ..).1, (scan_spec ..).1, List.mem_flatMap, mem]
   grind
 
 theorem negative_lookup_seed {idx : Buckets d n} {c : Cache d n V O} (hs : Sound idx c)
@@ -542,24 +648,34 @@ def pointCount (t : Entry d V O) := (t.1.filter fun p =>
 def guardCount (t : Entry d V O) := (t.1.filter fun p =>
   match p.1 with | .point _ => false | .guard .. => true).length
 
-theorem registered_bound (t : Entry d V O) :
+theorem registeredMetered_spec (t : Entry d V O) :
+    (registeredMetered t).1 = registered t ∧
+    (registeredMetered t).2 ≤ pointCount t + 4 * (d + 1) * guardCount t ∧
     (registered t).length ≤ pointCount t + 2 * (d + 1) * guardCount t := by
   obtain ⟨xs, o⟩ := t
   induction xs with
-  | nil => simp [registered, pointCount, guardCount]
+  | nil => simp [registeredMetered, registerReads, registered, pointCount, guardCount]
   | cons x xs ih =>
     obtain ⟨r, y⟩ := x
+    simp only [registeredMetered, registered, handles, pointCount, guardCount] at ih
     cases r with
     | point k =>
-      simp only [registered, pointCount, guardCount, List.flatMap_cons, handles, List.length_append,
-        List.length_cons, List.length_nil, List.filter_cons, ↓reduceIte, Bool.false_eq_true] at ih ⊢
+      simp only [registeredMetered, registerReads, ih.1, registered, pointCount, guardCount,
+        List.flatMap_cons, handles, List.cons_append, List.nil_append, List.length_cons,
+        List.filter_cons, ↓reduceIte, Bool.false_eq_true, true_and]
       omega
     | guard l r =>
       have h := dyadicCover_length d l r
-      simp only [registered, pointCount, guardCount, List.flatMap_cons, handles, List.length_append,
-        List.length_cons, List.length_map, List.filter_cons, ↓reduceIte, Bool.false_eq_true] at ih ⊢
-      rw [Nat.mul_succ]
+      obtain ⟨eq, work⟩ := dyadicCoverMetered_spec d l r
+      simp only [registeredMetered, registerReads, prependBlocks_spec, eq, ih.1, registered,
+        pointCount, guardCount, List.flatMap_cons, handles, List.length_append, List.length_cons,
+        List.length_map, List.filter_cons, ↓reduceIte, Bool.false_eq_true, true_and]
+      rw [Nat.mul_succ (4 * (d + 1)), Nat.mul_succ (2 * (d + 1))]
       omega
+
+theorem registered_bound (t : Entry d V O) :
+    (registered t).length ≤ pointCount t + 2 * (d + 1) * guardCount t :=
+  (registeredMetered_spec t).2.2
 
 structure Replay (d n : ℕ) (V O : Type) where
   cache : Cache d n V O
@@ -574,12 +690,16 @@ def replay (prog : Program g d V O) (env : Read d → Option V) (old : Cache d n
   | v :: vs =>
     let prev := replay prog env old idx vs
     let row := runNode prog env prev.cache v
-    let del := editPostings false v prev.index (registered (old v))
-    let add := editPostings true v del.1 (registered row)
-    ⟨Function.update prev.cache v row, add.1, prev.cost + (1 + row.1.length + del.2 + add.2)⟩
+    let before := registeredMetered (old v)
+    let after := registeredMetered row
+    let del := editPostings false v prev.index before.1
+    let add := editPostings true v del.1 after.1
+    ⟨Function.update prev.cache v row, add.1,
+      prev.cost + (1 + row.1.length + before.2 + after.2 + del.2 + add.2)⟩
 
 def nodeWork (old fresh : Cache d n V O) (v : Fin n) :=
-  1 + (fresh v).1.length + (registered (old v)).length + (registered (fresh v)).length
+  1 + (fresh v).1.length + (registeredMetered (old v)).2 + (registeredMetered (fresh v)).2 +
+    (registered (old v)).length + (registered (fresh v)).length
 
 theorem replay_spec (prog : Program g d V O) (env : Read d → Option V) (old : Cache d n V O)
     (idx : Buckets d n) (hs : Sound idx old) (D : Finset (Fin n))
@@ -606,7 +726,8 @@ theorem replay_spec (prog : Program g d V O) (env : Read d → Option V) (old : 
       split
       · rfl
       · rw [frame _ (fun h => by exact (by assumption : u.val ∉ vs) (parents _ h u.property))]
-    simp only [replay, eq, (editPostings_spec ..).1, (editPostings_spec ..).2,
+    simp only [replay, eq, (registeredMetered_spec ..).1, (editPostings_spec ..).1,
+      (editPostings_spec ..).2,
       List.toFinset_cons, sum_insert (show v ∉ vs.toFinset by simpa using hv), hw]
     refine ⟨?_, ?_, by rw [Nat.add_comm]; rfl⟩
     · intro u
@@ -652,23 +773,17 @@ theorem recomputeDirtyKahn_correct (prog : Program g d V O) (agg : Summary d V)
   exact ⟨hn, fun v => (mem v).trans (mem_dirtySet _), ho, eq, hi⟩
 
 theorem seedScan_work (idx : Buckets d n) (log : List (Key d)) :
-    (seedScan idx log).2 ≤ log.length + 2 * (d + 1) * log.toFinset.card +
+    (seedScan idx log).2 ≤ log.length + 5 * (d + 1) * log.toFinset.card +
       (seedScan idx log).1.length := by
-  have bound (xs : List (Key d)) : (xs.flatMap probes).length ≤ 2 * (d + 1) * xs.length := by
-    induction xs with
-    | nil => simp
-    | cons k xs ih =>
-      simp only [List.flatMap_cons, List.length_append, List.length_cons]
-      rw [Nat.mul_succ]
-      cases k <;> simp only [probes, List.length_cons, List.length_nil, List.length_map, pierceBlocks_length] <;> omega
   obtain ⟨he, hn, hw⟩ := distinctWrites_spec log
-  have h := bound (distinctWrites log).1.2
+  have h := (probeBatch_spec (distinctWrites log).1.2).2
   rw [← List.toFinset_card_of_nodup hn, he] at h
   simp only [seedScan, (scan_spec ..).2, hw]
   omega
 
-/-- Equation (8.4e), with explicit constants for the two passes through the
-token stream. The lengths of the actual executed traces are the query costs. -/
+/-- Equation (8.4e). Each distinct lookup builds its path, constructs handles
+and scans buckets. Both old and new traces pay for boundary tests, handle
+construction and posting edits. Both scheduling passes pay per token. -/
 theorem two_sided_footprint_bound (prog : Program g d V O) (agg : Summary d V)
     (old new : Store d V) (log : List (Key d)) (hw : ∀ k ∉ log, new k = old k)
     (idx : Buckets d n) (hs : Sound idx (scratch prog (observe agg old))) :
@@ -677,10 +792,10 @@ theorem two_sided_footprint_bound (prog : Program g d V O) (agg : Summary d V)
     let seeds := (seedScan idx log).1
     let D := dirtySet g seeds
     (recomputeDirtyKahn prog (observe agg new) c idx log).cost ≤
-      log.length + 2 * (d + 1) * log.toFinset.card + 3 * seeds.length +
+      log.length + 5 * (d + 1) * log.toFinset.card + 3 * seeds.length +
       2 * edgeCount g D + D.card + (∑ v ∈ D, (f v).1.length) +
-      (∑ v ∈ D, (pointCount (c v) + pointCount (f v))) +
-      2 * (d + 1) * (∑ v ∈ D, (guardCount (c v) + guardCount (f v))) := by
+      2 * (∑ v ∈ D, (pointCount (c v) + pointCount (f v))) +
+      6 * (d + 1) * (∑ v ∈ D, (guardCount (c v) + guardCount (f v))) := by
   intro c f seeds D
   obtain ⟨hn, he, ho, h2⟩ := kahn_spec g seeds
   have h1 := (collect_spec g seeds).1.work
@@ -689,14 +804,15 @@ theorem two_sided_footprint_bound (prog : Program g d V O) (agg : Summary d V)
     (non_dirty_frame prog agg old new log hw idx hs) _ ho hn).2.2
   rw [he] at h3
   have upper : (∑ v ∈ D, nodeWork c f v) ≤
-      ∑ v ∈ D, (1 + (f v).1.length + (pointCount (c v) + pointCount (f v)) +
-        2 * (d + 1) * (guardCount (c v) + guardCount (f v))) := by
+      ∑ v ∈ D, (1 + (f v).1.length + 2 * (pointCount (c v) + pointCount (f v)) +
+        6 * (d + 1) * (guardCount (c v) + guardCount (f v))) := by
     apply sum_le_sum
     intro v _
-    have a := registered_bound (c v)
-    have b := registered_bound (f v)
+    obtain ⟨_, a, b⟩ := registeredMetered_spec (c v)
+    obtain ⟨_, e, h⟩ := registeredMetered_spec (f v)
     unfold nodeWork
-    rw [Nat.mul_add (2 * (d + 1))]
+    rw [Nat.mul_add (6 * (d + 1))]
+    simp only [Nat.mul_assoc] at a b e h ⊢
     omega
   simp only [sum_add_distrib, sum_const, smul_eq_mul, mul_one, ← Finset.mul_sum] at upper
   change (seedScan idx log).2 + (collectDirty g seeds).pops + (kahn g seeds).pops +
@@ -1390,6 +1506,22 @@ theorem merge_table_inequality {u v : ℕ} (hu : 2 ≤ u) (hv : 2 ≤ v) : u + v
 
 theorem binary_tie : 2 + 2 = (2 : ℕ) * 2 := rfl
 
+theorem binary_tie_iff {u v : ℕ} (hu : 2 ≤ u) (hv : 2 ≤ v) :
+    u + v = u * v ↔ u = 2 ∧ v = 2 := by
+  constructor
+  · intro he
+    have h₁ := Nat.mul_le_mul_right v hu
+    have h₂ := Nat.mul_le_mul_left u hv
+    have eq : u = v := by omega
+    subst v
+    constructor <;> nlinarith
+  · rintro ⟨rfl, rfl⟩
+    exact binary_tie
+
+theorem merge_table_strict {u v : ℕ} (hu : 2 ≤ u) (hv : 2 ≤ v)
+    (hne : ¬ (u = 2 ∧ v = 2)) : u + v < u * v :=
+  lt_of_le_of_ne (merge_table_inequality hu hv) (mt (binary_tie_iff hu hv).mp hne)
+
 private theorem two_le_product {A : Type} (s : Finset A) (k : A → ℕ)
     (hne : s.Nonempty) (hk : ∀ i ∈ s, 2 ≤ k i) : 2 ≤ ∏ i ∈ s, k i := by
   calc
@@ -1493,8 +1625,11 @@ def coeffSup (a : RowOf D) (f : Table D) (S : Finset I) :=
   (univ : Finset (RowOf D)).sup' ⟨a, mem_univ _⟩ fun x => |coefficient a f S x|
 
 open Classical in
+noncomputable def crossBlockSum (p : I → B) (Γ : Finset I → ℚ) :=
+  ∑ S ∈ (univ : Finset (Finset I)).filter (fun S => ¬ InBlock p S), Γ S
+
 noncomputable def delta (p : I → B) (a : RowOf D) (f : Table D) :=
-  ∑ S ∈ (univ : Finset (Finset I)).filter (fun S => ¬ InBlock p S), coeffSup a f S
+  crossBlockSum p (coeffSup a f)
 
 omit [∀ i, DecidableEq (D i)] in
 theorem truncation_bound (p : I → B) (a : RowOf D) (f : Table D) (x : RowOf D) :
@@ -1507,6 +1642,12 @@ theorem truncation_bound (p : I → B) (a : RowOf D) (f : Table D) (x : RowOf D)
   apply sum_le_sum
   intro S _
   exact le_sup' (fun z => |coefficient a f S z|) (mem_univ x)
+
+omit [∀ i, DecidableEq (D i)] in
+theorem truncation_estimate_bound (p : I → B) (a : RowOf D) (f est : Table D)
+    (eKept : ℚ) (fit : ∀ x, |kept p a f x - est x| ≤ eKept) (x : RowOf D) :
+    |f x - est x| ≤ delta p a f + eKept :=
+  (abs_sub_le _ (kept p a f x) _).trans (add_le_add (truncation_bound p a f x) (fit x))
 
 /-- Complete trajectory distributions. The same feasible (visibility-respecting)
 policy type, paths and weights are used throughout both comparisons. -/
@@ -1538,17 +1679,45 @@ theorem loss_stability (t : Task P Ω H D) (f g : Table D) (p : P) (b : ℚ)
       simpa using (sum_le_sum (s := (univ : Finset (Fin H)))
         (fun h _ => bound (t.path p ω h)))
     _ = _ := by rw [← sum_mul, t.normalized, one_mul]
-omit [∀ i, DecidableEq (D i)] in
 
+omit [∀ i, DecidableEq (D i)] in
 theorem truncation_task_regret (t : Task P Ω H D) (p : I → B) (a : RowOf D) (f est : Table D)
     (eKept ζ : ℚ) (fit : ∀ x, |kept p a f x - est x| ≤ eKept)
     (chosen : P) (near : ∀ q, policyLoss t est chosen ≤ policyLoss t est q + ζ) (q : P) :
     policyLoss t f chosen - policyLoss t f q ≤ ζ + 2 * H * (delta p a f + eKept) := by
-  have all (x : RowOf D) : |f x - est x| ≤ delta p a f + eKept :=
-    (abs_sub_le _ (kept p a f x) _).trans (add_le_add (truncation_bound p a f x) (fit x))
+  have all := truncation_estimate_bound p a f est eKept fit
   have h₁ := (abs_le.mp (loss_stability t f est chosen _ all)).2
   have h₂ := (abs_le.mp (loss_stability t f est q _ all)).1
   linarith [near q]
+
+open AlayaFormal.Stage4Reconstruction.OperationalConfidenceBridge in
+omit [∀ i, DecidableEq (D i)] in
+/-- Uniform inequalities express both envelopes without assuming the confidence
+region is finite or that either supremum over kernels is attained. -/
+theorem truncation_confidence_envelope_regret {A K : ℕ} (C : Set (Kernel A K))
+    {truth : Kernel A K} (covered : truth ∈ C) (t : Task P Ω H D)
+    (p : I → B) (a : RowOf D) (f : Kernel A K → Table D) (est : Table D)
+    (Γ : Finset I → ℚ) (eKept ζ : ℚ)
+    (envelope : ∀ k ∈ C, ∀ S, ¬ InBlock p S → ∀ z, |coefficient a (f k) S z| ≤ Γ S)
+    (fit : ∀ k ∈ C, ∀ x, |kept p a (f k) x - est x| ≤ eKept)
+    (chosen : P) (near : ∀ q, policyLoss t est chosen ≤ policyLoss t est q + ζ) :
+    (∀ x, |f truth x - est x| ≤ crossBlockSum p Γ + eKept) ∧
+    ∀ q, policyLoss t (f truth) chosen - policyLoss t (f truth) q ≤
+      ζ + 2 * H * (crossBlockSum p Γ + eKept) := by
+  have hd : delta p a (f truth) ≤ crossBlockSum p Γ := by
+    classical
+    unfold delta crossBlockSum
+    apply sum_le_sum
+    intro S hs
+    apply Finset.sup'_le
+    exact fun z _ => envelope truth covered S (mem_filter.mp hs).2 z
+  have bound := add_le_add_left hd eKept
+  constructor
+  · exact fun x => (truncation_estimate_bound p a (f truth) est eKept
+      (fit truth covered) x).trans bound
+  · intro q
+    apply (truncation_task_regret t p a (f truth) est eKept ζ (fit truth covered) chosen near q).trans
+    exact add_le_add_right (mul_le_mul_of_nonneg_left bound (by positivity)) _
 
 /-- With one coordinate every term is kept. A reversed estimate still
 selects the strictly worse action even at horizon one. -/
@@ -1568,7 +1737,7 @@ theorem omitting_kept_error_fails :
   classical
   intro a f est
   have loc (S : Finset (Fin 1)) : InBlock id S := fun _ _ _ _ => Subsingleton.elim _ _
-  have zero : delta id a f = 0 := by simp [delta, loc]
+  have zero : delta id a f = 0 := by simp [delta, crossBlockSum, loc]
   refine ⟨?_, ?_, ?_⟩
   · intro q; cases q <;> norm_num [policyLoss, oneStep, est, f]
   · intro x
@@ -1579,6 +1748,71 @@ theorem omitting_kept_error_fails :
   · norm_num [zero, policyLoss, f, oneStep]
 
 end Truncation
+
+section TransitionReplacement
+
+open AlayaFormal.Stage4Reconstruction.OperationalConfidenceBridge
+
+variable {A K : ℕ} {I : Type} {D : I → Type}
+
+/-- The two cost tables read the same history, action and outcome, and share
+the terminal loss. Only the true interpreter needs a P3 range certificate. -/
+noncomputable def tableInterpreter (row : History A K → Fin A → Fin K → RowOf D)
+    (terminal : History A K → ℝ) (f : Table D) : Interpreter A K where
+  step h a y := f (row h a y)
+  terminal := terminal
+
+theorem table_value_stability (row : History A K → Fin A → Fin K → RowOf D)
+    (terminal : History A K → ℝ) (f est : Table D) (b : ℚ)
+    (bound : ∀ x, |f x - est x| ≤ b) {q : Kernel A K} (hq : ∀ a, Simplex (q a))
+    (π : Selector A K) (H : ℕ) (h : History A K) :
+    |value (tableInterpreter row terminal f) q π H h -
+      value (tableInterpreter row terminal est) q π H h| ≤ H * (b : ℝ) := by
+  induction H generalizing h with
+  | zero => simp [value, tableInterpreter]
+  | succ t ih =>
+    rw [value, value, ← sum_sub_distrib]
+    apply (Finset.abs_sum_le_sum_abs ..).trans
+    calc
+      _ ≤ ∑ y, q (π h) y * ((↑(t + 1) : ℝ) * b) := by
+        apply sum_le_sum
+        intro y _
+        rw [← mul_sub, abs_mul, abs_of_nonneg ((hq _).1 y)]
+        apply mul_le_mul_of_nonneg_left _ ((hq _).1 y)
+        rw [add_sub_add_comm]
+        apply (abs_add_le ..).trans
+        have step : |(tableInterpreter row terminal f).step h (π h) y -
+            (tableInterpreter row terminal est).step h (π h) y| ≤ (b : ℝ) := by
+          simp only [tableInterpreter]
+          exact_mod_cast bound (row h (π h) y)
+        apply (add_le_add step (ih ((π h, y) :: h))).trans
+        push_cast
+        apply le_of_eq
+        ring
+      _ = _ := by rw [← sum_mul, (hq _).2, one_mul]
+
+/-- Transfer near-optimality to the true cost under the estimated kernel first.
+P3 then replaces that kernel with sensitivity D_H on the same safe policies. -/
+theorem truncation_and_transition_replacement_regret {B : Type} [Fintype I] [DecidableEq I]
+    [∀ i, Fintype (D i)] (part : I → B) (a : RowOf D) (f est : Table D)
+    (eKept : ℚ) (fit : ∀ x, |kept part a f x - est x| ≤ eKept)
+    (row : History A K → Fin A → Fin K → RowOf D) (terminal : History A K → ℝ)
+    {u cap r ζ : ℝ} (hi : Bounded (tableInterpreter row terminal f) u cap)
+    {p q : Kernel A K} (hp : ∀ i, Simplex (p i)) (hq : ∀ i, Simplex (q i))
+    (htv : ∀ i, l1 (p i) (q i) / 2 ≤ r) (H : ℕ)
+    (safe : Finset (Selector A K)) {π : Selector A K} (hs : π ∈ safe)
+    (near : ∀ σ ∈ safe, value (tableInterpreter row terminal est) q π H [] ≤
+      value (tableInterpreter row terminal est) q σ H [] + ζ) :
+    value (tableInterpreter row terminal f) p π H [] -
+      safe.inf' ⟨π, hs⟩ (fun σ => value (tableInterpreter row terminal f) p σ H []) ≤
+        ζ + 2 * H * (↑(delta part a f + eKept) : ℝ) + 2 * sensitivity H u cap * r := by
+  have stable (σ : Selector A K) := table_value_stability row terminal f est _
+    (truncation_estimate_bound part a f est eKept fit) hq σ H []
+  apply p3_sampling_execution_bridge_regret hi hp hq htv H safe hs
+  intro σ hσ
+  linarith [near σ hσ, (abs_le.mp (stable π)).2, (abs_le.mp (stable σ)).1]
+
+end TransitionReplacement
 
 
 section Discovery
