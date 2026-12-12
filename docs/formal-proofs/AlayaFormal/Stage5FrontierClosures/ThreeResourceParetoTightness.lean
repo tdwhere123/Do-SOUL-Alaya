@@ -1,6 +1,8 @@
 module
 
 public import AlayaFormal.Stage4Reconstruction.WholeResourceComposition
+public import AlayaFormal.JointExecution.ExecutableSemanticKernel
+public import AlayaFormal.Stage5FrontierClosures.CapacitatedSubgraphSelection
 
 @[expose] public section
 
@@ -272,7 +274,11 @@ def fetch (w : Input n) (i : Option (Fin n)) : Record := i.elim (0, 0, 0) (archi
 The causal equations are a certificate for an executable history, allowing
 reads to depend on all earlier records. For the converse we even allow each
 paid output bit to be an arbitrary Boolean function of the entire history.
-Issuance, routing of free wires and constants depend only on control bits. -/
+Issuance, free output routing and literal polarity (including constants)
+depend solely on the charged transcript T = (summary, read heads, gates).
+A raw edge may supply the selected wire's value, but cannot branch to flip
+another literal's polarity. That would be an unpaid XOR, excluded by
+the fixed-leaf restriction in `t1_unpaid_xor_rejected`. -/
 structure Protocol (n M O C : ℕ) where
   summary : Input n → Bits M
   address : Bits M → History O → Fin O → Option (Fin n)
@@ -297,6 +303,12 @@ def key (w : Input n) : ReadKey M O :=
   (p.summary w, fun i => (p.history w i).1, fun i => (p.history w i).2.2)
 
 def issued (w : Input n) := p.issue (p.control w)
+
+theorem t1_charged_control_fixes_free_outputs {w v : Input n} (h : p.control w = p.control v) :
+    p.issued w = p.issued v ∧ ∀ j,
+      (p.output (p.control w) j).wire = (p.output (p.control v) j).wire ∧
+      (p.output (p.control w) j).offset = (p.output (p.control v) j).offset := by
+  simp [issued, h]
 
 def Faithful : Prop := ∀ w, matchesOn (p.issued w) (p.output (p.control w)) w
 
@@ -917,7 +929,11 @@ theorem c103_two_residual_positive_separation :
   rw [← exactW] at total
   exact total
 
-/-! ## S.19(1). Host fields, typed role bindings and temporal stages -/
+/-! ## S.19(1). Host fields, typed role bindings and temporal stages
+
+Sections S.19(1)–(4) specify abstract contracts. The last section instantiates
+them on a finite trace. Host evidence, identities, update grounds and audit
+receipts are inputs to the model, with no claim of runtime implementation. -/
 
 structure Span where
   lo : ℕ
@@ -954,7 +970,23 @@ structure Argument where
 def capture (host : ByteArray) (args : List Argument) :=
   (host, args.filter fun a => aligned host a.span a.field)
 
-structure Stage where
+structure GuardedFD where
+  determinant : ℕ
+  dependent : ℕ
+  guard : Argument → Argument → Bool
+  updateGround : Argument → Argument → Bool
+
+structure PredicateSignature where
+  version : ℕ
+  roles : Finset ℕ
+  types : ℕ → Finset ℕ
+  fd : GuardedFD
+  declared : fd.determinant ∈ roles ∧ fd.dependent ∈ roles ∧ fd.determinant ≠ fd.dependent
+
+def PredicateSignature.accepts (p : PredicateSignature) (host : ByteArray) (a : Argument) :=
+  aligned host a.span a.field && decide (a.role ∈ p.roles ∧ a.sortId ∈ p.types a.role)
+
+structure Observation where
   evidence : List ℕ
   signature : ℕ
   key : Binding
@@ -964,6 +996,48 @@ structure Stage where
   update : Bool
   deriving DecidableEq
 
+/-- The signature version identifies the predicate and its FD. Mentions
+cannot instantiate a determinant. Time order is checked at supersession. -/
+def PredicateSignature.observe (p : PredicateSignature) (host : ByteArray)
+    (key val : Argument) (id lo hi : ℕ) : Option Observation :=
+  match key.binding, val.binding with
+  | .bound k, .bound v =>
+    if p.accepts host key && p.accepts host val && p.fd.guard key val &&
+        decide (key.role = p.fd.determinant ∧ val.role = p.fd.dependent ∧ lo ≤ hi) then
+      some ⟨[id], p.version, .bound k, v, lo, hi, p.fd.updateGround key val⟩
+    else none
+  | _, _ => none
+
+theorem s19_1_typed_observation {p : PredicateSignature} {host : ByteArray}
+    {key val : Argument} {id lo hi : ℕ} {o : Observation}
+    (formed : p.observe host key val id lo hi = some o) :
+    p.accepts host key = true ∧ p.accepts host val = true ∧
+    key.role = p.fd.determinant ∧ val.role = p.fd.dependent ∧
+    p.fd.guard key val = true ∧ lo ≤ hi ∧ o.update = p.fd.updateGround key val := by
+  unfold PredicateSignature.observe at formed
+  split at formed
+  · split at formed
+    · next ok =>
+        cases formed
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at ok
+        exact ⟨ok.1.1.1, ok.1.1.2, ok.2.1, ok.2.2.1, ok.1.2, ok.2.2.2, rfl⟩
+    · contradiction
+  · contradiction
+
+structure Stage where
+  evidence : List ℕ
+  signature : ℕ
+  key : Binding
+  value : ℕ
+  lo : ℕ
+  hi : ℕ
+  updates : Finset ℕ
+  deriving DecidableEq
+
+def Observation.stage (a : Observation) : Stage :=
+  ⟨a.evidence, a.signature, a.key, a.value, a.lo, a.hi,
+    if a.update = true ∧ a.lo ≤ a.hi then {a.lo} else ∅⟩
+
 def sameKey (a b : Stage) : Bool :=
   match a.key, b.key with
   | .bound i, .bound j => decide (a.signature = b.signature ∧ i = j)
@@ -971,43 +1045,102 @@ def sameKey (a b : Stage) : Bool :=
 
 def supersedes (b a : Stage) : Bool :=
   decide (sameKey a b = true ∧ a.value ≠ b.value ∧ a.lo ≤ a.hi ∧
-    a.hi < b.lo ∧ b.lo ≤ b.hi ∧ b.update = true)
+    ∃ t ∈ b.updates, b.lo ≤ t ∧ t ≤ b.hi ∧ a.hi < t)
 
-def addStage (a : Stage) : List Stage → List Stage
-  | [] => [a]
+def Stage.merge (a b : Stage) : Stage :=
+  { a with evidence := a.evidence ++ b.evidence, lo := min a.lo b.lo,
+           hi := max a.hi b.hi, updates := a.updates ∪ b.updates }
+
+/-- Find the next stage on this certified key's timeline. Other keys
+can interleave, but a different value on this key separates two runs. -/
+def mergeNext (a : Stage) : List Stage → Stage × List Stage
+  | [] => (a, [])
   | b :: bs =>
-    if sameKey a b && a.value == b.value then
-      { a with
-        evidence := a.evidence ++ b.evidence
-        lo := min a.lo b.lo
-        hi := max a.hi b.hi } :: bs
-    else a :: b :: bs
+    if sameKey a b then
+      if a.value = b.value then (a.merge b, bs) else (a, b :: bs)
+    else
+      let (next, rest) := mergeNext a bs
+      (next, b :: rest)
 
-def stages (xs : List Stage) := xs.foldr addStage []
+def addStage (a : Stage) (xs : List Stage) : List Stage :=
+  let (next, rest) := mergeNext a xs
+  next :: rest
 
-def active (xs : List Stage) :=
+def insertByTime (a : Observation) : List Observation → List Observation
+  | [] => [a]
+  | b :: bs => if a.lo ≤ b.lo then a :: b :: bs else b :: insertByTime a bs
+
+def stages (xs : List Observation) :=
+  ((xs.foldr insertByTime []).map Observation.stage).foldr addStage []
+
+def activeStages (xs : List Observation) :=
   let merged := stages xs
-  (merged.filter fun a => !(merged.any fun b => supersedes b a)).flatMap Stage.evidence
+  merged.filter fun a => !(merged.any fun b => supersedes b a)
+
+def active (xs : List Observation) := (activeStages xs).flatMap Stage.evidence
+
+theorem s19_1_stage_supersession_iff (a b : Stage) :
+    supersedes b a = true ↔ sameKey a b = true ∧ a.value ≠ b.value ∧ a.lo ≤ a.hi ∧
+      ∃ t ∈ b.updates, b.lo ≤ t ∧ t ≤ b.hi ∧ a.hi < t :=
+  decide_eq_true_iff
+
+/-- Activity tests all merged stages on the timeline. A defeating witness
+need not occur on the next observation, nor at the start of its own run. -/
+theorem s19_1_stage_activity_iff (xs : List Observation) (a : Stage) :
+    a ∈ activeStages xs ↔ a ∈ stages xs ∧
+      ¬ ∃ b ∈ stages xs, sameKey a b = true ∧ a.value ≠ b.value ∧ a.lo ≤ a.hi ∧
+        ∃ t ∈ b.updates, b.lo ≤ t ∧ t ≤ b.hi ∧ a.hi < t := by
+  have neg (p : Bool) : (!p) = true ↔ ¬ p = true := by cases p <;> decide
+  simp only [activeStages, List.mem_filter, neg, List.any_eq_true, s19_1_stage_supersession_iff]
+
+theorem s19_1_merge_preserves_update_times (a b c : Stage)
+    (key : sameKey b c = true) (value : b.value = c.value)
+    (h : supersedes b a = true ∨ supersedes c a = true) :
+    supersedes (b.merge c) a = true := by
+  have eq : sameKey a b = sameKey a c := by
+    unfold sameKey at *
+    cases hb : b.key <;> cases hc : c.key <;> simp [hb, hc] at key
+    simp [key.1, key.2]
+  rw [s19_1_stage_supersession_iff]
+  rw [s19_1_stage_supersession_iff, s19_1_stage_supersession_iff] at h
+  rcases h with ⟨k,v,valid,t,ht,lo,hi,lt⟩ | ⟨k,v,valid,t,ht,lo,hi,lt⟩
+  · exact ⟨k,v,valid,t,mem_union_left _ ht,(min_le_left _ _).trans lo,
+      hi.trans (le_max_left _ _),lt⟩
+  · exact ⟨eq.trans k, value.symm ▸ v,valid,t,mem_union_right _ ht,
+      (min_le_right _ _).trans lo, hi.trans (le_max_right _ _),lt⟩
 
 def naiveActive : List Stage → List ℕ
   | [] => []
   | [a] => a.evidence
   | a :: b :: rest => (if supersedes b a then [] else a.evidence) ++ naiveActive (b :: rest)
 
-def fact (id v : ℕ) : Stage := ⟨[id], 1, .bound 7, v, id, id, true⟩
+def fact (id v : ℕ) : Observation := ⟨[id], 1, .bound 7, v, id, id, true⟩
 def observations := [fact 1 0, fact 2 0, fact 3 1]
 
 theorem s19_1_stage_merged_supersession :
     (∀ a b, supersedes b a = true → a.hi < b.hi) ∧
     (stages observations).map Stage.evidence = [[1,2],[3]] ∧
-    active observations = [3] ∧ naiveActive observations = [1,3] ∧
+    active observations = [3] ∧ naiveActive (observations.map Observation.stage) = [1,3] ∧
     active [fact 1 0, {fact 2 1 with update := false}] = [1,2] ∧
     active [fact 1 0, {fact 2 1 with key := .mention 7}] = [1,2] ∧
     active [fact 1 0, {fact 2 1 with lo := 1}] = [1,2] := by
   refine ⟨?_, by decide +kernel⟩
   intro a b h
-  simp only [supersedes, decide_eq_true_eq] at h
-  omega
+  obtain ⟨_,_,_,_,_,_,hi,lt⟩ := (s19_1_stage_supersession_iff a b).mp h
+  exact lt.trans_le hi
+
+theorem s19_1_stage_merge_preserves_late_update_witness :
+    let a := fact 1 0
+    let b := {fact 2 1 with update := false}
+    let c := fact 3 1
+    let merged := b.stage.merge c.stage
+    stages [a,b,c] = [a.stage, merged] ∧ merged.updates = {3} ∧
+    supersedes b.stage a.stage = false ∧ supersedes merged a.stage = true ∧
+    active [a,b,c] = [2,3] ∧ active [{a with hi := 2},b,c] = [2,3] ∧
+    active [{a with hi := 2},fact 2 1,{c with update := false}] = [1,2,3] ∧
+    active [c,b,{fact 4 0 with key := .bound 8, lo := 2, hi := 2},a] = [2,3,4] ∧
+    (stages [a,b,fact 3 0]).length = 3 := by
+  decide +kernel
 
 theorem s19_1_supersession_dag (a : Stage) :
     ¬ Relation.TransGen (fun x y => supersedes y x = true) a a := by
@@ -1036,6 +1169,66 @@ theorem s19_1_rational_partial_sum_lower_guard (seen tail : RationalInterval) :
       (h seen.low ⟨le_rfl, seen.ordered⟩ tail.low ⟨le_rfl, tail.ordered⟩)
   · intro h x hx y hy
     exact hx.1.trans (le_add_of_nonneg_right (h.trans hy.1))
+
+section Induction
+
+open AlayaFormal.JointExecution
+
+def hostBytes (host : ByteArray) : Bytes := host.data.toList.map UInt8.toFin
+
+/-- A positive argument must be backed by a root-reachable source leaf
+with precisely this host, interval and field. Issuance checks reopening. -/
+def PositiveLeaf {σ : KernelSignature} {rules : RuleSet σ} (d : DeclaredSemantics σ)
+    (ctx : IssuanceContext σ) (dag : ProofDAG σ rules) (host : ByteArray) (a : Argument) :=
+  ∃ i, ReachableFromRoot dag i ∧ ∃ r, dag.node i = .source r ∧
+    ctx.snapshot.bytes (d.records r).source (d.records r).version = hostBytes host ∧
+    (d.records r).interval = ⟨a.span.lo, a.span.hi⟩ ∧ (d.records r).expected = hostBytes a.field
+
+/-- An anchored_induction disclosure carries the checked positive ProofDAG,
+two distinct role spans and the complete supplied counterexample inventory.
+The extrapolation remains an explicit assumption of the consumer. -/
+structure AnchoredInduction (known : Finset ℕ) where
+  σ : KernelSignature
+  rules : RuleSet σ
+  semantics : DeclaredSemantics σ
+  ctx : IssuanceContext σ
+  dag : ProofDAG σ rules
+  output : CertifiedOutput σ
+  valid : RulesSemanticallyValid semantics rules
+  verified : verifyIssuance semantics ctx dag output.claim output = true
+  host : ByteArray
+  signature : PredicateSignature
+  key : Argument
+  val : Argument
+  id : ℕ
+  observation : Observation
+  formed : signature.observe host key val id observation.lo observation.hi = some observation
+  multiSpan : key.span ≠ val.span
+  positiveKey : PositiveLeaf semantics ctx dag host key
+  positiveValue : PositiveLeaf semantics ctx dag host val
+  counterexamples : List ℕ
+  disclosed : counterexamples.toFinset = known
+  guard : ℕ → Prop
+  conclusion : ℕ → Prop
+
+variable {known : Finset ℕ} (d : AnchoredInduction known)
+
+def AnchoredInduction.θ (m : Fin d.semantics.count) :=
+  Satisfies d.semantics m d.output.claim.statement
+
+def AnchoredInduction.ruleAssumption : Prop :=
+  ∀ m x, d.θ m ∧ d.guard x → d.conclusion x
+
+theorem s19_1_anchored_induction_disclosure :
+    d.key.span ≠ d.val.span ∧ d.counterexamples.toFinset = known ∧
+    (∃ m, Admissible d.semantics d.dag d.output m ∧ d.θ m) ∧
+    (d.ruleAssumption → ∀ m, Admissible d.semantics d.dag d.output m →
+      ∀ x, d.guard x → d.conclusion x) := by
+  have h := thmJ1_conditional_issuance_soundness d.semantics d.ctx d.dag
+    d.output.claim d.output d.valid d.verified
+  exact ⟨d.multiSpan, d.disclosed, h.2, fun rule m hm x hx => rule m x ⟨h.1 m hm,hx⟩⟩
+
+end Induction
 
 /-! ## S.19(2). Frozen navigation and inference isolation -/
 
@@ -1222,6 +1415,58 @@ theorem s19_3_single_owner_profile_selection_and_dual_cert
 def sampleField : Field :=
   ⟨{1,2}, fun i => {i-1,i}, [⟨{1},2⟩, ⟨{1,2},7⟩], 3⟩
 
+section Overflow
+
+open AlayaFormal.Stage5FrontierClosures.CapacitatedSubgraphSelection
+
+/-- K2 certifies the very same physical costs and rewards on *all* root
+profiles. Its relaxed maximum never gets to choose the published profile. -/
+structure K2Projection (f : Field) where
+  atomCount : ℕ
+  bundleCount : ℕ
+  slots : ℕ
+  model : Selection (Fin atomCount) (Fin bundleCount) ℕ
+  page : Profile → Finset (Fin atomCount)
+  faithful : ∀ z ∈ f.roots.powerset,
+    spend model.bytes (page z) = f.cost z ∧ spend model.slots (page z) ≤ slots ∧
+    AlayaFormal.Stage5FrontierClosures.CapacitatedSubgraphSelection.value model (page z) =
+      f.utility z
+
+theorem s19_3_k2_overflow_certificate {f : Field} (p : K2Projection f) (offers : List Profile)
+    (L t : ℕ) (ht : 0 < t) (μ : ℕ → ℕ) :
+    let inc := f.select offers
+    let gap := (upperNumerator p.model f.budget L t μ : ℝ) / t - f.utility inc
+    f.feasible inc ∧ 0 ≤ gap ∧
+      ∀ z, f.feasible z → (f.utility z : ℝ) - f.utility inc ≤ gap := by
+  let inc := f.select offers
+  have hi : f.feasible inc := (f.selects offers).1
+  have h := k2_executable_overflow_gap p.model f.budget p.slots L ht μ (p.page inc)
+  rw [(p.faithful inc (mem_powerset.mpr hi.1)).2.2] at h
+  have bound (z : Profile) (hz : f.feasible z) :
+      f.utility z ≤ optimum p.model f.budget p.slots := by
+    obtain ⟨bytes, slots, reward⟩ := p.faithful z (mem_powerset.mpr hz.1)
+    rw [← reward]
+    exact le_optimum p.model (Z := p.page z) ⟨bytes.trans_le hz.2, slots⟩
+  refine ⟨hi, le_trans (sub_nonneg.mpr ?_) h, fun z hz => le_trans (sub_le_sub ?_ le_rfl) h⟩
+  · exact_mod_cast bound inc hi
+  · exact_mod_cast bound z hz
+
+def sampleProjection : K2Projection sampleField where
+  atomCount := 3
+  bundleCount := 2
+  slots := 3
+  model := {
+    bytes := fun _ => 1
+    slots := fun _ => 1
+    atoms := fun g => if g = 0 then {0,1} else {0,1,2}
+    obligations := {0,1}
+    alternatives := fun o => if o = 0 then {0} else {1}
+    reward := fun o => if o = 0 then 2 else 7 }
+  page z := univ.filter fun i => i.val ∈ sampleField.atoms z
+  faithful := by decide +kernel
+
+end Overflow
+
 theorem s19_3_cosine_underreports :
     let f := sampleField
     let z := f.select [{1},{2}]
@@ -1234,41 +1479,44 @@ theorem s19_3_cosine_underreports :
 
 /-! ## S.19(4). A cursor over acknowledged UTF-8 byte atoms
 
-Index t is zero based. A step is committed only after host acknowledgement,
-so the prefix is exactly the union of the committed requests. -/
+Index t is zero based. The algebra below acts on the committed log R only.
+The execution theorem constructs this log from arbitrary attempts, including
+timeouts, corrupt packets and missing acknowledgements. -/
 
 section Cursor
 
 variable {Atom : Type} [DecidableEq Atom] (R : ℕ → Finset Atom)
 
 def prior (h : ℕ) := (range h).biUnion R
-def delta (t : ℕ) := R t \ prior R t
+def delta (req committed : Finset Atom) := req \ committed
+def committedDiff (t : ℕ) := delta (R t) (prior R t)
 
 theorem prior_step (t : ℕ) : prior R (t+1) = prior R t ∪ R t := by
   simp [prior, range_add_one, union_comm]
 
-private theorem earlier {i j : ℕ} (lt : i < j) : Disjoint (delta R i) (delta R j) := by
+private theorem earlier {i j : ℕ} (lt : i < j) :
+    Disjoint (committedDiff R i) (committedDiff R j) := by
   apply disjoint_left.mpr
   intro a hi hj
   exact (mem_sdiff.mp hj).2 (mem_biUnion.mpr ⟨i, mem_range.mpr lt, (mem_sdiff.mp hi).1⟩)
 
 theorem s19_4_span_diff_cursor_zero_retransmission (h : ℕ) :
-    (∀ i < h, ∀ j < h, i ≠ j → delta R i ∩ delta R j = ∅) ∧
-    (range h).biUnion (delta R) = prior R h ∧
-    ∑ t ∈ range h, (delta R t).card = (prior R h).card := by
-  have sep : Pairwise (fun i j => Disjoint (delta R i) (delta R j)) := by
+    (∀ i < h, ∀ j < h, i ≠ j → committedDiff R i ∩ committedDiff R j = ∅) ∧
+    (range h).biUnion (committedDiff R) = prior R h ∧
+    ∑ t ∈ range h, (committedDiff R t).card = (prior R h).card := by
+  have sep : Pairwise (fun i j => Disjoint (committedDiff R i) (committedDiff R j)) := by
     intro i j ne
     rcases lt_or_gt_of_ne ne with lt | gt
     · exact earlier R lt
     · exact (earlier R gt).symm
-  have unionEq : (range h).biUnion (delta R) = prior R h := by
+  have unionEq : (range h).biUnion (committedDiff R) = prior R h := by
     induction h with
     | zero => simp [prior]
     | succ h ih =>
-      change prior (delta R) (h+1) = _
-      rw [prior_step, show prior (delta R) h = prior R h from ih, prior_step]
+      change prior (committedDiff R) (h+1) = _
+      rw [prior_step, show prior (committedDiff R) h = prior R h from ih, prior_step]
       ext a
-      simp only [delta, mem_union, mem_sdiff]
+      simp only [committedDiff, delta, mem_union, mem_sdiff]
       tauto
   refine ⟨fun _ _ _ _ ne => disjoint_iff_inter_eq_empty.mp (sep ne), unionEq, ?_⟩
   rw [← unionEq, card_biUnion (fun i _ j _ ne => sep ne)]
@@ -1287,10 +1535,12 @@ structure Quote where
   continuation : ℕ
   deriving DecidableEq
 
+def Quote.withinBudget (q : Quote) (B : ℕ) (onTime : Bool) :=
+  onTime && decide (q.spent + q.reserved + q.price + q.continuation ≤ B)
+
 def commit {α : Type} (inc candidate : α) (q : Quote) (B : ℕ)
     (replayed acknowledged onTime : Bool) :=
-  if replayed && acknowledged && onTime &&
-    decide (q.spent + q.reserved + q.price + q.continuation ≤ B) then candidate else inc
+  if replayed && acknowledged && q.withinBudget B onTime then candidate else inc
 
 theorem s19_4_budget_guarded_atomic_incumbent {α : Type} (inc candidate : α)
     (q : Quote) (B : ℕ) (replayed acknowledged onTime : Bool) :
@@ -1301,9 +1551,164 @@ theorem s19_4_budget_guarded_atomic_incumbent {α : Type} (inc candidate : α)
     commit 7 9 ⟨.bridge, 2,1,3,1⟩ 7 true true true = 9 ∧
     commit 7 9 ⟨.bridge, 2,1,3,1⟩ 6 true true true = 7 ∧
     commit 7 9 ⟨.bridge, 2,1,3,1⟩ 7 true true false = 7 := by
-  refine ⟨?_, by simp [commit], by decide, by decide, by decide⟩
-  simp only [commit, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨?_, by simp [commit, Quote.withinBudget], by decide, by decide, by decide⟩
+  simp only [commit, Quote.withinBudget, Bool.and_eq_true, decide_eq_true_eq]
   split <;> simp_all
+
+section Execution
+
+structure Cursor (Atom : Type) where
+  committedSpans : Finset Atom
+  committedCost : ℕ
+  incumbent : Option ℕ
+  deriving DecidableEq
+
+structure Attempt (Atom : Type) where
+  request : Finset Atom
+  pending : Obligation
+  reserved : ℕ
+  continuation : ℕ
+  candidate : ℕ
+  onTime : Bool
+  acknowledged : Bool
+  receive : Finset Atom → Finset Atom
+
+variable {Atom : Type} [DecidableEq Atom] (s : Cursor Atom) (a : Attempt Atom)
+
+def transfer := delta a.request s.committedSpans
+
+def hop : Quote :=
+  ⟨a.pending, s.committedCost, a.reserved, (transfer s a).card, a.continuation⟩
+
+/-- At byte-atom granularity replay checks the exact incoming difference
+against the pinned request. Missing or substituted atoms fail closed. -/
+def replayed := decide (a.receive (transfer s a) = transfer s a)
+
+def publish (B : ℕ) : Cursor Atom :=
+  commit s ⟨s.committedSpans ∪ a.request, s.committedCost + (hop s a).price,
+    some a.candidate⟩ (hop s a) B (replayed s a) a.acknowledged a.onTime
+
+def posted (B : ℕ) : Finset Atom :=
+  commit ∅ a.request (hop s a) B (replayed s a) a.acknowledged a.onTime
+
+theorem s19_4_atomic_cursor_step (B : ℕ) :
+    let next := publish s a B
+    (next ≠ s → replayed s a = true ∧ a.acknowledged = true ∧
+      (hop s a).withinBudget B a.onTime = true ∧ next.incumbent = some a.candidate) ∧
+    next.committedSpans = s.committedSpans ∪ posted s a B ∧
+    next.committedCost = s.committedCost + (delta (posted s a B) s.committedSpans).card := by
+  simp only [publish, posted, commit]
+  split
+  · next h =>
+      simp only [Bool.and_eq_true] at h
+      exact ⟨fun _ => ⟨h.1.1,h.1.2,h.2,rfl⟩,rfl,rfl⟩
+  · simp [delta]
+
+variable (B : ℕ) (run : ℕ → Attempt Atom)
+
+def execute : ℕ → Cursor Atom
+  | 0 => ⟨∅,0,none⟩
+  | t+1 => publish (execute t) (run t) B
+
+def committedLog (t : ℕ) := posted (execute B run t) (run t) B
+def committedDelta (t : ℕ) := delta (committedLog B run t) (execute B run t).committedSpans
+
+theorem s19_4_committed_transfer (t : ℕ) :
+    let old := execute B run t
+    let att := run t
+    committedDelta B run t =
+      if replayed old att && att.acknowledged && (hop old att).withinBudget B att.onTime
+      then transfer old att else ∅ := by
+  simp only [committedDelta, committedLog, posted, commit, transfer, delta]
+  split <;> simp
+
+theorem s19_4_execution_zero_retransmission (h : ℕ) :
+    let P := (execute B run h).committedSpans
+    let D := committedDelta B run
+    (∀ i < h, ∀ j < h, i ≠ j → D i ∩ D j = ∅) ∧
+    (range h).biUnion D = P ∧ ∑ t ∈ range h, (D t).card = P.card ∧
+    (execute B run h).committedCost = P.card := by
+  have spans (t : ℕ) : (execute B run t).committedSpans = prior (committedLog B run) t := by
+    induction t with
+    | zero => simp [execute, prior]
+    | succ t ih =>
+      rw [execute, (s19_4_atomic_cursor_step _ _ _).2.1, prior_step, ih]
+      rfl
+  have diffs : committedDelta B run = committedDiff (committedLog B run) := by
+    funext t
+    rw [committedDelta, committedDiff, spans]
+  have cost : (execute B run h).committedCost =
+      ∑ t ∈ range h, (committedDelta B run t).card := by
+    induction h with
+    | zero => simp [execute]
+    | succ t ih =>
+      rw [execute, (s19_4_atomic_cursor_step _ _ _).2.2, sum_range_succ, ih]
+      rfl
+  have th := s19_4_span_diff_cursor_zero_retransmission (committedLog B run) h
+  dsimp only
+  rw [cost, spans, diffs]
+  exact ⟨th.1,th.2.1,th.2.2,th.2.2⟩
+
+end Execution
+
+/-- The event interpretation is independent of the identity labels. The
+certificate must establish both co-reference and distinctness on the
+counted assertions. Uncertified instances cannot use this exact count. -/
+structure Census (Event : Type) where
+  assertions : Finset ℕ
+  sourceRecord : ℕ → ℕ
+  event : ℕ → Event
+  identity : ℕ → ℕ
+  certified : ∀ i ∈ assertions, ∀ j ∈ assertions, identity i = identity j ↔ event i = event j
+
+def Census.N_artifact {Event : Type} (c : Census Event) := c.assertions.card
+def Census.N_record {Event : Type} (c : Census Event) := (c.assertions.image c.sourceRecord).card
+def Census.N_instance {Event : Type} (c : Census Event) := (c.assertions.image c.identity).card
+
+def sampleCensus : Census Bool where
+  assertions := {0,1,2,3}
+  sourceRecord i := i / 2 + i % 2
+  event i := decide (2 ≤ i)
+  identity i := i / 2
+  certified := by decide +kernel
+
+theorem s19_4_three_cardinalities_distinct_witness :
+    let c := sampleCensus
+    c.N_artifact = 4 ∧ c.N_record = 3 ∧ c.N_instance = 2 ∧
+    c.N_artifact ≠ c.N_record ∧ c.N_record ≠ c.N_instance ∧ c.N_artifact ≠ c.N_instance := by
+  decide +kernel
+
+section ScopeLP
+
+variable {I J : Type} [Fintype I] [Fintype J]
+
+/-- Rows are independently certified capacities and columns are potential
+unread instance classes. A feasible dual is already a certificate. Claiming
+the minimum additionally requires attainment of the least objective. -/
+def dualCosts (A : I → J → ℝ) (b : I → ℝ) : Set ℝ :=
+  {v | ∃ y : I → ℝ, (∀ i, 0 ≤ y i) ∧ (∀ j, 1 ≤ ∑ i, A i j * y i) ∧
+    v = ∑ i, b i * y i}
+
+theorem s19_4_dual_lp_scope_bound (A : I → J → ℝ) (b : I → ℝ) (x : J → ℝ) (y : I → ℝ)
+    (hx : ∀ j, 0 ≤ x j) (capacity : ∀ i, ∑ j, A i j * x j ≤ b i)
+    (hy : ∀ i, 0 ≤ y i) (cover : ∀ j, 1 ≤ ∑ i, A i j * y i) :
+    ∑ j, x j ≤ ∑ i, b i * y i := by
+  calc
+    _ ≤ ∑ j, (∑ i, A i j * y i) * x j := sum_le_sum fun j _ =>
+      le_mul_of_one_le_left (hx j) (cover j)
+    _ = ∑ i, (∑ j, A i j * x j) * y i := by
+      simp_rw [sum_mul]
+      rw [sum_comm]
+      exact sum_congr rfl fun i _ => sum_congr rfl fun j _ => mul_right_comm _ _ _
+    _ ≤ _ := sum_le_sum fun i _ => mul_le_mul_of_nonneg_right (capacity i) (hy i)
+
+theorem s19_4_minimum_scope_bound (A : I → J → ℝ) (b : I → ℝ) (x : J → ℝ)
+    (hx : ∀ j, 0 ≤ x j) (capacity : ∀ i, ∑ j, A i j * x j ≤ b i)
+    {v : ℝ} (minimum : IsLeast (dualCosts A b) v) : ∑ j, x j ≤ v := by
+  obtain ⟨y,hy,cover,rfl⟩ := minimum.1
+  exact s19_4_dual_lp_scope_bound A b x y hx capacity hy cover
+
+end ScopeLP
 
 /-! Unknown and failed inventory blocks contribute TOP, independently of
 navigation exhaustion. Exclusions are justified only by a no-false-negative
@@ -1334,6 +1739,7 @@ namespace ScopeCert
 variable (s : ScopeCert)
 
 def nav := s.expected \ s.seen
+def topBlocks := s.inventory.filter (fun i => s.audit i = .unknown ∨ s.audit i = .failed)
 def corpus := s.inventory \ (s.inventory.filter (fun i => (s.audit i).audited) ∪
   s.inventory.filter (fun i => s.audit i = .excluded))
 def witnesses := s.inventory.filter (fun i => s.audit i = .positive)
@@ -1341,9 +1747,25 @@ def allCertified := ∀ i ∈ s.inventory, (s.audit i).audited → (s.audit i).c
 instance : Decidable s.allCertified := by unfold allCertified; infer_instance
 
 def classify : ScopeStatus :=
-  if s.nav = ∅ ∧ s.corpus = ∅ then
+  if s.nav = ∅ ∧ s.corpus = ∅ ∧ s.topBlocks = ∅ then
     if s.allCertified then .scope_closed_exact else .conditional_on_extraction
   else .openScope
+
+theorem residuals :
+    s.classify = if s.nav = ∅ ∧ s.corpus = ∅ then
+        if s.allCertified then .scope_closed_exact else .conditional_on_extraction
+      else .openScope := by
+  have flags (h : s.corpus = ∅) : s.topBlocks = ∅ := by
+    apply eq_empty_iff_forall_notMem.mpr
+    intro i hi
+    obtain ⟨mem, status⟩ := mem_filter.mp hi
+    have hm : i ∈ s.corpus := by
+      simp only [corpus, mem_sdiff, mem_union, mem_filter]
+      rcases status with u | u <;> simp [mem, u, Audit.audited, Audit.certified]
+    simp [h] at hm
+  by_cases h : s.corpus = ∅
+  · simp [classify, h, flags h]
+  · simp [classify, h]
 
 def upper : WithTop ℕ :=
   match s.classify with
@@ -1405,7 +1827,7 @@ theorem s19_4_dual_residual_scope_cert (s : ScopeCert) (truth : Finset ℕ)
       (s.append i).witnesses = s.witnesses) := by
   have closed : s.classify = scope_closed_exact ↔
       s.nav = ∅ ∧ s.corpus = ∅ ∧ s.allCertified := by
-    unfold ScopeCert.classify
+    rw [s.residuals]
     split_ifs <;> simp_all
   have exactSet (h : s.classify = scope_closed_exact) : s.witnesses = s.inventory ∩ truth := by
     refine Subset.antisymm (s.lower ok) ?_
@@ -1419,10 +1841,10 @@ theorem s19_4_dual_residual_scope_cert (s : ScopeCert) (truth : Finset ℕ)
       simp [empty] at hm
     exact mem_filter.mpr ⟨mem, (ok.2 i mem (cert i mem audited)).mp relevant⟩
   refine ⟨?_, ?_, closed, card_le_card (s.lower ok), ?_, exactSet, ?_⟩
-  · unfold ScopeCert.classify
+  · rw [s.residuals]
     split_ifs <;> simp_all
     tauto
-  · unfold ScopeCert.classify
+  · rw [s.residuals]
     split_ifs <;> simp_all
   · unfold ScopeCert.upper
     cases h : s.classify with
@@ -1433,32 +1855,204 @@ theorem s19_4_dual_residual_scope_cert (s : ScopeCert) (truth : Finset ℕ)
   · intro i hi
     exact ⟨by rw [(s.append_invalidates hi).1]; decide, (s.append_invalidates hi).2.2⟩
 
-/-! ## Composition witness
+/-! ## From a frozen inventory to a scope certificate
 
-The three records use overlapping projections of the same host buffer. The
-last cursor update spends the last available byte after reserving the reply.
-The fourth inventory item is excluded by a checked negative mask. -/
+An excluded block needs a sound mask. Otherwise all of its required bytes
+must be present before the audit can return a semantic result. -/
+
+structure ScopePlan where
+  expected : Finset ℕ
+  inventory : Finset ℕ
+  required : ℕ → Finset ℕ
+  excluded : Finset ℕ
+  failed : Finset ℕ
+  extracted : Finset ℕ
+  relevant : Finset ℕ → Bool
+
+def ScopePlan.evaluate (plan : ScopePlan) (delivered : Finset ℕ) : ScopeCert :=
+  ⟨plan.expected, delivered, plan.inventory, fun i =>
+    if i ∈ plan.failed then .failed
+    else if i ∈ plan.excluded then .excluded
+    else if plan.required i ⊆ delivered then
+      if i ∈ plan.extracted then .extracted
+      else if plan.relevant (plan.required i ∩ delivered) then .positive else .negative
+    else .unknown⟩
+
+/-- Only capacity-certified residuals permit a finite instance bound.
+In particular a failed block cannot disappear under a small dual cost. -/
+noncomputable def ScopeCert.instanceUpper (s : ScopeCert) (seen residual : ℝ) : WithTop ℝ :=
+  if s.topBlocks = ∅ then ↑(seen + residual) else ⊤
+
+theorem s19_4_capacity_certified_instances {Event I J : Type} [Fintype I] [Fintype J]
+    (s : ScopeCert) (c : Census Event) (seen : ℝ) (A : I → J → ℝ) (b : I → ℝ)
+    (x : J → ℝ) (y : I → ℝ)
+    (accounted : s.topBlocks = ∅ → (c.N_instance : ℝ) = seen + ∑ j, x j)
+    (hx : ∀ j, 0 ≤ x j) (capacity : ∀ i, ∑ j, A i j * x j ≤ b i)
+    (hy : ∀ i, 0 ≤ y i) (cover : ∀ j, 1 ≤ ∑ i, A i j * y i) :
+    (↑(c.N_instance : ℝ) : WithTop ℝ) ≤ s.instanceUpper seen (∑ i, b i * y i) := by
+  unfold ScopeCert.instanceUpper
+  split
+  · next h =>
+      rw [accounted h]
+      exact WithTop.coe_le_coe.mpr (add_le_add le_rfl
+        (s19_4_dual_lp_scope_bound A b x y hx capacity hy cover))
+  · exact le_top
+
+/-! ## Abstract composition
+
+The certified observation can issue a supersession premise only against
+an actual earlier stage. Navigation noise is erased before offer generation.
+The selected profile determines the attempts and only their committed bytes
+reach the inventory audit. The mask and audit still require independent truth. -/
+
+def AnchoredInduction.premises {known : Finset ℕ} (d : AnchoredInduction known)
+    (history : List Observation) : List Premise :=
+  if (stages history).any (supersedes d.observation.stage) then [.certified d.id .supersedes]
+  else []
+
+structure ProductionContract where
+  known : Finset ℕ
+  anchor : AnchoredInduction known
+  history : List Observation
+  noise : List NavigationClass
+  nominate : Finset (ℕ × LogicalRelation) → List Profile
+  field : Field
+  certificate : K2Projection field
+  attempts : Profile → ℕ → Attempt ℕ
+  budget : ℕ
+  inventory : ScopePlan
+
+namespace ProductionContract
+
+variable (p : ProductionContract)
+
+def support := p.anchor.premises p.history
+def offers := p.nominate (infer (p.support ++ p.noise.map .navigation))
+def selected := p.field.select p.offers
+def run := p.attempts p.selected
+def cursor (h : ℕ) := execute p.budget p.run h
+def scope (h : ℕ) := p.inventory.evaluate (p.cursor h).committedSpans
+
+open AlayaFormal.JointExecution
+open AlayaFormal.Stage5FrontierClosures.CapacitatedSubgraphSelection
+
+structure Sound (h : ℕ) (truth : Finset ℕ) : Prop where
+  typed : p.anchor.signature.accepts p.anchor.host p.anchor.key = true ∧
+    p.anchor.signature.accepts p.anchor.host p.anchor.val = true
+  disclosed : p.anchor.counterexamples.toFinset = p.known
+  conditional : p.anchor.ruleAssumption → ∀ m,
+    AlayaFormal.JointExecution.Admissible p.anchor.semantics p.anchor.dag p.anchor.output m →
+    ∀ x, p.anchor.guard x → p.anchor.conclusion x
+  isolated : infer (p.support ++ p.noise.map .navigation) = infer p.support
+  feasible : p.field.feasible p.selected
+  bestOffer : ∀ z ∈ p.offers, p.field.feasible z → p.field.utility z ≤ p.field.utility p.selected
+  overflow : ∀ L t : ℕ, 0 < t → ∀ μ : ℕ → ℕ, ∀ z, p.field.feasible z →
+    (p.field.utility z : ℝ) - p.field.utility p.selected ≤
+      (upperNumerator p.certificate.model p.field.budget L t μ : ℝ) / t - p.field.utility p.selected
+  disjoint : ∀ i < h, ∀ j < h, i ≠ j →
+    committedDelta p.budget p.run i ∩ committedDelta p.budget p.run j = ∅
+  delivered : (range h).biUnion (committedDelta p.budget p.run) = (p.cursor h).committedSpans
+  once : ∑ i ∈ range h, (committedDelta p.budget p.run i).card = (p.cursor h).committedSpans.card
+  spending : (p.cursor h).committedCost = (p.cursor h).committedSpans.card
+  lower : (p.scope h).witnesses.card ≤ ((p.scope h).inventory ∩ truth).card
+  upper : (↑((p.scope h).inventory ∩ truth).card : WithTop ℕ) ≤ (p.scope h).upper
+  exactWhenClosed : (p.scope h).classify = scope_closed_exact →
+    (p.scope h).witnesses = (p.scope h).inventory ∩ truth
+
+end ProductionContract
+
+theorem stage5_unified_production_contract_sound (p : ProductionContract) (h : ℕ)
+    (truth : Finset ℕ) (audit : (p.scope h).Sound truth) : p.Sound h truth := by
+  have typed := s19_1_typed_observation p.anchor.formed
+  have anchor := s19_1_anchored_induction_disclosure p.anchor
+  have selection := p.field.selects p.offers
+  have deliveryLog := s19_4_execution_zero_retransmission p.budget p.run h
+  have bounds := (s19_4_dual_residual_scope_cert (p.scope h) truth audit).2.2.2
+  exact ⟨⟨typed.1, typed.2.1⟩, anchor.2.1, anchor.2.2.2, (s19_2_zero_logic_false_merge_under_isolation
+    p.support p.noise).1, selection.1, selection.2, fun L t ht μ =>
+      (s19_3_k2_overflow_certificate p.certificate p.offers L t ht μ).2.2,
+    deliveryLog.1, deliveryLog.2.1, deliveryLog.2.2.1, deliveryLog.2.2.2,
+    bounds.1, bounds.2.1, bounds.2.2.1⟩
+
+/-! ## Concrete three-hop instantiation
+
+The two source leaves reopen distinct spans of the same host. Three
+overlapping requests spend the last available byte after reserving the
+reply. The fourth inventory item is excluded by a checked negative mask. -/
 
 def namedArgument (s : Span) : Argument := ⟨1,0,7,.bound 7,s,"猫".toUTF8⟩
 
 def captured :=
   capture hostSample [namedArgument ⟨0,3⟩, namedArgument ⟨6,9⟩]
 
-def anchored : List Premise :=
-  if captured.2.length = 1 then
-    (active observations).map fun i => .certified i .supersedes
-  else []
+def sampleSignature (hasUpdate : Bool) : PredicateSignature where
+  version := 1
+  roles := {1,2}
+  types := fun r => if r = 1 then {7} else {8}
+  fd := ⟨1,2,fun k v => decide (k.ordinal = v.ordinal), fun _ _ => hasUpdate⟩
+  declared := by decide +revert
+
+def verbArgument : Argument := ⟨2,0,8,.bound 1,⟨4,10⟩,"speaks".toUTF8⟩
+
+section HostProof
+
+open AlayaFormal.JointExecution
+
+def sampleBytes : SourceBytes exampleSignature := fun _ _ => hostBytes hostSample
+
+def sampleSemantics : DeclaredSemantics exampleSignature where
+  records r := if r = 0 then ⟨0,0,⟨0,3⟩,hostBytes "猫".toUTF8⟩
+    else ⟨0,0,⟨4,10⟩,hostBytes "speaks".toUTF8⟩
+  count := 2
+  world m := { exampleSemantics.world m with bytes := sampleBytes }
+
+set_option maxRecDepth 4096 in
+def sampleInduction : AnchoredInduction {1,2} where
+  σ := exampleSignature
+  rules := exampleRules
+  semantics := sampleSemantics
+  ctx := ⟨⟨0,sampleBytes,fun _ _ => true⟩,exampleConditions⟩
+  dag := positiveDAG
+  output := exampleOutput
+  valid := by decide +kernel
+  verified := by decide +kernel
+  host := captured.1
+  signature := sampleSignature true
+  key := captured.2.headD (namedArgument ⟨0,0⟩)
+  val := verbArgument
+  id := 3
+  observation := fact 3 1
+  formed := by decide +kernel
+  multiSpan := by decide +kernel
+  positiveKey := by exact ⟨⟨0,by decide⟩,by decide +kernel,0,by decide +kernel⟩
+  positiveValue := by exact ⟨⟨1,by decide⟩,by decide +kernel,1,by decide +kernel⟩
+  counterexamples := [1,2]
+  disclosed := by decide
+  guard i := i ∈ observations.flatMap Observation.evidence ∧ i ∉ [1,2]
+  conclusion i := i ∈ active observations
+
+end HostProof
+
+theorem s19_1_guarded_role_binding_witness :
+    let observe := fun k v => (sampleSignature true).observe hostSample k v 3 3 3
+    let k := namedArgument ⟨0,3⟩
+    observe k verbArgument = some (fact 3 1) ∧
+    (sampleSignature false).observe hostSample k verbArgument 3 3 3 =
+      some {fact 3 1 with update := false} ∧
+    observe {k with sortId := 8} verbArgument = none ∧
+    observe {k with binding := .mention 7} verbArgument = none ∧
+    observe verbArgument k = none ∧
+    observe k {verbArgument with ordinal := 1} = none ∧
+    observe (namedArgument ⟨6,9⟩) verbArgument = none := by
+  decide +kernel
+
+def anchored := sampleInduction.premises [fact 1 0, fact 2 0]
 
 def channels : List NavigationClass :=
   [⟨.predicate,1⟩, ⟨.argument,1⟩, ⟨.roleContext,1⟩]
 
 def admitted (c : NavigationClass) : Bool :=
   admit (fun _ i => if i = 1 then 1 else 3) (fun _ _ => true) {1,2} 1 1 c
-
-def chosen : Profile :=
-  let labels := channels.filter admitted
-  let facts := infer (anchored ++ labels.map .navigation)
-  sampleField.select (if (3,.supersedes) ∈ facts then [{1},{2},{1,2}] else [])
 
 def R01 : Finset ℕ := range 3
 def R34 : Finset ℕ := range 5
@@ -1473,26 +2067,53 @@ def requests (z : Profile) (t : ℕ) : Finset ℕ :=
     | _ => ∅
   else ∅
 
-def hop (R : ℕ → Finset ℕ) (t : ℕ) : Quote :=
-  ⟨match t with
+def delivery (R : ℕ → Finset ℕ) (onTime : ℕ → Bool) (t : ℕ) : Attempt ℕ :=
+  ⟨R t, match t with
     | 0 => .incompleteSlot
     | 1 => .antecedent
-    | _ => .bridge, (prior R t).card, 0, (delta R t).card, 1⟩
+    | _ => .bridge, 0, 1, t, onTime t, true, id⟩
 
-def published (R : ℕ → Finset ℕ) (onTime : ℕ → Bool) : ℕ → Finset ℕ
-  | 0 => ∅
-  | t+1 =>
-    let old := published R onTime t
-    let packet := old ∪ delta R t
-    commit old packet (hop R t) (hostSample.size + 1)
-      (decide (packet = prior R (t+1))) true (onTime t)
+def published (R : ℕ → Finset ℕ) (onTime : ℕ → Bool) (h : ℕ) :=
+  (execute (hostSample.size + 1) (delivery R onTime) h).committedSpans
 
-def finalScope (delivered : Finset ℕ) : ScopeCert :=
-  ⟨range hostSample.size, delivered, {1,34,51,52}, fun i =>
-    if i = 52 then .excluded
-    else if i = 51 then (if R51 ⊆ delivered then .positive else .unknown)
-    else if i = 34 then (if R34 ⊆ delivered then .negative else .failed)
-    else if R01 ⊆ delivered then .negative else .unknown⟩
+theorem s19_4_timeout_retry_recovery_witness :
+    let retry := delivery (fun _ => R01) (fun t => decide (0 < t))
+    let state := execute 4 retry
+    (retry 0).request = {0,1,2} ∧ (hop (state 0) (retry 0)).withinBudget 4 (retry 0).onTime = false ∧
+    state 1 = state 0 ∧ state 1 = ⟨∅,0,none⟩ ∧
+    (retry 1).request = {0,1,2} ∧ transfer (state 1) (retry 1) = {0,1,2} ∧
+    replayed (state 1) (retry 1) = true ∧ (retry 1).acknowledged = true ∧
+    (hop (state 1) (retry 1)).withinBudget 4 (retry 1).onTime = true ∧
+    committedDelta 4 retry 0 = ∅ ∧ committedDelta 4 retry 1 = {0,1,2} ∧
+    state 2 = ⟨{0,1,2},3,some 1⟩ ∧ transfer (state 2) (retry 2) = ∅ ∧
+    publish (state 1) {retry 1 with acknowledged := false} 4 = state 1 ∧
+    publish (state 1) {retry 1 with receive := fun _ => {0,2}} 4 = state 1 ∧
+    publish (state 1) (retry 1) 3 = state 1 := by
+  decide +kernel
+
+def sampleInventory : ScopePlan where
+  expected := range hostSample.size
+  inventory := {1,34,51,52}
+  required i := if i = 51 then R51 else if i = 34 then R34 else R01
+  excluded := {52}
+  failed := ∅
+  extracted := ∅
+  relevant bytes := decide (R51 ⊆ bytes)
+
+def sampleContract : ProductionContract where
+  known := {1,2}
+  anchor := sampleInduction
+  history := [fact 1 0, fact 2 0]
+  noise := channels.filter admitted
+  nominate facts := if (3,.supersedes) ∈ facts then [{1},{2},{1,2}] else []
+  field := sampleField
+  certificate := sampleProjection
+  attempts z := delivery (requests z) (fun _ => true)
+  budget := hostSample.size + 1
+  inventory := sampleInventory
+
+def chosen := sampleContract.selected
+def finalScope := sampleInventory.evaluate
 
 def finalCursor := published (requests chosen) (fun _ => true) 3
 def lateCursor := published (requests chosen) (fun i => decide (i < 2)) 3
@@ -1500,7 +2121,8 @@ def lateCursor := published (requests chosen) (fun i => decide (i < 2)) 3
 theorem s19_4_three_hop_witness :
     let R := requests chosen
     R 0 = R01 ∧ R 1 = R34 ∧ R 2 = R51 ∧
-    delta R 0 = {0,1,2} ∧ delta R 1 = {3,4} ∧ delta R 2 = {5,6,7,8,9} ∧
+    let D := committedDelta (hostSample.size + 1) (delivery R (fun _ => true))
+    D 0 = {0,1,2} ∧ D 1 = {3,4} ∧ D 2 = {5,6,7,8,9} ∧
     finalCursor = prior R 3 ∧ finalCursor = range 10 ∧
     lateCursor = prior R 2 ∧ (finalScope lateCursor).classify = openScope ∧
     (finalScope lateCursor).upper = ⊤ := by
@@ -1519,35 +2141,46 @@ theorem s19_4_scope_rejections :
   intro ok
   exact ok.1 52 (by decide +kernel) (by decide) (by decide +kernel)
 
-theorem stage5_unified_production_contract_sound :
+theorem s19_4_residual_scope_witness :
+    let late := finalScope lateCursor
+    let failed := {sampleInventory with failed := {34}}.evaluate finalCursor
+    let provisional := {sampleInventory with extracted := {34}}.evaluate finalCursor
+    late.nav = {5,6,7,8,9} ∧ late.corpus = {51} ∧ late.topBlocks = {51} ∧
+    failed.nav = ∅ ∧ failed.corpus = {34} ∧ failed.topBlocks = {34} ∧
+    failed.classify = openScope ∧ failed.upper = ⊤ ∧
+    provisional.nav = ∅ ∧ provisional.corpus = ∅ ∧ provisional.topBlocks = ∅ ∧
+    provisional.classify = conditional_on_extraction ∧
+    (finalScope finalCursor).classify = scope_closed_exact := by
+  decide +kernel
+
+theorem stage5_unified_three_hop_witness :
     let s := finalScope finalCursor
-    let R := requests chosen
+    let D := committedDelta sampleContract.budget sampleContract.run
+    sampleContract.Sound 3 {51} ∧
     captured.1 = hostSample ∧ captured.2.map Argument.span = [⟨0,3⟩] ∧
     active observations = [3] ∧ channels.filter admitted = channels ∧
     infer (anchored ++ channels.map .navigation) = {(3,.supersedes)} ∧
     directFalseMergeRate anchored channels = 0 ∧
     chosen = {1,2} ∧ sampleField.feasible chosen ∧
     sampleField.dual 1 - sampleField.utility chosen = 0 ∧
-    (∀ i < 3, ∀ j < 3, i ≠ j → delta R i ∩ delta R j = ∅) ∧
-    (range 3).biUnion (delta R) = finalCursor ∧
-    ∑ i ∈ range 3, (delta R i).card = finalCursor.card ∧
+    (∀ i < 3, ∀ j < 3, i ≠ j → D i ∩ D j = ∅) ∧
+    (range 3).biUnion D = finalCursor ∧
+    ∑ i ∈ range 3, (D i).card = finalCursor.card ∧
     s.classify = scope_closed_exact ∧ s.witnesses = {51} ∧
     (s.append 53).classify = openScope ∧ (s.append 53).witnesses = {51} := by
   have iso := s19_2_zero_logic_false_merge_under_isolation anchored channels
-  have curs := s19_4_span_diff_cursor_zero_retransmission (requests chosen) 3
-  have delivered := s19_4_three_hop_witness.2.2.2.2.2.2.1
   let s := finalScope finalCursor
   have ok : s.Sound {51} := by
     unfold ScopeCert.Sound
     decide +kernel
-  have exactSet := (s19_4_dual_residual_scope_cert s {51} ok).2.2.2.2.2.1
+  have sound := stage5_unified_production_contract_sound sampleContract 3 {51} ok
   have closed : s.classify = scope_closed_exact := by decide +kernel
-  have hit : s.witnesses = {51} := (exactSet closed).trans (by decide +kernel)
+  have hit : s.witnesses = {51} := (sound.exactWhenClosed closed).trans (by decide +kernel)
   have app := s.append_invalidates (i := 53) (by decide +kernel)
-  refine ⟨rfl, by decide +kernel, s19_1_stage_merged_supersession.2.2.1,
+  refine ⟨sound, rfl, by decide +kernel, s19_1_stage_merged_supersession.2.2.1,
     by decide +kernel, iso.1.trans (by decide +kernel), iso.2, by decide +kernel,
-    by decide +kernel, by decide +kernel, curs.1, curs.2.1.trans delivered.symm,
-    curs.2.2.trans (congrArg card delivered.symm), closed, hit, app.1, app.2.2.trans hit⟩
+    sound.feasible, by decide +kernel, sound.disjoint, sound.delivered,
+    sound.once, closed, hit, app.1, app.2.2.trans hit⟩
 
 end AlayaFormal.Stage5FrontierClosures.ThreeResourceParetoTightness
 

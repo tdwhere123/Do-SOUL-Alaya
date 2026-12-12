@@ -8554,8 +8554,17 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
             *(X for X in lifted_ideals if sum(b_lifted[u] for u in X) + f1(X & l1_set) + f2(X & l2_set) == v2_min)
         )
         assert x1.issubset(x2)
-        alg_dyn = sum(b_lifted[u] for u in x2) + f1(x1 & l1_set) + f2(x2 & l2_set)
-        assert alg_dyn <= 2 * opt_dyn <= 2 * opt_carry + 2 * v_b_u1
+        s1_phys = x1 & l1_set
+        s2_phys = x2 & l2_set
+        # Actual physical deployment charges only physically entered/retired incarnations (s1_phys | s2_phys).
+        phys_alg = sum(b_lifted[u] for u in (s1_phys | s2_phys)) + f1(s1_phys) + f2(s2_phys)
+        virt_alg = sum(b_lifted[u] for u in x2) + f1(s1_phys) + f2(s2_phys)
+        assert phys_alg <= virt_alg <= 2 * opt_dyn <= 2 * opt_carry + 2 * v_b_u1
+        if (d1_0, d1_both, d2_0, d2_both) == (0, 3, 5, 0):
+            # Retrospective virtual inclusion of expired u1_e1 is not physically deployed: phys=6 < virt=8.
+            assert x1 == frozenset() and x2 == frozenset({"u0", "u1_e1"})
+            assert s1_phys == frozenset() and s2_phys == frozenset({"u0"})
+            assert phys_alg == 6 and virt_alg == 8
         g1_checks += 1
 
     # V3: Per-column and cross-column Holder concavity (eq 8.5b) + zero restart penalty for d_a = 0
@@ -8592,20 +8601,96 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
 
     assert max_closure_mincut_small(2, 2, 5) == frozenset({"u1", "u2"})
     assert max_closure_mincut_small(2, 4, 5) == frozenset()
-    # C99(b): J-epoch two-point KL/Pinsker lower bound Omega(T^(2/3) J^(1/3))
-    c0_h = 0.25
-    for j_ep in (1, 2, 4, 8):
-        for n_ep in (27, 64, 125):
-            t_tot = j_ep * n_ep
-            h_gap = c0_h * (n_ep ** (-1.0 / 3.0))
-            p_hi, p_lo = 0.5 + h_gap, 0.5 - h_gap
-            kl_step = p_hi * math.log(p_hi / p_lo) + p_lo * math.log(p_lo / p_hi)
-            worst_epoch = min(
-                m_probe + n_ep * h_gap * max(0.0, 0.5 * (1.0 - math.sqrt(0.5 * m_probe * kl_step)))
-                for m_probe in range(0, int(4.0 * (n_ep ** (2.0 / 3.0))) + 2)
-            )
-            assert j_ep * worst_epoch >= 0.05 * (t_tot ** (2.0 / 3.0)) * (j_ep ** (1.0 / 3.0))
+    g1_checks += 2
+
+    # C99(b): Adaptive probe trees, exact stopped-transcript KL identity, finite mixtures & 2-epoch causal strategy
+    # Exact Lean parameters: c0 = 1/8, h = 1 / (8 * n^(1/3)), wrong-sign epoch loss = 2 * h * n, coeff = 1/16.
+    def eval_adaptive_tree(tree, p_hi: float, p_lo: float, loss_wrong: float):
+        # Tree node: ("leaf", guess_sign) or ("probe", left_bit0, right_bit1)
+        leaves = []
+
+        def dfs(node, depth, prob_p, prob_m):
+            if node[0] == "leaf":
+                leaves.append((depth, node[1], prob_p, prob_m))
+            else:
+                _, t0, t1 = node
+                dfs(t0, depth + 1, prob_p * (1.0 - p_hi), prob_m * (1.0 - p_lo))
+                dfs(t1, depth + 1, prob_p * p_hi, prob_m * p_lo)
+
+        dfs(tree, 0, 1.0, 1.0)
+        ep_m = sum(d * pp for d, _, pp, _ in leaves)
+        em_m = sum(d * pm for d, _, _, pm in leaves)
+        kl_trans = sum(pp * math.log(pp / pm) for _, _, pp, pm in leaves if pp > 0.0)
+        err_p = sum(pp for _, g, pp, _ in leaves if g != 1)
+        err_m = sum(pm for _, g, _, pm in leaves if g != -1)
+        cost_p = ep_m + loss_wrong * err_p
+        cost_m = em_m + loss_wrong * err_m
+        return ep_m, em_m, kl_trans, cost_p, cost_m
+
+    adaptive_trees = [
+        ("leaf", 1),
+        ("leaf", -1),
+        ("probe", ("leaf", -1), ("leaf", 1)),
+        # Asymmetric stopping: if bit=1 stop & output +1; if bit=0 probe a second time before deciding!
+        ("probe", ("probe", ("leaf", -1), ("leaf", 1)), ("leaf", 1)),
+        # Asymmetric stopping on bit=1: probe twice on 1, stop immediately on 0
+        ("probe", ("leaf", -1), ("probe", ("leaf", -1), ("leaf", 1))),
+        # Full depth-2 majority/asymmetric tree
+        (
+            "probe",
+            ("probe", ("leaf", -1), ("leaf", -1)),
+            ("probe", ("leaf", -1), ("leaf", 1)),
+        ),
+    ]
+    for n_ep in (8, 27, 64):
+        a_cube = round(n_ep ** (1.0 / 3.0))
+        assert a_cube ** 3 == n_ep
+        h_gap = 1.0 / (8.0 * a_cube)
+        loss_w = 2.0 * h_gap * n_ep  # exact Lean wrong-sign epoch loss = a_cube^2 / 4
+        p_hi, p_lo = 0.5 + h_gap, 0.5 - h_gap
+        d_kl_step = p_hi * math.log(p_hi / p_lo) + p_lo * math.log(p_lo / p_hi)
+        lb_one = (n_ep ** (2.0 / 3.0)) / 16.0
+        tree_costs = []
+        for tr in adaptive_trees:
+            ep_m, em_m, kl_tr, cp, cm = eval_adaptive_tree(tr, p_hi, p_lo, loss_w)
+            # Exact adaptive stopped-transcript KL identity: D_KL(P_+ || P_-) == d_kl_step * E_+[M]
+            assert abs(kl_tr - d_kl_step * ep_m) < 1e-12
+            mean_c = 0.5 * (cp + cm)
+            assert mean_c >= lb_one - 1e-12
+            tree_costs.append((cp, cm))
             g1_checks += 1
+        # Finite randomized mixture of two asymmetric adaptive trees
+        mix_cp = 0.3 * tree_costs[3][0] + 0.7 * tree_costs[4][0]
+        mix_cm = 0.3 * tree_costs[3][1] + 0.7 * tree_costs[4][1]
+        assert 0.5 * (mix_cp + mix_cm) >= lb_one - 1e-12
+        g1_checks += 1
+        # Two-epoch history-dependent strategy: epoch 2 chooses tree3 if epoch 1 ended on bit=1, else tree4
+        # Evaluate all 4 sign vectors (s1, s2) in {+1, -1}^2 and confirm worst-case & average >= (1/16)*(2n)^(2/3)*2^(1/3)
+        j_two = 2
+        t_two = j_two * n_ep
+        lb_two = ((t_two ** (2.0 / 3.0)) * (j_two ** (1.0 / 3.0))) / 16.0
+        t_ep1 = adaptive_trees[3]
+        vec_totals = []
+        for s1 in (1, -1):
+            p1 = p_hi if s1 == 1 else p_lo
+            # Epoch 1 leaf outcomes of tree3: (0,0)->leaf -1 (d=2), (0,1)->leaf +1 (d=2), (1)->leaf +1 (d=1)
+            ep1_branches = [
+                (2, -1, (1.0 - p1) * (1.0 - p1), adaptive_trees[4]),
+                (2, 1, (1.0 - p1) * p1, adaptive_trees[3]),
+                (1, 1, p1, adaptive_trees[3]),
+            ]
+            for s2 in (1, -1):
+                tot = 0.0
+                for d1, g1, pr1, t_ep2 in ep1_branches:
+                    c1_b = d1 + (loss_w if g1 != s1 else 0.0)
+                    _, _, _, cp2, cm2 = eval_adaptive_tree(t_ep2, p_hi, p_lo, loss_w)
+                    c2_b = cp2 if s2 == 1 else cm2
+                    tot += pr1 * (c1_b + c2_b)
+                vec_totals.append(tot)
+        assert sum(vec_totals) / 4.0 >= lb_two - 1e-12
+        assert max(vec_totals) >= lb_two - 1e-12
+        g1_checks += 1
+
     # C99(c): Repeated corroborating observations (t=1:A, t=2:A, t=3:B)
     obs_seq = [(1, "A"), (2, "A"), (3, "B")]
     naive_adj_superseded = {obs_seq[i][0] for i in range(len(obs_seq) - 1) if obs_seq[i][1] != obs_seq[i + 1][1]}
@@ -8616,17 +8701,23 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
     }
     stage_active = [t for t, _ in obs_seq if t not in stage_superseded]
     assert stage_active == [3]
-    g1_checks += 3
+    g1_checks += 2
     counts["stage5_m1_variation_retention_c99"] = g1_checks
 
     # ------------------------------------------------------------------
     # Group 2: CapacitatedSubgraphSelection (K1-K3 & C100-C101)
     # ------------------------------------------------------------------
     g2_checks = 0
-    # K1(i) & C100(a): 2k unit atoms, all C(2k,k) k-subsets worth 1, B=k -> OPT=1 vs concave envelope C(2k,k)/2
+    # K1(i) & C100(a): 2k unit atoms, all C(2k,k) k-subsets worth 1, B=k -> brute OPT=1 vs concave envelope C(2k,k)/2
     for k_c in (1, 2, 3, 4):
         n_at = 2 * k_c
-        # Upper concave envelope evaluated at optimal shadow price lam* = C(2k,k) / (2k)
+        # Independently verify integer OPT == 1 by enumerating all subsets of size <= k_c
+        brute_opt_c100a = max(
+            math.comb(len(sub), k_c) if len(sub) >= k_c else 0
+            for r in range(k_c + 1)
+            for sub in itertools.combinations(range(n_at), r)
+        )
+        assert brute_opt_c100a == 1
         lam_star = Fraction(math.comb(n_at, k_c), n_at)
         max_lag = max(
             Fraction(math.comb(m, k_c) if m >= k_c else 0) - lam_star * m for m in range(n_at + 1)
@@ -8641,9 +8732,19 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
     b_cap_100 = 14
     for lam_num in range(0, 161):
         lam = Fraction(lam_num, 10)
-        vals = [Fraction(m * (m - 1), 2) - lam * m for m in range(16)]
-        mx = max(vals)
-        assert {m for m, v in enumerate(vals) if v == mx}.issubset({0, 15})
+        vals_clique = [Fraction(m * (m - 1), 2) - lam * m for m in range(16)]
+        mx_c = max(vals_clique)
+        assert {m for m, v in enumerate(vals_clique) if v == mx_c}.issubset({0, 15})
+        # Decoy-inclusive full Lagrangian max over (m_c, m_d) in {0..15} x {0..14}:
+        # Every budget-feasible (m_c + m_d <= 14) global maximizer is (0, 0)!
+        full_vals = [
+            (m_c, m_d, Fraction(m_c * (m_c - 1), 2) + 3 * m_d - lam * (m_c + m_d))
+            for m_c in range(16)
+            for m_d in range(15)
+        ]
+        mx_full = max(v for _, _, v in full_vals)
+        feas_max = [(mc, md) for mc, md, v in full_vals if v == mx_full and mc + md <= b_cap_100]
+        assert all((mc, md) == (0, 0) for mc, md in feas_max)
         g2_checks += 1
     # Execute residual greedy from feasible parametric breakpoint (empty set) & single-edge seed
     def run_clique_decoy_greedy(k_clique_minus_1: int, c_dec: int, seed_clique: int) -> int:
@@ -8790,7 +8891,32 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
             )
             assert dp_ans == brute_ans
             g2_checks += 1
-    # K3 Multiple-Choice Knapsack LP exact upper-hull slope solver -> <=1 fractional component & max(A, D) >= LP/2 >= OPT/2
+    # K3 Multiple-Choice Knapsack LP: reconstruct explicit standard-form BFS (incl. positive slack),
+    # verify exact rational column rank == support size <= m + d, <= d fractional components, & 1/(d+1) guarantee.
+    def rat_col_rank(cols: list[list[Fraction]]) -> int:
+        if not cols:
+            return 0
+        nrows = len(cols[0])
+        mat = [[cols[c][r] for c in range(len(cols))] for r in range(nrows)]
+        rk = 0
+        for col in range(len(cols)):
+            piv = None
+            for r in range(rk, nrows):
+                if mat[r][col] != 0:
+                    piv = r
+                    break
+            if piv is None:
+                continue
+            mat[rk], mat[piv] = mat[piv], mat[rk]
+            pv = mat[rk][col]
+            for r in range(rk + 1, nrows):
+                if mat[r][col] != 0:
+                    fac = mat[r][col] / pv
+                    for c2 in range(col, len(cols)):
+                        mat[r][c2] -= fac * mat[rk][c2]
+            rk += 1
+        return rk
+
     mckp_comps = [
         [(0, 0), (2, 3), (4, 7)],
         [(0, 0), (3, 5), (5, 8)],
@@ -8801,7 +8927,6 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
         hulls = []
         for profs in mckp_comps:
             feas = sorted((b, v) for b, v in profs if b <= b_lim)
-            # Keep strictly increasing value envelope and upper concave hull
             env: list[tuple[int, int]] = []
             for b, v in feas:
                 if not env or v > env[-1][1]:
@@ -8821,7 +8946,6 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
                         break
                 hull.append(pt)
             hulls.append(hull)
-        # Collect incremental segments across components sorted by descending slope (dv/db)
         segs = []
         for ci, hull in enumerate(hulls):
             for idx in range(len(hull) - 1):
@@ -8834,7 +8958,7 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
         frac_comp = None
         frac_theta = Fraction(0)
         lp_val = Fraction(0)
-        for slope, ci, idx, db, dv in segs:
+        for _slope, ci, idx, db, dv in segs:
             if rem_b >= db:
                 rem_b -= db
                 chosen_idx[ci] = idx + 1
@@ -8845,14 +8969,38 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
                 lp_val += frac_theta * dv
                 rem_b = Fraction(0)
                 break
-        # Integer candidate A: all integral components (drop fractional component to empty profile)
-        val_a = sum(
-            hulls[ci][chosen_idx[ci]][1] for ci in range(len(hulls)) if ci != frac_comp
-        )
-        # Integer candidate D: best single feasible profile in the fractional component
-        val_d = (
-            max(v for _, v in hulls[frac_comp]) if frac_comp is not None else 0
-        )
+        # Reconstruct explicit standard-form BFS vector (x_{i,p} and capacity slack s_cap >= 0) and check column rank!
+        active_cols: list[list[Fraction]] = []
+        frac_components_found = 0
+        total_b_used = Fraction(0)
+        total_v_check = Fraction(0)
+        for ci, hull in enumerate(hulls):
+            if ci == frac_comp:
+                idx_lo = chosen_idx[ci]
+                w_lo, w_hi = Fraction(1) - frac_theta, frac_theta
+                assert w_lo > 0 and w_hi > 0
+                frac_components_found += 1
+                for p_idx, wt in ((idx_lo, w_lo), (idx_lo + 1, w_hi)):
+                    bp, vp = hull[p_idx]
+                    col = [Fraction(1 if r == ci else 0) for r in range(len(hulls))] + [Fraction(bp)]
+                    active_cols.append(col)
+                    total_b_used += wt * bp
+                    total_v_check += wt * vp
+            else:
+                bp, vp = hull[chosen_idx[ci]]
+                col = [Fraction(1 if r == ci else 0) for r in range(len(hulls))] + [Fraction(bp)]
+                active_cols.append(col)
+                total_b_used += bp
+                total_v_check += vp
+        s_cap = Fraction(b_lim) - total_b_used
+        assert s_cap >= 0 and total_v_check == lp_val
+        if s_cap > 0:
+            active_cols.append([Fraction(0)] * len(hulls) + [Fraction(1)])
+        assert len(active_cols) <= len(hulls) + 1
+        assert rat_col_rank(active_cols) == len(active_cols)  # genuine BFS linear independence!
+        assert frac_components_found <= 1
+        val_a = sum(hulls[ci][chosen_idx[ci]][1] for ci in range(len(hulls)) if ci != frac_comp)
+        val_d = max(v for _, v in hulls[frac_comp]) if frac_comp is not None else 0
         brute_opt_1d = max(
             p0[1] + p1[1] + p2[1]
             for p0 in mckp_comps[0]
@@ -8863,30 +9011,99 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
         assert lp_val >= brute_opt_1d
         assert max(val_a, val_d) >= lp_val / 2 and max(val_a, val_d) >= Fraction(brute_opt_1d, 2)
         g2_checks += 1
-    # K3 coupled-component local Pareto pruning failure witness (shared atom s cost 2, alt a cost 1, partner p cost 1; B=3)
-    # Component 1 options: {a} (local cost 1, val 2) vs {s} (local cost 2, val 2) -> local Pareto prunes {s}!
-    # Component 2 option: {s, p} (val 10) -> globally {s, p} costs 2+1=3 (total val 12), while pruned {a} leaves budget 2 < 3 (val 2)!
+
+    # Genuinely 2-resource (d=2) fractional MCKP BFS witness: m=3 components, capacities (B1, B2) = (3, 3)
+    # Comp 0: (0,0,v=0), (2,0,v=6); Comp 1: (0,0,v=0), (0,2,v=6); Comp 2: (0,0,v=0), (2,2,v=10)
+    # Tight BFS: x_0=(1/2, 1/2), x_1=(1/2, 1/2), x_2=(0, 1) -> uses (3,3), 2 fractional components, LP=16!
+    mckp_2d = [
+        [(0, 0, 0), (2, 0, 6)],
+        [(0, 0, 0), (0, 2, 6)],
+        [(0, 0, 0), (2, 2, 10)],
+    ]
+    b1_2d, b2_2d = 3, 3
+    bfs_2d_cols = [
+        [Fraction(1), Fraction(0), Fraction(0), Fraction(0), Fraction(0)],  # comp0 p0 (w=1/2)
+        [Fraction(1), Fraction(0), Fraction(0), Fraction(2), Fraction(0)],  # comp0 p1 (w=1/2)
+        [Fraction(0), Fraction(1), Fraction(0), Fraction(0), Fraction(0)],  # comp1 p0 (w=1/2)
+        [Fraction(0), Fraction(1), Fraction(0), Fraction(0), Fraction(2)],  # comp1 p1 (w=1/2)
+        [Fraction(0), Fraction(0), Fraction(1), Fraction(2), Fraction(2)],  # comp2 p1 (w=1)
+    ]
+    assert len(bfs_2d_cols) == 3 + 2 and rat_col_rank(bfs_2d_cols) == 5
+    lp_2d_val = Fraction(1, 2) * 6 + Fraction(1, 2) * 6 + Fraction(1) * 10
+    brute_opt_2d = max(
+        p0[2] + p1[2] + p2[2]
+        for p0 in mckp_2d[0]
+        for p1 in mckp_2d[1]
+        for p2 in mckp_2d[2]
+        if p0[0] + p1[0] + p2[0] <= b1_2d and p0[1] + p1[1] + p2[1] <= b2_2d
+    )
+    assert lp_2d_val == 16 and brute_opt_2d == 12 and lp_2d_val >= brute_opt_2d
+    # Rounding candidates: A (integral comp 2 -> 10), D0 (comp 0 best -> 6), D1 (comp 1 best -> 6)
+    assert max(10, 6, 6) >= lp_2d_val / 3 and max(10, 6, 6) >= Fraction(brute_opt_2d, 3)
+    g2_checks += 1
+
+    # K3 coupled-component local Pareto pruning failure witness:
+    # Enumerate the SAME 8 subsets of {a, s, p} before & after pruning {s} from obligation 1 ONLY!
+    # Unpruned: obl1 = [{a}, {s}] (w=2), obl2 = [{s, p}] (w=10) -> opt = 12 at {s, p}.
+    # Pruned:   obl1 = [{a}]      (w=2), obl2 = [{s, p}] (w=10) -> opt = 10 at {s, p} (12 -> 10!).
     coupled_atom_cost = {"a": 1, "s": 2, "p": 1}
-    opt_with_s = (2 + 10) if (coupled_atom_cost["s"] + coupled_atom_cost["p"] <= 3) else 0
-    opt_pruned_no_s = max(
-        (2 if "a" in z else 0) + (10 if {"s", "p"}.issubset(z) else 0)
-        for z in (frozenset(), frozenset({"a"}), frozenset({"p"}), frozenset({"a", "p"}))
+    all_8_subsets = [
+        frozenset(sub)
+        for r in range(4)
+        for sub in itertools.combinations(("a", "s", "p"), r)
+    ]
+    opt_unpruned = max(
+        (2 if ("a" in z or "s" in z) else 0) + (10 if {"s", "p"}.issubset(z) else 0)
+        for z in all_8_subsets
         if sum(coupled_atom_cost[u] for u in z) <= 3
     )
-    assert opt_with_s == 12 and opt_pruned_no_s == 2 and opt_pruned_no_s < opt_with_s
+    opt_pruned = max(
+        (2 if "a" in z else 0) + (10 if {"s", "p"}.issubset(z) else 0)
+        for z in all_8_subsets
+        if sum(coupled_atom_cost[u] for u in z) <= 3
+    )
+    assert opt_unpruned == 12 and opt_pruned == 10 and opt_pruned < opt_unpruned
     g2_checks += 1
-    # C101(a) & C101(b): typed obligation vs per-assertion inflation / per-term collapse + 3-channel separation
-    # 3 distinct accumulative instances + 4 synonymous paraphrases of instance 0, budget B=3
-    items_c101 = [("inst0_a", 0), ("inst0_b", 0), ("inst0_c", 0), ("inst0_d", 0), ("inst1", 1), ("inst2", 2)]
-    # Per-assertion reward gives 1 per item (all 3-item subsets tie; picking 3 paraphrases covers only 1 distinct instance!)
-    paraphrase_page = items_c101[:3]
-    assert len(paraphrase_page) == 3 and len({inst for _, inst in paraphrase_page}) == 1
-    # Per-query-term single OR stops at 1 item (collapses 3 distinct instances to 1!)
-    single_or_page = [items_c101[0]]
-    assert len({inst for _, inst in single_or_page}) == 1
-    # Typed distinct-accumulative obligation selects 1 representative per distinct instance -> covers all 3!
-    typed_page = [items_c101[0], items_c101[4], items_c101[5]]
-    assert len({inst for _, inst in typed_page}) == 3
+
+    # C101(a): Exact 4-atom, 7-proof Lean witness (CapacitatedSubgraphSelection.lean:1384-1412)
+    # Atoms {0,1,2,3}, unit cost, budget B=3; proofs g0..g2 -> {0}, g3..g4 -> {1}, g5 -> {2}, g6 -> {3}
+    c101_proof_atom = {0: 0, 1: 0, 2: 0, 3: 1, 4: 1, 5: 2, 6: 3}
+    feas_c101 = [
+        frozenset(sub)
+        for r in range(4)
+        for sub in itertools.combinations(range(4), r)
+    ]
+
+    def eval_c101_assertions(z: frozenset[int]) -> int:
+        return sum(1 for g in range(7) if c101_proof_atom[g] in z)
+
+    def eval_c101_by_term(z: frozenset[int]) -> int:
+        o0 = 1 if any(c101_proof_atom[g] in z for g in (0, 1, 2, 3, 4)) else 0
+        o5 = 1 if any(c101_proof_atom[g] in z for g in (5, 6)) else 0
+        return o0 + o5
+
+    def eval_c101_typed(z: frozenset[int]) -> int:
+        o0 = 1 if any(c101_proof_atom[g] in z for g in (0, 1, 2, 3, 4)) else 0
+        o5 = 1 if c101_proof_atom[5] in z else 0
+        o6 = 1 if c101_proof_atom[6] in z else 0
+        return o0 + o5 + o6
+
+    opt_ass = max(eval_c101_assertions(z) for z in feas_c101)
+    opt_trm = max(eval_c101_by_term(z) for z in feas_c101)
+    opt_typ = max(eval_c101_typed(z) for z in feas_c101)
+    assert opt_ass == 6 and opt_trm == 2 and opt_typ == 3
+    ass_opts = {z for z in feas_c101 if eval_c101_assertions(z) == opt_ass}
+    trm_min_card = min(len(z) for z in feas_c101 if eval_c101_by_term(z) == opt_trm)
+    trm_min_opts = {z for z in feas_c101 if eval_c101_by_term(z) == opt_trm and len(z) == trm_min_card}
+    typ_opts = {z for z in feas_c101 if eval_c101_typed(z) == opt_typ}
+    # Every assertions optimizer forces duplicate functional atoms {0,1} and drops an accumulative session!
+    assert ass_opts == {frozenset({0, 1, 2}), frozenset({0, 1, 3})}
+    # Minimum-cardinality byTerm optimizers all collapse to size 2, dropping one accumulative session!
+    assert trm_min_card == 2 and all(not ({2, 3}.issubset(z)) for z in trm_min_opts)
+    # Typed obligations optimizers are EXACTLY those covering functional fact (0 or 1) AND both sessions (2 and 3)!
+    assert typ_opts == {z for z in feas_c101 if (0 in z or 1 in z) and 2 in z and 3 in z}
+    g2_checks += len(feas_c101)
+
     # C101(b): predicate cosine = 1.0 while value/role channels orthogonal
     zp_a, zv_a, zc_a = (1, 0), (1, 0), (1, 0)
     zp_b, zv_b, zc_b = (1, 0), (0, 1), (0, 1)
@@ -8894,7 +9111,7 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
     cos_v = sum(x * y for x, y in zip(zv_a, zv_b))
     cos_c = sum(x * y for x, y in zip(zc_a, zc_b))
     assert cos_p == 1 and cos_v == 0 and cos_c == 0
-    g2_checks += 4
+    g2_checks += 1
     counts["stage5_m2_capacitated_selection_c100_c101"] = g2_checks
 
     # ------------------------------------------------------------------
@@ -8917,6 +9134,7 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
         g3_checks += 1
     # C88 / A3 route switch min(3 + 2x, 8 + x): route 1 at x=4, tie at x=5, route 2 at x=8
     assert (3 + 2 * 4 < 8 + 4) and (3 + 2 * 5 == 8 + 5) and (8 + 8 < 3 + 2 * 8)
+    g3_checks += 1
 
     # A1(ii): Order-(1+s) Renyi >= KL and monotone convergence to KL as s -> 0+
     for p1 in (Fraction(1, 5), Fraction(1, 3), Fraction(3, 4)):
@@ -8935,8 +9153,8 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
             assert abs(prev_r - kl) < 1e-3
             g3_checks += 1
 
-    # A2: Zero-delta-splitting Laplace rejection-set stopping rule over ALL binary transcripts (T=6)
-    # Non-Helly 3-model overlapping answers: M0={r0,r1}, M1={r1,r2}, M2={r0,r2} (every pair overlaps, triple empty!)
+    # A2: Zero-delta-splitting cross-multiplied Laplace rejection-set stopping rule over ALL binary transcripts (T=6)
+    # Tests BOTH fixed-horizon AND stopped-time E_p[E_tau(p)] == 1 (Optional Stopping Theorem) + impossible-history rejection!
     models_a2 = [Fraction(1, 5), Fraction(1, 2), Fraction(4, 5)]
     g_sets = [{0, 1}, {1, 2}, {0, 2}]
     assert (g_sets[0] & g_sets[1]) and (g_sets[1] & g_sets[2]) and (g_sets[0] & g_sets[2])
@@ -8945,36 +9163,152 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
     delta_stop = Fraction(1, 5)
     t_hor = 6
     for true_idx, p_true in enumerate(models_a2):
-        # Traverse full binary tree of depth t_hor, computing exact sequential Laplace E_t(q) = Q_t / L_t(q)
         err_prob = Fraction(0)
-        mart_expect = Fraction(0)
+        mart_expect_fixed = Fraction(0)
+        mart_expect_stopped = Fraction(0)
         for bits in itertools.product((0, 1), repeat=t_hor):
             prob_path = Fraction(1)
             n1 = 0
             stopped_ans = None
+            stopped_e_true = None
             for step_t, bit in enumerate(bits, start=1):
                 prob_path *= p_true if bit == 1 else (1 - p_true)
                 n1 += bit
-                # Exact binary Laplace marginal Q_t = n1! * (t - n1)! / (t + 1)!
                 q_lap = Fraction(math.factorial(n1) * math.factorial(step_t - n1), math.factorial(step_t + 1))
                 if stopped_ans is None:
                     for r_cand in range(3):
+                        # Cross-multiplied rejection: delta * Q_t >= L_t(q) (handles L_t(q) = 0 cleanly!)
                         if all(
-                            q_lap >= (Fraction(1) / delta_stop)
-                            * (models_a2[q_idx] ** n1)
-                            * ((1 - models_a2[q_idx]) ** (step_t - n1))
+                            delta_stop * q_lap
+                            >= (models_a2[q_idx] ** n1) * ((1 - models_a2[q_idx]) ** (step_t - n1))
                             for q_idx in alt_sets[r_cand]
                         ):
                             stopped_ans = r_cand
+                            l_at_stop = (p_true ** n1) * ((1 - p_true) ** (step_t - n1))
+                            stopped_e_true = q_lap / l_at_stop
                             break
             q_fin = Fraction(math.factorial(n1) * math.factorial(t_hor - n1), math.factorial(t_hor + 1))
             l_fin = (p_true ** n1) * ((1 - p_true) ** (t_hor - n1))
-            mart_expect += prob_path * (q_fin / l_fin)
+            e_fin = q_fin / l_fin
+            mart_expect_fixed += prob_path * e_fin
+            mart_expect_stopped += prob_path * (stopped_e_true if stopped_e_true is not None else e_fin)
             if stopped_ans is not None and stopped_ans not in g_sets[true_idx]:
                 err_prob += prob_path
             g3_checks += 1
-        assert mart_expect == Fraction(1)  # exact unit-expectation Laplace martingale!
-        assert err_prob <= delta_stop  # zero delta-splitting soundness on non-Helly G(p)!
+        assert mart_expect_fixed == Fraction(1)
+        assert mart_expect_stopped == Fraction(1)  # genuine stopped-time Laplace martingale equality!
+        assert err_prob <= delta_stop
+    # Deterministic zero-likelihood alternative rejection: p0=0 vs p1=1, observing bit=1 at step 1 gives L(p0)=0 -> rejected!
+    q_lap_1_1 = Fraction(math.factorial(1) * math.factorial(0), math.factorial(2))  # 1/2
+    l_zero_alt = (Fraction(0) ** 1) * (Fraction(1) ** 0)  # 0
+    assert delta_stop * q_lap_1_1 >= l_zero_alt and q_lap_1_1 > 0 and l_zero_alt == 0
+    g3_checks += 1
+
+    # A3: Substantive phased pilot + pessimistic optimal design + Laplace rejection checkpoint + recovery execution!
+    # 2 arms: Arm 0 (setup=1, c=1, p_M0=0.40, p_M1=0.60), Arm 1 (setup=4, c=1, p_M0=0.05, p_M1=0.95)
+    # True model M0; Arm 1 has strictly higher KL/cost -> Gamma*(M0) = KL(0.05 || 0.95) = 0.90 * log(19) ~= 2.650.
+    def kl_bern(p: float, q: float) -> float:
+        return p * math.log(p / q) + (1.0 - p) * math.log((1.0 - p) / (1.0 - q))
+
+    a3_arm_probs = {
+        0: (0.40, 0.60),  # (M0, M1)
+        1: (0.05, 0.95),  # (M0, M1)
+    }
+    a3_setup = {0: 1.0, 1: 4.0}
+    gamma_star_m0 = max(kl_bern(a3_arm_probs[a][0], a3_arm_probs[a][1]) for a in (0, 1))
+    assert abs(gamma_star_m0 - kl_bern(0.05, 0.95)) < 1e-12
+
+    def log_laplace_ratio(n1: int, n_tot: int, q: float) -> float:
+        # log(Q_t / L_t(q)) using lgamma for exact stability at large N
+        log_q = math.lgamma(n1 + 1) + math.lgamma(n_tot - n1 + 1) - math.lgamma(n_tot + 2)
+        log_l = n1 * math.log(q) + (n_tot - n1) * math.log(1.0 - q)
+        return log_q - log_l
+
+    rng_a3 = random.Random(20261214)
+    prev_norm_cost = None
+    target_limit = 1.0 / gamma_star_m0
+    checkpoint_hits = 0
+    # Sweep H = log(1/delta) over (40, 200, 1000) directly to avoid float underflow at delta = e^-1000
+    for h_val in (40.0, 200.0, 1000.0):
+        m_pilot = math.ceil(h_val ** 0.65)  # strictly o(H): m_pilot / H = H^-0.35 -> 0
+        r_tube = math.sqrt(math.log(h_val + 2.0) / (2.0 * m_pilot))
+        trials_a3 = 10
+        tot_cost = 0.0
+        for _ in range(trials_a3):
+            # Phase 1: Pilot on both arms (pays setup 1 + 4 = 5 + 2*m_pilot samples)
+            n1_obs = [0, 0]
+            nt_obs = [0, 0]
+            for arm in (0, 1):
+                p_true_arm = a3_arm_probs[arm][0]
+                for _s in range(m_pilot):
+                    n1_obs[arm] += 1 if rng_a3.random() < p_true_arm else 0
+                nt_obs[arm] += m_pilot
+            # Phase 2: Empirical pessimistic KL selection over arms inside empirical Hoeffding tube
+            p_hat = [n1_obs[a] / nt_obs[a] for a in (0, 1)]
+            best_arm, best_rate = 0, -1.0
+            for arm in (0, 1):
+                if p_hat[arm] < 0.5:
+                    p_pess = min(0.49, max(0.01, p_hat[arm] + r_tube))
+                    q_alt = a3_arm_probs[arm][1]
+                else:
+                    p_pess = max(0.51, min(0.99, p_hat[arm] - r_tube))
+                    q_alt = a3_arm_probs[arm][0]
+                rate = kl_bern(p_pess, q_alt)
+                if rate > best_rate:
+                    best_rate = rate
+                    best_arm = arm
+            n_main = math.ceil((h_val + h_val ** 0.75) / max(best_rate, 0.05))
+            p_true_main = a3_arm_probs[best_arm][0]
+            for _s in range(n_main):
+                n1_obs[best_arm] += 1 if rng_a3.random() < p_true_main else 0
+            nt_obs[best_arm] += n_main
+            # Primary Laplace rejection checkpoint at threshold log(2) + H = log(2 / delta)
+            thr = math.log(2.0) + h_val
+            log_e_m1 = sum(log_laplace_ratio(n1_obs[a], nt_obs[a], a3_arm_probs[a][1]) for a in (0, 1))
+            log_e_m0 = sum(log_laplace_ratio(n1_obs[a], nt_obs[a], a3_arm_probs[a][0]) for a in (0, 1))
+            issued_r = 0 if log_e_m1 >= thr else (1 if log_e_m0 >= thr else None)
+            if issued_r is not None:
+                checkpoint_hits += 1
+            # Phase 3: Explicit round-robin recovery ONLY when primary checkpoint failed
+            while issued_r is None:
+                for arm in (0, 1):
+                    n1_obs[arm] += 1 if rng_a3.random() < a3_arm_probs[arm][0] else 0
+                    nt_obs[arm] += 1
+                log_e_m1 = sum(log_laplace_ratio(n1_obs[a], nt_obs[a], a3_arm_probs[a][1]) for a in (0, 1))
+                log_e_m0 = sum(log_laplace_ratio(n1_obs[a], nt_obs[a], a3_arm_probs[a][0]) for a in (0, 1))
+                if log_e_m1 >= thr:
+                    issued_r = 0
+                elif log_e_m0 >= thr:
+                    issued_r = 1
+            assert issued_r == 0  # zero misidentifications!
+            tot_cost += a3_setup[0] + a3_setup[1] + nt_obs[0] + nt_obs[1]
+            g3_checks += 1
+        norm_cost = (tot_cost / trials_a3) / h_val
+        assert norm_cost >= target_limit  # respects A1(ii) first-order lower bound!
+        if prev_norm_cost is not None:
+            assert norm_cost < prev_norm_cost  # strictly converges down toward 1 / Gamma*(M0) as H -> inf!
+        if h_val == 1000.0:
+            assert norm_cost < 2.6 * target_limit
+        prev_norm_cost = norm_cost
+    assert checkpoint_hits == 30  # every good-pilot trial passes primary Laplace checkpoint directly!
+    # Explicit Phase 3 recovery path exercise: ambiguous pilot (4/10 ones on both arms) misses primary checkpoint, then recovers M0!
+    n1_rec, nt_rec = [4, 4], [10, 10]
+    thr_rec = math.log(2.0 / 1e-6)
+    assert sum(log_laplace_ratio(n1_rec[a], nt_rec[a], a3_arm_probs[a][1]) for a in (0, 1)) < thr_rec
+    assert sum(log_laplace_ratio(n1_rec[a], nt_rec[a], a3_arm_probs[a][0]) for a in (0, 1)) < thr_rec
+    rec_steps = 0
+    rec_ans = None
+    while rec_ans is None:
+        for arm in (0, 1):
+            n1_rec[arm] += 1 if rng_a3.random() < a3_arm_probs[arm][0] else 0
+            nt_rec[arm] += 1
+        rec_steps += 1
+        if sum(log_laplace_ratio(n1_rec[a], nt_rec[a], a3_arm_probs[a][1]) for a in (0, 1)) >= thr_rec:
+            rec_ans = 0
+        elif sum(log_laplace_ratio(n1_rec[a], nt_rec[a], a3_arm_probs[a][0]) for a in (0, 1)) >= thr_rec:
+            rec_ans = 1
+    assert rec_ans == 0 and rec_steps > 0
+    g3_checks += 1
     counts["stage5_m3_multianswer_exploration_c102"] = g3_checks
 
     # ------------------------------------------------------------------
@@ -9024,8 +9358,8 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
         assert sol_cnt == 1 << n_f2
         g4_checks += 1
 
-    # Exhaustive 2,024 tuples for exact Pareto formula + executable pairedXorProtocol zero-error replay
-    pareto_checked = 0
+    # Exhaustive 2,024 allocation-inequality tuples across 1 <= n <= 8
+    pareto_alloc_checked = 0
     for n_t in range(1, 9):
         for m_b in range(n_t + 1):
             for o_b in range(n_t + 1):
@@ -9035,38 +9369,44 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
                     d_pairs = max(0, k_star - m_b - o_b)
                     assert d_pairs <= min(o_b, c_b, n_t // 2) and 2 * d_pairs <= k_star
                     assert (o_b - d_pairs) + m_b >= k_star - 2 * d_pairs
-                    pareto_checked += 1
-    assert pareto_checked == 2024
-    g4_checks += pareto_checked
+                    pareto_alloc_checked += 1
+    assert pareto_alloc_checked == 2024
+    g4_checks += pareto_alloc_checked
 
-    # Execute actual pairedXorProtocol across ALL 2^(2*4)=256 inputs (U,V) for diverse (M,O,C)
-    n_exec = 4
-    pi_pair = [1, 0, 3, 2]
-    for m_b, o_b, c_b in ((0, 2, 2), (1, 1, 1), (2, 1, 0), (0, 2, 1), (1, 2, 1)):
-        k_star = min(n_exec, m_b + o_b + min(o_b, c_b))
-        d_pairs = max(0, k_star - m_b - o_b)
-        pair_heads = [2 * r for r in range(d_pairs)]
-        rem_indices = [idx for idx in range(n_exec) if idx not in pair_heads and idx not in [pi_pair[h] for h in pair_heads]]
-        direct_reads = rem_indices[: min(o_b - d_pairs, k_star - 2 * d_pairs)]
-        summary_indices = rem_indices[len(direct_reads) : len(direct_reads) + (k_star - 2 * d_pairs - len(direct_reads))]
-        assert len(summary_indices) <= m_b and len(pair_heads) + len(direct_reads) <= o_b and len(pair_heads) <= c_b
-        for uv in range(1 << (2 * n_exec)):
-            u_bits = [(uv >> (2 * j)) & 1 for j in range(n_exec)]
-            v_bits = [(uv >> (2 * j + 1)) & 1 for j in range(n_exec)]
-            x_true = [u_bits[j] ^ v_bits[j] for j in range(n_exec)]
-            # Archive record R_i = (X_i, U_{pi(i)}, V_{pi(i)})
-            records = [(x_true[i], u_bits[pi_pair[i]], v_bits[pi_pair[i]]) for i in range(n_exec)]
-            issued: dict[int, int] = {}
-            for h in pair_heads:
-                x_h, u_p, v_p = records[h]
-                issued[h] = x_h
-                issued[pi_pair[h]] = u_p ^ v_p  # 1 XOR gate
-            for j in direct_reads:
-                issued[j] = records[j][0]
-            for j in summary_indices:
-                issued[j] = x_true[j]
-            assert len(issued) == k_star and all(issued[j] == x_true[j] for j in issued)
-            g4_checks += 1
+    # Executable pairedXorProtocol zero-error replay on BOTH even (n=4) and odd (n=5, fixed tail index 4)!
+    def replay_paired_xor(n_exec: int, pi_pair: list[int], configs: list[tuple[int, int, int]]) -> int:
+        replayed = 0
+        for m_b, o_b, c_b in configs:
+            k_star = min(n_exec, m_b + o_b + min(o_b, c_b))
+            d_pairs = max(0, k_star - m_b - o_b)
+            pair_heads = [2 * r for r in range(d_pairs)]
+            pair_tails = [pi_pair[h] for h in pair_heads]
+            rem_indices = [idx for idx in range(n_exec) if idx not in pair_heads and idx not in pair_tails]
+            direct_reads = rem_indices[: min(o_b - d_pairs, k_star - 2 * d_pairs)]
+            summary_indices = rem_indices[len(direct_reads) : len(direct_reads) + (k_star - 2 * d_pairs - len(direct_reads))]
+            assert len(summary_indices) <= m_b and len(pair_heads) + len(direct_reads) <= o_b and len(pair_heads) <= c_b
+            for uv in range(1 << (2 * n_exec)):
+                u_bits = [(uv >> (2 * j)) & 1 for j in range(n_exec)]
+                v_bits = [(uv >> (2 * j + 1)) & 1 for j in range(n_exec)]
+                x_true = [u_bits[j] ^ v_bits[j] for j in range(n_exec)]
+                records = [(x_true[i], u_bits[pi_pair[i]], v_bits[pi_pair[i]]) for i in range(n_exec)]
+                issued: dict[int, int] = {}
+                for h in pair_heads:
+                    x_h, u_p, v_p = records[h]
+                    issued[h] = x_h
+                    issued[pi_pair[h]] = u_p ^ v_p
+                for j in direct_reads:
+                    issued[j] = records[j][0]
+                for j in summary_indices:
+                    issued[j] = x_true[j]
+                assert len(issued) == k_star and all(issued[j] == x_true[j] for j in issued)
+                replayed += 1
+        return replayed
+
+    even_replayed = replay_paired_xor(4, [1, 0, 3, 2], [(0, 2, 2), (1, 1, 1), (2, 1, 0), (0, 2, 1), (1, 2, 1)])
+    odd_replayed = replay_paired_xor(5, [1, 0, 3, 2, 4], [(0, 2, 2), (1, 2, 2), (0, 3, 2), (1, 2, 1)])
+    assert even_replayed == 5 * 256 and odd_replayed == 4 * 1024
+    g4_checks += even_replayed + odd_replayed
 
     # C103 n=100 witnesses: compute-limited 1:1:1 vs info-limited saturation vs two-residual separation
     def r_star(n_v: int, m_v: int, o_v: int, c_v: int) -> Fraction:
@@ -9074,78 +9414,167 @@ def verify_stage5_frontier_closures_suite() -> dict[str, int]:
 
     assert r_star(100, 20, 40, 20) == Fraction(1, 5)
     assert r_star(100, 40, 40, 20) == 0 and r_star(100, 20, 60, 20) == 0 and r_star(100, 20, 40, 40) == 0
+    g4_checks += 4
     for c_big in (30, 100, 500, 10000):
         assert r_star(100, 20, 30, c_big) == Fraction(1, 5)
+        g4_checks += 1
     delta_budget = r_star(100, 40, 30, 20) - r_star(100, 40, 40, 20)
     delta_repr = r_star(100, 20, 30, 20) - r_star(100, 40, 30, 20)
     assert delta_budget == Fraction(1, 10) and delta_repr == Fraction(2, 10) and delta_budget + delta_repr == Fraction(3, 10)
+    g4_checks += 1
 
-    # Prop S.19 end-to-end executable verification
-    # S.19(1): host UTF-8 exact span vs 6-byte "User: " prefix shift + rational partial-sum negative tail counterexample
+    # Prop S.19 end-to-end executable decision functions with positive AND negative controls
+    # S.19(1): host UTF-8 exact span vs 6-byte "User: " shift + stage-merged supersession preserving late update + partial-sum guard
     host_raw = b"User: Alice lives in Paris."
-    exact_span = (6, 27)
-    shifted_span = (0, 21)
-    assert host_raw[exact_span[0] : exact_span[1]] == b"Alice lives in Paris."
-    assert host_raw[shifted_span[0] : shifted_span[1]] != b"Alice lives in Paris."
+    assert host_raw[6:27] == b"Alice lives in Paris." and host_raw[0:21] != b"Alice lives in Paris."
+    g4_checks += 1
+
+    def merge_stages_active(obs: list[tuple[int, str, bool]]) -> list[int]:
+        # Group consecutive equal-value runs into temporal stages, preserving ALL (time, update) witnesses!
+        stages: list[dict] = []
+        for t, val, upd in sorted(obs, key=lambda x: x[0]):
+            if stages and stages[-1]["val"] == val:
+                stages[-1]["end"] = t
+                stages[-1]["items"].append((t, upd))
+                stages[-1]["update_times"].extend([t] if upd else [])
+            else:
+                stages.append({"val": val, "start": t, "end": t, "items": [(t, upd)], "update_times": [t] if upd else []})
+        active_times = []
+        for idx, st in enumerate(stages):
+            superseded = any(
+                other["val"] != st["val"] and any(ut > st["end"] for ut in other["update_times"])
+                for other in stages[idx + 1 :]
+            )
+            if not superseded:
+                active_times.extend(t for t, _ in st["items"])
+        return active_times
+
+    # Standard A, A, B -> only [3] active; Shard B P1-4 adversarial case A1, B2(upd=False), B3(upd=True) -> A1 superseded!
+    assert merge_stages_active([(1, "A", True), (2, "A", False), (3, "B", True)]) == [3]
+    assert merge_stages_active([(1, "A", True), (2, "B", False), (3, "B", True)]) == [2, 3]
+    # Negative control: if B has NO update evidence at all, A remains active!
+    assert merge_stages_active([(1, "A", True), (2, "B", False), (3, "B", False)]) == [1, 2, 3]
+    # Rational partial-sum lower guard: holds iff aggregate unread remainder >= 0
     assert Fraction(100) + Fraction(25) >= Fraction(100) and Fraction(100) + Fraction(-40) < Fraction(100)
-    # S.19(2): frozen-center diameter <= 2r vs transitive chaining > 2r + zero logic false-merge + uncalibrated gate
+    g4_checks += 4
+
+    # S.19(2): frozen-center diameter <= 2r vs transitive chaining > 2r + live logic-isolation positive/negative controls + calibration gate
     pts_1d = [0, 1, 2, 3, 4]
     radius_r = 1
     center_1 = [x for x in pts_1d if abs(x - 1) <= radius_r]
     assert max(abs(x - y) for x in center_1 for y in center_1) <= 2 * radius_r
-    assert abs(pts_1d[-1] - pts_1d[0]) == 4 > 2 * radius_r  # transitive chain breaks 2r!
-    # Isolation: arbitrary noisy navigation classes cannot fire SameEntity/DifferentEntity/Supersedes -> 0 logic false merges
-    nav_classes = {"stmt_action": "nav_cluster_0", "stmt_drama": "nav_cluster_0"}
-    allowed_logic_rules = {"identity_proof_bridge"}  # NavigationClass explicitly excluded
-    fired_merges = [
-        (a, b)
-        for a in nav_classes
-        for b in nav_classes
-        if a < b and nav_classes[a] == nav_classes[b] and "NavigationClass->SameEntity" in allowed_logic_rules
-    ]
-    assert len(fired_merges) == 0
-    # Calibration gate: calibrated two-hop noise eps^2 * N vs explicit uncalibrated flag
-    eps_cal, n_items = Fraction(1, 10), 100
-    assert eps_cal * eps_cal * n_items == Fraction(1, 1)
-    uncal_status = "uncalibrated" if not False else "calibrated"
-    assert uncal_status == "uncalibrated"
-    # S.19(3): single-owner profile selection + K2 dual overflow certificate vs uncalibrated cosine underreport
-    inc_val_s19, opt_val_s19, dual_ub_s19 = 3, 5, 5
-    true_overflow = opt_val_s19 - inc_val_s19
-    dual_overflow = dual_ub_s19 - inc_val_s19
-    uncal_cosine_gap = Fraction(1, 4)
-    assert dual_overflow >= true_overflow and uncal_cosine_gap < true_overflow
-    # S.19(4): 3-hop R01 -> R34 -> R51 span-diff cursor zero retransmission + atomic timeout guard + ScopeCert M6 invalidation
-    hops = [
-        {("R01", 0, 20), ("R01", 20, 40)},
-        {("R01", 20, 40), ("R34", 0, 30)},
-        {("R34", 0, 30), ("R51", 10, 50)},
-    ]
-    prev_p: set[tuple[str, int, int]] = set()
-    deltas: list[set[tuple[str, int, int]]] = []
-    for req_r in hops:
-        delta_t = req_r - prev_p
-        deltas.append(delta_t)
-        prev_p = prev_p | req_r
-    for i_d in range(len(deltas)):
-        for j_d in range(i_d + 1, len(deltas)):
-            assert deltas[i_d].isdisjoint(deltas[j_d])
-    assert set().union(*deltas) == prev_p and sum(len(d) for d in deltas) == len(prev_p)
-    # Budget-guarded atomic incumbent replacement: late timeout must NOT overwrite published incumbent
-    published_incumbent = ("v1_certified", 5)
-    cand_replay_ok, within_budget = True, False  # late timeout -> within_budget=False
-    next_incumbent = ("v2_late", 9) if (cand_replay_ok and within_budget) else published_incumbent
-    assert next_incumbent == published_incumbent
-    # Dual-residual ScopeCert: empty R_nav & R_corpus -> scope_closed_exact; unknown block -> TOP/open; new record invalidates exact count
+    assert abs(pts_1d[-1] - pts_1d[0]) == 4 > 2 * radius_r
+    g4_checks += 2
+
+    def derive_logic_merges(nav_map: dict[str, str], rules: set[str]) -> list[tuple[str, str]]:
+        keys = sorted(nav_map)
+        out = []
+        for i_k in range(len(keys)):
+            for j_k in range(i_k + 1, len(keys)):
+                a, b = keys[i_k], keys[j_k]
+                if nav_map[a] == nav_map[b] and "NavigationClass->SameEntity" in rules:
+                    out.append((a, b))
+        return out
+
+    noisy_nav = {"stmt_action": "nav_cluster_0", "stmt_drama": "nav_cluster_0"}
+    assert derive_logic_merges(noisy_nav, {"identity_proof_bridge"}) == []  # isolated kernel: 0 false merges
+    assert derive_logic_merges(noisy_nav, {"identity_proof_bridge", "NavigationClass->SameEntity"}) == [
+        ("stmt_action", "stmt_drama")
+    ]  # positive control: leaking NavigationClass causes false merge!
+    g4_checks += 2
+
+    def evaluate_two_hop_calibration(eps: Fraction, n_nodes: int, cal_samples: int, min_samples: int):
+        if cal_samples < min_samples:
+            return ("uncalibrated", None)
+        return ("calibrated", eps * eps * n_nodes)
+
+    assert evaluate_two_hop_calibration(Fraction(1, 10), 100, 0, 50) == ("uncalibrated", None)
+    assert evaluate_two_hop_calibration(Fraction(1, 10), 100, 100, 50) == ("calibrated", Fraction(1, 1))
+    g4_checks += 2
+
+    # S.19(3): live K2 dual overflow calculation via Edmonds-Karp vs computed cosine score gap
+    # Reuse Group 2's 4-atom / 2-obligation instance (k2_opt = 5) with empty incumbent inc = {} (val = 0)
+    lam_s19, mu0_s19, mu1_s19 = 1, 5, 4
+    inner_s19 = max_flow_r2_closure([mu0_s19, mu0_s19 + mu1_s19, mu1_s19], [lam_s19 * k2_b[u] for u in range(4)])
+    u_dual_s19 = lam_s19 * k2_cap + max(0, 5 - mu0_s19) + max(0, 4 - mu1_s19) + inner_s19
+    inc_s19_val = k2_eval(frozenset())  # empty incumbent
+    true_overflow_s19 = k2_opt - inc_s19_val
+    dual_overflow_s19 = u_dual_s19 - inc_s19_val
+    # Uncalibrated cosine gap between unit vectors (1, 0) and (3/5, 4/5) = 1 - 3/5 = 2/5 < true_overflow (5)
+    cos_gap_s19 = Fraction(1) - (Fraction(1) * Fraction(3, 5) + Fraction(0) * Fraction(4, 5))
+    assert dual_overflow_s19 >= true_overflow_s19 > 0 and cos_gap_s19 < true_overflow_s19
+    g4_checks += 1
+
+    # S.19(4): Byte-level partial-overlap span-diff cursor with committed-state timeout-then-retry recovery + dual-residual ScopeCert
+    def expand_spans_to_bytes(spans: set[tuple[str, int, int]]) -> set[tuple[str, int]]:
+        return {(doc, off) for doc, lo, hi in spans for off in range(lo, hi)}
+
+    def try_commit_hop(
+        committed_bytes: set[tuple[str, int]],
+        spent: int,
+        incumbent: str,
+        req_spans: set[tuple[str, int, int]],
+        hop_cost: int,
+        budget: int,
+        replay_ok: bool,
+        new_incumbent: str,
+    ):
+        req_bytes = expand_spans_to_bytes(req_spans)
+        delta_bytes = req_bytes - committed_bytes
+        if not replay_ok or spent + hop_cost > budget:
+            # Failed/timed-out hop MUST NOT advance committed baseline or overwrite incumbent!
+            return (False, committed_bytes, spent, incumbent, set())
+        return (True, committed_bytes | delta_bytes, spent + hop_cost, new_incumbent, delta_bytes)
+
+    comm_b: set[tuple[str, int]] = set()
+    spent_b, inc_b = 0, "inc_init"
+    committed_deltas: list[set[tuple[str, int]]] = []
+    # Hop 0: times out (cost 15 > budget 10) -> baseline stays EMPTY, incumbent stays inc_init!
+    ok0, comm_b, spent_b, inc_b, d0 = try_commit_hop(comm_b, spent_b, inc_b, {("R01", 0, 10)}, 15, 10, True, "inc_bad")
+    assert not ok0 and comm_b == set() and spent_b == 0 and inc_b == "inc_init" and d0 == set()
+    # Hop 1 (retry of R01[0,10) with sufficient budget 30): recovers full [0,10) and commits!
+    ok1, comm_b, spent_b, inc_b, d1 = try_commit_hop(comm_b, spent_b, inc_b, {("R01", 0, 10)}, 5, 30, True, "inc_h1")
+    assert ok1 and len(d1) == 10 and inc_b == "inc_h1"
+    committed_deltas.append(d1)
+    # Hop 2: partial byte overlap R01[5,15) + R34[0,8) -> transfers ONLY R01[10,15) + R34[0,8) = 13 fresh bytes!
+    ok2, comm_b, spent_b, inc_b, d2 = try_commit_hop(
+        comm_b, spent_b, inc_b, {("R01", 5, 15), ("R34", 0, 8)}, 6, 30, True, "inc_h2"
+    )
+    assert ok2 and len(d2) == 13 and inc_b == "inc_h2"
+    committed_deltas.append(d2)
+    # Hop 3: R34[4,12) + R51[0,6) -> transfers ONLY R34[8,12) + R51[0,6) = 10 fresh bytes!
+    ok3, comm_b, spent_b, inc_b, d3 = try_commit_hop(
+        comm_b, spent_b, inc_b, {("R34", 4, 12), ("R51", 0, 6)}, 4, 30, True, "inc_h3"
+    )
+    assert ok3 and len(d3) == 10 and inc_b == "inc_h3"
+    committed_deltas.append(d3)
+    # Pairwise disjoint committed deltas & exact zero-retransmission sum == |P_committed| = 33 bytes!
+    for i_d in range(len(committed_deltas)):
+        for j_d in range(i_d + 1, len(committed_deltas)):
+            assert committed_deltas[i_d].isdisjoint(committed_deltas[j_d])
+    assert set().union(*committed_deltas) == comm_b and sum(len(d) for d in committed_deltas) == len(comm_b) == 33
+    g4_checks += 5
+
+    # Dual-residual ScopeCert classifier exercising BOTH R_nav and R_corpus, TOP unknown blocks, conditional & exact!
+    def classify_scope_cert(
+        r_nav: set[str], r_corpus: set[str], unknown_top_blocks: set[str], extraction_unverified: bool
+    ) -> str:
+        if r_nav or r_corpus or unknown_top_blocks:
+            return "open"
+        if extraction_unverified:
+            return "conditional_on_extraction"
+        return "scope_closed_exact"
+
+    assert classify_scope_cert({"nav_unexp"}, set(), set(), False) == "open"  # non-empty R_nav
+    assert classify_scope_cert(set(), {"rec3"}, set(), False) == "open"  # non-empty R_corpus
+    assert classify_scope_cert(set(), set(), {"blk_fail"}, False) == "open"  # TOP unknown/failed block
+    assert classify_scope_cert(set(), set(), set(), True) == "conditional_on_extraction"
     corpus_v1 = {"rec1", "rec2"}
-    audited = {"rec1", "rec2"}
-    r_corpus_v1 = corpus_v1 - audited
-    cert_v1 = "scope_closed_exact" if not r_corpus_v1 else "open"
+    audited_s19 = {"rec1", "rec2"}
+    assert classify_scope_cert(set(), corpus_v1 - audited_s19, set(), False) == "scope_closed_exact"
     corpus_v2 = corpus_v1 | {"rec3"}
-    r_corpus_v2 = corpus_v2 - audited
-    cert_v2 = "scope_closed_exact" if not r_corpus_v2 else "open"
-    assert cert_v1 == "scope_closed_exact" and cert_v2 == "open" and len(audited) == 2
-    g4_checks += 18
+    assert classify_scope_cert(set(), corpus_v2 - audited_s19, set(), False) == "open" and len(audited_s19) == 2
+    g4_checks += 6
     counts["stage5_m4_pareto_tightness_c103_s19"] = g4_checks
 
     print(f"[verify_math_suites] Suite 17 Stage-5 Frontier Closures passed ({sum(counts.values()):,})", flush=True)

@@ -749,6 +749,193 @@ theorem a1_ii_same_ideal_renyi_lower_bound {δ u s L : ℝ} (hp : Positive p)
   exact add_le_add_right ((div_le_iff₀ hgj).mpr
     ((div_le_iff₀ hb).mp hr |>.trans_eq (mul_comm _ _))) _
 
+/-! The seed law is common to every model. Correctness is required only
+after averaging over the seed, so no per-seed risk guarantee is used.
+The likelihood argument uses positive kernels. Uniform Rényi convergence
+below uses finiteness of the model family as well as the finite arm set. -/
+variable (μ : Ω → ℝ) (E : Ω → Experiment P)
+
+omit [Fintype U] [Fintype R] in
+def mixedMean (p : Kernel A K) (f : Ω → History A K → ℝ) :=
+  ∑ i, μ i * mean (E i).rule p (f i)
+
+omit [Fintype U] [Fintype R] in
+theorem mixed_tangent (law : Simplex μ) (hp : Positive p) (j : R × Ideal U)
+    (X : History A K → ℝ) (z : ℝ) :
+    Real.exp z * (mixedMean μ E p (fun i h => branch (E i) j h * X h) -
+      z * mixedMean μ E p (fun i => branch (E i) j) +
+      mixedMean μ E p (fun i => branch (E i) j)) ≤
+      mixedMean μ E p (fun i h => branch (E i) j h * Real.exp (X h)) := by
+  unfold mixedMean
+  rw [mul_sum, ← sum_sub_distrib, ← sum_add_distrib, mul_sum]
+  refine sum_le_sum fun i _ => ?_
+  let B := branch (E i) j
+  have ht := mean_mono (d := (E i).rule) hp.1 (fun h => show
+      Real.exp z * (B h * X h - z * B h + B h) ≤ B h * Real.exp (X h) from
+    calc
+      _ = B h * (Real.exp z * (X h - z + 1)) := by ring
+      _ ≤ _ := mul_le_mul_of_nonneg_left (exp_tangent _ _) (ev_range _).1)
+  rw [mean_mul, mean_add, mean_sub, mean_mul] at ht
+  refine le_trans ?_ (mul_le_mul_of_nonneg_left ht (law.1 i))
+  unfold B
+  exact le_of_eq (by ring)
+
+omit [Fintype U] [Fintype R] in
+theorem mixed_information (law : Simplex μ) (hp : Positive p) (hq : Positive q)
+    {δ u s : ℝ} (hd : 0 < δ) (hu : 0 < u) (hs : 0 < s)
+    {j : R × Ideal U} (hπ : u ≤ mixedMean μ E p (fun i => branch (E i) j))
+    (err : mixedMean μ E q (fun i => branch (E i) j) ≤ δ) :
+    mixedMean μ E p (fun i => branch (E i) j) * threshold δ s u ≤
+      ∑ a, rates s p q a * (∑ i, μ i * loads (E i).rule p (branch (E i) j) a) := by
+  let π := mixedMean μ E p (fun i => branch (E i) j)
+  let L := mixedMean μ E p (fun i h => branch (E i) j h * logLR p q h)
+  have ht : 0 < π := hu.trans_le hπ
+  have change := mixed_tangent μ E law hp j (fun h => -logLR p q h) (Real.log (δ/π))
+  have hneg : mixedMean μ E p (fun i h => branch (E i) j h * -logLR p q h) = -L := by
+    simp only [mixedMean, L, ← sum_neg_distrib]
+    refine sum_congr rfl fun i _ => ?_
+    rw [← mul_neg]
+    congr 1
+    simpa using mean_mul (E i).rule p (-1) (fun h => branch (E i) j h * logLR p q h)
+  rw [hneg, Real.exp_log (div_pos hd ht)] at change
+  have hcm : mixedMean μ E p (fun i h => branch (E i) j h * Real.exp (-logLR p q h)) ≤ δ := by
+    simpa only [mixedMean, stopped_change_measure hp hq] using err
+  have hl := change.trans hcm
+  rw [div_mul_eq_mul_div, div_le_iff₀ ht, Real.log_div hd.ne' ht.ne'] at hl
+  have h1 := le_of_mul_le_mul_left hl hd
+  have mg := mixed_tangent μ E law hp j (fun h => s * (logLR p q h -
+    info (rates s p q) h)) (Real.log (1/π))
+  have hm : mixedMean μ E p (fun i h => branch (E i) j h * exponential s p q h) ≤ 1 := by
+    refine (sum_le_sum fun i _ => mul_le_mul_of_nonneg_left
+      ((mean_mono (d := (E i).rule) hp.1 fun h =>
+        mul_le_of_le_one_left (show 0 ≤ exponential s p q h from (Real.exp_pos _).le)
+          (ev_range ((E i).out h = j)).2).trans_eq (stopped_exponential hs hp.1 q _))
+        (law.1 i)).trans_eq ?_
+    simpa using law.2
+  have h2 := mg.trans hm
+  let D := ∑ a, rates s p q a * (∑ i, μ i * loads (E i).rule p (branch (E i) j) a)
+  have he : mixedMean μ E p (fun i h => branch (E i) j h *
+      (s * (logLR p q h - info (rates s p q) h))) = s * (L - D) := by
+    unfold D L mixedMean
+    have hd' : (∑ a, rates s p q a * (∑ i, μ i * loads (E i).rule p (branch (E i) j) a)) =
+        ∑ i, μ i * ∑ a, rates s p q a * loads (E i).rule p (branch (E i) j) a := by
+      simp only [mul_sum, mul_left_comm (μ _) (rates _ _ _ _)]
+      rw [sum_comm]
+    rw [hd', ← sum_sub_distrib, mul_sum]
+    refine sum_congr rfl fun i _ => ?_
+    simp only [mul_left_comm (branch _ _ _) s, mul_sub (branch _ _ _), mean_mul, mean_sub,
+      mean_info]
+    ring
+  rw [he, Real.exp_log (div_pos zero_lt_one ht), div_mul_eq_mul_div, div_le_iff₀ ht] at h2
+  have hlog := Real.log_le_log (div_pos zero_lt_one ht) (one_div_le_one_div_of_le hu hπ)
+  calc
+    _ ≤ π * threshold δ s π := mul_le_mul_of_nonneg_left
+      (sub_le_sub_left (mul_le_mul_of_nonneg_left hlog (by positivity : 0 ≤ 1 + 1/s)) _) ht.le
+    _ = π * (Real.log π - Real.log δ) - π * Real.log (1/π) / s := by
+      rw [threshold, Real.log_div one_ne_zero hd.ne', Real.log_div one_ne_zero ht.ne',
+        Real.log_one]
+      ring
+    _ ≤ D := by
+      have h3 : π * (Real.log π - Real.log δ) ≤ L := by unfold π at *; linarith
+      refine (sub_le_sub h3 (le_refl _)).trans ?_
+      rw [sub_le_comm, le_div_iff₀ hs]
+      change _ ≤ π * _
+      change 1 * (s * (L - D) - Real.log (1/π) * π + π) ≤ 1 * π at h2
+      linarith
+
+theorem a1_ii_same_ideal_renyi_lower_bound_randomized (law : Simplex μ)
+    {δ u s L : ℝ} (hp : Positive p) (hm : p ∈ P.models)
+    (pos : ∀ q ∈ P.models, Positive q) (alt : ∀ r, P.good p r → (Alt P r).Nonempty)
+    (hc : ∀ q ∈ P.models, mixedMean μ E q
+      (fun i h => eventValue (¬P.good q ((E i).out h).1)) ≤ δ)
+    (hd : 0 < δ) (hs : 0 < s) (hu : 0 < u)
+    {g : R × Ideal U → ℝ} (hg : ∀ j, RenyiRate P p s j (g j))
+    (hL : IsLeast (jointValues P p g (threshold δ s u)) L) :
+    (1 - δ - pairs R U * u) * L ≤ ∑ i, μ i * expected (E i) p := by
+  have l0 : 0 ≤ L := by
+    obtain ⟨j, _, _, hj⟩ := hL.1
+    rw [hj]
+    exact add_nonneg (fee_nn _ _) (div_nonneg (le_max_left _ _)
+      ((hg j).1 (Set.mem_insert _ _)))
+  let mass := fun j => mixedMean μ E p (fun i => branch (E i) j)
+  let cost := fun j => mixedMean μ E p (fun i h => branch (E i) j h * physical (E i) h)
+  let bad := fun i h => eventValue (¬P.good p ((E i).out h).1)
+  let err := fun j => mixedMean μ E p (fun i h => branch (E i) j h * bad i h)
+  have step (j : R × Ideal U) : (mass j - err j - u) * L ≤ cost j := by
+    let x := fun a => ∑ i, μ i * loads (E i).rule p (branch (E i) j) a
+    have hx : Feasible P j.2 x := by
+      refine ⟨fun a => sum_nonneg fun i _ => mul_nonneg (law.1 i)
+        ((branch_feasible (E i) hp j).1 a), fun a ha => ?_⟩
+      by_contra hn
+      exact ha.not_ge (sum_nonpos fun i _ => mul_nonpos_of_nonneg_of_nonpos (law.1 i)
+        (le_of_not_gt fun h => hn ((branch_feasible (E i) hp j).2 a h)))
+    have account : cost j = fee P j.2 * mass j + budget P x := by
+      unfold cost mass mixedMean budget x
+      simp only [branch_accounting, budget, mul_add, sum_add_distrib, mul_sum,
+        mul_left_comm (μ _) (P.cost _), mul_left_comm (μ _) (fee _ _)]
+      rw [sum_comm (s := (univ : Finset Ω)) (t := (univ : Finset (Fin A)))]
+    have hn : 0 ≤ err j := sum_nonneg fun i _ => mul_nonneg (law.1 i)
+      (mean_nn hp.1 fun h => mul_nonneg (ev_range _).1 (ev_range _).1)
+    have hz : 0 ≤ cost j := by
+      rw [account]
+      exact add_nonneg (mul_nonneg (fee_nn _ _) (sum_nonneg fun i _ =>
+        mul_nonneg (law.1 i) (mean_nn hp.1 fun _ => (ev_range _).1))) (budget_nn hx)
+    by_cases hj : P.good p j.1
+    · rcases le_or_gt u (mass j) with hπ|hπ
+      · have ht : 0 < mass j := hu.trans_le hπ
+        refine (mul_le_mul_of_nonneg_right (show mass j - err j - u ≤ mass j by linarith)
+          l0).trans ?_
+        rw [account]
+        rcases le_or_gt (threshold δ s u) 0 with h|h
+        · have hl := hL.2 (show fee P j.2 + max 0 (threshold δ s u) / g j ∈
+              jointValues P p g (threshold δ s u) from ⟨j,hj,.inl h,rfl⟩)
+          rw [max_eq_left h, zero_div, add_zero] at hl
+          rw [mul_comm]
+          exact (mul_le_mul_of_nonneg_right hl ht.le).trans
+            (le_add_of_nonneg_right (budget_nn hx))
+        have he (q) (hq : q ∈ Alt P j.1) :
+            mass j * threshold δ s u ≤ ∑ a, rates s p q a * x a := by
+          refine mixed_information μ E law hp (pos q hq.1) hd hu hs hπ ?_
+          refine (sum_le_sum fun i _ => mul_le_mul_of_nonneg_left
+            (mean_mono (pos q hq.1).1 ?_) (law.1 i)).trans (hc q hq.1)
+          intro h'
+          have hn' := hq.2
+          unfold branch eventValue
+          split_ifs <;> grind
+        obtain ⟨q,hq⟩ := alt _ hj
+        have hb : 0 < budget P x := positive_budget (j := j) hx
+          ((mul_pos ht h).trans_le (he q hq))
+        have hr : mass j * threshold δ s u / budget P x ≤ g j :=
+          (hg j).1 (Set.mem_insert_of_mem _ (normalized_game (j := j) hx hb he))
+        have hgj := (div_pos (mul_pos ht h) hb).trans_le hr
+        have hl := hL.2 (show fee P j.2 + max 0 (threshold δ s u) / g j ∈
+            jointValues P p g (threshold δ s u) from ⟨j,hj,.inr hgj,rfl⟩)
+        rw [max_eq_right h.le] at hl
+        refine (mul_le_mul_of_nonneg_left hl ht.le).trans ?_
+        rw [mul_add, mul_comm (mass j) (fee _ _), ← mul_div_assoc]
+        exact add_le_add_right ((div_le_iff₀ hgj).mpr
+          ((div_le_iff₀ hb).mp hr |>.trans_eq (mul_comm _ _))) _
+      exact (mul_nonpos_of_nonpos_of_nonneg (by linarith) l0).trans hz
+    have he : err j = mass j := by
+      unfold err mass
+      congr 1
+      funext i h
+      by_cases hh : (E i).out h = j <;> simp [branch, bad, eventValue, hh, hj]
+    exact (mul_nonpos_of_nonpos_of_nonneg (by linarith) l0).trans hz
+  have total (f : Ω → History A K → ℝ) :
+      ∑ j, mixedMean μ E p (fun i h => branch (E i) j h * f i h) = mixedMean μ E p f := by
+    unfold mixedMean
+    rw [sum_comm]
+    simp only [← mul_sum, branch_total]
+  have hm' : ∑ j, mass j = 1 := by
+    simpa only [mass, mul_one, mixedMean, mean_const _ hp.1, law.2] using total (fun _ _ => 1)
+  have he' : ∑ j, err j ≤ δ := (total bad).le.trans (hc p hm)
+  have hc' : ∑ j, cost j = ∑ i, μ i * expected (E i) p := total (fun i => physical (E i))
+  have he := sum_le_sum (s := univ) fun j _ => step j
+  rw [← sum_mul, sum_sub_distrib, sum_sub_distrib, hm', hc', sum_const, card_univ,
+    Fintype.card_prod, nsmul_eq_mul, Nat.cast_mul] at he
+  exact (mul_le_mul_of_nonneg_right (sub_le_sub (sub_le_sub_left he' 1) (le_refl _)) l0).trans he
+
 end FinitePairs
 
 /-! A finite stopping horizon gives a uniform TV modulus even on the boundary
@@ -832,6 +1019,63 @@ theorem a1_ii_zero_gap_impossibility [Fintype R] (hm : p ∈ P.models)
   have hb : mean e.rule p bad ≤ δ := hc p hm
   linarith
 
+/-- A single policy at all truncations. Only actual stops issue an answer.
+The stopped mass is the cumulative law Pr(τ ≤ M), including a stop at M. -/
+structure StoppingPolicy (A K : ℕ) (R : Type) where
+  sel : Selector A K
+  stop : History A K → Prop
+  answer : History A K → R
+
+def StoppingPolicy.truncate (d : StoppingPolicy A K R) (M : ℕ) : Rule A K :=
+  ⟨d.sel,d.stop,M⟩
+
+def StoppingCorrect (P : Problem A K U R) (d : StoppingPolicy A K R) (δ : ℝ) :=
+  ∀ q ∈ P.models, ∀ M, mean (d.truncate M) q
+    (fun h => eventValue (d.stop h ∧ ¬P.good q (d.answer h))) ≤ δ
+
+theorem a1_ii_zero_gap_impossibility_as_stopping [Fintype R] (hm : p ∈ P.models)
+    (hs : ∀ q ∈ P.models, ∀ a, Simplex (q a)) (hz : ZeroGap P p)
+    {δ : ℝ} (hd : ((answers P p).card + 1 : ℝ) * δ < 1)
+    (D : StoppingPolicy A K R)
+    (terminates : Tendsto (fun M => mean (D.truncate M) p (fun h => eventValue (D.stop h)))
+      atTop (𝓝 1)) : ¬StoppingCorrect P D δ := by
+  intro hc
+  obtain ⟨M,hM⟩ := (terminates.eventually_const_lt hd).exists
+  let B := fun r h => eventValue (D.stop h ∧ D.answer h = r)
+  have each (r) (hg : P.good p r) : mean (D.truncate M) p (B r) ≤ δ := by
+    by_contra! he
+    let ε := (mean (D.truncate M) p (B r) - δ) / (M + 1 : ℝ)
+    have hε : 0 < ε := div_pos (sub_pos.mpr he) (by positivity)
+    obtain ⟨q,hq,ht⟩ := hz r hg ε hε
+    have hx : mean (D.truncate M) q (B r) ≤ δ := by
+      refine (mean_mono (hs q hq.1) ?_).trans (hc q hq.1 M)
+      intro h
+      have hn := hq.2
+      unfold B eventValue
+      split_ifs <;> grind
+    have hv := bounded_tv (D.truncate M) (hs p hm) (hs q hq.1) (B r)
+      (fun _ => ev_range _) hε.le ht
+    have hi : ε * (M + 1 : ℝ) = mean (D.truncate M) p (B r) - δ :=
+      div_mul_cancel₀ _ (by positivity)
+    change _ ≤ _ + (M : ℝ) * ε at hv
+    linarith
+  have hsum := sum_le_sum (s := answers P p) fun r hr => each r (mem_filter.mp hr).2
+  rw [← mean_sum, sum_const, nsmul_eq_mul] at hsum
+  let bad := fun h => eventValue (D.stop h ∧ ¬P.good p (D.answer h))
+  have ht (h) : eventValue (D.stop h) ≤ (∑ r ∈ answers P p, B r h) + bad h := by
+    have hn : 0 ≤ ∑ r ∈ answers P p, B r h := sum_nonneg fun _ _ => (ev_range _).1
+    by_cases hg : P.good p (D.answer h)
+    · have hj : D.answer h ∈ answers P p := mem_filter.mpr ⟨mem_univ _,hg⟩
+      have hl := single_le_sum (s := answers P p) (f := fun r => B r h)
+        (fun r _ => (ev_range _).1) hj
+      exact (show eventValue (D.stop h) ≤ B (D.answer h) h by simp [B]).trans
+        (hl.trans (le_add_of_nonneg_right (ev_range _).1))
+    simpa [bad, hg] using hn
+  have hh := mean_mono (d := D.truncate M) (hs p hm) ht
+  rw [mean_add] at hh
+  have hb : mean (D.truncate M) p bad ≤ δ := hc p hm M
+  linarith
+
 /-! ## Joint Laplace rejection. Only the selected factor changes at a step. -/
 
 def joint (p : Kernel A K) (h : History A K) := ∏ a, capital p a h
@@ -887,31 +1131,93 @@ theorem stopped_joint (hK : 1 ≤ K) (hp : ∀ a, Simplex (p a)) (d : Rule A K) 
       exact hr _ _ hz
     exact hr b
 
+def jointMix (h : History A K) := ∏ a, laplaceMixSeq K (samplesOf a h)
+
+def jointLikelihood (q : Kernel A K) (h : History A K) :=
+  ∏ a, likelihood (q a) (samplesOf a h)
+
 def rejects (P : Problem A K U R) (δ : ℝ) (h : History A K) (r : R) :=
-  ∀ q ∈ Alt P r, 1/δ ≤ joint q h
+  ∀ q ∈ Alt P r, jointLikelihood q h ≤ δ * jointMix h
+
+theorem a2_cross_mul_iff_ratio_on_pos {δ : ℝ} (hd : 0 < δ) {h : History A K}
+    (hl : 0 < jointLikelihood q h) :
+    jointLikelihood q h ≤ δ * jointMix h ↔ 1/δ ≤ joint q h := by
+  rw [show joint q h = jointMix h / jointLikelihood q h by
+    simp only [joint, capital, jointMix, jointLikelihood, prod_div_distrib],
+    div_le_div_iff₀ hd hl, one_mul, mul_comm δ]
+
+theorem jointLikelihood_pos {h : History A K} (hr : Reach q h) :
+    0 < jointLikelihood q h := prod_pos fun a _ => likelihood_pos (hr a)
+
+theorem a2_zero_likelihood_immediate_rejection_witness {δ : ℝ} (hd : 0 < δ) :
+    let q : Kernel 1 2 := fun _ => rare 0
+    let h : History 1 2 := [(0,1)]
+    (∀ a, Simplex (q a)) ∧ jointLikelihood q h = 0 ∧
+      jointLikelihood q h ≤ δ * jointMix h ∧ ¬1/δ ≤ joint q h := by
+  have hL : likelihood (rare 0) [1] = 0 := by rw [likelihood_cons]; simp [rare]
+  have hn := mul_pos hd (show 0 < jointMix (A := 1) (K := 2) [(0,1)] from
+    prod_pos fun _ _ => laplace_pos (by decide) _)
+  refine ⟨fun _ => rare_simplex (by norm_num) (by norm_num), ?_, ?_, ?_⟩
+  · simp [jointLikelihood, samplesOf, hL]
+  · simpa [jointLikelihood, samplesOf, hL] using hn.le
+  · simp [joint, capital, samplesOf, hL, hd]
+
+/-- Zero-probability edges impose no comparison obligation on the payoff. -/
+theorem mean_mono_reachable (hp : ∀ a, Simplex (p a)) {f g : History A K → ℝ}
+    (hf : ∀ h, Reach p h → f h ≤ g h) : mean d p f ≤ mean d p g := by
+  suffices ∀ n h, Reach p h → evalTree d p f n h ≤ evalTree d p g n h from
+    this _ _ (by simp [Reach, Observed, samplesOf])
+  intro n
+  induction n with
+  | zero => exact hf
+  | succ n ih =>
+    intro h hr
+    rw [evalTree, evalTree]
+    split
+    · exact hf h hr
+    refine sum_le_sum fun y _ => ?_
+    rcases ((hp (d.sel h)).1 y).eq_or_lt with hy|hy
+    · rw [← hy, zero_mul, zero_mul]
+    refine mul_le_mul_of_nonneg_left (ih _ ?_) hy.le
+    intro a
+    rw [samplesOf]
+    split
+    · subst a
+      intro z hz
+      rcases List.mem_cons.mp hz with rfl|hz
+      · exact hy
+      exact hr _ _ hz
+    exact hr a
 
 def laplaceRule (P : Problem A K U R) (δ : ℝ) (sel : Selector A K) (T : ℕ) : Rule A K :=
   ⟨sel, fun h => ∃ r, rejects P δ h r, T⟩
 
 /-- At the horizon a non-rejection is a deferral. Even the event that *some*
 wrong answer is issuable covers every data-dependent tie-breaking rule. -/
-theorem a2_laplace_rejection_stopping_sound (hK : 1 ≤ K) (hp : ∀ a, Simplex (p a))
+theorem a2_laplace_rejection_stopping_sound_cross_mul (hK : 1 ≤ K) (hp : ∀ a, Simplex (p a))
     (hm : p ∈ P.models) {δ : ℝ} (hd : 0 < δ) (sel : Selector A K) (T : ℕ) :
     mean (laplaceRule P δ sel T) p (fun h =>
       eventValue (∃ r, rejects P δ h r ∧ ¬P.good p r)) ≤ δ := by
   let d := laplaceRule P δ sel T
-  have h (g : History A K) :
+  have h (g : History A K) (hg' : Reach p g) :
       eventValue (∃ r, rejects P δ g r ∧ ¬P.good p r) ≤ δ * joint p g := by
     unfold eventValue
     split
     · rename_i h
       obtain ⟨r,hr,hg⟩ := h
       rw [mul_comm]
-      exact (div_le_iff₀ hd).mp (hr p ⟨hm,hg⟩)
+      exact (div_le_iff₀ hd).mp ((a2_cross_mul_iff_ratio_on_pos hd
+        (jointLikelihood_pos hg')).mp (hr p ⟨hm,hg⟩))
     exact mul_nonneg hd.le (prod_nonneg fun a _ => capital_nn hK hp a g)
-  refine (mean_mono hp h).trans ?_
+  refine (mean_mono_reachable hp h).trans ?_
   rw [mean_mul]
   exact mul_le_of_le_one_right hd.le (stopped_joint hK hp d)
+
+theorem a2_laplace_rejection_stopping_sound (hK : 1 ≤ K) (hp : ∀ a, Simplex (p a))
+    (hm : p ∈ P.models) {δ : ℝ} (hd : 0 < δ) (sel : Selector A K) (T : ℕ) :
+    mean (laplaceRule P δ sel T) p (fun h =>
+      eventValue (∃ r, rejects P δ h r ∧ ¬P.good p r)) ≤ δ :=
+  a2_laplace_rejection_stopping_sound_cross_mul hK hp hm hd sel T
 
 def triangleAnswers (i : Fin 3) := (univ : Finset (Fin 3)).erase i
 
@@ -1012,6 +1318,67 @@ theorem a2_on_demand_finite_coverage_bound {c : Coverage P} {t : Finset (Fin A)}
     have hl : insert a t ⊆ t ∪ v := insert_subset (mem_union_right _ needed) subset_union_left
     rw [card_insert_of_notMem fresh, Nat.cast_add, Nat.cast_one]
     linarith [bill_mono c hl, bill_subadd c t w]
+
+/-- Counts certify an answer only relative to a still plausible model. This
+quantifies over actual histories, including the empty history. -/
+def Separating (c : Coverage P) (δ : ℝ) (answer : Kernel A K → R) :=
+  ∀ q, ∀ v ∈ c.certificates q, ∀ h, InRegion δ h q →
+    (∀ a ∈ v, c.target a ≤ (samplesOf a h).length) →
+    ∀ z ∈ Alt P (answer q), ¬InRegion δ h z
+
+omit [Fintype U] in
+theorem a2_no_zero_certificate {c : Coverage P} {δ : ℝ} {answer : Kernel A K → R}
+    (sep : Separating c δ answer) {v : Finset (Fin A)} (valid : v ∈ c.certificates q)
+    {h : History A K} (hq : InRegion δ h q)
+    (overlap : ∃ z ∈ Alt P (answer q), InRegion δ h z) :
+    ∃ a ∈ v, (samplesOf a h).length < c.target a := by
+  obtain ⟨z,hz,hi⟩ := overlap
+  by_contra! he
+  exact sep q v valid h hq he z hz hi
+
+/-- Each choice, including the final completed certificate, uses the Laplace
+region at that prefix. The history is in reverse chronological order. -/
+inductive RegionRun (c : Coverage P) (δ : ℝ) (p : Kernel A K) :
+    Finset (Fin A) → History A K → Prop where
+  | start : RegionRun c δ p ∅ []
+  | fill {t h v a q} (prev : RegionRun c δ p t h)
+      (truth : InRegion δ h p) (optimistic : InRegion δ h q) (valid : v ∈ c.certificates q)
+      (minimal : ∀ z, InRegion δ h z → ∀ w ∈ c.certificates z,
+        bill c (t ∪ v) - bill c t ≤ bill c (t ∪ w) - bill c t)
+      (needed : a ∈ v) (fresh : a ∉ t) (ys : List (Fin K)) (size : ys.length = c.target a) :
+      RegionRun c δ p (insert a t) (ys.map (fun y => (a,y)) ++ h)
+
+theorem a2_on_demand_separating_coverage_bound {c : Coverage P} {δ : ℝ}
+    {answer : Kernel A K → R} (sep : Separating c δ answer)
+    {t v : Finset (Fin A)} {h : History A K} (run : RegionRun c δ p t h)
+    {F : ℝ} (opt : IsLeast (bill c '' c.certificates p) F)
+    (hq : InRegion δ h q) (valid : v ∈ c.certificates q) (done : v ⊆ t) :
+    (bill c t ≤ t.card * F ∧ t.card * F ≤ A * F) ∧
+      ∀ z ∈ Alt P (answer q), ¬InRegion δ h z := by
+  have spec : OnDemand c p t ∧ ∀ a ∈ t, c.target a ≤ (samplesOf a h).length := by
+    clear hq done
+    induction run with
+    | start => exact ⟨.start, by simp⟩
+    | @fill t h v a q prev truth optimistic valid minimal needed fresh ys size ih =>
+      refine ⟨.fill (region := {z | InRegion δ h z}) ih.1 truth optimistic valid minimal needed fresh,
+        fun b hb => ?_⟩
+      have count (xs : List (Fin K)) :
+          (samplesOf b (xs.map (fun y => (a,y)) ++ h)).length =
+            (if b = a then xs.length else 0) + (samplesOf b h).length := by
+        induction xs with
+        | nil => simp
+        | cons y xs ih' =>
+          by_cases he : b = a
+          · subst b
+            simp [samplesOf] at ih' ⊢
+            omega
+          · simp [samplesOf, he, ih']
+      rw [count, size]
+      rcases mem_insert.mp hb with rfl|ht
+      · simp
+      exact (ih.2 _ ht).trans (Nat.le_add_left _ _)
+  exact ⟨a2_on_demand_finite_coverage_bound spec.1 opt,
+    sep q v valid h hq (fun a ha => spec.2 a (done ha))⟩
 
 end CoverageCost
 
@@ -1231,7 +1598,9 @@ theorem phased_issuance_correct (hK : 1 ≤ K) (pos : ∀ q ∈ P.models, Positi
     · simpa [eventValue, hb] using hn
     by_cases hf : fallback h
     · simpa [eventValue, hf, hb] using hn
-    have hv := (div_le_iff₀ hhalf).mp (hr hf q ⟨hq,hb⟩)
+    have hv := (div_le_iff₀ hhalf).mp ((a2_cross_mul_iff_ratio_on_pos hhalf
+      (jointLikelihood_pos (q := q) (h := h) fun a y _ => (pos q hq).2 a y)).mp
+      (hr hf q ⟨hq,hb⟩))
     simpa [eventValue, hf, hb, mul_comm] using hv
   refine (mean_on_leaves hs primary step).trans ?_
   rw [mean_add, mean_mul]
@@ -1365,12 +1734,16 @@ theorem redirect_sum (P : Problem A K U R) (x D : Fin A → ℝ) (a b : Fin A) :
     split_ifs <;> subst_vars <;> ring
   simp [he, sum_add_distrib, sum_sub_distrib]
 
-theorem dominated_elimination (w : Design P) {a b : Fin A} (hd : dominates P b a) :
+def improves (P : Problem A K U R) (b a : Fin A) :=
+  (P.pre b).val ⊆ (P.pre a).val ∧
+    ∀ p ∈ P.models, ∀ q ∈ P.models,
+      klRates p q a / P.cost a ≤ klRates p q b / P.cost b
+
+theorem redirect_improves (w : Design P) {a b : Fin A} (hd : improves P b a) (hba : b ≠ a) :
     Feasible P w.cell.2 (redirect P w.x a b) ∧
     budget P (redirect P w.x a b) = 1 ∧ redirect P w.x a b a = 0 ∧
     ∀ p ∈ P.models, ∀ q ∈ P.models, (∑ i, klRates p q i * w.x i) ≤
       ∑ i, klRates p q i * redirect P w.x a b i := by
-  have hba : b ≠ a := by rintro rfl; exact hd.1.2 (Set.Subset.refl _)
   have hn := div_nonneg (mul_nonneg (P.pos a).le (w.feasible.1 a)) (P.pos b).le
   refine ⟨⟨fun i => ?_, fun i hi => ?_⟩, ?_, by simp [redirect, hba], ?_⟩
   · unfold redirect
@@ -1384,7 +1757,7 @@ theorem dominated_elimination (w : Design P) {a b : Fin A} (hd : dominates P b a
       have ha : 0 < w.x a := by
         by_contra! h
         simp [redirect, le_antisymm h (w.feasible.1 a), hz] at hi
-      exact hd.1.1.trans (w.feasible.2 a ha)
+      exact hd.1.trans (w.feasible.2 a ha)
     simp [redirect, he, hz] at hi
   · unfold budget
     rw [redirect_sum, mul_div_cancel₀ _ (P.pos b).ne', sub_add_cancel]
@@ -1395,6 +1768,84 @@ theorem dominated_elimination (w : Design P) {a b : Fin A} (hd : dominates P b a
   have hb := P.pos b
   rw [← mul_div_assoc, add_comm, ← sub_le_iff_le_add, le_div_iff₀ hb]
   nlinarith [mul_le_mul_of_nonneg_right hx (w.feasible.1 a)]
+
+theorem dominated_elimination (w : Design P) {a b : Fin A} (hd : dominates P b a) :
+    Feasible P w.cell.2 (redirect P w.x a b) ∧
+    budget P (redirect P w.x a b) = 1 ∧ redirect P w.x a b a = 0 ∧
+    ∀ p ∈ P.models, ∀ q ∈ P.models, (∑ i, klRates p q i * w.x i) ≤
+      ∑ i, klRates p q i * redirect P w.x a b i :=
+  redirect_improves w ⟨hd.1.1,hd.2⟩ (by rintro rfl; exact hd.1.2 (Set.Subset.refl _))
+
+/-- Break ties only between mutually substitutable columns. -/
+def preferred (P : Problem A K U R) (b a : Fin A) :=
+  improves P b a ∧ (¬improves P a b ∨ b < a)
+
+def Undominated (P : Problem A K U R) (a : Fin A) := ¬∃ b, preferred P b a
+
+theorem improves_trans {a b c : Fin A} (h : improves P c b) (k : improves P b a) :
+    improves P c a :=
+  ⟨h.1.trans k.1, fun p hp q hq => (k.2 p hp q hq).trans (h.2 p hp q hq)⟩
+
+theorem preferred_trans {a b c : Fin A} (h : preferred P c b) (k : preferred P b a) :
+    preferred P c a := by
+  refine ⟨improves_trans h.1 k.1, or_iff_not_imp_left.mpr fun hn => ?_⟩
+  have ha := not_not.mp hn
+  exact lt_trans (h.2.resolve_left (not_not.mpr (improves_trans k.1 ha)))
+    (k.2.resolve_left (not_not.mpr (improves_trans ha h.1)))
+
+theorem preferred_ne {a b : Fin A} (h : preferred P b a) : b ≠ a := by
+  rintro rfl
+  exact (h.2.resolve_left (not_not.mpr h.1)).false
+
+theorem undominated_substitute {a : Fin A} (ha : ¬Undominated P a) :
+    ∃ b, preferred P b a ∧ Undominated P b := by
+  let pred := fun i => univ.filter (fun j => preferred P j i)
+  obtain ⟨b,hb⟩ := not_not.mp ha
+  obtain ⟨c,hc,hm⟩ := exists_min_image (pred a) (fun i => (pred i).card)
+    ⟨b,mem_filter.mpr ⟨mem_univ _,hb⟩⟩
+  have hca := (mem_filter.mp hc).2
+  refine ⟨c,hca,?_⟩
+  rintro ⟨i,hi⟩
+  have hs : pred i ⊂ pred c := by
+    refine ⟨fun j hj => mem_filter.mpr ⟨mem_univ _,preferred_trans (mem_filter.mp hj).2 hi⟩,?_⟩
+    intro sub
+    exact preferred_ne (mem_filter.mp (sub (mem_filter.mpr ⟨mem_univ i,hi⟩))).2 rfl
+  exact (card_lt_card hs).not_ge (hm i (mem_filter.mpr ⟨mem_univ _,preferred_trans hi hca⟩))
+
+/-- Reduction never reintroduces an already eliminated column, since every
+transfer goes directly to a minimal element. It preserves the very same ideal. -/
+theorem eliminate_dominated_arms (w : Design P) :
+    ∃ v : Design P, v.cell = w.cell ∧ (∀ a, 0 < v.x a → Undominated P a) ∧
+      ∀ p ∈ P.models, ∀ q ∈ P.models, (∑ i, klRates p q i * w.x i) ≤
+        ∑ i, klRates p q i * v.x i := by
+  suffices ∀ s : Finset (Fin A), ∃ v : Design P, v.cell = w.cell ∧
+      (∀ a ∈ s, 0 < v.x a → Undominated P a) ∧
+      ∀ p ∈ P.models, ∀ q ∈ P.models, (∑ i, klRates p q i * w.x i) ≤
+        ∑ i, klRates p q i * v.x i by
+    obtain ⟨v,hv,hs,he⟩ := this univ
+    exact ⟨v,hv,fun a => hs a (mem_univ _),he⟩
+  intro s
+  induction s using Finset.induction_on with
+  | empty => exact ⟨w,rfl,by simp,fun _ _ _ _ => le_rfl⟩
+  | @insert a s _ ih =>
+    obtain ⟨v,hv,hs,he⟩ := ih
+    by_cases ha : Undominated P a
+    · refine ⟨v,hv,fun i hi hx => ?_,he⟩
+      rcases mem_insert.mp hi with rfl|hi
+      · exact ha
+      exact hs i hi hx
+    obtain ⟨b,hb,hu⟩ := undominated_substitute ha
+    obtain ⟨hf,ht,hz,hr⟩ := redirect_improves v hb.1 (preferred_ne hb)
+    refine ⟨⟨v.cell,redirect P v.x a b,hf,ht⟩,hv,fun i hi hx => ?_,
+      fun p hp q hq => (he p hp q hq).trans (hr p hp q hq)⟩
+    change 0 < redirect P v.x a b i at hx
+    by_cases hbi : b = i
+    · exact hbi ▸ hu
+    rcases mem_insert.mp hi with hia|hi
+    · subst i; exact (hx.ne hz.symm).elim
+    by_cases hai : a = i
+    · subst i; exact (hx.ne hz.symm).elim
+    exact hs i hi (by simpa [redirect, hbi, hai] using hx)
 
 def root (H : ℝ) := Real.sqrt (Real.sqrt H)
 def pilotSize (H : ℝ) := ⌈Real.sqrt H⌉₊
@@ -1651,6 +2102,8 @@ theorem frozen_rejection (hK : 1 ≤ K) (pos : ∀ q ∈ P.models, Positive q)
     rejects P (δ/2) check (c.choose pilot).cell.1 := by
   intro q hq
   have hq' := pos q hq.1
+  apply (a2_cross_mul_iff_ratio_on_pos (by positivity)
+    (jointLikelihood_pos (q := q) (h := check) fun a y _ => hq'.2 a y)).mpr
   apply laplace_batch_rejects hK hq' (by positivity) check _ hc
   let t := target (risk δ) / c.low pilot (c.choose pilot)
   have ht : 0 ≤ t := div_nonneg (add_nonneg hh.le (pow_nonneg (root_pos hh).le _)) h0.le
@@ -1725,6 +2178,20 @@ theorem l1_triangle (x y z : Fin K → ℝ) : l1 x z ≤ l1 x y + l1 y z := by
 
 theorem l1_swap (x y : Fin K → ℝ) : l1 x y = l1 y x :=
   sum_congr rfl fun _ _ => abs_sub_comm _ _
+
+/-- A checkable sufficient condition for the coverage certificates. For
+each alternative it suffices to exhibit one column whose two simultaneous
+confidence balls are disjoint at every count from the target onwards. -/
+theorem a2_diameter_certificate {c : Coverage P} {δ : ℝ} {answer : Kernel A K → R}
+    (sep : ∀ q, ∀ v ∈ c.certificates q, ∀ z ∈ Alt P (answer q),
+      ∃ a ∈ v, 0 < c.target a ∧ ∀ n ≥ c.target a, 4 * radius A K δ n < l1 (q a) (z a)) :
+    Separating c δ answer := by
+  intro q v hv h hq hc z hz hi
+  obtain ⟨a,ha,ht,hd⟩ := sep q v hv z hz
+  have hn := ht.trans_le (hc a ha)
+  have hu := l1_triangle (q a) (empirical (samplesOf a h)) (z a)
+  rw [l1_swap (empirical (samplesOf a h)) (z a)] at hu
+  linarith [(hq a).2 hn,(hi a).2 hn,hd _ (hc a ha)]
 
 theorem tube_radius {H : ℝ} (hh : 1 ≤ root H)
     {h : History A K} (hp : InRegion (tailRisk H) h p)
@@ -2065,6 +2532,777 @@ theorem exact_envelope_limit [Fintype R] (E : ℝ → Experiment P) (hK : 1 ≤ 
   filter_upwards [issue, self_mem_nhdsWithin] with δ hi hd
   obtain ⟨fallback, primary, recovery⟩ := hi
   exact phased_issuance_correct hK pp hd fallback primary recovery
+
+/-! ## Finite-model construction
+
+The input is a finite indexed family with one attained optimal allocation
+per model. All these allocations are available before sampling. No model
+index is supplied to the selector. Costs are samples per unit budget, so
+the corresponding cost shares are cₐ xₐ. -/
+structure OptimalFamily (P : Problem A K U R) where
+  finite : P.models.Finite
+  inhabited : P.models.Nonempty
+  μ : ℝ
+  positive : 0 < μ
+  small : μ ≤ 1
+  kernels : ∀ q ∈ P.models, ∀ a, Simplex (q a) ∧ ∀ y, 2*μ ≤ q a y
+  rate : Kernel A K → ℝ
+  best : ∀ p ∈ P.models, BestKL P p (rate p)
+  gap : ∀ p ∈ P.models, 0 < rate p
+  attained : ∀ p ∈ P.models, ∃ w : Design P, P.good p w.cell.1 ∧ envelope P w p (rate p)
+
+namespace OptimalFamily
+variable (F : OptimalFamily P)
+section Pool
+omit [Fintype U]
+include F in
+theorem pos (q) (hq : q ∈ P.models) : Positive q :=
+  ⟨fun a => (F.kernels q hq a).1, fun a y => by
+    linarith [F.positive, (F.kernels q hq a).2 y]⟩
+
+include F in
+theorem alt (r : R) : (Alt P r).Nonempty := by
+  obtain ⟨p,hp⟩ := F.inhabited
+  obtain ⟨w,_,_⟩ := F.attained p hp
+  by_contra h
+  have hg : P.good p r := by by_contra hn; exact h ⟨p,hp,hn⟩
+  exact (lt_add_one (F.rate p)).not_ge ((F.best p hp).1
+    ⟨(r,w.cell.2),hg,w.x,w.feasible,w.unit,fun q hq => (h ⟨q,hq⟩).elim⟩)
+
+theorem a3_undominated_exact_rate (hp : p ∈ P.models) :
+    IsGreatest {v | ∃ w : Design P, P.good p w.cell.1 ∧
+      (∀ a, 0 < w.x a → Undominated P a) ∧ envelope P w p v} (F.rate p) := by
+  constructor
+  · obtain ⟨w,hw,he⟩ := F.attained p hp
+    obtain ⟨v,hv,hs,ht⟩ := eliminate_dominated_arms w
+    refine ⟨v,by rw [hv]; exact hw,hs,fun q hq => ?_⟩
+    rw [hv] at hq
+    exact (he q hq).trans (ht p hp q hq.1)
+  rintro z ⟨w,hw,_,he⟩
+  exact (F.best p hp).1 ⟨w.cell,hw,w.x,w.feasible,w.unit,he⟩
+
+def arms (P : Problem A K U R) := univ.filter (Undominated P)
+
+def rehouse (w : Design P) (h : ∀ a, 0 < w.x a → Undominated P a) : Design P :=
+  ⟨(w.cell.1,installed P (arms P)),w.x,⟨w.feasible.1,fun a ha _ hu =>
+    ⟨a,mem_filter.mpr ⟨mem_univ _,h a ha⟩,hu⟩⟩,w.unit⟩
+
+def optimum (p : P.models) : Design P :=
+  let h := (F.a3_undominated_exact_rate p.property).1
+  rehouse h.choose h.choose_spec.2.1
+
+theorem optimum_spec (p : P.models) :
+    (F.optimum p).cell.2 = installed P (arms P) ∧
+    (∀ a, 0 < (F.optimum p).x a → Undominated P a) ∧
+    envelope P (F.optimum p) p (F.rate p) :=
+  ⟨rfl,(F.a3_undominated_exact_rate p.property).1.choose_spec.2⟩
+
+def single (a : {a // Undominated P a}) : Design P :=
+  ⟨((F.optimum ⟨F.inhabited.choose,F.inhabited.choose_spec⟩).cell.1,installed P (arms P)),
+    fun i => if i = a.val then 1/P.cost i else 0, by
+      refine ⟨fun i => ite_nonneg (one_div_pos.mpr (P.pos i)).le le_rfl, ?_⟩
+      intro i hi u hu
+      have he : i = a.val := by by_contra hn; simp [hn] at hi
+      subst i
+      exact ⟨a.val,mem_filter.mpr ⟨mem_univ _,a.property⟩,hu⟩,
+    by simp [budget, mul_ite, (P.pos _).ne']⟩
+
+def menu : Finset (Design P) :=
+  letI := F.finite.fintype
+  (univ.image F.optimum) ∪ (univ.image F.single)
+
+theorem mem_menu (p : P.models) : F.optimum p ∈ F.menu := by
+  let _ := F.finite.fintype
+  exact mem_union_left _ (mem_image_of_mem _ (mem_univ _))
+
+theorem menu_spec {w : Design P} (hw : w ∈ F.menu) :
+    w.cell.2 = installed P (arms P) ∧ ∀ a, 0 < w.x a → Undominated P a := by
+  let _ := F.finite.fintype
+  rcases mem_union.mp hw with h|h
+  · obtain ⟨p,_,rfl⟩ := mem_image.mp h
+    exact ⟨(F.optimum_spec p).1,(F.optimum_spec p).2.1⟩
+  obtain ⟨a,_,rfl⟩ := mem_image.mp h
+  refine ⟨rfl,fun i hi => ?_⟩
+  by_cases he : i = a.val
+  · exact he.symm ▸ a.property
+  simp [single,he] at hi
+
+def priceFloor (P : Problem A K U R) : ℝ :=
+  (insert 1 (univ.image P.cost)).min' (insert_nonempty _ _)
+
+theorem floor_spec (P : Problem A K U R) : 0 < priceFloor P ∧ ∀ a, priceFloor P ≤ P.cost a := by
+  refine ⟨?_,fun a => min'_le _ _ (mem_insert_of_mem (mem_image_of_mem _ (mem_univ a)))⟩
+  have h : priceFloor P ∈ insert 1 (univ.image P.cost) := min'_mem _ _
+  rcases mem_insert.mp h with he|hm
+  · rw [he]; exact zero_lt_one
+  obtain ⟨a,_,he⟩ := mem_image.mp hm
+  rw [← he]; exact P.pos a
+
+def estimate (h : History A K) (w : Design P) : ℝ :=
+  let V := (F.finite.subset (show Alt P w.cell.1 ⊆ P.models from fun _ hq => hq.1)).toFinset
+  V.inf' (by simpa [V] using F.alt w.cell.1)
+    (fun q => ∑ a, empiricalRate h q a * w.x a)
+
+theorem estimate_spec (h : History A K) (w : Design P) :
+    IsGreatest {v | envelope P w (fun a => empirical (samplesOf a h)) v} (F.estimate h w) := by
+  constructor
+  · intro q hq
+    exact inf'_le _ (by simpa using hq)
+  intro v hv
+  unfold estimate
+  apply le_inf'
+  exact fun q hq => hv q (by simpa using hq)
+
+def slack (H : ℝ) := bandWidth A K F.μ (priceFloor P) H
+
+def lower (H : ℝ) (h : History A K) (w : Design P) :=
+  if h = [] then 0 else F.estimate h w - F.slack H
+
+def upper (H : ℝ) (h : History A K) (w : Design P) :=
+  if h = [] then 1 else F.estimate h w + F.slack H
+
+theorem maximizer (H : ℝ) (h : History A K) :
+    ∃ w ∈ F.menu, ∀ v ∈ F.menu, F.lower H h v ≤ F.lower H h w :=
+  exists_max_image F.menu (F.lower H h) ⟨_,F.mem_menu ⟨F.inhabited.choose,F.inhabited.choose_spec⟩⟩
+
+def pilot (H : ℝ) : Pilot P :=
+  ⟨↑F.menu,F.lower H,F.upper H,fun h => (F.maximizer H h).choose⟩
+
+end Pool
+
+theorem pilot_support (H : ℝ) (a : Fin A) : support H (F.pilot H) a ↔ Undominated P a := by
+  constructor
+  · rintro ⟨_,w,hw,ha⟩
+    exact (F.menu_spec hw.1).2 a ha
+  intro ha
+  refine ⟨?_,F.single ⟨a,ha⟩,⟨?_,by simp [pilot,upper],?_⟩,?_⟩
+  · rintro ⟨b,hb⟩
+    exact ha ⟨b,⟨hb.1.1,hb.2⟩,.inl fun he => hb.1.2 he.1⟩
+  · exact mem_union_right _ (mem_image_of_mem _ (mem_univ _))
+  · intro v _ hv
+    simp [pilot,lower] at hv
+  · simpa [single] using one_div_pos.mpr (P.pos a)
+
+omit [Fintype U] in
+theorem positive_arm (w : Design P) : ∃ a, 0 < w.x a := by
+  by_contra! hn
+  have hz (a) := le_antisymm (hn a) (w.feasible.1 a)
+  have h := w.unit
+  simp [budget,hz] at h
+
+theorem spread {H : ℝ} (hh : 1 ≤ root H) (hr : 3 * bandRadius A K H ≤ F.μ)
+    (hm : p ∈ P.models) {h : History A K} (hp : InRegion (tailRisk H) h p)
+    (hs : PilotSamples H (F.pilot H) h) {w : Design P} (hw : w ∈ F.menu)
+    {z v : Kernel A K} (hz : Tube (tailRisk H) h z) (hv : Tube (tailRisk H) h v)
+    {r : ℝ} (he : envelope P w z r) : envelope P w v (r - F.slack H) := by
+  intro q hq
+  have hdiff (a) : klRates z q a * w.x a - klRates v q a * w.x a ≤
+      F.slack H * (P.cost a * w.x a) := by
+    rcases (w.feasible.1 a).eq_or_lt with ha|ha
+    · simp [← ha]
+    rw [← sub_mul, ← mul_assoc]
+    refine mul_le_mul_of_nonneg_right ?_ ha.le
+    have hn := hs a
+    rw [F.pilot_support,ite_eq_left ((F.menu_spec hw).2 a ha)] at hn
+    have ht := tube_kl_difference hh F.positive F.small hr hp hz hv a hn.ge
+      (F.kernels p hm a).2 (F.kernels q hq.1 a).1 (F.kernels q hq.1 a).2
+    have hμ := F.positive
+    have hb := (floor_spec P).1
+    have h0 : 0 ≤ F.slack H := by unfold slack bandWidth bandRadius; positivity
+    exact ht.trans ((div_mul_cancel₀ _ hb.ne').symm.le.trans
+      (mul_le_mul_of_nonneg_left ((floor_spec P).2 a) h0))
+  have ht := sum_le_sum (s := univ) fun a _ => hdiff a
+  rw [sum_sub_distrib, ← mul_sum, show (∑ a, P.cost a * w.x a) = 1 from w.unit, mul_one] at ht
+  linarith [he q hq]
+
+theorem calibration (hm : p ∈ P.models) :
+    ∀ᶠ δ in 𝓝[>] (0 : ℝ), PilotCalibration p (risk δ) (2 * F.slack (risk δ))
+      (F.pilot (risk δ)) := by
+  have ht : Tendsto (fun δ => 3 * bandRadius A K (risk δ)) (𝓝[>] 0) (𝓝 0) := by
+    simpa [Function.comp_def] using (tendsto_const_nhds (x := (3 : ℝ))).mul
+      ((band_radius_zero A K).comp risk_top)
+  filter_upwards [risk_top.eventually_gt_atTop 0, (root_top.comp risk_top).eventually_ge_atTop 1,
+    ht.eventually_lt_const F.positive] with δ hd hh hr
+  let H := risk δ
+  intro h hs hp
+  have hh' : 1 ≤ root H := hh
+  have hr' : 3 * bandRadius A K H ≤ F.μ := hr.le
+  have htube : Tube (tailRisk H) h (fun a => empirical (samplesOf a h)) :=
+    .inr ⟨h,p,hp,hp,fun _ => le_rfl,rfl⟩
+  change Calibrated H (2 * F.slack H) (F.pilot H) h
+  constructor
+  · intro w hw
+    have hn : h ≠ [] := by
+      obtain ⟨a,ha⟩ := positive_arm w
+      have hc := hs a
+      change _ = if support H (F.pilot H) a then pilotSize H else 0 at hc
+      rw [F.pilot_support,ite_eq_left ((F.menu_spec hw).2 a ha)] at hc
+      have hm' : 0 < pilotSize H := Nat.ceil_pos.mpr (Real.sqrt_pos.mpr hd)
+      intro he
+      simp [he,samplesOf] at hc
+      omega
+    change F.upper H h w - F.lower H h w ≤ _ ∧
+      (∀ z, Tube _ _ z → envelope P w z (F.lower H h w)) ∧
+        ∀ z, Tube _ _ z → ∀ r, envelope P w z r → r ≤ F.upper H h w
+    rw [upper,lower,ite_eq_right hn,ite_eq_right hn]
+    refine ⟨by linarith, fun z hz => F.spread hh' hr' hm hp hs hw htube hz
+      (F.estimate_spec h w).1, fun z hz r he => ?_⟩
+    exact sub_le_iff_le_add.mp ((F.estimate_spec h w).2
+      (F.spread hh' hr' hm hp hs hw hz htube he))
+  rintro ⟨w,hw,h0⟩
+  have hc := (F.maximizer H h).choose_spec
+  refine ⟨hc.1,h0.trans_le (hc.2 _ hw),fun v hv hv0 => ?_⟩
+  unfold quote
+  rw [(F.menu_spec (w := (F.pilot H).choose h) hc.1).1, (F.menu_spec hv).1]
+  exact add_le_add_right (div_le_div_of_nonneg_left hd.le hv0 (hc.2 v hv)) _
+
+end OptimalFamily
+/-! A count-driven compiler for frozen stages. Histories store newest
+observations first, so a stage boundary is recovered by dropping a suffix
+of the draw sequence. Least-filled deficient arms implement round robin. -/
+section Schedule
+omit [Fintype U]
+
+def tally (h : History A K) (a : Fin A) := (samplesOf a h).length
+def totalDraws (n : Fin A → ℕ) := ∑ a, n a
+def past (n : ℕ) (h : History A K) := h.drop (h.length - n)
+
+theorem tally_total (h : History A K) : totalDraws (tally h) = h.length := by
+  induction h with
+  | nil => simp [totalDraws,tally,samplesOf]
+  | cons x h ih =>
+    obtain ⟨b,y⟩ := x
+    have he (a) : tally ((b,y)::h) a = tally h a + if b = a then 1 else 0 := by
+      by_cases ha : b = a
+      · simp [ha,tally,samplesOf]
+      simp [ha,Ne.symm ha,tally,samplesOf]
+    simp [totalDraws,he,sum_add_distrib] at ih ⊢
+    exact ih
+
+theorem past_trans {h t : History A K} (he : past h.length t = h) (hn : h.length ≤ t.length)
+    (m : ℕ) (hm : m ≤ h.length) : past m t = past m h := by
+  have eq := congrArg (List.drop (h.length - m)) he
+  unfold past at *
+  rw [List.drop_drop,show t.length - h.length + (h.length - m) = t.length - m by omega] at eq
+  exact eq
+
+def nextDraw (a₀ : Fin A) (n : Fin A → ℕ) (h : History A K) : Fin A :=
+  let s := univ.filter (fun a => tally h a < n a)
+  if hs : s.Nonempty then (exists_min_image s (tally h) hs).choose else a₀
+
+theorem nextDraw_lt (a₀ : Fin A) (n : Fin A → ℕ) {h : History A K}
+    (hl : h.length < totalDraws n) : tally h (nextDraw a₀ n h) < n (nextDraw a₀ n h) := by
+  have hs : (univ.filter fun a => tally h a < n a).Nonempty := by
+    by_contra hn
+    have he : totalDraws n ≤ totalDraws (tally h) := by
+      exact sum_le_sum fun a _ => le_of_not_gt fun ha => hn ⟨a,mem_filter.mpr ⟨mem_univ _,ha⟩⟩
+    rw [tally_total] at he
+    exact hl.not_ge he
+  simp only [nextDraw,dite_eq_left hs]
+  exact (mem_filter.mp (exists_min_image _ (tally h) hs).choose_spec.1).2
+
+theorem fill_stage (d : Rule A K) (B : History A K → Prop) (n : Fin A → ℕ)
+    (h : History A K) (fuel : ℕ) (hcap : totalDraws n ≤ h.length + fuel)
+    (hb : ∀ a, tally h a ≤ n a)
+    (step : ∀ t : History A K, h.length ≤ t.length → past h.length t = h →
+      t.length < totalDraws n → ¬d.stop t ∧ tally t (d.sel t) < n (d.sel t))
+    (done : ∀ t : History A K, h.length ≤ t.length → past h.length t = h →
+      tally t = n → ∀ r, t.length + r = h.length + fuel → allLeaves d B r t) :
+    allLeaves d B fuel h := by
+  have aux (r : ℕ) (t : History A K) (hlen : t.length + r = h.length + fuel)
+      (ht : h.length ≤ t.length) (hp : past h.length t = h) (hs : ∀ a, tally t a ≤ n a) :
+      allLeaves d B r t := by
+    induction r generalizing t
+    all_goals
+      by_cases he : tally t = n
+      · exact done t ht hp he _ hlen
+      have hl : t.length < totalDraws n := by
+        rw [← tally_total t]
+        have hi : ∃ a, tally t a < n a := by
+          by_contra! hn
+          exact he (funext fun a => le_antisymm (hs a) (hn a))
+        obtain ⟨a,ha⟩ := hi
+        exact sum_lt_sum (fun i _ => hs i) ⟨a,mem_univ _,ha⟩
+    · omega
+    · rename_i r ih
+      obtain ⟨hstop,hsel⟩ := step t ht hp hl
+      rw [allLeaves,ite_eq_right hstop]
+      intro y
+      apply ih
+      · simp only [List.length_cons]; omega
+      · simp only [List.length_cons]; omega
+      · simpa [past,show t.length + 1 - h.length = t.length - h.length + 1 by omega] using hp
+      intro a
+      by_cases ha : a = d.sel t
+      · subst a
+        simpa [tally,samplesOf] using Nat.succ_le_of_lt hsel
+      simpa [tally,samplesOf,ha] using hs a
+  exact aux fuel h rfl le_rfl (by simp [past]) hb
+
+structure Stages (A K : ℕ) where
+  first : Fin A → ℕ
+  second : History A K → Fin A → ℕ
+  last : Fin A → ℕ
+  accept : History A K → History A K → Prop
+  defaultArm : Fin A
+
+namespace Stages
+variable (s : Stages A K)
+
+def readPilot (h : History A K) := past (totalDraws s.first) h
+
+def early (h : History A K) :=
+  h.length = totalDraws (s.second (s.readPilot h)) ∧ s.accept (s.readPilot h) h
+
+def rule : Rule A K where
+  sel h :=
+    if h.length < totalDraws s.first then nextDraw s.defaultArm s.first h
+    else if h.length < totalDraws (s.second (s.readPilot h)) then
+      nextDraw s.defaultArm (s.second (s.readPilot h)) h
+    else nextDraw s.defaultArm s.last h
+  stop h := totalDraws s.first ≤ h.length ∧ s.early h
+  horizon := totalDraws s.last
+
+def Finished (h : History A K) :=
+  ∃ t u : History A K, t.length ≤ u.length ∧ u.length ≤ h.length ∧
+    past t.length h = t ∧ past u.length h = u ∧ tally t = s.first ∧
+    tally u = s.second t ∧
+      ((s.accept t u ∧ h = u ∧ s.early h) ∨
+       (¬s.accept t u ∧ tally h = s.last ∧ ¬s.early h))
+
+theorem run (hcap : ∀ a, s.first a ≤ s.last a)
+    (plan : ∀ t, tally t = s.first → ∀ a,
+      s.first a ≤ s.second t a ∧ s.second t a ≤ s.last a) :
+    Realizes s.rule s.Finished := by
+  apply fill_stage s.rule s.Finished s.first [] (totalDraws s.last)
+  · simpa [totalDraws] using sum_le_sum (s := univ) fun i _ => hcap i
+  · simp [tally,samplesOf]
+  · intro t _ _ hl
+    exact ⟨fun he => hl.not_ge he.1,by
+      simpa only [rule,ite_eq_left hl] using nextDraw_lt s.defaultArm s.first hl⟩
+  intro t _ _ ht r hr
+  have he : totalDraws s.first = t.length := ht ▸ tally_total t
+  have hp (u : History A K) (hu : past t.length u = t) : s.readPilot u = t := by
+    rwa [readPilot,he]
+  apply fill_stage s.rule s.Finished (s.second t) t r
+  · rw [hr,List.length_nil,zero_add]
+    exact sum_le_sum fun a _ => (plan t ht a).2
+  · rw [ht]
+    exact fun a => (plan t ht a).1
+  · intro u hu hu' hl
+    have hne : ¬u.length < totalDraws s.first := by omega
+    refine ⟨fun ha => hl.ne ?_, ?_⟩
+    · simpa only [hp u hu'] using ha.2.1
+    simpa only [rule,ite_eq_right hne,hp u hu',ite_eq_left hl] using
+      nextDraw_lt s.defaultArm (s.second t) hl
+  intro u hu hu' hcnt m hm
+  have hmain : totalDraws (s.second t) = u.length := hcnt ▸ tally_total u
+  have hrem : u.length + m = totalDraws s.last := by simpa using hm.trans hr
+  by_cases ha : s.accept t u
+  · have stop : s.rule.stop u := by
+      change totalDraws s.first ≤ u.length ∧ s.early u
+      rw [early, hp u hu']
+      exact ⟨he.le.trans hu,hmain.symm,ha⟩
+    have done : s.Finished u :=
+      ⟨t,u,hu,le_rfl,hu',by simp [past],ht,hcnt,.inl ⟨ha,rfl,stop.2⟩⟩
+    cases m with
+    | zero => exact done
+    | succ => rw [allLeaves,ite_eq_left stop]; exact done
+  have no (v : History A K) (hv : u.length ≤ v.length) (hv' : past u.length v = u) :
+      s.readPilot v = t ∧ ¬s.early v := by
+    have hvt := hp v ((past_trans hv' hv t.length hu).trans hu')
+    refine ⟨hvt,?_⟩
+    rw [early,hvt,hmain]
+    rintro ⟨heq,hacc⟩
+    have eq : v = u := by simpa [past,heq] using hv'
+    exact ha (eq ▸ hacc)
+  apply fill_stage s.rule s.Finished s.last u m
+  · exact hrem.ge
+  · rw [hcnt]
+    exact fun a => (plan t ht a).2
+  · intro v hv hv' hl
+    obtain ⟨hvt,hn⟩ := no v hv hv'
+    have h1 : ¬v.length < totalDraws s.first := by omega
+    have h2 : ¬v.length < totalDraws (s.second t) := by omega
+    exact ⟨fun hs => hn hs.2,by
+      simpa only [rule,ite_eq_right h1,hvt,ite_eq_right h2] using nextDraw_lt s.defaultArm s.last hl⟩
+  intro v hv hv' hcnt' n hn
+  have hlast : totalDraws s.last = v.length := hcnt' ▸ tally_total v
+  have hz : n = 0 := by omega
+  subst n
+  exact ⟨t,u,hu,hv,(past_trans hv' hv t.length hu).trans hu',hv',ht,hcnt,
+    .inr ⟨ha,hcnt',(no v hv hv').2⟩⟩
+
+end Stages
+
+end Schedule
+
+/-! Both the recovery confidence radius and the rejection penalty are
+controlled by one deterministic cap. The estimates hold eventually as
+δ decreases, uniformly over the finite family. -/
+omit [Fintype U] in
+theorem cap_margin (A K : ℕ) {c : ℝ} (hc : 0 < c) :
+    ∀ᶠ δ in 𝓝[>] (0 : ℝ),
+      risk (δ/4) + Real.log A + (A : ℝ) * ((K-1 : ℕ) : ℝ) *
+        Real.log ((cap (risk δ) : ℝ) + 1) ≤ c * cap (risk δ) := by
+  filter_upwards [self_mem_nhdsWithin, reserve_covers A K, risk_top.eventually_gt_atTop 2,
+    risk_top.eventually_ge_atTop (Real.log 2 + Real.log A),
+    risk_top.eventually_ge_atTop (4/c)] with δ hd hr h2 ha ht
+  have hd' : 0 < δ := hd
+  let H := risk δ
+  have hh : 2 < H := h2
+  have hh' : 0 < H := by linarith
+  have hroot : 1 ≤ root H := by
+    have h1 : 1 ≤ Real.sqrt H := by nlinarith [Real.sq_sqrt hh'.le,Real.sqrt_nonneg H]
+    unfold root
+    nlinarith [Real.sq_sqrt (Real.sqrt_nonneg H),Real.sqrt_nonneg (Real.sqrt H)]
+  have htar : target H ≤ 2*H := by
+    have hl := pow_le_pow_right₀ hroot (show 3 ≤ 4 by decide)
+    rw [root_four hh'] at hl
+    unfold target
+    linarith
+  have hlog : risk (δ/4) = risk (δ/2) + Real.log 2 := by
+    rw [risk,risk,← Real.log_mul (by positivity) (by norm_num)]
+    congr 1
+    field_simp
+    ring
+  have he : 3*H ≤ c * cap H := by
+    have h4 : 4 ≤ H * c := (div_le_iff₀ hc).mp ht
+    have hf : H^2 < (cap H : ℝ) + 1 := Nat.lt_floor_add_one _
+    have h3 : 3*H ≤ 4*(H-1/H) := by
+      rw [mul_sub,← mul_div_assoc,le_sub_comm,div_le_iff₀ hh']
+      nlinarith
+    refine h3.trans ?_
+    have hx : (H ^ 2 - 1) / H = H - 1/H := by field_simp
+    rw [← hx, ← mul_div_assoc, div_le_iff₀ hh']
+    nlinarith [mul_le_mul_of_nonneg_right h4 (show 0 ≤ H^2-1 by nlinarith),
+      mul_le_mul_of_nonneg_left (show H^2-1 ≤ (cap H : ℝ) by linarith) (mul_pos hh' hc).le]
+  rw [hlog]
+  unfold H at he htar
+  linarith
+
+omit [Fintype U] in
+theorem pilot_fits :
+    ∀ᶠ δ in 𝓝[>] (0 : ℝ), pilotSize (risk δ) ≤ cap (risk δ) := by
+  filter_upwards [risk_top.eventually_gt_atTop 2] with δ h
+  apply Nat.le_floor
+  have hn : 0 < risk δ := by linarith
+  have hs : Real.sqrt (risk δ) ≤ risk δ := by nlinarith [Real.sq_sqrt hn.le]
+  exact (Nat.ceil_lt_add_one (Real.sqrt_nonneg _)).le.trans (by nlinarith)
+
+def recoveryCounts (P : Problem A K U R) (H : ℝ) (a : Fin A) :=
+  if Undominated P a then cap H else 0
+
+omit [Fintype U] in
+theorem recovery_test (hK : 1 ≤ K) (hq : Positive q) {a : Fin A} (ha : Undominated P a)
+    {ε δ : ℝ} (hd : 0 < δ) (he : 0 < ε) (hsep : 2 * ε ≤ l1 (p a) (q a))
+    (hn : 0 < cap (risk δ))
+    (margin : risk (δ/4) + Real.log A + (A : ℝ) * ((K-1 : ℕ) : ℝ) *
+      Real.log ((cap (risk δ) : ℝ) + 1) ≤ ε^2/2 * cap (risk δ))
+    {h : History A K} (counts : tally h = recoveryCounts P (risk δ))
+    (good : InRegion (δ/4) h p) : jointLikelihood q h ≤ δ/4 * jointMix h := by
+  let n := cap (risk δ)
+  have ha' : (samplesOf a h).length = n := by
+    change tally h a = n
+    rw [counts,recoveryCounts,ite_eq_left ha]
+  have hn' : 0 < (n : ℝ) := by exact_mod_cast hn
+  have hA : 0 < A := (Nat.zero_le a.val).trans_lt a.isLt
+  have ha1 : (1 : ℝ) ≤ A := by exact_mod_cast hA
+  have hlog : Real.log (A / (δ/4)) = Real.log A + risk (δ/4) := by
+    rw [risk,← Real.log_mul (by positivity) (by positivity),← mul_div_assoc,mul_one]
+  have hpen : 0 ≤ ((K-1 : ℕ) : ℝ) * Real.log ((n : ℝ)+1) :=
+    mul_nonneg (by positivity) (Real.log_nonneg (by linarith))
+  have hb : 2 * radius A K (δ/4) n ≤ ε := by
+    unfold radius
+    rw [hlog,max_eq_right (show (1 : ℝ) ≤ n by exact_mod_cast hn)]
+    rw [← le_div_iff₀' (by norm_num : (0 : ℝ) < 2),Real.sqrt_le_iff]
+    refine ⟨by positivity,(div_le_iff₀ (by positivity)).mpr ?_⟩
+    have ht := mul_le_mul_of_nonneg_right ha1 hpen
+    unfold n at *
+    linarith
+  have hlen : 0 < (samplesOf a h).length := ha'.symm ▸ hn
+  have hnear := (good a).2 hlen
+  rw [ha'] at hnear
+  have hd' : ε ≤ l1 (empirical (samplesOf a h)) (q a) := by
+    linarith [l1_triangle (p a) (empirical (samplesOf a h)) (q a)]
+  have hpins := pinsker_l1_le_sqrt_two_kl (empirical_simplex hlen) (hq.1 a)
+    (fun y _ => hq.2 a y)
+  have hnn (b) : 0 ≤ empiricalRate h q b := empirical_nn (hq.1 b) (hq.2 b)
+  have hs : ε^2/2 ≤ empiricalRate h q a := by
+    have ht := (mul_self_le_mul_self he.le (hd'.trans hpins)).trans_eq
+      (Real.mul_self_sqrt (mul_nonneg (by norm_num) (hnn a)))
+    unfold empiricalRate
+    linarith
+  apply (a2_cross_mul_iff_ratio_on_pos (by positivity)
+    (jointLikelihood_pos (q := q) (h := h) fun b y _ => hq.2 b y)).mpr
+  apply laplace_batch_rejects hK hq (by positivity) h n
+  · intro b
+    change tally h b ≤ n
+    rw [counts,recoveryCounts]
+    split <;> simp [n]
+  refine le_trans ?_ (single_le_sum (s := univ) (f := fun b => empiricalRate h q b * visits h b)
+    (fun b _ => mul_nonneg (hnn b) (by unfold visits; positivity)) (mem_univ a))
+  rw [visits,ha']
+  exact le_trans (by unfold n; linarith [Real.log_nonneg ha1])
+    (mul_le_mul_of_nonneg_right hs hn'.le)
+
+namespace OptimalFamily
+variable (F : OptimalFamily P)
+
+omit [Fintype U] in
+theorem separated (hp : p ∈ P.models) {w : Design P} (hw : ∀ a, 0 < w.x a → Undominated P a)
+    (henv : envelope P w p (F.rate p)) (hq : q ∈ Alt P w.cell.1) :
+    ∃ a, Undominated P a ∧ 0 < l1 (p a) (q a) := by
+  by_contra! hn
+  have hz (a) : klRates p q a * w.x a = 0 := by
+    rcases (w.feasible.1 a).eq_or_lt with ha|ha
+    · rw [← ha,mul_zero]
+    have he (y) : p a y = q a y := by
+      apply sub_eq_zero.mp
+      exact abs_nonpos_iff.mp ((single_le_sum (s := univ) (f := fun z => |p a z - q a z|)
+        (fun _ _ => abs_nonneg _) (mem_univ y)).trans (hn a (hw a ha)))
+    simp [klRates,klDiv,kl,he,div_self ((F.pos q hq.1).2 a _).ne']
+  have hg := (F.gap p hp).trans_le (henv q hq)
+  simp [hz] at hg
+
+omit [Fintype U] in
+include F in
+theorem recovery_ready (hK : 1 ≤ K) :
+    ∀ᶠ δ in 𝓝[>] (0 : ℝ), ∀ p ∈ P.models, ∀ h, tally h = recoveryCounts P (risk δ) →
+      InRegion (δ/4) h p → ∃ r, rejects P (δ/4) h r := by
+  refine F.finite.eventually_all.mpr fun p hp => ?_
+  let w := F.optimum ⟨p,hp⟩
+  have hf := F.finite.subset (show Alt P w.cell.1 ⊆ P.models from fun _ hq => hq.1)
+  suffices ∀ᶠ δ in 𝓝[>] (0 : ℝ), ∀ q ∈ Alt P w.cell.1, ∀ h,
+      tally h = recoveryCounts P (risk δ) → InRegion (δ/4) h p →
+      jointLikelihood q h ≤ δ/4 * jointMix h by
+    filter_upwards [this] with δ ht h hc hi
+    exact ⟨w.cell.1,fun q hq => ht q hq h hc hi⟩
+  refine hf.eventually_all.mpr fun q hq => ?_
+  obtain ⟨a,ha,he⟩ := F.separated hp (F.optimum_spec ⟨p,hp⟩).2.1
+    (F.optimum_spec ⟨p,hp⟩).2.2 hq
+  let ε := l1 (p a) (q a) / 2
+  have he' : 0 < ε := by unfold ε; positivity
+  filter_upwards [self_mem_nhdsWithin, pilot_fits, risk_top.eventually_gt_atTop 0,
+    cap_margin A K (show 0 < ε^2/2 by positivity)] with δ hd hf' hh hcap h hc hi
+  have hn : 0 < pilotSize (risk δ) := Nat.ceil_pos.mpr (Real.sqrt_pos.mpr hh)
+  exact recovery_test hK (F.pos q hq.1) ha hd he' (by unfold ε; linarith)
+    (hn.trans_le hf') hcap hc hi
+end OptimalFamily
+
+namespace OptimalFamily
+variable (F : OptimalFamily P)
+
+omit [Fintype U] in
+include F in
+theorem has_arm : ∃ a, Undominated P a := by
+  obtain ⟨p,hp⟩ := F.inhabited
+  obtain ⟨a,ha⟩ := positive_arm (F.optimum ⟨p,hp⟩)
+  exact ⟨a,(F.optimum_spec ⟨p,hp⟩).2.1 a ha⟩
+
+def firstCounts (P : Problem A K U R) (H : ℝ) (a : Fin A) :=
+  if Undominated P a then pilotSize H else 0
+
+def rateFloor (P : Problem A K U R) (H : ℝ) := target H / (unitAll P * cap H)
+
+def mainCounts (H : ℝ) (h : History A K) (a : Fin A) :=
+  let w := (F.pilot H).choose h
+  let v := max (F.lower H h w) (rateFloor P H)
+  min (recoveryCounts P H a) (tally h a + ⌈target H / v * w.x a⌉₊)
+
+def stages (δ : ℝ) : Stages A K :=
+  let H := max 2 (risk δ)
+  ⟨firstCounts P H,F.mainCounts H,recoveryCounts P H,
+    fun t u => rejects P (δ/2) u (((F.pilot H).choose t).cell.1),F.has_arm.choose⟩
+
+omit [Fintype U] in
+/-- The floor can only change a plan that would exceed the cap. -/
+theorem main_agrees {H : ℝ} (hh : 0 < H) {t : History A K}
+    (ht : tally t = firstCounts P H)
+    (h0 : 0 < F.lower H t ((F.pilot H).choose t))
+    (fit : ∀ a, plannedCounts H (F.pilot H) t a ≤ cap H) :
+    F.mainCounts H t = plannedCounts H (F.pilot H) t := by
+  let w := (F.pilot H).choose t
+  let v := F.lower H t w
+  have hv : 0 < v := h0
+  have htarget : 0 < target H := add_pos hh (pow_pos (root_pos hh) _)
+  have bound (a) : target H / v * w.x a ≤ (cap H : ℝ) := by
+    refine (Nat.le_ceil _).trans (Nat.cast_le.mpr ?_)
+    exact (Nat.le_add_left (frozenCount H (F.pilot H) t a) _).trans (fit a)
+  have he : target H / v ≤ unitAll P * cap H := by
+    have h := sum_le_sum (s := univ) fun a _ =>
+      mul_le_mul_of_nonneg_left (bound a) (P.pos a).le
+    simp only [mul_left_comm (P.cost _) (target H / v),← mul_sum,← sum_mul,
+      show (∑ a, P.cost a * w.x a) = 1 from w.unit,mul_one] at h
+    exact h
+  have hf : rateFloor P H ≤ v :=
+    (div_le_iff₀ ((div_pos htarget hv).trans_le he)).mpr
+      (((div_le_iff₀ hv).mp he).trans_eq (mul_comm _ _))
+  funext a
+  change min (recoveryCounts P H a) (tally t a + ⌈target H / max v (rateFloor P H) * w.x a⌉₊) = _
+  rw [max_eq_left hf]
+  apply min_eq_right
+  by_cases ha : Undominated P a
+  · rw [recoveryCounts,ite_eq_left ha]; exact fit a
+  have hz : w.x a = 0 := le_antisymm (le_of_not_gt fun h => ha
+    ((F.menu_spec (F.maximizer H t).choose_spec.1).2 a h)) (w.feasible.1 a)
+  simp [ht,firstCounts,ha,hz]
+
+omit [Fintype U] in
+theorem stages_run {δ : ℝ} (hh : 2 ≤ risk δ) (hf : pilotSize (risk δ) ≤ cap (risk δ)) :
+    Realizes (F.stages δ).rule (F.stages δ).Finished := by
+  have he (a) : (F.stages δ).first a ≤ (F.stages δ).last a := by
+    simp only [stages,max_eq_right hh,firstCounts,recoveryCounts]
+    split <;> first | exact hf | exact le_rfl
+  apply Stages.run _ he
+  intro t ht a
+  refine ⟨le_min (he a) ?_,min_le_left _ _⟩
+  rw [← ht]
+  exact Nat.le_add_right _ _
+
+theorem finished_phased {δ : ℝ} (hh : 2 ≤ risk δ) {h : History A K}
+    (run : (F.stages δ).Finished h) : Phased P δ (F.pilot (risk δ)) h := by
+  obtain ⟨t,u,htu,huh,ht,hu,hfirst,hmain,done⟩ := run
+  let H := risk δ
+  have hpos : 0 < H := by unfold H; linarith
+  have ht' : tally t = firstCounts P H := by simpa only [stages,max_eq_right hh] using hfirst
+  have hu' : tally u = F.mainCounts H t := by simpa only [stages,max_eq_right hh] using hmain
+  have hb : ∀ a, tally h a ≤ recoveryCounts P H a := by
+    intro a
+    rcases done with ⟨_,rfl,_⟩|⟨_,hl,_⟩
+    · rw [hu']; exact min_le_left _ _
+    rw [hl]
+    simp only [stages,max_eq_right hh,H,le_refl]
+  refine ⟨fun a => (hb a).trans ?_,h.length-t.length,Nat.sub_le _ _,h.length-u.length,
+    Nat.sub_le_sub_left htu _,?_⟩
+  · unfold recoveryCounts
+    split <;> first | exact le_rfl | exact Nat.zero_le _
+  unfold past at ht hu
+  dsimp only
+  rw [ht,hu]
+  constructor
+  · intro a
+    rw [F.pilot_support]
+    exact congrFun ht' a
+  rintro ⟨h0,fit⟩
+  refine ⟨fun a => congrFun (hu'.trans (F.main_agrees hpos ht' h0 fit)) a,fun rej => ?_⟩
+  have ha : (F.stages δ).accept t u := by simpa only [stages,max_eq_right hh] using rej
+  rcases done with ⟨_,rfl,_⟩|⟨hn,_,_⟩
+  · exact Nat.sub_self _
+  exact (hn ha).elim
+
+/-- At recovery expiry use a passing answer if one exists. The fixed default
+is charged separately to the confidence failure event. -/
+def answer (δ : ℝ) (h : History A K) : R :=
+  let s := F.stages δ
+  if s.early h then ((F.pilot (max 2 (risk δ))).choose (s.readPilot h)).cell.1
+  else if hr : ∃ r, rejects P (δ/4) h r then hr.choose
+  else (F.optimum ⟨F.inhabited.choose,F.inhabited.choose_spec⟩).cell.1
+
+end OptimalFamily
+
+/-- The installed ideal is the union of prerequisites of the arms used,
+including on off-tree inputs to the output map. -/
+def buildA3Rule (F : OptimalFamily P) (δ : ℝ) : Experiment P where
+  rule := (F.stages δ).rule
+  out h := (F.answer δ h, installed P (univ.filter fun a => 0 < visits h a))
+  legal _ a ha _ hu := ⟨a,mem_filter.mpr ⟨mem_univ _,ha⟩,hu⟩
+
+omit [Fintype U] in
+theorem Realizes.mono {B C : History A K → Prop} (hr : Realizes d B)
+    (hc : ∀ h, B h → C h) : Realizes d C := by
+  suffices ∀ n h, allLeaves d B n h → allLeaves d C n h from this _ _ hr
+  intro n
+  induction n with
+  | zero => exact hc
+  | succ n ih =>
+    intro h
+    rw [allLeaves,allLeaves]
+    split
+    · exact hc _
+    exact fun hh y => ih _ (hh y)
+
+omit [Fintype U] in
+theorem a3_uniform_correct (F : OptimalFamily P) (hK : 1 ≤ K) :
+    ∀ᶠ δ in 𝓝[>] (0 : ℝ), Correct (buildA3Rule F δ) δ := by
+  filter_upwards [self_mem_nhdsWithin, risk_top.eventually_ge_atTop 2, pilot_fits,
+    F.recovery_ready hK] with δ hd hh hf ready
+  have hd' : 0 < δ := hd
+  have h4 : 0 < δ/4 := by positivity
+  let s := F.stages δ
+  have run : Realizes (buildA3Rule F δ).rule s.Finished := F.stages_run hh hf
+  refine phased_issuance_correct hK F.pos hd' (fun h => ¬s.early h)
+    (run.mono fun h _ hn => ?_) (fun q hq => ?_)
+  · have he := not_not.mp hn
+    change rejects P (δ/2) h (F.answer δ h)
+    unfold OptimalFamily.answer
+    dsimp only
+    rw [ite_eq_left he]
+    exact he.2
+  have hp := F.pos q hq
+  let G := EveryPrefix (fun t => InRegion (δ/4) t q)
+  have hcov : 1 - δ/4 ≤ mean s.rule q (fun h => eventValue (G h)) :=
+    common_confidence hK hp.1 _ h4
+  have bound (h) (hr : s.Finished h) :
+      eventValue (¬s.early h ∧ ¬P.good q (F.answer δ h)) ≤
+        δ/4 * joint q h + (1 - eventValue (G h)) := by
+    have hn := mul_nonneg h4.le (show 0 ≤ joint q h from
+      prod_nonneg fun a _ => capital_nn hK hp.1 a h)
+    have hg : 0 ≤ 1 - eventValue (G h) := sub_nonneg.mpr (ev_range _).2
+    by_cases hb : ¬s.early h ∧ ¬P.good q (F.answer δ h)
+    · rw [show eventValue (¬s.early h ∧ ¬P.good q (F.answer δ h)) = 1 by
+        simp [eventValue,hb]]
+      by_cases hi : G h
+      · obtain ⟨_,_,_,_,_,_,_,_,done⟩ := hr
+        have hc : tally h = recoveryCounts P (risk δ) := by
+          rcases done with ⟨_,_,he⟩|⟨_,ht,_⟩
+          · exact (hb.1 he).elim
+          simpa only [s,OptimalFamily.stages,max_eq_right hh] using ht
+        have hreg : InRegion (δ/4) h q := by
+          simpa using (everyPrefix_iff _ _).mp hi 0 (Nat.zero_le _)
+        have hex := ready q hq h hc hreg
+        have hr' : rejects P (δ/4) h (F.answer δ h) := by
+          unfold OptimalFamily.answer
+          dsimp only
+          rw [ite_eq_right hb.1,dite_eq_left hex]
+          exact hex.choose_spec
+        have hx := (a2_cross_mul_iff_ratio_on_pos h4
+          (jointLikelihood_pos (q := q) (h := h) fun a y _ => hp.2 a y)).mp (hr' q ⟨hq,hb.2⟩)
+        rw [mul_comm]
+        exact ((div_le_iff₀ h4).mp hx).trans (le_add_of_nonneg_right hg)
+      simpa [eventValue,hi] using hn
+    simpa only [eventValue,ite_eq_right hb] using add_nonneg hn hg
+  have ht := mean_on_leaves hp.1 run bound
+  change mean s.rule q _ ≤ _
+  refine ht.trans ?_
+  rw [mean_add,mean_mul,mean_sub,mean_const _ hp.1]
+  have hj := mul_le_of_le_one_right h4.le (stopped_joint hK hp.1 s.rule)
+  change δ/4 * mean s.rule q (joint q) + (1 - mean s.rule q (fun h => eventValue (G h))) ≤ δ/2
+  linarith
+
+/-- A single deterministic family of experiments, with no true-kernel
+argument, is uniformly correct for all sufficiently small positive risks.
+The optimization input consists only of attained model optima. The proof
+constructs the menu, confidence bands, sampling tree, checkpoint, capped
+recovery and default. In particular, no oracle for a successful run, error
+probability, or cost bound is an input. -/
+theorem a3_constructive_asymptotically_optimal_algorithm [Fintype R]
+    (F : OptimalFamily P) (hK : 1 ≤ K) :
+    (∀ᶠ δ in 𝓝[>] (0 : ℝ), Correct (buildA3Rule F δ) δ) ∧
+      ∀ p ∈ P.models, Tendsto (fun δ => expected (buildA3Rule F δ) p / Real.log (1/δ))
+        (𝓝[>] 0) (𝓝 (1 / F.rate p)) := by
+  have hc := a3_uniform_correct F hK
+  refine ⟨hc,fun p hp => ?_⟩
+  have hw : Tendsto (fun δ => 2 * F.slack (risk δ)) (𝓝[>] 0) (𝓝 0) := by
+    simpa only [OptimalFamily.slack,mul_zero] using (tendsto_const_nhds (x := (2 : ℝ))).mul
+      (band_width_zero A K F.μ (OptimalFamily.priceFloor P))
+  refine a3_first_order_asymptotic_exact_limit (buildA3Rule F) hK (F.pos p hp) hp F.pos
+    F.finite (fun r _ => F.alt r) (F.best p hp) (F.gap p hp) hc hw
+    (c := fun δ => F.pilot (risk δ)) (F.calibration hp) ?_ ?_
+  · exact Eventually.of_forall fun _ =>
+      ⟨_,F.mem_menu ⟨p,hp⟩,(F.optimum_spec ⟨p,hp⟩).2.2⟩
+  filter_upwards [risk_top.eventually_ge_atTop 2,pilot_fits] with δ hh hf
+  exact (F.stages_run hh hf).mono fun _ hr => F.finished_phased hh hr
 
 end Optimality
 

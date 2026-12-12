@@ -226,6 +226,18 @@ theorem k2_executable_overflow_gap (B K L : ℕ) {t : ℕ} (ht : 0 < t)
   exact k2_or_aware_lagrangian_dual_bound I (by positivity)
     (fun o => by unfold μ; positivity) (mem_filter.mp hz).2.1
 
+/-- Feasibility places the incumbent below OPT, so the executable certificate
+bounds a nonnegative loss even when the incumbent is already optimal. -/
+theorem k2_fitted_incumbent_overflow_gap (B K L : ℕ) {t : ℕ} (ht : 0 < t)
+    (M : O → ℕ) (inc : Finset (Fin n)) (hinc : Fits I B K inc) :
+    0 ≤ (optimum I B K : ℝ) - value I inc ∧
+    (optimum I B K : ℝ) - value I inc ≤ (upperNumerator I B L t M : ℝ) / t - value I inc ∧
+    0 ≤ (upperNumerator I B L t M : ℝ) / t - value I inc := by
+  have lo : 0 ≤ (optimum I B K : ℝ) - value I inc :=
+    sub_nonneg.mpr (by exact_mod_cast le_optimum I hinc)
+  have hi := k2_executable_overflow_gap I B K L ht M inc
+  exact ⟨lo, hi, lo.trans hi⟩
+
 end Network
 
 /-- Two proofs of the same obligation share the same byte. A positive
@@ -873,6 +885,281 @@ theorem k3_best_reward (Ps : Components) (V B K : ℕ)
     exact (spec i).mp (mem_filter.mp hi).2
   · rintro w ⟨s',b',ha',hs',hb'⟩
     exact le_sup (f := Fin.val) (mem w s' b' ha' hs' hb')
+
+/-! ### From local atom subsets to the global optimum -/
+
+/-- Component names are their atom sets. Explicit obligation ownership also
+places proofs with empty prerequisite masks in exactly one component. -/
+structure ComponentSelection (U G O : Type) where
+  base : Selection U G O
+  atomOwner : U → Finset U
+  obligationOwner : O → Finset U
+
+section ComponentProfiles
+
+variable [DecidableEq U] (I : ComponentSelection U G O)
+
+/-- Each atom belongs to exactly its owner's block. All alternatives for
+one obligation, including their prerequisites, stay in the same block. -/
+structure IndependentComponents (C : List (Finset U)) : Prop where
+  nodup : C.Nodup
+  cover : ∀ u, I.atomOwner u ∈ C
+  fibers : ∀ D ∈ C, ∀ u, u ∈ D ↔ I.atomOwner u = D
+  owners : ∀ o ∈ I.base.obligations, I.obligationOwner o ∈ C
+  locality : ∀ o ∈ I.base.obligations, ∀ g ∈ I.base.alternatives o,
+    ∀ u ∈ I.base.atoms g, I.atomOwner u = I.obligationOwner o
+
+def localProfile (D Z : Finset U) : Profile :=
+  ⟨spend I.base.bytes Z, spend I.base.slots Z,
+    value (restrictComponent I.base I.obligationOwner D) Z⟩
+
+def componentProfiles (D : Finset U) : Finset Profile :=
+  D.powerset.image (localProfile I D)
+
+def profileSum (C : List (Finset U)) (z : Finset U → Finset U) (f : Profile → ℕ) :=
+  ∑ D ∈ C.toFinset, f (localProfile I D (z D))
+
+/-- A tuple of profiles can be lifted to one subset per block, even when
+several different subsets have the same profile. -/
+theorem component_profile_choices (C : List (Finset U)) (hn : C.Nodup) (v s b : ℕ) :
+    Attains (C.map (componentProfiles I)) v s b ↔
+      ∃ z : Finset U → Finset U, (∀ D ∈ C, z D ⊆ D) ∧
+        v = profileSum I C z Profile.reward ∧ s = profileSum I C z Profile.slots ∧
+        b = profileSum I C z Profile.bytes := by
+  induction C generalizing v s b with
+  | nil =>
+    constructor
+    · intro h
+      cases h
+      exact ⟨fun _ => ∅, by simp [profileSum]⟩
+    · rintro ⟨z, _, hv, hs, hb⟩
+      simp only [profileSum, List.toFinset_nil, sum_empty] at hv hs hb
+      subst v s b
+      exact .nil
+  | cons D C ih =>
+    obtain ⟨hd, hn⟩ := List.nodup_cons.mp hn
+    have splitSum (z w : Finset U → Finset U) (ht : ∀ E ∈ C, z E = w E) (f : Profile → ℕ) :
+        profileSum I (D :: C) z f = f (localProfile I D (z D)) + profileSum I C w f := by
+      unfold profileSum
+      rw [List.toFinset_cons, sum_insert (by simpa using hd : D ∉ C.toFinset)]
+      congr 1
+      exact sum_congr rfl fun E he => by rw [ht E (List.mem_toFinset.mp he)]
+    rw [List.map_cons]
+    constructor
+    · intro h
+      cases h with
+      | @cons _ _ p v' s' b' hp ha =>
+        obtain ⟨T, hT, rfl⟩ := mem_image.mp hp
+        obtain ⟨w, hw, rfl, rfl, rfl⟩ := (ih hn _ _ _).mp ha
+        let z := fun E => if E = D then T else w E
+        have tailEq (E) (he : E ∈ C) : z E = w E := by
+          have hne : E ≠ D := fun e => hd (e ▸ he)
+          simp [z, hne]
+        refine ⟨z, ?_, ?_⟩
+        · intro E he
+          rcases List.mem_cons.mp he with rfl | he
+          · simpa [z] using mem_powerset.mp hT
+          · rw [tailEq E he]
+            exact hw E he
+        · simp [splitSum z w tailEq, show z D = T by simp [z]]
+    · rintro ⟨z, hz, rfl, rfl, rfl⟩
+      simp only [splitSum z z (fun _ _ => rfl)]
+      exact .cons (p := localProfile I D (z D))
+        (mem_image.mpr ⟨z D, mem_powerset.mpr (hz D (by simp)), rfl⟩)
+        ((ih hn _ _ _).mpr ⟨z, fun E he => hz E (List.mem_cons_of_mem _ he), rfl, rfl, rfl⟩)
+
+variable [Fintype U]
+
+/-- Reindex the owner sums by the listed blocks. Unlisted owner labels
+carry neither atoms nor obligations. -/
+theorem component_profile_totals (C : List (Finset U)) (h : IndependentComponents I C)
+    (z : Finset U → Finset U) (Z : Finset U)
+    (hz : ∀ D ∈ C, Z.filter (fun u => I.atomOwner u = D) = z D) :
+    profileSum I C z Profile.reward = value I.base Z ∧
+    profileSum I C z Profile.slots = spend I.base.slots Z ∧
+    profileSum I C z Profile.bytes = spend I.base.bytes Z := by
+  let part := fun D => Z.filter fun u => I.atomOwner u = D
+  have eq (f : Profile → ℕ) (zero : f ⟨0,0,0⟩ = 0) :
+      profileSum I C z f = ∑ D, f (localProfile I D (part D)) := by
+    calc
+      _ = ∑ D ∈ C.toFinset, f (localProfile I D (part D)) :=
+        sum_congr rfl fun D hd => congrArg (fun T => f (localProfile I D T))
+          (hz D (List.mem_toFinset.mp hd)).symm
+      _ = _ := by
+        apply sum_subset (subset_univ _)
+        intro D _ hd
+        have emptyAtoms : part D = ∅ := filter_eq_empty_iff.mpr fun u _ hu =>
+          hd (List.mem_toFinset.mpr (hu ▸ h.cover u))
+        have emptyObligations : (restrictComponent I.base I.obligationOwner D).obligations = ∅ :=
+          filter_eq_empty_iff.mpr fun o ho he =>
+            hd (List.mem_toFinset.mpr (he ▸ h.owners o ho))
+        simpa only [localProfile, emptyAtoms, spend, value, emptyObligations, sum_empty] using zero
+  obtain ⟨hv, hb, hs⟩ := k3_independent_component_additive I.base I.atomOwner
+    I.obligationOwner h.locality Z
+  exact ⟨(eq Profile.reward rfl).trans hv, (eq Profile.slots rfl).trans hs,
+    (eq Profile.bytes rfl).trans hb⟩
+
+/-- Restriction and union preserve all three coordinates exactly. No
+capacity test or dominance pruning takes place in this correspondence. -/
+theorem k3_selection_iff_component_profiles (C : List (Finset U)) (h : IndependentComponents I C)
+    (v s b : ℕ) :
+    (∃ Z, value I.base Z = v ∧ spend I.base.slots Z = s ∧ spend I.base.bytes Z = b) ↔
+      Attains (C.map (componentProfiles I)) v s b := by
+  rw [component_profile_choices I C h.nodup]
+  constructor
+  · rintro ⟨Z, rfl, rfl, rfl⟩
+    let z := fun D => Z.filter fun u => I.atomOwner u = D
+    obtain ⟨hv, hs, hb⟩ := component_profile_totals I C h z Z (fun _ _ => rfl)
+    exact ⟨z, fun D hd u hu => (h.fibers D hd u).mpr (mem_filter.mp hu).2,
+      hv.symm, hs.symm, hb.symm⟩
+  · rintro ⟨z, hz, rfl, rfl, rfl⟩
+    let Z := C.toFinset.biUnion z
+    have part (D) (hd : D ∈ C) : Z.filter (fun u => I.atomOwner u = D) = z D := by
+      ext u
+      constructor
+      · intro hu
+        obtain ⟨hu, huD⟩ := mem_filter.mp hu
+        obtain ⟨E, he, hue⟩ := mem_biUnion.mp hu
+        have he' := List.mem_toFinset.mp he
+        have eq := (h.fibers E he' u).mp (hz E he' hue)
+        rw [← huD, eq]
+        exact hue
+      · intro hu
+        exact mem_filter.mpr ⟨mem_biUnion.mpr ⟨D, List.mem_toFinset.mpr hd, hu⟩,
+          (h.fibers D hd u).mp (hz D hd hu)⟩
+    obtain ⟨hv, hs, hb⟩ := component_profile_totals I C h z Z part
+    exact ⟨Z, hv.symm, hs.symm, hb.symm⟩
+
+/-- The sum of all obligation rewards supplies a computable row bound
+without consulting the optimum or assuming an attainable reward. -/
+theorem k3_independent_selection_dp_exact (C : List (Finset U)) (h : IndependentComponents I C)
+    (B K : ℕ) :
+    bestReward (C.map (componentProfiles I)) (∑ o ∈ I.base.obligations, I.base.reward o) B K =
+      optimum I.base B K := by
+  have corr := k3_selection_iff_component_profiles I C h
+  have bound (v s b) (ha : Attains (C.map (componentProfiles I)) v s b) :
+      v ≤ ∑ o ∈ I.base.obligations, I.base.reward o := by
+    obtain ⟨Z, rfl, _, _⟩ := (corr _ _ _).mpr ha
+    unfold value
+    exact sum_le_sum fun _ _ => by split <;> simp
+  have blank := (corr (value I.base ∅) 0 0).mp ⟨∅, rfl, by simp [spend]⟩
+  have spec := k3_best_reward (C.map (componentProfiles I)) _ B K
+    (fun v s b ha _ _ => bound v s b ha) ⟨_, _, _, blank, Nat.zero_le _, Nat.zero_le _⟩
+  apply le_antisymm
+  · obtain ⟨s, b, ha, hs, hb⟩ := spec.1
+    obtain ⟨Z, hv, rfl, rfl⟩ := (corr _ _ _).mpr ha
+    rw [← hv]
+    exact le_optimum _ ⟨hb, hs⟩
+  · refine optimum_le _ fun Z hz => spec.2 ⟨_, _, ?_, hz.2, hz.1⟩
+    exact (corr _ _ _).mp ⟨Z, rfl, rfl, rfl⟩
+
+end ComponentProfiles
+
+/-! ### Eliminating the byte capacity -/
+
+/-- For nonnegative byte sizes, the bound on all sets of size at most K
+is the top-min(K, |U|) sum condition. Positive slots imply that size bound. -/
+theorem k3_byte_cap_redundant_of_pos_slots (I : Selection U G O) (B K : ℕ)
+    (pos : ∀ u, 1 ≤ I.slots u)
+    (topK : ∀ T : Finset U, T.card ≤ K → spend I.bytes T ≤ B) (Z : Finset U) :
+    Fits I B K Z ↔ spend I.slots Z ≤ K := by
+  have card : Z.card ≤ spend I.slots Z := by
+    simpa [spend] using sum_le_sum (s := Z) (fun u _ => pos u)
+  exact ⟨And.right, fun hs => ⟨topK Z (card.trans hs), hs⟩⟩
+
+section SlotOnly
+
+variable [DecidableEq U] (I : ComponentSelection U G O)
+
+/-- The reduced solver computes only (slots, reward), including for the
+empty local subset. It never evaluates an atom's byte size. -/
+def slotOptions (D : Finset U) : Finset (ℕ × ℕ) :=
+  D.powerset.image fun Z =>
+    (spend I.base.slots Z, value (restrictComponent I.base I.obligationOwner D) Z)
+
+/-- One rolling row indexed solely by remaining slots. -/
+def slotOnlyDP (K : ℕ) : List (Finset U) → Vector ℕ (K+1)
+  | [] => Vector.ofFn fun _ => 0
+  | D :: C =>
+    let prev := slotOnlyDP K C
+    let options := slotOptions I D
+    Vector.ofFn fun k =>
+      (options.filter fun p => p.1 ≤ k.val).sup fun p =>
+        p.2 + prev.get ⟨k.val - p.1, by omega⟩
+
+theorem slot_only_dp_spec (K : ℕ) (C : List (Finset U)) (k : Fin (K+1)) :
+    IsGreatest {v | ∃ s b, Attains (C.map (componentProfiles I)) v s b ∧ s ≤ k.val}
+      ((slotOnlyDP I K C).get k) := by
+  induction C generalizing k with
+  | nil =>
+    simp only [List.map_nil, slotOnlyDP, Vector.get_ofFn]
+    refine ⟨⟨0, 0, .nil, Nat.zero_le _⟩, ?_⟩
+    rintro v ⟨s, b, ha, _⟩
+    cases ha
+    exact le_rfl
+  | cons D C ih =>
+    let options := (slotOptions I D).filter fun p => p.1 ≤ k.val
+    let remaining := fun n : ℕ => (⟨k.val - n, by omega⟩ : Fin (K+1))
+    let score := fun p : ℕ × ℕ => p.2 + (slotOnlyDP I K C).get (remaining p.1)
+    have ne : options.Nonempty := by
+      refine ⟨_, mem_filter.mpr ⟨mem_image.mpr ⟨∅, mem_powerset.mpr (empty_subset D), rfl⟩, ?_⟩⟩
+      simp [spend]
+    rw [List.map_cons, slotOnlyDP, Vector.get_ofFn]
+    change IsGreatest _ (options.sup score)
+    constructor
+    · obtain ⟨p, hp, hmax⟩ := exists_max_image options score ne
+      rw [show options.sup score = score p from
+        le_antisymm (Finset.sup_le hmax) (le_sup (f := score) hp)]
+      obtain ⟨hp, hk⟩ := mem_filter.mp hp
+      obtain ⟨T, ht, rfl⟩ := mem_image.mp hp
+      obtain ⟨s, b, ha, hs⟩ := (ih (remaining (spend I.base.slots T))).1
+      refine ⟨_, _, Attains.cons (p := localProfile I D T) (mem_image.mpr ⟨T, ht, rfl⟩) ha, ?_⟩
+      change spend I.base.slots T + s ≤ k.val
+      change spend I.base.slots T ≤ k.val at hk
+      change s ≤ k.val - spend I.base.slots T at hs
+      omega
+    · rintro v ⟨s, b, ha, hs⟩
+      cases ha with
+      | @cons _ _ p v' s' b' hp ht =>
+        obtain ⟨T, hT, rfl⟩ := mem_image.mp hp
+        let p := localProfile I D T
+        have mem : (p.slots, p.reward) ∈ options :=
+          mem_filter.mpr ⟨mem_image.mpr ⟨T, hT, rfl⟩, (Nat.le_add_right _ _).trans hs⟩
+        apply le_trans _ (le_sup (f := score) mem)
+        apply Nat.add_le_add_left
+        exact (ih (remaining p.slots)).2 ⟨s', b', ht, by
+          change s' ≤ k.val - p.slots
+          change p.slots + s' ≤ k.val at hs
+          omega⟩
+
+theorem k3_byte_elimination_slot_only_exact [Fintype U] (C : List (Finset U))
+    (h : IndependentComponents I C) (B K : ℕ) (pos : ∀ u, 1 ≤ I.base.slots u)
+    (topK : ∀ T : Finset U, T.card ≤ K → spend I.base.bytes T ≤ B) :
+    (slotOnlyDP I K C).get ⟨K, by omega⟩ = optimum I.base B K := by
+  have spec := slot_only_dp_spec I K C ⟨K, by omega⟩
+  have corr := k3_selection_iff_component_profiles I C h
+  have fits := k3_byte_cap_redundant_of_pos_slots I.base B K pos topK
+  apply le_antisymm
+  · obtain ⟨s, b, ha, hs⟩ := spec.1
+    obtain ⟨Z, hv, rfl, _⟩ := (corr _ _ _).mpr ha
+    rw [← hv]
+    exact le_optimum I.base ((fits Z).mpr hs)
+  · refine optimum_le _ fun Z hz => spec.2 ⟨_, spend I.base.bytes Z, ?_, (fits Z).mp hz⟩
+    exact (corr _ _ _).mp ⟨Z, rfl, rfl, rfl⟩
+
+end SlotOnly
+
+/-- Both singleton pages fit the top-one byte bound. The zero-slot atom
+lets the pair share one slot, doubling the byte spend and the reward. -/
+theorem k3_byte_elimination_zero_slot_counterexample :
+    let I : Selection (Fin 2) (Fin 2) (Fin 2) :=
+      { bytes := fun _ => 1, slots := Fin.val, atoms := fun g => {g},
+        obligations := univ, alternatives := fun o => {o}, reward := fun _ => 1 }
+    let Z : Finset (Fin 2) := univ
+    I.slots 0 = 0 ∧ (∀ T : Finset (Fin 2), T.card ≤ 1 → spend I.bytes T ≤ 1) ∧
+      1 < Z.card ∧ spend I.slots Z ≤ 1 ∧ 1 < spend I.bytes Z ∧ ¬ Fits I 1 1 Z ∧
+      optimum I 1 1 = 1 ∧ value I Z = 2 := by
+  decide
 
 def cliqueProfiles (k : ℕ) : Finset Profile :=
   (range (k+2)).image fun i => ⟨i,0,i.choose 2⟩

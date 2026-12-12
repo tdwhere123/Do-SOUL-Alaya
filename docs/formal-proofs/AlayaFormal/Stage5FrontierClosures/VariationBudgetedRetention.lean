@@ -357,6 +357,79 @@ theorem v2_free_carry_comparison (T : ℕ) :
     refine sub_le_sub (opt.2 ⟨R, hr, rfl⟩) (sum_le_sum fun r _ => ?_)
     exact add_le_add (price_mono L.hd (sub _ _ _ _)) (price_mono L.hi (sub _ _ _ _))
 
+/-- A dirty logical slot contributes the retirement of its old incarnation and
+the setup of its distinct successor. An unpaired birth or death contributes zero. -/
+def replacements (r : ℕ) (S R : Finset U) :=
+  ((S ∩ (alive L r \ alive L (r+1))) ×ˢ (R ∩ (alive L (r+1) \ alive L r))).filter
+    fun uv => slot uv.1 = slot uv.2
+
+def dirtyReplacementBudget (T : ℕ) :=
+  ∑ r ∈ range (T-1), ∑ uv ∈ replacements L slot r univ univ,
+    (L.retire uv.1 + L.install uv.2)
+
+theorem v2_free_carry_unique_slot_bound
+    (unique : ∀ t u v, L.live u t → L.live v t → slot u = slot v → u = v) (T : ℕ) :
+    (∀ r S R, waiver L slot r S R =
+      ∑ uv ∈ replacements L slot r S R, (L.retire uv.1 + L.install uv.2)) ∧
+    variation L slot T = dirtyReplacementBudget L slot T ∧
+    (∀ R, physicalCost L R T - carryCost L slot R T ≤ dirtyReplacementBudget L slot T) ∧
+    lifeOpt L T ≤ carryOpt L slot T + dirtyReplacementBudget L slot T := by
+  have step (r : ℕ) (S R : Finset U) :
+      waiver L slot r S R =
+        ∑ uv ∈ replacements L slot r S R, (L.retire uv.1 + L.install uv.2) := by
+    let X := S ∩ (alive L r \ alive L (r+1))
+    let Y := R ∩ (alive L (r+1) \ alive L r)
+    let D := replacements L slot r S R
+    have pair (z : U × U) : z ∈ D ↔ (z.1 ∈ X ∧ z.2 ∈ Y) ∧ slot z.1 = slot z.2 := by
+      simp only [D, replacements, X, Y, mem_filter, mem_product]
+    have one : Set.InjOn (fun z : U × U => slot z.1) ↑D := by
+      intro x hx y hy he
+      obtain ⟨⟨hx₁,hx₂⟩,ex⟩ := (pair x).mp hx
+      obtain ⟨⟨hy₁,hy₂⟩,ey⟩ := (pair y).mp hy
+      have live {i j : ℕ} {u : U} {W : Finset U}
+          (h : u ∈ W ∩ (alive L i \ alive L j)) : L.live u i :=
+        (mem_filter.mp (mem_sdiff.mp (mem_inter.mp h).2).1).2
+      exact Prod.ext (unique r _ _ (live hx₁) (live hy₁) he)
+        (unique (r+1) _ _ (live hx₂) (live hy₂) (ex.symm.trans (he.trans ey)))
+    have old : matched slot X Y = D.image Prod.fst := by
+      ext u
+      simp only [matched, mem_filter, mem_image, pair, Prod.exists]
+      constructor
+      · rintro ⟨hu,v,hv,e⟩
+        exact ⟨u,v,⟨⟨hu,hv⟩,e⟩,rfl⟩
+      · rintro ⟨x,v,⟨⟨hx,hv⟩,e⟩,rfl⟩
+        exact ⟨hx,v,hv,e⟩
+    have new : matched slot Y X = D.image Prod.snd := by
+      ext v
+      simp only [matched, mem_filter, mem_image, pair, Prod.exists]
+      constructor
+      · rintro ⟨hv,u,hu,e⟩
+        exact ⟨u,v,⟨⟨hu,hv⟩,e.symm⟩,rfl⟩
+      · rintro ⟨u,y,⟨⟨hu,hy⟩,e⟩,rfl⟩
+        exact ⟨hy,u,hu,e.symm⟩
+    have fst : Set.InjOn (Prod.fst : U × U → U) ↑D :=
+      fun _ hx _ hy he => one hx hy (congrArg slot he)
+    have snd : Set.InjOn (Prod.snd : U × U → U) ↑D := by
+      intro x hx y hy he
+      exact one hx hy (((pair x).mp hx).2.trans
+        ((congrArg slot he).trans ((pair y).mp hy).2.symm))
+    change price L.retire (matched slot X Y) + price L.install (matched slot Y X) = _
+    rw [old, new, price, price, sum_image fst, sum_image snd, sum_add_distrib]
+  have eq : variation L slot T = dirtyReplacementBudget L slot T :=
+    sum_congr rfl fun r _ => step r univ univ
+  refine ⟨step, eq, ?_, eq ▸ v2_free_carry_comparison L slot T⟩
+  intro R
+  rw [carryCost, sub_sub_cancel]
+  refine sum_le_sum fun r _ => ?_
+  rw [step]
+  refine sum_le_sum_of_subset_of_nonneg ?_ (fun z _ _ => add_nonneg (L.hd z.1) (L.hi z.2))
+  intro z hz
+  obtain ⟨hxy,e⟩ := mem_filter.mp hz
+  obtain ⟨hx,hy⟩ := mem_product.mp hxy
+  exact mem_filter.mpr ⟨mem_product.mpr
+    ⟨mem_inter.mpr ⟨mem_univ _, (mem_inter.mp hx).2⟩,
+     mem_inter.mpr ⟨mem_univ _, (mem_inter.mp hy).2⟩⟩, e⟩
+
 theorem v2_two_competitive_dynamic_retention (T : ℕ) :
     lifeAlg L T ≤ 2 * lifeOpt L T ∧
     2 * lifeOpt L T ≤ 2 * carryOpt L slot T + 2 * variation L slot T := by
@@ -368,22 +441,227 @@ theorem v2_two_competitive_dynamic_retention (T : ℕ) :
 
 end Carry
 
-open MeteredIncrementalClosureFlow in
-/-- The network has one node per incarnation, including each replacement.
-The first lifetime mask partitions the sink capacities without counting churn twice. -/
-theorem v2_lifted_r7_augmentation_bound {m n : ℕ} (L : Incarnations (Fin n) ℝ)
-    (a : Network m n) (idx : Index a) (hb : ∀ u, (a.b u:ℝ) = (liftedModel L).weight u)
-    (zs : List (Fin m → ℕ)) :
-    let initial := alive L 0
-    let P₀ := ∑ u ∈ initial, (liftedModel L).weight u
-    let Vbirth := ∑ u ∈ univ \ initial, (liftedModel L).weight u
-    let s := runStream a idx zs
-    s.triggers ≤ s.totalAugs ∧ (s.totalAugs:ℝ) ≤ (a.q:ℝ) * (P₀ + Vbirth) := by
+noncomputable section LiftedFlow
+
+open MeteredIncrementalClosureFlow hiding IsIdeal price physicalCost
+
+variable {U : Type*} [Fintype U] [DecidableEq U] (L : Incarnations U ℝ) (T : ℕ)
+
+/-- Inclusive last round T, hence T+1 arrivals in the Stage 4 prefix convention. -/
+def bornBy := (range (T+1)).biUnion (alive L)
+
+theorem mem_bornBy (u : U) : u ∈ bornBy L T ↔ ∃ r ≤ T, L.live u r := by
+  simp [bornBy, alive]
+
+def birthVariation := price (liftedModel L).weight (bornBy L T \ alive L 0)
+
+/-- AND supports name incarnations, so a changed support has a new demand
+coordinate. Inactive coordinates have zero mass. The grid is exact, with
+integer movement prices and service increments in units of 1/q. -/
+structure ANDLift (m : ℕ) where
+  b : U → ℕ
+  weight : ∀ u, (b u : ℝ) = (liftedModel L).weight u
+  q : ℕ
+  positive : 0 < q
+  C : Fin m → Finset U
+  zs : ℕ → Fin m → ℕ
+  active : ∀ r e, zs r e ≠ 0 → C e ⊆ alive L r
+  service : ∀ r X, X ⊆ alive L r →
+    L.fee r X = (↑(∑ e, if C e ⊆ X then 0 else zs r e) : ℝ) / q
+
+abbrev BornIndex := Fin (Fintype.card ↥(bornBy L T))
+
+def incarnation (i : BornIndex L T) : U := ((Fintype.equivFin ↥(bornBy L T)).symm i).val
+
+private theorem incarnation_inj : Function.Injective (incarnation L T) :=
+  fun _ _ h => (Fintype.equivFin ↥(bornBy L T)).symm.injective (Subtype.ext h)
+
+def encodeSet (X : Finset U) := univ.filter fun i => incarnation L T i ∈ X
+
+def decodeSet (S : Finset (BornIndex L T)) := S.image (incarnation L T)
+
+private theorem decode_encode (X : Finset U) :
+    decodeSet L T (encodeSet L T X) = X ∩ bornBy L T := by
+  ext u
+  constructor
+  · intro h
+    obtain ⟨i,hi,rfl⟩ := mem_image.mp h
+    exact mem_inter.mpr ⟨(mem_filter.mp hi).2, ((Fintype.equivFin ↥(bornBy L T)).symm i).property⟩
+  · intro h
+    obtain ⟨hx,hb⟩ := mem_inter.mp h
+    let i := Fintype.equivFin ↥(bornBy L T) ⟨u,hb⟩
+    have e : incarnation L T i = u := by simp [incarnation, i]
+    exact mem_image.mpr ⟨i, mem_filter.mpr ⟨mem_univ _, e.symm ▸ hx⟩, e⟩
+
+private theorem encode_subset (X : Finset U) (S : Finset (BornIndex L T))
+    (hb : X ⊆ bornBy L T) : encodeSet L T X ⊆ S ↔ X ⊆ decodeSet L T S := by
+  constructor
+  · intro h
+    have he := image_mono (f := incarnation L T) h
+    change decodeSet L T (encodeSet L T X) ⊆ _ at he
+    rwa [decode_encode, inter_eq_left.mpr hb] at he
+  · intro h i hi
+    obtain ⟨j,hj,e⟩ := mem_image.mp (h (mem_filter.mp hi).2)
+    exact incarnation_inj L T e ▸ hj
+
+variable {m : ℕ} (D : ANDLift L m)
+
+def flowNetwork : Network m (Fintype.card ↥(bornBy L T)) where
+  b i := D.b (incarnation L T i)
+  prereq i := encodeSet L T (L.pre (incarnation L T i))
+  C e := encodeSet L T (D.C e)
+  q := D.q
+  positive := D.positive
+
+def flowRound (r : ℕ) : Round m (Fintype.card ↥(bornBy L T)) where
+  fee := 0
+  d e := (D.zs r e : ℝ) / D.q
+  truth S := liftedService L r (decodeSet L T S)
+  error := 0
+  nonneg _ := by positivity
+
+theorem v2_lifted_grid_exact (r : ℕ) :
+    quantize (flowNetwork L T D) (flowRound L T D r) = D.zs r := by
+  have hq : (D.q : ℝ) ≠ 0 := by exact_mod_cast D.positive.ne'
+  funext e
+  change ⌈(D.q : ℝ) * ((D.zs r e : ℝ) / D.q)⌉₊ = D.zs r e
+  rw [mul_div_cancel₀ _ hq, Nat.ceil_natCast]
+
+private theorem alive_born (r : ℕ) (hr : r ≤ T) : alive L r ⊆ bornBy L T :=
+  fun _ hu => (mem_bornBy L T _).mpr ⟨r,hr,(mem_filter.mp hu).2⟩
+
+private theorem flow_envelope (t : ℕ) (ht : t ≤ T+1) (S : Finset (BornIndex L T)) :
+    envelope (flowNetwork L T D) (flowRound L T D) t S =
+      (liftedModel L).envelope t (decodeSet L T S) := by
+  unfold envelope Model.envelope F
+  congr 1
+  · have hq : (D.q : ℝ) ≠ 0 := by exact_mod_cast D.positive.ne'
+    change (↑(∑ i ∈ S, D.q * D.b (incarnation L T i)) : ℝ) / D.q = _
+    rw [← mul_sum, Nat.cast_mul, mul_div_cancel_left₀ _ hq, Nat.cast_sum]
+    simp only [price, decodeSet, sum_image (incarnation_inj L T).injOn, D.weight]
+  · refine sum_congr rfl fun r hr => ?_
+    have hrt := mem_range.mp hr
+    change billed _ _ _ = L.fee r (decodeSet L T S ∩ alive L r)
+    rw [billed, v2_lifted_grid_exact, D.service _ _ inter_subset_right]
+    change 0 + (rent (flowNetwork L T D) (D.zs r) S : ℝ) / D.q = _
+    rw [zero_add]
+    congr 2
+    refine sum_congr rfl fun e _ => ?_
+    by_cases hz : D.zs r e = 0
+    · simp [hz]
+    have ha := D.active r e hz
+    have eq : (flowNetwork L T D).C e ⊆ S ↔ D.C e ⊆ decodeSet L T S ∩ alive L r := by
+      change encodeSet L T (D.C e) ⊆ S ↔ _
+      rw [encode_subset L T (D.C e) S (ha.trans (alive_born L T r (by omega)))]
+      exact ⟨fun h => subset_inter h ha, fun h => h.trans inter_subset_left⟩
+    simp only [eq]
+
+/-- The maximum minimizer is recovered even in the presence of free units.
+Prefix optimality gives the value. The greatest-cut property resolves ties. -/
+theorem v2_lifted_r7_prefix_optimal (idx : Index (flowNetwork L T D))
+    (t : ℕ) (ht : t ≤ T+1) :
+    let Y := decodeSet L T (deployed (flowNetwork L T D) idx (flowRound L T D) t)
+    Y = (liftedModel L).selected t ∩ bornBy L T ∧
+      (liftedModel L).envelope t Y = lifeOpt L t := by
+  let a := flowNetwork L T D
+  let rs := flowRound L T D
+  let M := liftedModel L
+  let X := M.selected t
+  let S := deployed a idx rs t
+  let R := encodeSet L T X
+  have hb : IsIdeal L.pre (bornBy L T) :=
+    biUnion_isIdeal _ _ fun r _ => alive_ideal L r
+  obtain ⟨hs, opt⟩ := prefix_optimal a idx rs t
+  have hi : IsIdeal M.prereq (decodeSet L T S) := by
+    intro u hu
+    obtain ⟨i,hi,rfl⟩ := mem_image.mp hu
+    have hborn : incarnation L T i ∈ bornBy L T :=
+      ((Fintype.equivFin ↥(bornBy L T)).symm i).property
+    exact (encode_subset L T _ S (hb _ hborn)).mp (hs i hi)
+  have hr : MeteredIncrementalClosureFlow.IsIdeal a R := by
+    intro i hi j hj
+    exact mem_filter.mpr ⟨mem_univ _, M.selected_isIdeal t _ (mem_filter.mp hi).2
+      (mem_filter.mp hj).2⟩
+  have restrict_le : M.envelope t (decodeSet L T R) ≤ M.value t := by
+    rw [show decodeSet L T R = X ∩ bornBy L T from decode_encode L T X]
+    refine add_le_add (price_mono M.weight_nonneg inter_subset_left) ?_
+    refine sum_le_sum fun r h => le_of_eq ?_
+    change L.fee r (X ∩ bornBy L T ∩ alive L r) = L.fee r (X ∩ alive L r)
+    have hrt := mem_range.mp h
+    rw [inter_assoc, inter_eq_right.mpr (alive_born L T r (by omega))]
+  have e (W) : envelope a rs t W = M.envelope t (decodeSet L T W) :=
+    flow_envelope L T D t ht W
+  have chain : envelope a rs t R ≤ M.value t := (e R).le.trans restrict_le
+  have low : M.value t ≤ envelope a rs t S := (M.value_le t hi).trans (e S).ge
+  have val : M.envelope t (decodeSet L T S) = M.value t :=
+    le_antisymm ((e S).ge.trans ((opt R hr).trans chain)) (M.value_le t hi)
+  have sub : R ⊆ S := by
+    apply ((run_invariants a idx (history a rs t)).1.ideal a).2 R hr |>.2
+    have le : envelope a rs t R ≤ envelope a rs t S := chain.trans low
+    unfold envelope at le
+    rw [prefix_bill a idx, prefix_bill a idx] at le
+    have hq : (0:ℝ) < a.q := by exact_mod_cast a.positive
+    exact_mod_cast (div_le_div_iff_of_pos_right hq).mp (le_of_add_le_add_right le)
+  refine ⟨Subset.antisymm (subset_inter (M.selected_greatest t hi val) ?_) ?_, val⟩
+  · intro u hu
+    obtain ⟨i,_,rfl⟩ := mem_image.mp hu
+    exact ((Fintype.equivFin ↥(bornBy L T)).symm i).property
+  · rw [← decode_encode]
+    exact image_mono (incarnation L T) sub
+
+/-- The very stream computing the lifted optima is charged only for births
+in the inclusive horizon. Each replacement has its own sink capacity. -/
+theorem v2_lifted_r7_augmentation_bound :
+    let a := flowNetwork L T D
+    let s := runStream a (sparseIndex a) (history a (flowRound L T D) (T+1))
+    let P₀ := price (liftedModel L).weight (alive L 0)
+    s.triggers ≤ s.totalAugs ∧ (s.totalAugs:ℝ) ≤ (D.q:ℝ) * (P₀ + birthVariation L T) := by
+  let a := flowNetwork L T D
+  have eq : (P a : ℝ) = price (liftedModel L).weight (bornBy L T) := by
+    have all : decodeSet L T univ = bornBy L T := by
+      simpa [encodeSet] using decode_encode L T univ
+    refine Eq.trans ?_ (congrArg (price (liftedModel L).weight) all)
+    rw [P, price, decodeSet, sum_image (incarnation_inj L T).injOn, Nat.cast_sum]
+    exact sum_congr rfl fun i _ => D.weight _
   dsimp only
-  rw [add_comm, sum_sdiff (subset_univ _)]
-  obtain ⟨le, bound⟩ := r7_triggers_and_augs_le_qP a idx zs
-  exact ⟨le, by simpa only [P, Nat.cast_mul, Nat.cast_sum, hb] using
-    (Nat.cast_le.mpr bound : ((runStream a idx zs).totalAugs:ℝ) ≤ ↑(a.q * P a))⟩
+  unfold birthVariation price
+  rw [add_comm (∑ u ∈ alive L 0, (liftedModel L).weight u),
+    sum_sdiff (alive_born L T 0 (Nat.zero_le _))]
+  obtain ⟨le, bound⟩ := r7_triggers_and_augs_le_qP a (sparseIndex a)
+    (history a (flowRound L T D) (T+1))
+  refine ⟨le, ?_⟩
+  have cast := Nat.cast_le (α := ℝ) |>.mpr bound
+  rw [Nat.cast_mul, eq] at cast
+  exact cast
+
+/-- Round one adds just one unit at price 3. The price-1000 units are
+respectively born at round two and never born. -/
+def horizonExample : Incarnations (Fin 4) ℝ where
+  pre _ := ∅
+  live u r := decide (u.val ≤ r ∧ u.val < 3)
+  contains _ _ h := (notMem_empty _ h).elim
+  interval _ _ _ _ _ _ := by simp only [decide_eq_true_eq]; omega
+  install u := if u = 0 then 2 else if u = 1 then 3 else 1000
+  retire _ := 0
+  hi _ := by split_ifs <;> norm_num
+  hd _ := le_rfl
+  fee _ _ := 0
+  pos _ _ _ _ := le_rfl
+  anti _ _ _ _ _ _ _ := le_rfl
+  submod _ _ _ _ _ _ _ := le_rfl
+
+theorem v2_birth_horizon_witness :
+    let L := horizonExample
+    (liftedModel L).weight 2 = 1000 ∧ (liftedModel L).weight 3 = 1000 ∧
+    L.live 2 2 ∧ (∀ r, ¬ L.live 3 r) ∧ bornBy L 1 = {0,1} ∧
+    price (liftedModel L).weight (alive L 0) = 2 ∧ birthVariation L 1 = 3 := by
+  have hb : bornBy horizonExample 1 = {0,1} := by decide +kernel
+  have ha : alive horizonExample 0 = {0} := by decide +kernel
+  dsimp only
+  rw [birthVariation, hb, ha]
+  norm_num [price, Model.weight, liftedModel, horizonExample]
+
+end LiftedFlow
 
 noncomputable section Statistics
 
@@ -700,6 +978,283 @@ theorem v3_predictable_column_epoch_ville (hK : 1 ≤ K) (hp : ∀ a, Simplex (p
     (add_le_of_nonpos_right risk)
 
 end Confidence
+
+noncomputable section JointInheritance
+
+open OperationalConfidenceBridge MeteredIncrementalClosureFlow
+open scoped Classical
+
+variable {N K A : ℕ} (p : Kernel N K) (sel : Selector N K)
+  (w : Fin N → History N K → ℝ) (δ : ℝ)
+
+/-- Histories run backwards. The selector must be queried on the strict past
+at every step, including when several columns' samples are interleaved. -/
+def Follows : History N K → Prop
+  | [] => True
+  | (i,_)::h => Follows h ∧ i = sel h
+
+private theorem transfer_coverage (hp : ∀ i, Simplex (p i)) (T : ℕ)
+    (B : History N K → Prop)
+    (sound : ∀ h, Follows sel h → h.length = T → Covered p w δ h → B h) :
+    prob p sel T (Covered p w δ) ≤ prob p sel T B := by
+  have step (s : ℕ) (h : History N K) (hf : Follows sel h) (len : h.length + s = T) :
+      treeMean p sel (fun g => eventValue (Covered p w δ g)) s h ≤
+        treeMean p sel (fun g => eventValue (B g)) s h := by
+    induction s generalizing h with
+    | zero =>
+      by_cases hc : Covered p w δ h
+      · simp [treeMean, eventValue, hc, sound h hf len hc]
+      · simp only [treeMean, eventValue, ite_eq_right hc]
+        split <;> norm_num
+    | succ s ih =>
+      simp only [treeMean]
+      exact sum_le_sum fun y _ => mul_le_mul_of_nonneg_left
+        (ih ((sel h,y)::h) ⟨hf,rfl⟩ (by simp; omega)) ((hp _).1 y)
+  exact step T [] trivial (by simp)
+
+private theorem assigned_drop (i : Fin N) (h : History N K) (r : ℕ)
+    (hne : samplesOf i (h.drop r) ≠ []) :
+    samplesOf i h ≠ [] ∧ assigned w i (h.drop r) = assigned w i h := by
+  induction h generalizing r with
+  | nil => simp [samplesOf] at hne
+  | cons x h ih =>
+    obtain ⟨b,y⟩ := x
+    cases r with
+    | zero => exact ⟨hne,rfl⟩
+    | succ r =>
+      obtain ⟨ne,eq⟩ := ih r hne
+      simp [assigned, samplesOf, ne, eq]
+      split <;> simp [ne]
+
+private theorem assigned_floor (wMin : ℝ) (hmin : ∀ i h, wMin ≤ w i h)
+    (i : Fin N) (h : History N K) :
+    assigned w i h = 0 ∨ wMin ≤ assigned w i h := by
+  induction h with
+  | nil => exact Or.inl rfl
+  | cons x h ih =>
+    obtain ⟨b,y⟩ := x
+    rw [assigned]
+    split
+    · exact Or.inr (hmin _ _)
+    · exact ih
+
+/-- At each local step the empirical kernel is read from a prefix of the
+same experiment. The calibration of Stage 4's time-uniform radius is an
+explicit hypothesis on these sample sizes, separate from the TV sensitivity
+of the surrogate. The terminal count rules out unbilled extra probes. -/
+structure LocalSampling (i : Fin N) (h : History N K) (P : ProbePlan 1)
+    (t : ℕ) (ε : ℕ → ℝ) (L cK : ℝ) : Prop where
+  risk : P.δ = δ * assigned w i h
+  terminal : (samplesOf i h).length = probes P 0 t
+  clock : ∀ k ∈ Icc 1 t, ∃ r ≤ h.length,
+    let xs := samplesOf i (h.drop r)
+    xs.length = probes P 0 k ∧
+    radius N K ((N:ℝ) * P.δ) xs.length ≤
+      Real.sqrt (cK * Real.log (2 / P.δ) / (xs.length:ℝ)) ∧
+    ε k ≤ L * (l1 (p i) (empirical xs) / 2) + P.χ k
+  verification : ∀ k ∈ Icc 1 t, P.χ k ≤ P.χ₀ / ((k:ℝ) * (k+1))
+
+/-- For risk at most one half the Stage 4 logarithm absorbs the factor
+two inside the confidence logarithm even in a one-step epoch. -/
+private theorem log_scale (P : ProbePlan 1) (t : ℕ) (ht : 1 ≤ t)
+    (hd : P.δ ≤ 1/2) : Real.log (2 / P.δ) ≤ 2 * logBudget P t := by
+  have hp := P.confidence.1
+  have hu : (1:ℝ) ≤ t := by exact_mod_cast ht
+  have h2 : 2 ≤ (t:ℝ) / P.δ := (le_div_iff₀ hp).mpr (by linarith)
+  simp only [logBudget, Nat.cast_one, one_mul, two_mul]
+  rw [← Real.log_mul (by positivity) (by positivity)]
+  refine Real.log_le_log (by positivity) ?_
+  exact (div_le_div_of_nonneg_right (show (2:ℝ) ≤ 2 * t by linarith) hp.le).trans
+    (by rw [mul_div_assoc]; exact mul_le_mul_of_nonneg_right h2 (by positivity))
+
+theorem v3_probe_certificate_of_coverage {i : Fin N} {h : History N K}
+    {P : ProbePlan 1} {t : ℕ} {ε : ℕ → ℝ} {L cK : ℝ}
+    (hc : Covered p w δ h) (hs : LocalSampling p w δ i h P t ε L cK)
+    (hL : 0 ≤ L) (hK : 0 ≤ cK) (hd : P.δ ≤ 1/2)
+    (hB : P.B 0 = L * Real.sqrt (2 * cK)) :
+    ProbeCertificate P ε t := by
+  intro k hk
+  obtain ⟨r,hr,count,calibrate,lip⟩ := hs.clock k hk
+  let xs := samplesOf i (h.drop r)
+  have hk₁ := (mem_Icc.mp hk).1
+  have hkpos : (0:ℝ) < k := by exact_mod_cast (show 0 < k from hk₁)
+  have npos : 0 < xs.length := by
+    rw [show xs.length = _ from count, probes]
+    exact Nat.ceil_pos.mpr (mul_pos (P.sampling _) (by positivity))
+  have cov := (everyPrefix_iff _ h).mp hc r hr i npos
+  have lock := (assigned_drop w i h r (List.ne_nil_of_length_pos npos)).2
+  rw [lock, ← hs.risk] at cov
+  have tv : l1 (p i) (empirical xs) / 2 ≤
+      Real.sqrt (cK * Real.log (2 / P.δ) / (xs.length:ℝ)) :=
+    le_trans (by linarith only [cov] : l1 (p i) (empirical xs) / 2 ≤
+      radius N K ((N:ℝ) * P.δ) xs.length) calibrate
+  refine ⟨lip.trans (add_le_add_left ?_ _), hs.verification k hk⟩
+  simp only [Fin.sum_univ_one, hB]
+  rw [← count, mul_assoc, ← Real.sqrt_mul (by positivity : 0 ≤ 2 * cK)]
+  refine mul_le_mul_of_nonneg_left (tv.trans (Real.sqrt_le_sqrt ?_)) hL
+  rw [← mul_div_assoc]
+  refine div_le_div_of_nonneg_right ?_ (by positivity)
+  calc
+    _ ≤ cK * (2 * logBudget P t) :=
+      mul_le_mul_of_nonneg_left (log_scale P t (hk₁.trans (mem_Icc.mp hk).2) hd) hK
+    _ = _ := by ring
+
+/-- These constants are fixed before choosing a horizon or observing a
+history. Both the slope and the rounding/verification term must be uniform. -/
+structure ColumnRates (A : ℕ) where
+  c : Fin A → ℝ
+  L : Fin A → ℝ
+  κ : Fin A → ℝ
+  Cmax : ℝ
+  Lmax : ℝ
+  κmin : ℝ
+  κmax : ℝ
+  χmax : ℝ
+  cK : ℝ
+  wMin : ℝ
+  prices : ∀ a, c a ∈ Set.Icc 0 Cmax
+  sensitivity : ∀ a, L a ∈ Set.Icc 0 Lmax
+  sampling : ∀ a, κ a ∈ Set.Icc κmin κmax
+  floor_pos : 0 < κmin
+  calibration : 0 ≤ cK
+  weight : wMin ∈ Set.Ioc 0 1
+  nonneg : 0 ≤ Cmax ∧ 0 ≤ Lmax ∧ 0 ≤ κmax ∧ 0 ≤ χmax
+
+variable (b : ColumnRates A)
+
+def ColumnRates.Fits (a : Fin A) (P : ProbePlan 1) :=
+  P.price 0 = b.c a ∧ P.κ 0 = b.κ a ∧
+    P.B 0 = b.L a * Real.sqrt (2 * b.cK) ∧ P.χ₀ ≤ b.χmax
+
+def uniformCoefficient :=
+  b.Cmax * b.κmax / Real.sqrt (Real.log 2) +
+    3 * (b.Lmax * Real.sqrt (2 * b.cK) / Real.sqrt b.κmin) +
+    (b.Cmax + b.Cmax * b.κmax + 2 * b.χmax) / Real.sqrt (Real.log 2)
+
+def uniformFactor (M : ℝ) :=
+  uniformCoefficient b * Real.sqrt (Real.log (max 1 M / (δ * b.wMin)))
+
+private theorem uniform_nonneg (M : ℝ) : 0 ≤ uniformFactor δ b M := by
+  obtain ⟨hc,hl,hκ,hχ⟩ := b.nonneg
+  unfold uniformFactor uniformCoefficient
+  positivity
+
+private theorem epoch_factor_le (hd : δ ∈ Set.Ioc 0 (1/2)) (a : Fin A)
+    (P : ProbePlan 1) (fit : b.Fits a P) (lower : δ * b.wMin ≤ P.δ)
+    (t : ℕ) (M : ℝ) (ht : (t:ℝ) ≤ M) : epochFactor P t ≤ uniformFactor δ b M := by
+  obtain ⟨price,rate,err,tail⟩ := fit
+  obtain ⟨hc,hl,hκ,hχ⟩ := b.nonneg
+  have hprice := (b.prices a).2
+  have hL := (b.sensitivity a).2
+  have hrate := b.sampling a
+  have hpos := b.floor_pos
+  have slope : probeSlope P ≤ b.Cmax * b.κmax := by
+    simp only [probeSlope, Fin.sum_univ_one, price, rate]
+    exact mul_le_mul hprice hrate.2 (hpos.le.trans hrate.1) hc
+  have error : errorSlope P ≤ b.Lmax * Real.sqrt (2 * b.cK) / Real.sqrt b.κmin := by
+    simp only [errorSlope, Fin.sum_univ_one, err, rate]
+    exact (div_le_div_of_nonneg_right (mul_le_mul_of_nonneg_right hL (Real.sqrt_nonneg _))
+      (Real.sqrt_nonneg _)).trans (div_le_div_of_nonneg_left (by positivity)
+        (Real.sqrt_pos.mpr hpos) (Real.sqrt_le_sqrt hrate.1))
+  have cap := add_le_add (div_le_div_of_nonneg_right slope (Real.sqrt_nonneg (Real.log 2)))
+    (mul_le_mul_of_nonneg_left error (by norm_num : (0:ℝ) ≤ 3))
+  have constant : probeConstant P ≤ b.Cmax + b.Cmax * b.κmax + 2 * b.χmax := by
+    simp only [probeConstant, Fin.sum_univ_one, price]
+    exact add_le_add (add_le_add hprice slope) (mul_le_mul_of_nonneg_left tail (by norm_num))
+  have hδ := mul_pos hd.1 b.weight.1
+  have log2 : Real.log 2 ≤ Real.log (max 1 M / (δ * b.wMin)) := by
+    apply Real.log_le_log (by norm_num)
+    rw [le_div_iff₀ hδ]
+    have := mul_le_of_le_one_right hd.1.le b.weight.2
+    exact le_trans (by linarith [hd.2] : 2 * (δ * b.wMin) ≤ 1) (le_max_left _ _)
+  have logBound : logBudget P t ≤ Real.log (max 1 M / (δ * b.wMin)) := by
+    simp only [logBudget, Nat.cast_one, one_mul]
+    by_cases hz : t = 0
+    · simpa [hz] using (Real.log_nonneg (show (1:ℝ) ≤ 2 by norm_num)).trans log2
+    have h₀ := P.confidence.1
+    exact Real.log_le_log (by positivity)
+      ((div_le_div_of_nonneg_left (Nat.cast_nonneg _) hδ lower).trans
+        (div_le_div_of_nonneg_right (ht.trans (le_max_right _ _)) hδ.le))
+  unfold epochFactor probeCap uniformFactor uniformCoefficient
+  conv_rhs => rw [add_mul]
+  refine add_le_add (mul_le_mul cap (Real.sqrt_le_sqrt logBound)
+    (Real.sqrt_nonneg _) (by positivity)) (constant.trans ?_)
+  have h₂ := Real.sqrt_pos.mpr (Real.log_pos (show (1:ℝ) < 2 by norm_num))
+  exact le_trans (div_mul_cancel₀ _ h₂.ne').symm.le
+    (mul_le_mul_of_nonneg_left (Real.sqrt_le_sqrt log2) (by positivity))
+
+/-- The allocation, every local R4 certificate, and the two Hölder sums
+hold on one Ville event. The coefficient is common to the whole family of
+horizon-dependent plans. V_op is the sum of actual column restarts. -/
+theorem v3_joint_predictable_ville_statistical_inheritance
+    (d : Fin A → ℕ) (encode : (Σ a, Fin (1 + d a)) ≃ Fin N)
+    (n : (a : Fin A) → Fin (1 + d a) → ℕ)
+    (plan : ℕ → History N K → (a : Fin A) → Fin (1 + d a) → ProbePlan 1)
+    (ε : History N K → (a : Fin A) → Fin (1 + d a) → ℕ → ℝ)
+    (T : ℕ) (hK : 1 ≤ K) (hp : ∀ i, Simplex (p i)) (hd : δ ∈ Set.Ioc 0 (1/2))
+    (floor : ∀ z h, b.wMin ≤ w (encode z) h)
+    (budget : ∀ h, ∑ z, assigned w (encode z) h ≤ 1)
+    (uniform : ∀ t h a j, b.Fits a (plan t h a j))
+    (sampling : ∀ h, Follows sel h → h.length = T → ∀ a j,
+      LocalSampling p w δ (encode ⟨a,j⟩) h (plan (n a j) h a j)
+        (n a j) (ε h a j) (b.L a) b.cK) :
+    1 - δ ≤ prob p sel T (fun h =>
+      let P := fun a j => plan (n a j) h a j
+      let M := ∑ a, columnTime d n a
+      Covered p w δ h ∧
+      (∀ a j, (P a j).δ = δ * assigned w (encode ⟨a,j⟩) h ∧
+        b.wMin ≤ assigned w (encode ⟨a,j⟩) h ∧
+        ProbeCertificate (P a j) (ε h a j) (n a j)) ∧
+      (∑ a, ∑ j, epochBill (P a j) (n a j) (ε h a j)) ≤
+        uniformFactor δ b M * (((A:ℝ) + ↑(∑ a, d a)) ^ ((1:ℝ)/3) * M ^ ((2:ℝ)/3))) := by
+  have hmin (i : Fin N) (h : History N K) : b.wMin ≤ w i h := by
+    simpa using floor (encode.symm i) h
+  have total (h : History N K) : ∑ i, assigned w i h ≤ 1 := by
+    rw [← Equiv.sum_comp encode (fun i => assigned w i h)]
+    exact budget h
+  have ville := v3_predictable_column_epoch_ville p sel w δ hK hp
+    (fun i h => b.weight.1.trans_le (hmin i h)) total hd.1 T
+  refine ville.trans (transfer_coverage p sel w δ hp T _ ?_)
+  intro h hf len covered
+  let P := fun a j => plan (n a j) h a j
+  let M := ∑ a, columnTime d n a
+  have hs := sampling h hf len
+  have floorOrZero := fun i => assigned_floor w b.wMin hmin i h
+  have nn (i) : 0 ≤ assigned w i h :=
+    (floorOrZero i).elim (fun e => e.ge) (fun e => b.weight.1.le.trans e)
+  have funds (a) (j) : b.wMin ≤ assigned w (encode ⟨a,j⟩) h := by
+    rcases floorOrZero (encode ⟨a,j⟩) with hz | he
+    · have pos := (P a j).confidence.1
+      change 0 < (plan (n a j) h a j).δ at pos
+      rw [(hs a j).risk, hz, mul_zero] at pos
+      exact (lt_irrefl _ pos).elim
+    · exact he
+  have cert (a) (j) : ProbeCertificate (P a j) (ε h a j) (n a j) := by
+    have small : assigned w (encode ⟨a,j⟩) h ≤ 1 :=
+      (single_le_sum (f := fun i => assigned w i h) (fun i _ => nn i)
+        (mem_univ (encode ⟨a,j⟩))).trans (total h)
+    exact v3_probe_certificate_of_coverage p w δ covered (hs a j)
+      (b.sensitivity a).1 b.calibration
+      (by rw [(hs a j).risk]; exact (mul_le_of_le_one_right hd.1.le small).trans hd.2)
+      (uniform _ _ _ _).2.2.1
+  refine ⟨covered, fun a j => ⟨(hs a j).risk, funds a j, cert a j⟩, ?_⟩
+  have stat := v3_statistical_inheritance_bound d n P (ε h) cert
+  refine (stat.1.trans stat.2).trans (mul_le_mul_of_nonneg_right ?_ ?_)
+  · apply csSup_le ⟨0, Set.mem_insert 0 _⟩
+    rintro x (rfl | ⟨⟨a,j⟩,rfl⟩)
+    · exact uniform_nonneg δ b M
+    · have lower : δ * b.wMin ≤ (plan (n a j) h a j).δ := by
+        rw [(hs a j).risk]
+        exact mul_le_mul_of_nonneg_left (funds a j) hd.1.le
+      have col (i) : 0 ≤ columnTime d n i := sum_nonneg fun _ _ => Nat.cast_nonneg _
+      have time : (n a j:ℝ) ≤ M :=
+        (single_le_sum (f := fun k => (n a k:ℝ)) (fun _ _ => Nat.cast_nonneg _)
+          (mem_univ j)).trans (single_le_sum (f := columnTime d n) (fun i _ => col i) (mem_univ a))
+      exact epoch_factor_le δ b hd a _ (uniform _ _ _ _) lower _ M time
+  · unfold columnTime
+    positivity
+
+end JointInheritance
 
 section Witnesses
 
