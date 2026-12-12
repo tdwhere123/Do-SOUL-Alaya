@@ -7856,8 +7856,8 @@ def verify_stage4_reconstruction_suite() -> dict[str, int]:
     proxy_b = {0: Fraction(3, 2), 1: Fraction(5, 4)}  # true_b <= proxy_b <= (3/2) * true_b
     assert all(true_b[u] <= proxy_b[u] <= rho_r4 * true_b[u] for u in (0, 1))
     # True service f_t(S) = w_t * 1[0 not in S and 1 not in S] (antitone, NOT submodular!)
-    # Submodular antitone upper proxy f_hat_t(S) = w_t * (1[0 not in S] + 1[1 not in S]) / 2 + w_t/2
-    # Wait: verify f_t <= f_hat_t <= f_t + w_t/2!
+    # Submodular antitone upper proxy f_hat_t(S) = w_t * (1[0 not in S] + 1[1 not in S]) / 2:
+    # at empty f_proxy=w=f_true; at {0} or {1} f_proxy=w/2 = f_true + w/2; at {0,1} f_proxy=0=f_true.
     r4_weights = [Fraction(1, 2), Fraction(1, 1), Fraction(3, 2), Fraction(1, 1), Fraction(2, 1)]
     r4_true_fns = []
     r4_proxy_fns = []
@@ -8145,15 +8145,55 @@ def verify_stage4_reconstruction_suite() -> dict[str, int]:
                 g3_checks += 1
 
     # M6: Unequal-depth diamond DAG (0 -> 2 at depth 1, and 0 -> 1 -> 3 -> 2 at depth 3):
-    # BFS ALWAYS pops node 2 before node 3 regardless of adjacency order, reading stale val(3)!
-    env_old = {"k0": None, "k1": 10}  # negative lookup on k0!
-    env_new = {"k0": 5, "k1": 10}
-    # Node 0 reads k0 (default 0 if None) -> 0 vs 5; Node 1 = val(0)+1 -> 1 vs 6;
-    # Node 3 = val(1)+1 -> 2 vs 7; Node 2 = val(0) + val(3) -> 2 vs 12.
-    old_vals = {0: 0, 1: 1, 3: 2, 2: 2}
-    old_handles = {0: ({"k0"}, [(0, 1)]), 1: (set(), []), 3: (set(), []), 2: (set(), [])}
+    # Execute actual read traces against env_old (recording negative lookup k0=None!), build postings dynamically,
+    # prove BFS pops 2 before 3 reading stale val(3), Kahn computes exact values, and execute real asymmetric
+    # old/new posting deletions & insertions verifying both resulting posting tables and observed op counts!
+    env_old = {"k0": None, "k1": 10, "k2": 20, "k3": 30}  # negative lookup on k0!
+    env_new = {"k0": 5, "k1": 10, "k2": 20, "k3": 30}
+
+    def eval_node_with_trace(node_id: int, env: dict[str, int | None], parent_vals: dict[int, int]):
+        pts: list[str] = []
+        guards: list[tuple[int, int]] = []
+        if node_id == 0:
+            v0 = env["k0"]  # actual read against env_old records negative lookup "k0" -> None!
+            pts.append("k0")
+            if v0 is None:
+                # Asymmetric branch: when k0 is absent, also read k1, k2 and two dyadic range guards!
+                _ = env["k1"]
+                _ = env["k2"]
+                pts.extend(["k1", "k2"])
+                guards.extend([(0, 1), (4, 7)])
+                return 0, pts, guards
+            else:
+                # When k0 is present, only k0 is read (1 pt, 0 guards -> asymmetric replacement!)
+                return v0, pts, guards
+        elif node_id == 1:
+            return parent_vals[0] + 1, pts, guards
+        elif node_id == 3:
+            return parent_vals[1] + 1, pts, guards
+        else:
+            return parent_vals[0] + parent_vals[3], pts, guards
+
+    # Build initial values and live point/dyadic posting indexes directly from executing traces on env_old!
+    old_vals: dict[int, int] = {}
+    node_pt_handles: dict[int, list[str]] = {}
+    node_gd_handles: dict[int, list[tuple[int, int]]] = {}
+    pt_postings: dict[str, set[int]] = {}
+    gd_postings: dict[tuple[int, int], set[int]] = {}
+    for nid in (0, 1, 3, 2):
+        val, pts, gds = eval_node_with_trace(nid, env_old, old_vals)
+        old_vals[nid] = val
+        node_pt_handles[nid] = list(pts)
+        node_gd_handles[nid] = [blk for lo_g, hi_g in gds for blk in dyadic_cover(lo_g, hi_g)]
+        for k_p in pts:
+            pt_postings.setdefault(k_p, set()).add(nid)
+        for blk in node_gd_handles[nid]:
+            gd_postings.setdefault(blk, set()).add(nid)
+    assert old_vals == {0: 0, 1: 1, 3: 2, 2: 2}
+    assert 0 in pt_postings["k0"]  # Derived from actual negative lookup on env_old!
     dag_children = {0: [1, 2], 1: [3], 3: [2], 2: []}
-    seeds = {v for v, (pts, _) in old_handles.items() if "k0" in pts}
+    # Insert k0=5 -> derive seeds strictly from live pt_postings!
+    seeds = set(pt_postings.get("k0", set()))
     assert seeds == {0}
     # Naive first-arrival BFS pops 2 at depth 1 before 3 at depth 2 -> reads stale old_vals[3]=2!
     bfs_vals = dict(old_vals)
@@ -8161,20 +8201,13 @@ def verify_stage4_reconstruction_suite() -> dict[str, int]:
     bfs_seen = {0}
     while bfs_q:
         v = bfs_q.popleft()
-        if v == 0:
-            bfs_vals[0] = env_new["k0"] or 0
-        elif v == 1:
-            bfs_vals[1] = bfs_vals[0] + 1
-        elif v == 3:
-            bfs_vals[3] = bfs_vals[1] + 1
-        else:
-            bfs_vals[2] = bfs_vals[0] + bfs_vals[3]
+        bfs_vals[v], _, _ = eval_node_with_trace(v, env_new, bfs_vals)
         for ch in dag_children[v]:
             if ch not in bfs_seen:
                 bfs_seen.add(ch)
                 bfs_q.append(ch)
     assert bfs_vals[2] == 7 != 12  # Naive BFS reads stale val(3)=2!
-    # Kahn topological order collects dirty closure D={0,1,3,2} & dirty indegrees first:
+    # Kahn topological order collects dirty closure D={0,1,3,2} & dirty indegrees first, then replays & updates postings!
     dirty = set(seeds)
     dq_d = deque(seeds)
     while dq_d:
@@ -8191,27 +8224,41 @@ def verify_stage4_reconstruction_suite() -> dict[str, int]:
     kahn_q = deque(v for v in dirty if indeg[v] == 0)
     kahn_vals = dict(old_vals)
     kahn_order = []
+    observed_del_ops = 0
+    observed_ins_ops = 0
     while kahn_q:
         v = kahn_q.popleft()
         kahn_order.append(v)
-        if v == 0:
-            kahn_vals[0] = env_new["k0"] or 0
-        elif v == 1:
-            kahn_vals[1] = kahn_vals[0] + 1
-        elif v == 3:
-            kahn_vals[3] = kahn_vals[1] + 1
-        else:
-            kahn_vals[2] = kahn_vals[0] + kahn_vals[3]
+        # Delete ALL old point & dyadic block postings for dirty node v!
+        for old_k in node_pt_handles[v]:
+            pt_postings[old_k].discard(v)
+            observed_del_ops += 1
+        for old_blk in node_gd_handles[v]:
+            gd_postings[old_blk].discard(v)
+            observed_del_ops += 1
+        # Re-evaluate against env_new and register ALL new postings!
+        new_val, new_pts, new_gds = eval_node_with_trace(v, env_new, kahn_vals)
+        kahn_vals[v] = new_val
+        new_blks = [blk for lo_g, hi_g in new_gds for blk in dyadic_cover(lo_g, hi_g)]
+        node_pt_handles[v] = list(new_pts)
+        node_gd_handles[v] = new_blks
+        for nk in new_pts:
+            pt_postings.setdefault(nk, set()).add(v)
+            observed_ins_ops += 1
+        for nblk in new_blks:
+            gd_postings.setdefault(nblk, set()).add(v)
+            observed_ins_ops += 1
         for ch in dag_children[v]:
             if ch in dirty:
                 indeg[ch] -= 1
                 if indeg[ch] == 0:
                     kahn_q.append(ch)
     assert kahn_order == [0, 1, 3, 2] and kahn_vals == {0: 5, 1: 6, 3: 7, 2: 12}
-    # Asymmetric old/new handle accounting: old=(3 pts, 2 guards) replaced by new=(1 pt, 0 guards)
-    r_old, g_old, r_new, g_new = 3, 2, 1, 0
-    handle_ops = (r_old + r_new) + 2 * (d_bits + 1) * (g_old + g_new)
-    assert handle_ops == 4 + 20 > r_new + 2 * (d_bits + 1) * g_new
+    # Verify resulting posting indexes reflect actual asymmetric replacement: old k1, k2 & guards removed, only k0 remains!
+    assert pt_postings["k0"] == {0} and pt_postings["k1"] == set() and pt_postings["k2"] == set()
+    assert all(len(s_b) == 0 for s_b in gd_postings.values())
+    # Observed two-sided handle ops strictly exceed new-only registration ops (3 old pts + 2 old blocks deleted, 1 new pt inserted)!
+    assert observed_del_ops == 5 and observed_ins_ops == 1 and (observed_del_ops + observed_ins_ops) == 6 > observed_ins_ops
     g3_checks += 4
 
     # M7 & C97(a): local-table in-place anchored Mobius full coefficient-map permutation invariance + exhaustive partition check

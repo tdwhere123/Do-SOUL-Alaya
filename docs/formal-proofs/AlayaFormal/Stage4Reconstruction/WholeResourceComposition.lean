@@ -245,13 +245,15 @@ theorem boundary_end : boundary D (Fin.last E) = ∅ := by simp [boundary]
 
 abbrev Assignment (Dom : Var → Type*) (S : Finset Var) := (v : ↥S) → Dom v.val
 
-/-- A factor can inspect only its own variables on each boundary. Local
-choices and observations may encode tuples of internal epoch variables. -/
+/-- A factor can inspect only variables in its declared scope `C` across incoming
+boundary, local action variables, local observation variables, and outgoing boundary. -/
 abbrev View (Dom : Var → Type*) (S C : Finset Var) :=
   (v : {v // v ∈ C ∧ v ∈ S}) → Dom v.val
 
 structure Chain where
   Dom : Var → Type*
+  ActDom : Var → Type*
+  ObsDom : Var → Type*
   Sep : Fin (E+1) → Type*
   finite : ∀ k, Fintype (Sep k)
   decEq : ∀ k, DecidableEq (Sep k)
@@ -259,6 +261,10 @@ structure Chain where
   Res : Type*
   Act : Fin E → Type*
   Obs : Fin E → Type*
+  actVars : Fin E → Finset Var
+  obsVars : Fin E → Finset Var
+  decodeAct : ∀ e, Act e → Assignment ActDom (actVars e)
+  decodeObs : ∀ e, Obs e → Assignment ObsDom (obsVars e)
   legal : ∀ e, Sep e.castSucc → Res → Finset (Act e)
   moves : ∀ e s b, (legal e s b).Nonempty
   replies : ∀ e, Sep e.castSucc → Res → Act e → Finset (Obs e)
@@ -268,7 +274,8 @@ structure Chain where
     ∀ v (hi : v ∈ boundary D e.castSucc) (ho : v ∈ boundary D e.succ),
       decode e.castSucc s ⟨v, hi⟩ = decode e.succ (update e s b a o).1 ⟨v, ho⟩
   factor : ∀ e (C : ↥(D.factors e)), View Dom (boundary D e.castSucc) C.val →
-    Act e → Obs e → View Dom (boundary D e.succ) C.val → ℚ
+    View ActDom (actVars e) C.val → View ObsDom (obsVars e) C.val →
+    View Dom (boundary D e.succ) C.val → ℚ
 
 variable {D} (L : Chain D)
 
@@ -293,11 +300,30 @@ abbrev CausalPolicy := ∀ e (s : L.Sep e.castSucc) (b : L.Res),
   Past L → ↥(L.legal e s b)
 abbrev Message (k : Fin (E+1)) := L.Sep k → L.Res → ℚ
 
+def factorEval (e : Fin E) (C : ↥(D.factors e)) (s : L.Sep e.castSucc)
+    (a : L.Act e) (o : L.Obs e) (t : L.Sep e.succ) : ℚ :=
+  L.factor e C
+    (fun v => L.decode e.castSucc s ⟨v.val, v.property.2⟩)
+    (fun v => L.decodeAct e a ⟨v.val, v.property.2⟩)
+    (fun v => L.decodeObs e o ⟨v.val, v.property.2⟩)
+    (fun v => L.decode e.succ t ⟨v.val, v.property.2⟩)
+
+theorem u1_factor_out_of_scope_invariant (e : Fin E) (C : ↥(D.factors e))
+    (s : L.Sep e.castSucc) (t : L.Sep e.succ)
+    (a₁ a₂ : L.Act e) (o₁ o₂ : L.Obs e)
+    (ha : ∀ v (_ : v ∈ C.val) (hva : v ∈ L.actVars e),
+      L.decodeAct e a₁ ⟨v, hva⟩ = L.decodeAct e a₂ ⟨v, hva⟩)
+    (ho : ∀ v (_ : v ∈ C.val) (hvo : v ∈ L.obsVars e),
+      L.decodeObs e o₁ ⟨v, hvo⟩ = L.decodeObs e o₂ ⟨v, hvo⟩) :
+    factorEval L e C s a₁ o₁ t = factorEval L e C s a₂ o₂ t := by
+  unfold factorEval
+  congr 1
+  · funext v; exact ha v.val v.property.1 v.property.2
+  · funext v; exact ho v.val v.property.1 v.property.2
+
 def stageLoss (e : Fin E) (s : L.Sep e.castSucc) (a : L.Act e) (o : L.Obs e)
     (t : L.Sep e.succ) : ℚ :=
-  ∑ C : ↥(D.factors e), L.factor e C
-    (fun v => L.decode e.castSucc s ⟨v.val, v.property.2⟩) a o
-    (fun v => L.decode e.succ t ⟨v.val, v.property.2⟩)
+  ∑ C : ↥(D.factors e), factorEval L e C s a o t
 
 def moveValue (e : Fin E) (tail : Message L e.succ) (s : L.Sep e.castSucc)
     (b : L.Res) (a : L.Act e) : ℚ :=
@@ -400,6 +426,8 @@ def savingsEpochs : Epochs (E := 2) (fun _ => Unit) Unit where
 
 def savingsChain (d : ℕ) : Chain savingsEpochs where
   Dom := fun _ => Fin (d+1)
+  ActDom := fun _ => ℕ
+  ObsDom := fun _ => Fin (d+1)
   Sep := fun k => Assignment (fun _ => Fin (d+1)) (boundary savingsEpochs k)
   finite := fun _ => inferInstance
   decEq := fun _ => inferInstance
@@ -407,6 +435,10 @@ def savingsChain (d : ℕ) : Chain savingsEpochs where
   Res := ℕ
   Act := fun _ => ℕ
   Obs := fun _ => Fin (d+1)
+  actVars := fun _ => {()}
+  obsVars := fun _ => {()}
+  decodeAct := fun _ a _ => a
+  decodeObs := fun _ o _ => o
   legal := fun _ _ b => Finset.range (b+1)
   moves := fun _ _ _ => ⟨0, Finset.mem_range.mpr (Nat.succ_pos _)⟩
   replies := fun _ _ _ _ => Finset.univ
@@ -419,8 +451,12 @@ def savingsChain (d : ℕ) : Chain savingsEpochs where
     fin_cases e <;> simp [savingsEpochs] at pre post
   factor := fun e C s a _ _ =>
     if h : () ∈ C.val ∧ () ∈ boundary savingsEpochs e.castSucc then
-      if a = (s ⟨(), h⟩).val then 0 else 1
-    else a
+      if ha : () ∈ C.val ∧ () ∈ ({()} : Finset Unit) then
+        if a ⟨(), ha⟩ = (s ⟨(), h⟩).val then 0 else 1
+      else 0
+    else if ha : () ∈ C.val ∧ () ∈ ({()} : Finset Unit) then
+      a ⟨(), ha⟩
+    else 0
 
 theorem u1_two_epoch_savings :
     let L := savingsChain 1
@@ -443,6 +479,74 @@ theorem u1_ternary_separator :
   rw [(u1_epochs_spliced_causal_dp_exact savingsEpochs L (2 : ℕ)).2.2.2.2.1]
   unfold L
   decide +kernel
+
+/-- Concrete single-epoch two-variable witness: internal variables `false, true : Bool`,
+factor declared on `{false}` only; varying the out-of-scope action/observation coordinate
+`true` cannot change the factor cost. -/
+def localScopeEpochs : Epochs (E := 1) (fun _ => Unit) Bool where
+  positive := by decide
+  finite := fun _ => inferInstance
+  graph := fun _ _ _ => False
+  tree := fun _ => ⟨⟨()⟩, by rintro ⟨⟩ ⟨⟩ h _; exact .here h, fun _ _ h => h.elim⟩
+  bag := fun _ _ => {false, true}
+  entry := fun _ => ()
+  exit := fun _ => ()
+  prev := fun _ => ∅
+  next := fun _ => ∅
+  first := by simp
+  last := by simp
+  agree := by intro i j h; omega
+  entryCovers := by simp
+  exitCovers := by simp
+  factors := fun _ => {{false}}
+  covers := by simp
+  rip := by rintro _ _ ⟨⟩ ⟨⟩ h _; exact .here h
+  contiguous := by intro i j hi; omega
+
+def localScopeChain : Chain localScopeEpochs where
+  Dom := fun _ => Bool
+  ActDom := fun _ => Bool
+  ObsDom := fun _ => Bool
+  Sep := fun k => Assignment (fun _ => Bool) (boundary localScopeEpochs k)
+  finite := fun _ => inferInstance
+  decEq := fun _ => inferInstance
+  decode := fun _ => Equiv.refl _
+  Res := Unit
+  Act := fun _ => Bool × Bool
+  Obs := fun _ => Bool × Bool
+  actVars := fun _ => {false, true}
+  obsVars := fun _ => {false, true}
+  decodeAct := fun _ a v => if v.val then a.2 else a.1
+  decodeObs := fun _ o v => if v.val then o.2 else o.1
+  legal := fun _ _ _ => Finset.univ
+  moves := fun _ _ _ => Finset.univ_nonempty
+  replies := fun _ _ _ _ => Finset.univ
+  branches := fun _ _ _ _ => Finset.univ_nonempty
+  update := fun _ _ _ _ _ => (fun v => False.elim (by have hv := v.property; simp [boundary, localScopeEpochs] at hv), ())
+  persist := by
+    intro e s b a o _ _ v hi
+    have hpre := (boundary_in localScopeEpochs e) ▸ hi
+    simp [localScopeEpochs] at hpre
+  factor := fun _ C _ a o _ =>
+    if h : false ∈ C.val ∧ false ∈ ({false, true} : Finset Bool) then
+      if a ⟨false, h⟩ = o ⟨false, h⟩ then 0 else 1
+    else 0
+
+theorem u1_out_of_scope_local_var_witness :
+    let C : ↥(localScopeEpochs.factors 0) := ⟨{false}, by simp [localScopeEpochs]⟩
+    let s0 := initialSep localScopeChain
+    let t0 : localScopeChain.Sep 1 := (emptyBoundary localScopeChain 1 (boundary_end localScopeEpochs)).symm .unit
+    ∀ (x ox y₁ y₂ oy₁ oy₂ : Bool),
+      factorEval localScopeChain 0 C s0 (x, y₁) (ox, oy₁) t0 =
+      factorEval localScopeChain 0 C s0 (x, y₂) (ox, oy₂) t0 := by
+  intro C s0 t0 x ox y₁ y₂ oy₁ oy₂
+  apply u1_factor_out_of_scope_invariant
+  · intro v hvc hva
+    have hv : v = false := by simpa [C] using hvc
+    subst hv; rfl
+  · intro v hvc hvo
+    have hv : v = false := by simpa [C] using hvc
+    subst hv; rfl
 
 /-! ## U2. Host-anchored expansion over arbitrary active sets -/
 
